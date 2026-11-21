@@ -8382,8 +8382,11 @@ fn semantic_kind_multiplier(kind: &SymbolKind, strength: SemanticKindPriorStreng
     match strength {
         SemanticKindPriorStrength::NaturalLanguage => match kind {
             SymbolKind::Function
+            | SymbolKind::Task
             | SymbolKind::Kernel
             | SymbolKind::Class
+            | SymbolKind::Module
+            | SymbolKind::Package
             | SymbolKind::Method
             | SymbolKind::Struct
             | SymbolKind::Interface
@@ -8395,8 +8398,11 @@ fn semantic_kind_multiplier(kind: &SymbolKind, strength: SemanticKindPriorStreng
         },
         SemanticKindPriorStrength::Mixed => match kind {
             SymbolKind::Function
+            | SymbolKind::Task
             | SymbolKind::Kernel
             | SymbolKind::Class
+            | SymbolKind::Module
+            | SymbolKind::Package
             | SymbolKind::Method
             | SymbolKind::Struct
             | SymbolKind::Interface

@@ -9621,6 +9621,9 @@ fn build_embed_text_with_lines_and_caps(
         SymbolKind::Heading => "heading",
         SymbolKind::FileSummary => "file-summary",
         SymbolKind::Macro => "macro",
+        SymbolKind::Module => "module",
+        SymbolKind::Package => "package",
+        SymbolKind::Task => "task",
     };
 
     // Build: "file:relative/path kind:function name:validateAuth signature:fn validateAuth(token: &str) -> bool"
