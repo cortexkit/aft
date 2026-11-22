@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c24f2bd7645d25c75564554c8b4a4ba23e337f352c60dddc2695fa0014bede87",
-      "catalog_digest": "c24f2bd7645d25c75564554c8b4a4ba23e337f352c60dddc2695fa0014bede87",
+      "generation": "8ef5832a2a0f13056fdad5d18368218811e95d83c60ccd393cadcf09926db91e",
+      "catalog_digest": "8ef5832a2a0f13056fdad5d18368218811e95d83c60ccd393cadcf09926db91e",
       "tools": [
         {
           "name": "status",
@@ -714,7 +714,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -724,7 +724,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -747,7 +747,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -779,7 +780,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -816,7 +817,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -1240,8 +1242,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "0a5c4a2499b0b7606dcfb4485e8812ea39b4904bf15928f30c4e8e979e0591df",
-      "catalog_digest": "0a5c4a2499b0b7606dcfb4485e8812ea39b4904bf15928f30c4e8e979e0591df",
+      "generation": "28ffbf087ad4ee8819351e191d21fa19722c4d0c5fba815a418917ab9716f1d1",
+      "catalog_digest": "28ffbf087ad4ee8819351e191d21fa19722c4d0c5fba815a418917ab9716f1d1",
       "tools": [
         {
           "name": "status",
@@ -1938,7 +1940,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -1948,7 +1950,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1971,7 +1973,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -2003,7 +2006,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -2040,7 +2043,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -2466,8 +2470,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f8c1bee423a3c4e18fbac92239d81160a4b938f4c6dcef0428106378462bc131",
-      "catalog_digest": "f8c1bee423a3c4e18fbac92239d81160a4b938f4c6dcef0428106378462bc131",
+      "generation": "27736f36847567dd99ff31dfbe9a9ddbe6026550df255352f332c936ffaba7f9",
+      "catalog_digest": "27736f36847567dd99ff31dfbe9a9ddbe6026550df255352f332c936ffaba7f9",
       "tools": [
         {
           "name": "status",
@@ -3081,7 +3085,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -3091,7 +3095,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3114,7 +3118,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -3146,7 +3151,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -3183,7 +3188,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -3608,8 +3614,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "530d361fd25572b0681a17837a3f87bc698217b069dd7d6a5d5ed05546739921",
-      "catalog_digest": "530d361fd25572b0681a17837a3f87bc698217b069dd7d6a5d5ed05546739921",
+      "generation": "3450bad50e0e31542d69512389d119e6d3e45dc5f383d4910a411c5b615933e4",
+      "catalog_digest": "3450bad50e0e31542d69512389d119e6d3e45dc5f383d4910a411c5b615933e4",
       "tools": [
         {
           "name": "status",
@@ -4259,7 +4265,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -4269,7 +4275,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4292,7 +4298,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -4324,7 +4331,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -4361,7 +4368,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -4786,8 +4794,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "1425db72362095b3ad96f28eac61f63cba7f0bf1b5d472c271048344a37b4895",
-      "catalog_digest": "1425db72362095b3ad96f28eac61f63cba7f0bf1b5d472c271048344a37b4895",
+      "generation": "44f3b694508f8db099bf5ea44c79344d8d3f0ff0ae3c9ae492d83388660a2005",
+      "catalog_digest": "44f3b694508f8db099bf5ea44c79344d8d3f0ff0ae3c9ae492d83388660a2005",
       "tools": [
         {
           "name": "status",
@@ -5434,7 +5442,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -5444,7 +5452,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5467,7 +5475,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -5499,7 +5508,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -5536,7 +5545,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -5962,8 +5972,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "4fe60d9c561c9abfbd8615d641271b9690480f349ac77b05b348aeb8bcc98abf",
-      "catalog_digest": "4fe60d9c561c9abfbd8615d641271b9690480f349ac77b05b348aeb8bcc98abf",
+      "generation": "fae850d81ff092afc1dfd9275dc668c4e5dde03880cabbaf02e382d7f9de7f2e",
+      "catalog_digest": "fae850d81ff092afc1dfd9275dc668c4e5dde03880cabbaf02e382d7f9de7f2e",
       "tools": [
         {
           "name": "status",
@@ -6553,7 +6563,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -6563,7 +6573,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6586,7 +6596,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -6618,7 +6629,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -6655,7 +6666,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -7080,8 +7092,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "49a633b473ff04c50c97bb7fc7056ffca70fce494d19fd384c4fd427c52e799e",
-      "catalog_digest": "49a633b473ff04c50c97bb7fc7056ffca70fce494d19fd384c4fd427c52e799e",
+      "generation": "0bec705b47788bc3fde4f75e22b0303547171db253804b89d2fc8d870a33fe4d",
+      "catalog_digest": "0bec705b47788bc3fde4f75e22b0303547171db253804b89d2fc8d870a33fe4d",
       "tools": [
         {
           "name": "status",
@@ -7668,7 +7680,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -7678,7 +7690,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7701,7 +7713,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -7733,7 +7746,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -7770,7 +7783,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -8195,8 +8209,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c623841954e6d67b06693a502de3d5536994097bd9fa5340a44e23d11505b038",
-      "catalog_digest": "c623841954e6d67b06693a502de3d5536994097bd9fa5340a44e23d11505b038",
+      "generation": "23b4b73561158d9bf174f9d1bedd7ec8f5bd14e6a77c523c2e9bb55b724d7ef8",
+      "catalog_digest": "23b4b73561158d9bf174f9d1bedd7ec8f5bd14e6a77c523c2e9bb55b724d7ef8",
       "tools": [
         {
           "name": "status",
@@ -8779,7 +8793,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -8789,7 +8803,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8812,7 +8826,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -8844,7 +8859,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -8881,7 +8896,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -9306,8 +9322,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "3c0e721fcc4987bc0da9c5e89539d4fe3100465413834e3d28dd6242c23a49ff",
-      "catalog_digest": "3c0e721fcc4987bc0da9c5e89539d4fe3100465413834e3d28dd6242c23a49ff",
+      "generation": "ebc0e9f433d2b05792986840974c90f47d0b5c75348eeedaf8ddcbb310c933a5",
+      "catalog_digest": "ebc0e9f433d2b05792986840974c90f47d0b5c75348eeedaf8ddcbb310c933a5",
       "tools": [
         {
           "name": "status",
@@ -9887,7 +9903,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -9897,7 +9913,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9920,7 +9936,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -9952,7 +9969,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -9989,7 +10006,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -10411,8 +10429,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "cb5e6638bef57ab6ddd74a56c2163f90ea03f88e1eadd1522daabe8977e50ceb",
-      "catalog_digest": "cb5e6638bef57ab6ddd74a56c2163f90ea03f88e1eadd1522daabe8977e50ceb",
+      "generation": "30103c4fa6b49a0b75396e08522fc3b3ea05149189f7c7066cf50d5dae2c56ef",
+      "catalog_digest": "30103c4fa6b49a0b75396e08522fc3b3ea05149189f7c7066cf50d5dae2c56ef",
       "tools": [
         {
           "name": "status",
@@ -11183,7 +11201,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -11193,7 +11211,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11216,7 +11234,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -11248,7 +11267,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -11285,7 +11304,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -11710,8 +11730,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "1296f219a7888d323553eb75f7b1195e0d12884ac51d0c75695abe68dfd4441e",
-      "catalog_digest": "1296f219a7888d323553eb75f7b1195e0d12884ac51d0c75695abe68dfd4441e",
+      "generation": "2eaf9df62c23a1842a5f372eeffa8ddbefd79449efe19d1f75799ccf8e8db93f",
+      "catalog_digest": "2eaf9df62c23a1842a5f372eeffa8ddbefd79449efe19d1f75799ccf8e8db93f",
       "tools": [
         {
           "name": "status",
@@ -12482,7 +12502,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -12492,7 +12512,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -12515,7 +12535,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -12547,7 +12568,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -12584,7 +12605,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -13011,8 +13033,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "68bda1459aa71b918cdff8210992c8613cf89ddb62f4c956888c645f78616e70",
-      "catalog_digest": "68bda1459aa71b918cdff8210992c8613cf89ddb62f4c956888c645f78616e70",
+      "generation": "2abbe7bbd49476474fba6b283e78a187ada587b029262f9f8ab236c35d23a077",
+      "catalog_digest": "2abbe7bbd49476474fba6b283e78a187ada587b029262f9f8ab236c35d23a077",
       "tools": [
         {
           "name": "status",
@@ -13700,7 +13722,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -13710,7 +13732,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -13733,7 +13755,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -13765,7 +13788,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -13802,7 +13825,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -14228,8 +14252,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "1b3feb9e4a215a84949e234b378f3eda47cfee5f1de17d0a7f9338825c76ba91",
-      "catalog_digest": "1b3feb9e4a215a84949e234b378f3eda47cfee5f1de17d0a7f9338825c76ba91",
+      "generation": "e360491adbb5224bf78a31f68ed6c52b123bb46dba0bea18fc098e73dfe48f10",
+      "catalog_digest": "e360491adbb5224bf78a31f68ed6c52b123bb46dba0bea18fc098e73dfe48f10",
       "tools": [
         {
           "name": "status",
@@ -14953,7 +14977,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -14963,7 +14987,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -14986,7 +15010,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -15018,7 +15043,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -15055,7 +15080,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -15481,8 +15507,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "7de43dc7ffd5588930e531901620ec4894e709d99ecab57d1be3a24cc7039912",
-      "catalog_digest": "7de43dc7ffd5588930e531901620ec4894e709d99ecab57d1be3a24cc7039912",
+      "generation": "adb08330b32b0d90b5c71374a8e17f9e7c21acde1e311da561201d2478acb30b",
+      "catalog_digest": "adb08330b32b0d90b5c71374a8e17f9e7c21acde1e311da561201d2478acb30b",
       "tools": [
         {
           "name": "status",
@@ -16203,7 +16229,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -16213,7 +16239,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -16236,7 +16262,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -16268,7 +16295,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -16305,7 +16332,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -16732,8 +16760,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "d726ec311e27c77a8daf25c77fc8f10cf9a99156a93b15b5b664acdec66a1016",
-      "catalog_digest": "d726ec311e27c77a8daf25c77fc8f10cf9a99156a93b15b5b664acdec66a1016",
+      "generation": "30f5345cc276b63ed811ca5996064151d96e918c0b997e6ddbea319344865394",
+      "catalog_digest": "30f5345cc276b63ed811ca5996064151d96e918c0b997e6ddbea319344865394",
       "tools": [
         {
           "name": "status",
@@ -17397,7 +17425,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -17407,7 +17435,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -17430,7 +17458,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -17462,7 +17491,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -17499,7 +17528,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -17925,8 +17955,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2ba370bee475cd469c2269369204d46d58ab9c74d19e4799b6a0185ffbdf8068",
-      "catalog_digest": "2ba370bee475cd469c2269369204d46d58ab9c74d19e4799b6a0185ffbdf8068",
+      "generation": "81d291d80c0dab2edddc9c784fcdffff2ca42961d9970d3aa751d8b44314c40a",
+      "catalog_digest": "81d291d80c0dab2edddc9c784fcdffff2ca42961d9970d3aa751d8b44314c40a",
       "tools": [
         {
           "name": "status",
@@ -18587,7 +18617,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -18597,7 +18627,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -18620,7 +18650,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -18652,7 +18683,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -18689,7 +18720,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -19115,8 +19147,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c822eb572a6ea04c9c51dd7df229df6b3dfc913200124fd3c1f0ab3f60a618bb",
-      "catalog_digest": "c822eb572a6ea04c9c51dd7df229df6b3dfc913200124fd3c1f0ab3f60a618bb",
+      "generation": "10340075a4daae6ed02b3c48b59aaec7e0fcbc36c26b92999ac20b1b426c0549",
+      "catalog_digest": "10340075a4daae6ed02b3c48b59aaec7e0fcbc36c26b92999ac20b1b426c0549",
       "tools": [
         {
           "name": "status",
@@ -19773,7 +19805,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -19783,7 +19815,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -19806,7 +19838,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -19838,7 +19871,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -19875,7 +19908,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -20301,8 +20335,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "b682eb138aab1ac8bcd436868d8d26db449d08342fe773d38dfb6bdd9b12b92d",
-      "catalog_digest": "b682eb138aab1ac8bcd436868d8d26db449d08342fe773d38dfb6bdd9b12b92d",
+      "generation": "6b5f3ae24aa3aea54458ab052d588ae712a4c9a726ee3af59b9ac78e4505531a",
+      "catalog_digest": "6b5f3ae24aa3aea54458ab052d588ae712a4c9a726ee3af59b9ac78e4505531a",
       "tools": [
         {
           "name": "status",
@@ -20956,7 +20990,7 @@
         {
           "read_only": true,
           "name": "ast_search",
-          "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+          "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
           "modes": [
             "classic",
@@ -20966,7 +21000,7 @@
           "capabilities": [
             "aft:code.ast_grep/v1"
           ],
-          "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+          "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -20989,7 +21023,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {
@@ -21021,7 +21056,7 @@
         },
         {
           "name": "ast_replace",
-          "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+          "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
           "modes": [
             "classic",
@@ -21058,7 +21093,8 @@
                   "metal",
                   "pascal",
                   "r",
-                  "objc"
+                  "objc",
+                  "nix"
                 ]
               },
               "paths": {

@@ -36,6 +36,7 @@ pub fn lang_from_label(label: &str) -> Option<LangId> {
         "groovy" => Some(LangId::Groovy),
         "objc" => Some(LangId::ObjC),
         "toml" => Some(LangId::Toml),
+        "nix" => Some(LangId::Nix),
         _ => None,
     }
 }

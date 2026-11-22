@@ -1,6 +1,6 @@
 {
-  "generation": "707c865dd022a7ba9ad91f4c9bb52103369f40bf4bb63612711036a1ee3bf7c3",
-  "catalog_digest": "707c865dd022a7ba9ad91f4c9bb52103369f40bf4bb63612711036a1ee3bf7c3",
+  "generation": "ff1b1d753576536db8b8153cf338ef80a163660af0dce568834a624282877f43",
+  "catalog_digest": "ff1b1d753576536db8b8153cf338ef80a163660af0dce568834a624282877f43",
   "tools": [
     {
       "name": "status",
@@ -697,7 +697,7 @@
     {
       "read_only": true,
       "name": "ast_search",
-      "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
+      "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
       "semantics": 1,
       "modes": [
         "classic",
@@ -707,7 +707,7 @@
       "capabilities": [
         "aft:code.ast_grep/v1"
       ],
-      "description": "Search code patterns across filesystem using AST-aware matching. Supports 11 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc'",
+      "description": "Search code patterns across filesystem using AST-aware matching. Supports 12 languages.\n\nUse meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\nIMPORTANT: Patterns must be complete AST nodes (valid code fragments).\nFor functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\nExamples: pattern='console.log($MSG)' lang='typescript', pattern='async function $NAME($$$) { $$$ }' lang='javascript', pattern='def $FUNC($$$): $$$' lang='python', pattern='Writeln($MSG);' lang='pascal', pattern='$X <- $Y' lang='r', pattern='[obj foo:$ARG]' lang='objc', pattern='$NAME = true;' lang='nix'",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -730,7 +730,8 @@
               "metal",
               "pascal",
               "r",
-              "objc"
+              "objc",
+              "nix"
             ]
           },
           "paths": {
@@ -762,7 +763,7 @@
     },
     {
       "name": "ast_replace",
-      "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
+      "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
       "semantics": 1,
       "modes": [
         "classic",
@@ -799,7 +800,8 @@
               "metal",
               "pascal",
               "r",
-              "objc"
+              "objc",
+              "nix"
             ]
           },
           "paths": {
