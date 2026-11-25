@@ -162,7 +162,7 @@ fn semantic_language(path: &[u8]) -> Option<Option<&'static str>> {
     #[cfg(not(unix))]
     let path = Path::new(std::str::from_utf8(path).ok()?);
     let downloaded = super::grammar::downloaded_language(path);
-    (downloaded.is_some() || is_semantic_indexed_extension(path)).then_some(downloaded)
+    (downloaded == Some("luau") || is_semantic_indexed_extension(path)).then_some(downloaded)
 }
 
 fn downloaded_language(path: &[u8]) -> Option<&'static str> {
@@ -2849,6 +2849,17 @@ mod tests {
     use aft_store::ids::{Digest128, FamilyId};
 
     use super::*;
+
+    #[cfg(feature = "wasm-grammars")]
+    #[test]
+    fn grammar_outline_only_files_are_not_admitted_to_meaning_search() {
+        for path in ["design.sv", "header.svh", "design.v", "header.vh"] {
+            assert_eq!(downloaded_language(path.as_bytes()), Some("systemverilog"));
+            assert!(!is_semantic_indexed_extension(Path::new(path)));
+            assert!(!is_semantic_path(path.as_bytes()));
+        }
+        assert!(is_semantic_path(b"design.luau"));
+    }
     use crate::data_layer::checkout::DataLayer;
     use crate::semantic_index::SemanticIndex;
 
