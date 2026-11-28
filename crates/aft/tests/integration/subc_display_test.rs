@@ -19,8 +19,9 @@ use super::subc_detach_test::{
     write_user_config, ModuleProcess,
 };
 
-const BASH_PIN: &str =
-    "tp2:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:2";
+// The remote-enabled bash digest from the pre-description catalog at df341f683a.
+const OLD_BASH_PIN: &str =
+    "tp2:bash:019128a28f9f2724d2c086f93a1c74222b294ad95fee8b255fa799b257397a4f:1";
 
 async fn respond(stream: &mut TcpStream, request: &Frame, value: Value) {
     send_frame(
@@ -308,12 +309,22 @@ async fn run_display_case(switch: Option<&str>) {
         request(&mut stream, 0, 10 + index as u64, bind).await;
         wait_for_ready_root(&mut stream, project.path()).await;
         let call_key = format!("display-lineage:{index}");
-        let response = request(&mut stream, channel, 20 + index as u64, json!({
-            "op":"tool.call", "name":"bash", "arguments":{"command":"printf display-ok","description":"Print the display completion marker","compressed":false},
-            "call_key":call_key, "schema_pin":BASH_PIN,
-        })).await;
+        let mut arguments = json!({"command":"printf display-ok","compressed":false});
+        if runner == "broca" {
+            arguments["description"] = json!("Print the display completion marker");
+        }
+        let response = request(
+            &mut stream,
+            channel,
+            20 + index as u64,
+            json!({
+                "op":"tool.call", "name":"bash", "arguments":arguments,
+                "call_key":call_key, "schema_pin":OLD_BASH_PIN,
+            }),
+        )
+        .await;
         let body: Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(body["isError"], false, "bash failed: {body}");
+        assert_eq!(body["isError"], false, "{runner} bash failed: {body}");
         if switch != Some("0") {
             let write = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -347,7 +358,7 @@ async fn run_display_case(switch: Option<&str>) {
                     module_id: runner.into()
                 }
             );
-            assert_eq!(write.schema_pin, BASH_PIN);
+            assert_eq!(write.schema_pin, OLD_BASH_PIN);
             assert!(write.body.get("tail").is_none());
             let completion = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {

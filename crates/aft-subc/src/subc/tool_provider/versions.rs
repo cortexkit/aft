@@ -1,5 +1,6 @@
 //! Tool versions are independent of the legacy catalog's semantics counters.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -8,7 +9,7 @@ use cortexkit_role_tool_provider::{
     catalog::{CatalogTool, ToolVersion},
     errors,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
 
 use super::{legacy_file_path_digests, served_tools, CallerRole, CatalogPreset, ServedTool};
@@ -20,7 +21,7 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("apply_patch", INITIAL),
     ("ast_replace", INITIAL),
     ("ast_search", INITIAL),
-    ("bash", ToolVersion::new(2, 0, 0)),
+    ("bash", ToolVersion::new(1, 1, 0)),
     ("bash_kill", INITIAL),
     ("bash_status", INITIAL),
     ("bash_watch", INITIAL),
@@ -96,6 +97,20 @@ pub(super) fn version(name: &str) -> ToolVersion {
         return ToolVersion::new(version.major, version.minor + 1, version.patch);
     }
     version
+}
+
+pub(super) fn validator_schema(tool: &CatalogTool) -> Cow<'_, Value> {
+    if tool.name != "bash" {
+        return Cow::Borrowed(&tool.input_schema);
+    }
+    // Advertise a required description to new callers, but let calls that
+    // omit it keep using the command as their row title.
+    let mut schema = tool.input_schema.clone();
+    schema["required"]
+        .as_array_mut()
+        .expect("bash has required arguments")
+        .retain(|field| field != "description");
+    Cow::Owned(schema)
 }
 
 pub(super) fn prepare_catalog(tools: &mut [CatalogTool]) {
