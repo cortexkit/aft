@@ -73,9 +73,10 @@ fn outline_minor_bump_keeps_major_one_pins_live() {
 
 #[test]
 fn catalog_majors_do_not_exceed_the_shipped_majors() {
-    // Coordinate any raise with Ufuk, the project maintainer, in a planned
-    // window with runner re-pin support. Active runs keep their tool pins
-    // until the next run.
+    // Raising a tool's major refuses every running session that still holds
+    // the old pin until its next run, so a raise needs a planned release
+    // window agreed with the maintainers and runners that re-pin sessions.
+    // Active runs keep their tool pins until the next run.
     let shipped: BTreeMap<String, u64> =
         serde_json::from_str(include_str!("../shipped_majors.json")).unwrap();
     for tool in current_pin_tools() {
