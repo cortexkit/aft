@@ -154,7 +154,7 @@ describe("OpenCode V2 tool surface", () => {
     }
   });
 
-  test("keeps all direct registration bytes identical to the base", async () => {
+  test("keeps direct registration bytes pinned with the scoped search description", async () => {
     const { added } = await captureRegistration();
     // Frozen before the double registration: options and all three provider
     // envelopes include names, descriptions and schemas, including key order.
@@ -174,7 +174,11 @@ describe("OpenCode V2 tool surface", () => {
           .digest("hex"),
       ]),
     );
-    expect(hashes).toEqual(directBase.sha256);
+    expect(hashes).toEqual({
+      ...directBase.sha256,
+      // aft_search now explains how its existing path argument scopes a search.
+      aft_search: "b54e9b60c7beb92fa46d667bf9571dc40c3a7db17bc8fcbd7da1d50f792a34f7",
+    });
   });
 
   test("offers exactly seven read-only copies with shared schemas and handlers", async () => {
