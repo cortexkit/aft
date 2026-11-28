@@ -1,8 +1,9 @@
 {
-  "generation": "c636431fb9e9ebfd8c7b3de6c4130c57bba59a96a004cc665f54876281f7fec7",
-  "catalog_digest": "c636431fb9e9ebfd8c7b3de6c4130c57bba59a96a004cc665f54876281f7fec7",
+  "generation": "a0d23038299adf2b1162eba316510d6ac50d90000421a06bd0f7c28ceb7db440",
+  "catalog_digest": "a0d23038299adf2b1162eba316510d6ac50d90000421a06bd0f7c28ceb7db440",
   "tools": [
     {
+      "remote": true,
       "name": "bash",
       "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
       "semantics": 3,
@@ -87,6 +88,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "read",
       "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
       "semantics": 1,
@@ -143,6 +145,7 @@
       }
     },
     {
+      "remote": true,
       "name": "write",
       "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
       "semantics": 1,
@@ -175,6 +178,7 @@
       }
     },
     {
+      "remote": true,
       "name": "edit",
       "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
       "semantics": 1,
@@ -258,6 +262,7 @@
       }
     },
     {
+      "remote": true,
       "name": "patch",
       "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
       "semantics": 1,
@@ -286,6 +291,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "grep",
       "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
       "semantics": 1,
@@ -326,6 +332,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "glob",
       "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
       "semantics": 1,
@@ -357,6 +364,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "search",
       "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
       "semantics": 1,
@@ -407,6 +415,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "outline",
       "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
       "semantics": 1,
@@ -454,6 +463,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "zoom",
       "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
       "semantics": 1,
@@ -581,6 +591,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "callgraph",
       "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
       "semantics": 1,
@@ -671,7 +682,7 @@
         "type": "object",
         "properties": {
           "path": {
-            "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+            "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
             "type": "string"
           }
         }
@@ -679,6 +690,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "ast_search",
       "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
       "semantics": 1,
@@ -744,6 +756,7 @@
       }
     },
     {
+      "remote": true,
       "name": "ast_replace",
       "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
       "semantics": 1,
@@ -812,6 +825,7 @@
       }
     },
     {
+      "remote": true,
       "name": "delete",
       "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
       "semantics": 1,
@@ -847,6 +861,7 @@
       }
     },
     {
+      "remote": true,
       "name": "move",
       "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
       "semantics": 1,
@@ -879,6 +894,7 @@
       }
     },
     {
+      "remote": true,
       "name": "import",
       "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
       "semantics": 1,

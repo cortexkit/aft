@@ -1,9 +1,10 @@
 {
-  "generation": "1fd536c7d3fedb4a723e3e378c1c122f4fd3fcdc689f50c8bb12e8f9e29040f9",
-  "catalog_digest": "1fd536c7d3fedb4a723e3e378c1c122f4fd3fcdc689f50c8bb12e8f9e29040f9",
+  "generation": "bf1589cfc09dbb8005717d38e9d15817775c7f69fb1394467efa0a43cdbadec8",
+  "catalog_digest": "bf1589cfc09dbb8005717d38e9d15817775c7f69fb1394467efa0a43cdbadec8",
   "tools": [
     {
       "read_only": true,
+      "remote": true,
       "name": "read",
       "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
       "semantics": 1,
@@ -61,6 +62,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "grep",
       "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
       "semantics": 1,
@@ -101,6 +103,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "glob",
       "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
       "semantics": 1,
@@ -132,6 +135,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "search",
       "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
       "semantics": 1,
@@ -182,6 +186,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "outline",
       "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
       "semantics": 1,
@@ -229,6 +234,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "zoom",
       "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
       "semantics": 1,
@@ -356,6 +362,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "callgraph",
       "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
       "semantics": 1,

@@ -10,10 +10,11 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "2ad7aa45016737ff84709750432f0c196da3ac90370339fb3894361250ccca61",
-      "catalog_digest": "2ad7aa45016737ff84709750432f0c196da3ac90370339fb3894361250ccca61",
+      "generation": "92bbe10460634a6931e7c24e527df23b463aa04b93fbba98c3ddc0b6dfb80965",
+      "catalog_digest": "92bbe10460634a6931e7c24e527df23b463aa04b93fbba98c3ddc0b6dfb80965",
       "tools": [
         {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -98,6 +99,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -154,6 +156,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -186,6 +189,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -269,6 +273,7 @@
           }
         },
         {
+          "remote": true,
           "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
@@ -297,6 +302,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -337,6 +343,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -368,6 +375,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -418,6 +426,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -465,6 +474,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -592,6 +602,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -682,7 +693,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -690,6 +701,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
           "semantics": 1,
@@ -755,6 +767,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
           "semantics": 1,
@@ -823,6 +836,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -858,6 +872,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -890,6 +905,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -1271,10 +1287,11 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "0bc7e76441fc20176cad342b8a56b5922996ffebf1d54c28cd0ddd717efc7f9b",
-      "catalog_digest": "0bc7e76441fc20176cad342b8a56b5922996ffebf1d54c28cd0ddd717efc7f9b",
+      "generation": "ec1f1e978ec4240f8870199ccefd6e63fa310cc400e3521f60a8d70e53e08af2",
+      "catalog_digest": "ec1f1e978ec4240f8870199ccefd6e63fa310cc400e3521f60a8d70e53e08af2",
       "tools": [
         {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -1433,6 +1450,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -1489,6 +1507,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -1521,6 +1540,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -1604,6 +1624,7 @@
           }
         },
         {
+          "remote": true,
           "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
@@ -1632,6 +1653,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -1672,6 +1694,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -1703,6 +1726,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -1753,6 +1777,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -1800,6 +1825,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -1927,6 +1953,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -2017,7 +2044,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -2025,6 +2052,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
           "semantics": 1,
@@ -2090,6 +2118,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
           "semantics": 1,
@@ -2158,6 +2187,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -2193,6 +2223,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -2225,6 +2256,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -2607,11 +2639,12 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
-      "catalog_digest": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
+      "generation": "b320ed3683a39a58ab2fb0b6cb612c5cccf386a028860bfea341c5964ac52d91",
+      "catalog_digest": "b320ed3683a39a58ab2fb0b6cb612c5cccf386a028860bfea341c5964ac52d91",
       "tools": [
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -2669,6 +2702,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -2709,6 +2743,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -2740,6 +2775,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -2790,6 +2826,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -2837,6 +2874,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -2964,6 +3002,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -3067,11 +3106,12 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
-      "catalog_digest": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
+      "generation": "b320ed3683a39a58ab2fb0b6cb612c5cccf386a028860bfea341c5964ac52d91",
+      "catalog_digest": "b320ed3683a39a58ab2fb0b6cb612c5cccf386a028860bfea341c5964ac52d91",
       "tools": [
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -3129,6 +3169,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -3169,6 +3210,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -3200,6 +3242,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -3250,6 +3293,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -3297,6 +3341,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -3424,6 +3469,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -3528,10 +3574,11 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "3a175a92a8506082098b367870579c854e404aec36a98f0cd2207f0113118067",
-      "catalog_digest": "3a175a92a8506082098b367870579c854e404aec36a98f0cd2207f0113118067",
+      "generation": "7b7ae487e9fe164270ceb5047ba414ac15198d929fe444a54d64c9b3beb51523",
+      "catalog_digest": "7b7ae487e9fe164270ceb5047ba414ac15198d929fe444a54d64c9b3beb51523",
       "tools": [
         {
+          "remote": true,
           "name": "bash",
           "schema_digest": "b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629",
           "semantics": 3,
@@ -3628,6 +3675,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -3684,6 +3732,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -3716,6 +3765,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -3799,6 +3849,7 @@
           }
         },
         {
+          "remote": true,
           "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
@@ -3827,6 +3878,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -3867,6 +3919,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -3898,6 +3951,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -3948,6 +4002,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -3995,6 +4050,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -4122,6 +4178,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -4212,7 +4269,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -4220,6 +4277,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
           "semantics": 1,
@@ -4285,6 +4343,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
           "semantics": 1,
@@ -4353,6 +4412,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -4388,6 +4448,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -4420,6 +4481,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -4802,10 +4864,11 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "8297d1587faf72e1b2cdc3ca8f7ac85bb8a28f8423c91a527e377ebf6325a550",
-      "catalog_digest": "8297d1587faf72e1b2cdc3ca8f7ac85bb8a28f8423c91a527e377ebf6325a550",
+      "generation": "c7b4613fe7f131b76989a10e95de4cb2512090866869bdd74d7d93684f937481",
+      "catalog_digest": "c7b4613fe7f131b76989a10e95de4cb2512090866869bdd74d7d93684f937481",
       "tools": [
         {
+          "remote": true,
           "name": "bash",
           "schema_digest": "b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629",
           "semantics": 3,
@@ -4976,6 +5039,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -5032,6 +5096,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -5064,6 +5129,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -5147,6 +5213,7 @@
           }
         },
         {
+          "remote": true,
           "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
@@ -5175,6 +5242,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -5215,6 +5283,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -5246,6 +5315,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -5296,6 +5366,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -5343,6 +5414,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -5470,6 +5542,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -5560,7 +5633,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -5568,6 +5641,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
           "semantics": 1,
@@ -5633,6 +5707,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
           "semantics": 1,
@@ -5701,6 +5776,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -5736,6 +5812,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -5768,6 +5845,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -6150,10 +6228,11 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "9ddb7b79b34283f1b1621bd2bd1725d381db051acd1c6cb2e8f3a2f6574677fd",
-      "catalog_digest": "9ddb7b79b34283f1b1621bd2bd1725d381db051acd1c6cb2e8f3a2f6574677fd",
+      "generation": "0e7c453f1361bf7818c0ab05a4be07d4197e55ae0eefac61ea887a22c51dbc18",
+      "catalog_digest": "0e7c453f1361bf7818c0ab05a4be07d4197e55ae0eefac61ea887a22c51dbc18",
       "tools": [
         {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -6238,6 +6317,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -6294,6 +6374,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -6326,6 +6407,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -6409,6 +6491,7 @@
           }
         },
         {
+          "remote": true,
           "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
@@ -6437,6 +6520,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -6477,6 +6561,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -6508,6 +6593,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -6558,6 +6644,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -6605,6 +6692,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -6732,6 +6820,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -6822,7 +6911,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -6830,6 +6919,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
           "semantics": 1,
@@ -6895,6 +6985,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
           "semantics": 1,
@@ -6963,6 +7054,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -6998,6 +7090,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -7030,6 +7123,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -7345,10 +7439,11 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "f14a9d8ec0995a9b489cf23e71b463aeaa9dee683bab28994bc03e0954f8de0c",
-      "catalog_digest": "f14a9d8ec0995a9b489cf23e71b463aeaa9dee683bab28994bc03e0954f8de0c",
+      "generation": "ef9a0590c4216a4da9a5fe1eb6e4576b686c756aea929dce936e0891d8d8cb43",
+      "catalog_digest": "ef9a0590c4216a4da9a5fe1eb6e4576b686c756aea929dce936e0891d8d8cb43",
       "tools": [
         {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -7507,6 +7602,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -7563,6 +7659,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -7595,6 +7692,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -7678,6 +7776,7 @@
           }
         },
         {
+          "remote": true,
           "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
@@ -7706,6 +7805,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -7746,6 +7846,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -7777,6 +7878,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -7827,6 +7929,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -7874,6 +7977,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -8001,6 +8105,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -8091,7 +8196,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -8099,6 +8204,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
           "semantics": 1,
@@ -8164,6 +8270,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
           "semantics": 1,
@@ -8232,6 +8339,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -8267,6 +8375,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -8299,6 +8408,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -8621,10 +8731,11 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "1d5379b00d554c03460a72272f7f4e7aed2ab7f0a9d246e85ff53bcc6a98538c",
-      "catalog_digest": "1d5379b00d554c03460a72272f7f4e7aed2ab7f0a9d246e85ff53bcc6a98538c",
+      "generation": "4336f9c58b2ac023e3ae14c027807f93de653a1ffecbfe35a1053696d487cd0d",
+      "catalog_digest": "4336f9c58b2ac023e3ae14c027807f93de653a1ffecbfe35a1053696d487cd0d",
       "tools": [
         {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -8709,6 +8820,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -8765,6 +8877,7 @@
           }
         },
         {
+          "remote": true,
           "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
@@ -8793,6 +8906,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -8833,6 +8947,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -8864,6 +8979,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -8914,6 +9030,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -8961,6 +9078,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -9088,6 +9206,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -9178,7 +9297,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -9186,6 +9305,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_grep_search",
           "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
           "semantics": 1,
@@ -9251,6 +9371,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_grep_replace",
           "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
           "semantics": 1,
@@ -9319,6 +9440,7 @@
           }
         },
         {
+          "remote": true,
           "name": "aft_delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -9354,6 +9476,7 @@
           }
         },
         {
+          "remote": true,
           "name": "aft_move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -9386,6 +9509,7 @@
           }
         },
         {
+          "remote": true,
           "name": "aft_import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -9758,10 +9882,11 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "e29ce7b7a6a1a7b1084f4f3f7b3046e427390d4c1dc07e6b7120aef64bcf5573",
-      "catalog_digest": "e29ce7b7a6a1a7b1084f4f3f7b3046e427390d4c1dc07e6b7120aef64bcf5573",
+      "generation": "e8c489b72502379f43cb60984613e10dcb3f2da949b91175b1208bd26bf979bd",
+      "catalog_digest": "e8c489b72502379f43cb60984613e10dcb3f2da949b91175b1208bd26bf979bd",
       "tools": [
         {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -9846,6 +9971,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -9902,6 +10028,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -9934,6 +10061,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -10018,6 +10146,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -10058,6 +10187,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -10089,6 +10219,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -10139,6 +10270,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -10186,6 +10318,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -10313,6 +10446,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -10403,7 +10537,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -10411,6 +10545,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_grep_search",
           "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
           "semantics": 1,
@@ -10476,6 +10611,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_grep_replace",
           "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
           "semantics": 1,
@@ -10544,6 +10680,7 @@
           }
         },
         {
+          "remote": true,
           "name": "aft_delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -10579,6 +10716,7 @@
           }
         },
         {
+          "remote": true,
           "name": "aft_move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -10611,6 +10749,7 @@
           }
         },
         {
+          "remote": true,
           "name": "aft_import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -10987,10 +11126,11 @@
       "hashline": true
     },
     "reply": {
-      "generation": "7c589ed3f3d78a2a96fa532278997c6a44f0afea1fd40e3b26f3f90b1691ffde",
-      "catalog_digest": "7c589ed3f3d78a2a96fa532278997c6a44f0afea1fd40e3b26f3f90b1691ffde",
+      "generation": "f9db17289770cc5b6c4cecefba1883348d12517214b7fd22bf94da420e43b4a0",
+      "catalog_digest": "f9db17289770cc5b6c4cecefba1883348d12517214b7fd22bf94da420e43b4a0",
       "tools": [
         {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -11075,6 +11215,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -11131,6 +11272,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -11193,6 +11335,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -11233,6 +11376,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -11264,6 +11408,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -11314,6 +11459,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -11361,6 +11507,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -11488,6 +11635,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "aft_callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -11578,7 +11726,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -11586,6 +11734,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_grep_search",
           "schema_digest": "96463c1682f4d87f5216797bb29cc474cd88690a8c9469f1824d9d4b9faa0b35",
           "semantics": 1,
@@ -11651,6 +11800,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_grep_replace",
           "schema_digest": "86703537e883e53529c1045ee962ec1b062401108112606deffb16ff847892c9",
           "semantics": 1,
@@ -11719,6 +11869,7 @@
           }
         },
         {
+          "remote": true,
           "name": "aft_delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -11754,6 +11905,7 @@
           }
         },
         {
+          "remote": true,
           "name": "aft_move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -11786,6 +11938,7 @@
           }
         },
         {
+          "remote": true,
           "name": "aft_import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
