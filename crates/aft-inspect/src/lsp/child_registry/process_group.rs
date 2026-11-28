@@ -8,10 +8,7 @@ use std::time::Instant;
 use crate::lsp::registry::ServerKind;
 
 #[cfg(unix)]
-use crate::bash_background::process::{is_running_in_group, ProcessIdentity};
-
-#[cfg(unix)]
-use crate::bash_background::process::TERMINATE_GRACE;
+use aft_base::process::{is_running_in_group, ProcessIdentity, TERMINATE_GRACE};
 
 #[derive(Clone, Debug, Default)]
 pub(in crate::lsp) struct TrackedProcess(Arc<Leader>);

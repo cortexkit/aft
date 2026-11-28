@@ -1,10 +1,10 @@
 {
-  "crates/aft-engine/src/bash_background/registry.rs": {
-    "lines": 17376,
+  "crates/aft-shell/src/bash_background/registry.rs": {
+    "lines": 17357,
     "reason": "Split registry lifecycle and persistence by area pending; AFT crate split lane."
   },
-  "crates/aft-engine/src/bash_background/remote_tests.rs": {
-    "lines": 9305,
+  "crates/aft-shell/src/bash_background/remote_tests.rs": {
+    "lines": 9171,
     "reason": "Split remote execution tests by scenario pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/subc_bridge_test.rs": {
@@ -16,31 +16,31 @@
     "reason": "Split daemon orchestration by area pending; AFT crate split lane."
   },
   "crates/aft-engine/src/context.rs": {
-    "lines": 11105,
+    "lines": 10930,
     "reason": "Split workspace context responsibilities pending; AFT crate split lane."
   },
-  "crates/aft-engine/src/lsp/manager.rs": {
-    "lines": 9703,
+  "crates/aft-inspect/src/lsp/manager.rs": {
+    "lines": 9600,
     "reason": "Split language-server lifecycle and requests pending; AFT crate split lane."
   },
-  "crates/aft-engine/src/sandbox_spawn.rs": {
-    "lines": 10157,
+  "crates/aft-shell/src/sandbox_spawn.rs": {
+    "lines": 8329,
     "reason": "Split sandbox spawning by platform pending; AFT crate split lane."
   },
   "crates/aft-tools/src/commands/semantic_search/mod.rs": {
     "lines": 10349,
     "reason": "Split semantic search command responsibilities pending; AFT crate split lane."
   },
-  "crates/aft-engine/src/semantic_index.rs": {
-    "lines": 10404,
+  "crates/aft-index/src/semantic_index.rs": {
+    "lines": 10398,
     "reason": "Split semantic indexing by area pending; AFT crate split lane."
   },
   "crates/aft-parse/src/parser.rs": {
     "lines": 9532,
     "reason": "Split parser support by language pending; AFT crate split lane."
   },
-  "crates/aft-engine/src/gh_shim.rs": {
-    "lines": 8048,
+  "crates/aft-github/src/gh_shim.rs": {
+    "lines": 8017,
     "reason": "Split GitHub shim policy and commands pending; AFT crate split lane."
   },
   "crates/aft-subc/src/subc/consent_tests.rs": {
@@ -55,20 +55,20 @@
     "lines": 5038,
     "reason": "Split dead-code analysis by language pending; AFT crate split lane."
   },
-  "crates/aft-engine/src/backup.rs": {
-    "lines": 7098,
+  "crates/aft-edit/src/backup.rs": {
+    "lines": 7082,
     "reason": "Split backup storage and recovery pending; AFT crate split lane."
   },
-  "crates/aft-engine/src/data_layer/checkout.rs": {
-    "lines": 6071,
+  "crates/aft-index/src/data_layer/checkout.rs": {
+    "lines": 6048,
     "reason": "Split checkout lifecycle and storage pending; AFT crate split lane."
   },
   "crates/aft-shell/src/bash_background/remote.rs": {
     "lines": 5982,
     "reason": "Split remote job transport and lifecycle pending; AFT crate split lane."
   },
-  "crates/aft-engine/src/inspect/manager.rs": {
-    "lines": 5987,
+  "crates/aft-inspect/src/inspect/manager.rs": {
+    "lines": 5932,
     "reason": "Split inspection scheduling and coordination pending; AFT crate split lane."
   },
   "crates/aft-parse/src/callgraph_store/mod.rs": {

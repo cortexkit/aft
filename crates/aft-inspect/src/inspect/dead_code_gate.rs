@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::data_layer::checkout::{CheckoutView, Planes};
-use crate::data_layer::dead_code::stream::Rows;
 use crate::data_layer::runtime::{DataCheckout, Fresh};
+use crate::data_layer::DeadCodeRows as Rows;
 use crate::inspect::job::{
     CallgraphExport, CallgraphSnapshot, InspectCategory, InspectJob, JobKey, JobScope,
 };

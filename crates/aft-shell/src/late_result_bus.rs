@@ -180,7 +180,6 @@ impl Drop for Worker {
 }
 
 /// Start after the provider has attached to the daemon. Neither the frame loop
-
 /// nor a request executor runs credential issuance, database scans or publishes.
 
 #[doc(hidden)]

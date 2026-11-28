@@ -1,13 +1,8 @@
 //! Durable lifecycle coordination for configured standing index roots.
-
 //!
-
 //! The subc standing actor is the only background owner. This module keeps the
-
 //! lifecycle and publication decisions independent from transport details so a
-
 //! configuration replacement, a session bind, and a delayed worker all consume
-
 //! the same admission epoch.
 
 use std::collections::BTreeMap;
@@ -33,9 +28,7 @@ use crate::scoped_key::{reject_duplicate_artifact_keys, ResolvedStandingRoot};
 use crate::standing_publication_lease::StandingPublicationLease;
 
 /// Configuration snapshots are observed only at standing maintenance-pass
-
 /// boundaries. This keeps a pass internally coherent while allowing the next
-
 /// pass to apply a later configured selection.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,9 +108,7 @@ pub struct StandingPublicationAdmission {
 }
 
 /// An admitted build retains a lifecycle reference until it reaches a
-
 /// checkpoint or exits. Its epoch is copied into the limiter permit by the
-
 /// subc actor, so a checkpoint reacquisition cannot lose publication identity.
 
 pub struct StandingBuildAdmission {
@@ -158,9 +149,7 @@ pub struct BindTransition {
 }
 
 /// The sole state owner for standing roots. `subc::standing` invokes this at
-
 /// startup and from the existing subc maintenance timer; daemonless paths may
-
 /// read the same durable rows but cannot start background maintenance here.
 
 #[derive(Clone, Default)]

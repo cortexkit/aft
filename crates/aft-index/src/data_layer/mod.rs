@@ -11,6 +11,8 @@ pub mod checkout;
 pub mod checkout_gate;
 pub mod content;
 pub(crate) mod dead_code;
+#[doc(hidden)]
+pub use dead_code::stream::{File as DeadCodeFileRows, Rows as DeadCodeRows};
 pub mod dead_code_graph;
 pub mod edit_gate;
 pub mod extract_gate;

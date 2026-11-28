@@ -32,7 +32,7 @@ pub(crate) mod artifact;
 
 pub(super) type GoPackages = BTreeMap<PathBuf, Vec<(String, Vec<Arc<str>>)>>;
 
-pub(crate) struct Rows<'a> {
+pub struct Rows<'a> {
     root: &'a Path,
     source: ViewGraphFiles<'a>,
     entry_points: BTreeSet<PathBuf>,
@@ -44,18 +44,15 @@ pub(crate) struct Rows<'a> {
 }
 
 #[derive(Debug)]
-pub(crate) struct File {
-    pub(crate) calls: Vec<CallgraphOutboundCall>,
-    pub(crate) exports: Vec<CallgraphExport>,
-    pub(crate) roots: BTreeSet<String>,
-    pub(crate) go: Option<GoInitializerGroup>,
+pub struct File {
+    pub calls: Vec<CallgraphOutboundCall>,
+    pub exports: Vec<CallgraphExport>,
+    pub roots: BTreeSet<String>,
+    pub go: Option<GoInitializerGroup>,
 }
 
 impl<'a> Rows<'a> {
-    pub(crate) fn new(
-        view: &'a CheckoutView,
-        entry_points: &dyn EntryPoints,
-    ) -> Result<Self, String> {
+    pub fn new(view: &'a CheckoutView, entry_points: &dyn EntryPoints) -> Result<Self, String> {
         let root = view.root();
         let source = view.dead_code_files();
         let mut paths = Paths {
@@ -105,15 +102,15 @@ impl<'a> Rows<'a> {
         })
     }
 
-    pub(crate) fn root(&self) -> &Path {
+    pub fn root(&self) -> &Path {
         self.root
     }
 
-    pub(crate) fn paths(&self) -> &[(PathBuf, String)] {
+    pub fn paths(&self) -> &[(PathBuf, String)] {
         &self.canonical
     }
 
-    pub(crate) fn metadata(&self) -> CallgraphSnapshot {
+    pub fn metadata(&self) -> CallgraphSnapshot {
         let files: Vec<_> = self
             .canonical
             .iter()
@@ -126,7 +123,7 @@ impl<'a> Rows<'a> {
         }
     }
 
-    pub(crate) fn file(&self, path: &str) -> Result<File, String> {
+    pub fn file(&self, path: &str) -> Result<File, String> {
         let parse = self.source.parse(path)?;
         let resolution = self.source.resolution(path)?;
         let rows = assemble(path, &parse, &resolution, &self.targets);
@@ -142,7 +139,7 @@ impl<'a> Rows<'a> {
     }
 
     #[cfg(feature = "test-hooks")]
-    pub(crate) fn exports(&self, path: &str) -> Result<Vec<CallgraphExport>, String> {
+    pub fn exports(&self, path: &str) -> Result<Vec<CallgraphExport>, String> {
         let parse = self.source.parse(path)?;
         let (nodes, _) = file_nodes(path, &parse);
         let rows = GraphRows {
@@ -157,7 +154,7 @@ impl<'a> Rows<'a> {
     }
 
     #[cfg(any(feature = "test-hooks", test))]
-    pub(crate) fn go_paths(&self) -> Vec<&str> {
+    pub fn go_paths(&self) -> Vec<&str> {
         let mut paths = self
             .packages
             .values()
@@ -198,7 +195,7 @@ impl<'a> Rows<'a> {
 
     /// Neither the independent rows nor the graph projection retains a previous caller's
     /// calls. The visitor can export the checked file before it is dropped.
-    pub(crate) fn compare<E: From<String>>(
+    pub fn compare<E: From<String>>(
         &self,
         snapshot: &CallgraphSnapshot,
         mut visit: impl FnMut(&Path, File) -> Result<(), E>,

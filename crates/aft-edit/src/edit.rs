@@ -90,53 +90,29 @@ pub struct SourceWriteOutcome {
 }
 
 /// Write a source file so that a failed write leaves the original bytes
-
 /// untouched whenever that is possible without changing who can read or reach
-
 /// the file.
-
 ///
-
 /// Replacing a file gives the path a new file, which keeps nothing of the old
-
 /// one's links, owner, group, ACLs or extended attributes unless they are
-
 /// copied. A replacement is used only when it matches the original:
-
 /// - on Linux and macOS, a regular file with a single link, owned by the
-
 ///   current user, whose owner, group, mode, extended attributes and ACL
-
 ///   were copied onto the replacement and read back equal (on Linux the ACL
-
 ///   is an extended attribute; on macOS it is copied by `fcopyfile` and read
-
 ///   back with `acl_get_fd_np`);
-
 /// - on Windows, a single-link file replaced by POSIX or MoveFileExW rename
-
 ///   only when its owner, streams and metadata permit it. The
-
 ///   temporary gets the file's own protected DACL before any content is
-
 ///   written, so it is never readable by more users than the file. Named
-
 ///   streams are copied and synced before rename; Windows regenerates short names.
-
 ///
-
 /// Any other existing file is rewritten in place, as editors do when a
-
 /// backup-and-rename would alter the file, so access is never silently
-
 /// widened. An in-place write first saves the original bytes to a private
-
 /// recovery copy next to the file and restores them if the write fails; a
-
 /// crash mid-write leaves that copy behind, and the next write to the file
-
 /// reports it. Every source write path, including syntax rollback and
-
 /// hashline transactions, goes through this one decision.
 
 #[doc(hidden)]
@@ -145,9 +121,7 @@ pub fn atomic_write_source(path: &Path, bytes: &[u8]) -> std::io::Result<SourceW
 }
 
 /// [`atomic_write_source`] without its slow-write log line, so the
-
 /// `edit_latency_probe` example can read the write's split from
-
 /// [`crate::backup::latency::take`] afterwards. Not for production callers.
 
 #[doc(hidden)]
@@ -332,21 +306,13 @@ fn random_suffix() -> std::io::Result<String> {
 }
 
 /// Rewrite an existing file through its own inode, keeping every link, owner,
-
 /// ACL and extended attribute.
-
 ///
-
 /// Before the file is truncated its bytes are saved to a private recovery
-
 /// copy (see [`source_recovery`]). If writing or syncing the new bytes fails,
-
 /// the original bytes are written back in place and the copy is removed; if
-
 /// that also fails, the error names the copy. On Unix a write by a non-owner
-
 /// clears set-user-ID and set-group-ID bits, so the original mode is put back
-
 /// and a `mode_not_restored` warning reports when that is refused.
 
 fn write_source_in_place(
@@ -499,7 +465,6 @@ fn write_source_in_place(
 }
 
 /// Decides whether a replacement file can carry an existing file's access
-
 /// metadata, and copies that metadata onto the replacement.
 
 mod source_replacement {
@@ -884,9 +849,7 @@ mod source_replacement {
 }
 
 /// Copies a file's DACL onto a new sibling (a replacement temporary or a
-
 /// recovery copy) before any content is written to it, so the sibling is
-
 /// never readable by anyone the original file does not admit.
 
 #[cfg(windows)]
@@ -999,9 +962,7 @@ mod windows_dacl {
 }
 
 /// Private copies of a file's original bytes, kept only while an in-place
-
 /// write is in progress. A crash mid-write leaves the copy behind, named after
-
 /// the file, so the next write to that file reports where the bytes are.
 
 mod source_recovery {
@@ -1160,19 +1121,12 @@ mod source_recovery {
 }
 
 /// Convert 0-indexed line/col to a byte offset within `source`.
-
 ///
-
 /// Tree-sitter columns are byte-indexed within the line, so `col` is a byte
-
 /// offset from the start of the line (not a character offset).
-
 ///
-
 /// Walks LF-delimited segments so a lone carriage return remains line content.
-
 /// CRLF line endings still advance past both bytes. Returns `source.len()` if
-
 /// `line` is beyond the end of the file.
 
 pub fn line_col_to_byte(source: &str, line: u32, col: u32) -> usize {
@@ -1277,9 +1231,7 @@ pub fn validate_byte_range(source: &str, start: usize, end: usize) -> Result<(),
 }
 
 /// Replace bytes in `[start..end)` with `replacement`.
-
 ///
-
 /// Returns an error if the range is invalid or does not align to UTF-8 char boundaries.
 
 pub fn replace_byte_range(
@@ -1300,11 +1252,8 @@ pub fn replace_byte_range(
 }
 
 /// Validate syntax of a file using a fresh FileParser (D023).
-
 ///
-
 /// Returns `Ok(Some(true))` if syntax is valid, `Ok(Some(false))` if there are
-
 /// parse errors, and `Ok(None)` if the language is unsupported.
 
 pub fn validate_syntax(path: &Path) -> Result<Option<bool>, AftError> {
@@ -1312,9 +1261,7 @@ pub fn validate_syntax(path: &Path) -> Result<Option<bool>, AftError> {
 }
 
 /// [`validate_syntax`] through a caller-owned parser. The parsed tree stays in
-
 /// that parser's tree cache, so a caller that extracts symbols from the same
-
 /// file next reuses it instead of parsing the file a second time.
 
 pub fn validate_syntax_with_parser(
@@ -1332,15 +1279,10 @@ pub fn validate_syntax_with_parser(
 }
 
 /// Validate syntax of an in-memory string without touching disk.
-
 ///
-
 /// Uses a worker-local reusable parser to validate the proposed content.
-
 /// Returns `None` for
-
 /// unsupported languages and Markdown prose, `Some(true)` for valid,
-
 /// `Some(false)` for invalid.
 
 pub fn validate_syntax_str(content: &str, path: &Path) -> Option<bool> {
@@ -1353,13 +1295,9 @@ pub fn validate_syntax_str(content: &str, path: &Path) -> Option<bool> {
 }
 
 /// [`validate_syntax`] for a file an edit just wrote. It adds the checks that
-
 /// [`validate_syntax_str`] makes beyond tree-sitter's ERROR and MISSING nodes
-
 /// (Python block indentation), so an edit is judged the same way whichever
-
 /// path validates it. Outline keeps using [`validate_syntax`]: it only needs
-
 /// to know whether tree-sitter could recover the symbols.
 
 #[doc(hidden)]
@@ -1379,15 +1317,10 @@ pub fn validate_edited_file_syntax(path: &Path) -> Result<Option<bool>, AftError
 }
 
 /// 1-based line of the first syntax error in a parsed edit result, or `None`
-
 /// when the result is valid. tree-sitter's ERROR and MISSING nodes come
-
 /// first. A Python tree without them is then checked for block indentation
-
 /// that tree-sitter-python accepts but CPython rejects (see
-
 /// [`python_indent`]); without that check an edit that leaves an
-
 /// IndentationError would be reported as valid and never rolled back.
 
 pub(crate) fn first_tree_syntax_error_line(
@@ -1408,15 +1341,10 @@ pub(crate) fn first_tree_syntax_error_line(
 }
 
 /// Check if the caller requested diff info in the response.
-
 ///
-
 /// `include_diff` yields a compact counts-only diff (`additions`/`deletions`),
-
 /// which is what agent-facing/raw consumers should use — the payload does not
-
 /// scale with file size. Full before/after content requires the separate
-
 /// `include_diff_content` flag (UI metadata only); see [`wants_diff_content`].
 
 pub fn wants_diff(params: &serde_json::Value) -> bool {
@@ -1428,15 +1356,10 @@ pub fn wants_diff(params: &serde_json::Value) -> bool {
 }
 
 /// Check if the caller requested the full before/after file contents in the
-
 /// diff. This is for UI rendering only (e.g. the OpenCode/Pi plugins building a
-
 /// diff view in tool metadata) and is deliberately NOT the default: full
-
 /// content makes the response scale with file size, not edit size, which floods
-
 /// agent context on large files. Agent-facing/raw consumers should pass
-
 /// `include_diff` (counts only) instead.
 
 pub fn wants_diff_content(params: &serde_json::Value) -> bool {
@@ -1447,11 +1370,8 @@ pub fn wants_diff_content(params: &serde_json::Value) -> bool {
 }
 
 /// Check whether the caller requested an internal, side-effect-free preview.
-
 ///
-
 /// This is deliberately a wire-only flag used by host integrations before they
-
 /// ask for edit approval. It is not exposed in any agent-facing tool schema.
 
 pub fn wants_preview(params: &serde_json::Value) -> bool {
@@ -1462,7 +1382,6 @@ pub fn wants_preview(params: &serde_json::Value) -> bool {
 }
 
 /// A shared byte-to-line map and borrowed context lines for ambiguity payloads.
-
 /// Line endings follow `str::lines`, while offsets count every LF byte.
 
 #[doc(hidden)]
@@ -1522,9 +1441,7 @@ impl<'a> SourceLineIndex<'a> {
 }
 
 /// The regular-file capture and identity associated with a handler's source.
-
 /// Reuse is conditional on live identity; symlinks and platforms without strong
-
 /// version evidence retain the path-reading pipeline.
 
 #[doc(hidden)]
@@ -1621,7 +1538,6 @@ pub fn auto_backup_observed(
 }
 
 /// Log where a slow backup phase spent its time; see
-
 /// [`crate::backup::latency::log_if_slow`].
 
 fn log_slow_backup(started: std::time::Instant, path: &Path) {
@@ -1656,7 +1572,6 @@ pub(crate) fn read_edit_text(path: &Path) -> std::io::Result<String> {
 }
 
 /// Render a reference patch for size-limited GitHub comment bodies and tests.
-
 /// File responses must use [`DiffBudget`] instead of this unbounded renderer.
 
 #[doc(hidden)]
@@ -1718,7 +1633,6 @@ pub fn attach_preview_diff(
 }
 
 /// Total rendered diff bytes across all copies in a response. Even sixfold JSON
-
 /// escaping leaves ample room below the smallest transport's 3 MiB body limit.
 
 #[doc(hidden)]
@@ -1862,13 +1776,9 @@ impl std::fmt::Write for BoundedDiffText {
 }
 
 /// Longest a line diff may search for a minimal edit script. Past it,
-
 /// `similar` stops refining and returns a diff that is still correct but
-
 /// coarser (larger replaced blocks), so a pathological before/after pair
-
 /// cannot stall an edit's reply. Measured diffs of 7,000 changed lines take
-
 /// about half a second, so ordinary edits never reach it.
 
 const DIFF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1942,7 +1852,6 @@ pub fn response_diff(
 }
 
 /// Render the optional counts and the host patch from the same line diff.
-
 /// Both representations describe one observed before/after pair.
 
 #[doc(hidden)]
@@ -1958,9 +1867,7 @@ pub fn attach_edit_diff(
 }
 
 /// Compute compact diff counts (additions/deletions) without echoing any file
-
 /// content. This is the agent-facing default — the payload is constant-size
-
 /// regardless of how large the edited file is.
 
 pub fn compute_diff_counts(before: &str, after: &str) -> serde_json::Value {
@@ -1972,13 +1879,9 @@ pub fn compute_diff_counts(before: &str, after: &str) -> serde_json::Value {
 }
 
 /// Pick the right diff shape for a response based on request flags.
-
 ///
-
 /// Default (`include_diff`): compact counts only — constant-size payload that
-
 /// never floods agent context. Full before/after content is returned only when
-
 /// the caller explicitly opts in with `include_diff_content` (UI metadata path).
 
 pub fn compute_diff_for_response(
@@ -1994,9 +1897,7 @@ pub fn compute_diff_for_response(
 }
 
 /// Compute diff info between before/after content for UI metadata.
-
 /// Returns a JSON value with before, after, additions, deletions.
-
 /// For files >512KB, omits full content and returns only counts.
 
 pub fn compute_diff_info(before: &str, after: &str) -> serde_json::Value {
@@ -2033,25 +1934,15 @@ fn diff_info_from_counts(
 }
 
 /// Snapshot the file into the backup store before mutation, scoped to a session.
-
 ///
-
 /// Returns `Ok(Some(backup_id))` if the file existed and was backed up,
-
 /// `Ok(None)` if the file doesn't exist (new file creation).
-
 ///
-
 /// The `session` argument is the request-level session namespace (see
-
 /// [`crate::protocol::RawRequest::session`]). Snapshots created by one session
-
 /// are not visible from another, which is what keeps undo state isolated in
-
 /// a shared-bridge setup (issue #14).
-
 ///
-
 /// Drops the RefCell borrow before returning (D029).
 
 pub fn auto_backup(
@@ -2098,7 +1989,6 @@ pub fn attach_backup_skipped_reason(
 }
 
 /// Persist a regular-file capture that was already freshness-checked while
-
 /// creating the operation's rollback checkpoint.
 
 #[doc(hidden)]
@@ -2126,11 +2016,8 @@ pub fn auto_backup_from_capture(
 }
 
 /// Post-format excerpt of the region(s) the formatter reflowed, so the agent
-
 /// can re-anchor its next edit on the real on-disk text instead of the text it
-
 /// submitted. `None` on WriteResult when the formatter did not change the
-
 /// applied edit (self-suppressing).
 
 pub struct ReformattedExcerpt {
@@ -2147,7 +2034,6 @@ const REFORMATTED_EXCERPT_MAX_LINES: usize = 60;
 const REFORMATTED_EXCERPT_MAX_BYTES: usize = 4096;
 
 /// Compute a bounded post-format excerpt when `pre_format` (agent-applied edit)
-
 /// differs from `post_format` (on-disk after formatting).
 
 pub fn compute_reformatted_excerpt(
@@ -2233,11 +2119,8 @@ pub fn compute_reformatted_excerpt(
 }
 
 /// Result of the write → format → validate pipeline.
-
 ///
-
 /// Returned by `write_format_validate` to give callers a single struct
-
 /// with all post-write signals for the response JSON.
 
 pub struct WriteResult {
@@ -2291,7 +2174,6 @@ pub struct WriteResult {
 }
 
 /// Render structured validation errors as a compact `line N: message` list for
-
 /// an error message. Used by the refactor handlers when a write was rolled back.
 
 pub fn format_validation_errors(errors: &[format::ValidationError]) -> String {
@@ -2453,14 +2335,12 @@ pub fn append_syntax_skipped_reason(result: &mut serde_json::Value, reason: Opti
 }
 
 /// Response field carrying the 1-based first error line of a created file that
-
 /// does not parse. Present only for files the call created.
 
 #[doc(hidden)]
 pub const CREATED_SYNTAX_ERROR_LINE_FIELD: &str = "syntax_error_line";
 
 /// The reply line for a file this call created that does not parse. Every
-
 /// reply path renders it through this function so the wording stays the same.
 
 #[doc(hidden)]
@@ -2480,23 +2360,14 @@ thread_local! {
 }
 
 /// Run `f` with a one-shot hook that fires on this thread when
-
 /// [`write_format_validate`] has finished writing, formatting and
-
 /// syntax-checking a file and is about to run the project type checker.
-
 ///
-
 /// The standalone request loop runs edits on a worker thread under this hook
-
 /// and waits for either the hook or the finished response. Everything before
-
 /// the hook therefore keeps its inline ordering relative to other requests;
-
 /// only the external checker wait (and the response assembly after it) runs
-
 /// while the loop answers cheap requests such as `status`. The hook is
-
 /// cleared when `f` returns, even by unwinding.
 
 pub fn with_full_validation_start_hook<R>(hook: Box<dyn FnOnce()>, f: impl FnOnce() -> R) -> R {
@@ -2513,9 +2384,7 @@ pub fn with_full_validation_start_hook<R>(hook: Box<dyn FnOnce()>, f: impl FnOnc
 }
 
 /// Fire the hook installed by [`with_full_validation_start_hook`], if any.
-
 /// Only the first checker run of a request fires it; later runs (multi-file
-
 /// commands) find the slot empty.
 
 fn notify_full_validation_start() {
@@ -2537,7 +2406,6 @@ pub(crate) fn full_validation_requested(config: &Config, params: &serde_json::Va
 }
 
 /// Validate the completed multi-file operation, never its intermediate writes.
-
 /// Call only after all writes succeeded and rollback is no longer needed.
 
 #[doc(hidden)]
@@ -2556,27 +2424,16 @@ pub fn validate_written_files(
 }
 
 /// Write content to disk, auto-format, then validate syntax.
-
 ///
-
 /// This is the shared tail for all mutation commands. The pipeline order is:
-
 /// 1. `fs::write` — persist content
-
 /// 2. `auto_format` — run the project formatter (reads the written file, writes back)
-
 /// 3. `validate_syntax` — parse the (potentially formatted) file
-
 /// 4. `validate_full` — run type checker if requested by params or config
-
 ///
-
 /// The `params` argument carries the original request parameters. When it
-
 /// contains `"validate": "full"`, or config sets `validate_on_edit: "full"`,
-
 /// the project's type checker is invoked after syntax validation and the
-
 /// results are included in `WriteResult`.
 
 pub fn write_format_validate(
@@ -2657,11 +2514,8 @@ pub fn write_format_validate_bytes_observed(
 }
 
 /// The caller holds the writer locks for all affected files through the syntax
-
 /// verdict. Hard-link aliases can share a lock key, so releasing and reacquiring
-
 /// one while holding another would deadlock. Release the completed file before
-
 /// any later checks or language-server work.
 
 #[doc(hidden)]
@@ -2903,7 +2757,6 @@ fn parse_captured_syntax(path: &Path, source: &str) -> Option<tree_sitter::Tree>
 }
 
 /// Parse an edit result for syntax checking, returning the language too so
-
 /// language-specific checks (Python indentation) can run on the same tree.
 
 fn parse_captured_syntax_with_lang(
@@ -2925,11 +2778,8 @@ fn parse_captured_syntax_with_lang(
 }
 
 /// Name the first table row containing an unescaped pipe inside a paired code
-
 /// span. GitHub-flavored Markdown splits cells at these pipes even inside
-
 /// backticks; ordinary cell delimiters and recoverable Markdown parser errors
-
 /// are not defects by themselves.
 
 #[doc(hidden)]
@@ -3031,27 +2881,16 @@ pub struct CreatedFileSyntax {
 }
 
 /// Check the syntax of a file that did not exist before this call.
-
 ///
-
 /// A new file cannot be rolled back to earlier content, so an invalid result
-
 /// is kept on disk and reported to the agent instead. The error line comes
-
 /// from the same tree-sitter parse that produced the verdict. Swift files that
-
 /// tree-sitter rejects are confirmed with `swiftc -parse` first, and bash
-
 /// files with `bash -n`, so a file the compiler or shell accepts counts as
-
 /// valid and carries no error line. For a bash error the shell confirms, the
-
 /// line bash names is preferred over tree-sitter's. An unavailable compiler or
-
 /// shell verdict is unknown and carries a reason instead of an error line;
-
 /// for bash that includes a missing shell, since tree-sitter-bash alone
-
 /// rejects some valid scripts.
 
 #[doc(hidden)]
@@ -3102,27 +2941,16 @@ pub fn check_created_file_syntax(
 }
 
 /// 1-based line of the first token the parser could not fit, in document
-
 /// order: the first stray token inside an ERROR node, or a MISSING node.
-
 ///
-
 /// Error recovery can wrap many valid statements in one ERROR node whose
-
 /// start is a line with no mistake on it; the tokens the parser actually got
-
 /// stuck on follow those complete statements. So inside an ERROR the walk
-
 /// skips complete, error-free subtrees and comments, and reports the first
-
 /// bare token, or descends into a nested error that comes first. Outside an
-
 /// ERROR it follows the first child whose subtree carries an error
-
 /// (tree-sitter's `has_error`). An ERROR with nothing else to point at is
-
 /// reported at its own start. Returns `None` only for a tree without errors.
-
 /// The walk is iterative so deeply nested trees cannot overflow the stack.
 
 pub(crate) fn first_syntax_error_line(mut node: tree_sitter::Node<'_>) -> Option<usize> {
@@ -3795,7 +3623,6 @@ func decode(data: Data) throws {
     }
 
     // --- validate_syntax_str: `&raw` must not be a false syntax error ---
-
     /// `&raw` where `raw` is an ordinary variable is valid Rust (a reference to
     /// the binding `raw`). `raw` is only a contextual keyword in the raw-borrow
     /// operators `&raw const` / `&raw mut`. tree-sitter-rust before 0.24.2
@@ -3917,7 +3744,6 @@ mod audit11_regressions {
 }
 
 /// Source writes must never change who can read or reach a file: ACLs,
-
 /// extended attributes, hard links, owner and group survive every edit.
 
 #[cfg(all(test, unix))]
@@ -4276,7 +4102,6 @@ mod source_write_access_tests {
 }
 
 /// In-place writes must never leave a file partly written, and must keep
-
 /// set-id bits; Windows replacements must keep the file's own ACL.
 
 #[cfg(test)]
@@ -4720,7 +4545,6 @@ pub fn report_file_with_input_paths(
 }
 
 /// Like [`atomic_write_source`], but publish the supplied Unix mode with the
-
 /// restored bytes. With no mode, keep the ordinary source-write permissions.
 
 pub(crate) fn atomic_write_source_with_mode(

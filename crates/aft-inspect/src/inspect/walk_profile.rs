@@ -1,1 +1,1 @@
-pub use crate::walk_profile::*;
+pub use aft_base::walk_profile::*;

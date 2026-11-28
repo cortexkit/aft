@@ -7,7 +7,7 @@ use super::{
     aggregate, CallSource, CallgraphSnapshot, FileContribution, FileInputs, ProjectRoles, SeedClass,
 };
 use crate::callgraph_store::dead_code_projection::UNKNOWN_RECEIVER_LIVE_PROVENANCE;
-use crate::data_layer::dead_code::stream::{File, Rows};
+use crate::data_layer::{DeadCodeFileRows as File, DeadCodeRows as Rows};
 
 struct RowsSource<'r, 'v> {
     rows: &'r Rows<'v>,
