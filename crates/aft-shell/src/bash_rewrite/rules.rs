@@ -911,7 +911,7 @@ const HEAD_TAIL_REWRITE_MAX_BYTES: u64 = 1024 * 1024;
 /// The whole text of a regular UTF-8 file within the rewrite budget, read once
 /// per decision. The read itself stops past the budget, so a file that grows
 /// after its size check is not loaded in full.
-fn head_tail_text(ctx: &AppContext, path: &str) -> Option<String> {
+fn head_tail_text(ctx: &dyn RewriteHost, path: &str) -> Option<String> {
     use std::io::Read;
 
     let candidate = path_candidate(ctx, path);

@@ -24,6 +24,10 @@ use tokio::sync::{watch, Semaphore};
 #[cfg(unix)]
 use crate::gh_shim_relay::{self as relay, RelayReply};
 use crate::gh_shim_relay::{GhRelay, ScopeStamp};
+#[cfg(unix)]
+use aft_github::gh_shim_worker_broker::{
+    decode, read_frame, refusal, write_reply, Operation, CALL_DEADLINE,
+};
 
 pub(crate) const SOCKET_ENV: &str = "AFT_GH_READ_SOCKET";
 pub(crate) const CAPABILITY_FILE_ENV: &str = "AFT_GH_READ_CAPABILITY_FILE";

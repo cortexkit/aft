@@ -634,7 +634,8 @@ impl Worker {
     }
 }
 
-pub(crate) fn activate_for_launch() {
+#[doc(hidden)]
+pub fn activate_for_launch() {
     let worker = ATTACHED_WORKER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

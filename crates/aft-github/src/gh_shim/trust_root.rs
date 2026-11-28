@@ -13,7 +13,8 @@ use history::History;
 
 pub(super) const FILE_NAME: &str = "trust-root.json";
 pub const GET: &str = "policy_root.get";
-pub(crate) const ANCHOR_ENV: &str = "AFT_GH_SHIM_TRUST_ANCHOR";
+#[doc(hidden)]
+pub const ANCHOR_ENV: &str = "AFT_GH_SHIM_TRUST_ANCHOR";
 pub(super) const HIGH_WATER: &str = "trust-root-generation.json";
 const MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
@@ -185,7 +186,8 @@ pub(super) fn read_daemon(paths: &StatePaths) -> Result<Pin, ManifestProblem> {
         .ok_or(ManifestProblem::NoTrustRoot)
 }
 
-pub(crate) fn shell_anchor() -> Option<String> {
+#[doc(hidden)]
+pub fn shell_anchor() -> Option<String> {
     let root = daemon_root(&StatePaths::from_process())?;
     // Do not give the shell an anchor for a key the daemon lists as retired.
     if root.pin.retired_key_ids.contains(&root.pin.key_id) {

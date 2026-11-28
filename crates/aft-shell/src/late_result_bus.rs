@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, LazyLock, Mutex, MutexGuard, OnceLock, TryLockError,
+        Arc, LazyLock, OnceLock,
     },
     time::Duration,
 };
@@ -49,6 +49,8 @@ pub mod readers;
 pub mod status;
 
 pub(crate) mod views;
+#[doc(hidden)]
+pub use views::{NoticeViewsReady, PullRecord, NOTICE_VIEWS_READY};
 
 pub(crate) type DisplayPublish<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), &'static str>> + Send + 'a>>;
@@ -326,18 +328,8 @@ async fn drive(
         let due = state.due();
         if !due.is_empty() {
             let database = database.clone();
-            let retained = tokio::task::spawn_blocking(move || {
-                let db = app.open_db(&database).map_err(|_| "bus_ledger_open")?;
-                let conn = try_ledger(&db)?;
-                due.into_iter()
-                    .map(|notice| {
-                        let retained =
-                            is_retained(&conn, &notice).map_err(|_| "bus_ledger_read")?;
-                        Ok((notice, retained))
-                    })
-                    .collect::<Result<Vec<_>, &'static str>>()
-            })
-            .await;
+            let retained =
+                tokio::task::spawn_blocking(move || read_retained(database.as_ref(), due)).await;
             match retained {
                 Ok(Ok(retained)) => state.retry(&mut publisher, retained).await,
                 // Name the step that failed (open, busy or read); a join
@@ -361,9 +353,7 @@ async fn drive(
             let database = database.clone();
             let position = state.position.clone();
             let batch = tokio::task::spawn_blocking(move || {
-                let db = app.open_db(&database).map_err(|_| "bus_ledger_open")?;
-                let conn = try_ledger(&db)?;
-                read_batch(&conn, &position, capacity).map_err(|_| "bus_ledger_read")
+                scan_ledger(database.as_ref(), &position, capacity)
             })
             .await;
             match batch {
@@ -817,15 +807,6 @@ impl BusHealth {
         self.publish_failures = self.publish_failures.saturating_add(1);
         self.last_error = Some(code);
     }
-}
-
-fn try_ledger(
-    db: &Mutex<TrackedConnection>,
-) -> Result<MutexGuard<'_, TrackedConnection>, &'static str> {
-    db.try_lock().map_err(|error| match error {
-        TryLockError::WouldBlock => "bus_ledger_busy",
-        TryLockError::Poisoned(_) => "bus_ledger_read",
-    })
 }
 
 #[doc(hidden)]
