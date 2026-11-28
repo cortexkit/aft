@@ -32,6 +32,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
+mod symbol_encoding;
+use symbol_encoding::{symbol_kind_to_u8, u8_to_symbol_kind};
+
 const DEFAULT_DIMENSION: usize = 384;
 const MAX_ENTRIES: usize = 1_000_000;
 // Covers high-dimensional backends such as OpenAI text-embedding-3-large (3072)
@@ -9617,6 +9620,7 @@ fn build_embed_text_with_lines_and_caps(
         SymbolKind::Variable => "variable",
         SymbolKind::Heading => "heading",
         SymbolKind::FileSummary => "file-summary",
+        SymbolKind::Macro => "macro",
     };
 
     // Build: "file:relative/path kind:function name:validateAuth signature:fn validateAuth(token: &str) -> bool"
@@ -10202,9 +10206,13 @@ pub(crate) fn symbols_to_chunks_with_caps(
     let line_cache = SourceLineCache::new(source);
     let mut chunks = Vec::new();
     let is_rust = language_for_extension(file) == Some(crate::parser::LangId::Rust);
-    // Keep these Rust navigation symbols out of the corpus until search-quality tests measure their ranking impact.
+    // Keep Rust navigation-only symbols out of both chunks and the file's export summary.
     let symbols = symbols.iter().filter(|symbol| {
-        !is_rust || !matches!(symbol.kind, SymbolKind::Variable | SymbolKind::TypeAlias)
+        !is_rust
+            || !matches!(
+                symbol.kind,
+                SymbolKind::Variable | SymbolKind::TypeAlias | SymbolKind::Macro
+            )
     });
     let top_exports_with_signatures = symbols
         .clone()
@@ -10422,40 +10430,6 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     } else {
         dot / denom
     }
-}
-
-// Serialization helpers
-fn symbol_kind_to_u8(kind: &SymbolKind) -> u8 {
-    match kind {
-        SymbolKind::Function => 0,
-        SymbolKind::Class => 1,
-        SymbolKind::Method => 2,
-        SymbolKind::Struct => 3,
-        SymbolKind::Interface => 4,
-        SymbolKind::Enum => 5,
-        SymbolKind::TypeAlias => 6,
-        SymbolKind::Variable => 7,
-        SymbolKind::Heading => 8,
-        SymbolKind::FileSummary => 9,
-        SymbolKind::Kernel => 10,
-    }
-}
-
-fn u8_to_symbol_kind(v: u8) -> Result<SymbolKind, String> {
-    Ok(match v {
-        0 => SymbolKind::Function,
-        1 => SymbolKind::Class,
-        2 => SymbolKind::Method,
-        3 => SymbolKind::Struct,
-        4 => SymbolKind::Interface,
-        5 => SymbolKind::Enum,
-        6 => SymbolKind::TypeAlias,
-        7 => SymbolKind::Variable,
-        8 => SymbolKind::Heading,
-        9 => SymbolKind::FileSummary,
-        10 => SymbolKind::Kernel,
-        _ => return Err(format!("invalid semantic symbol kind: {v}")),
-    })
 }
 
 #[cfg(test)]

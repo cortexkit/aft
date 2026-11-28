@@ -59,9 +59,9 @@ use crate::parser::LangId;
 /// `Runner` in `Arc<Runner>`), so calls can resolve to that type's methods;
 /// 15 stores each distinct method-call answer once in each file's slice of
 /// the call graph.
-/// 25 adds Rust constants, statics, and type aliases to the symbol table. The
-/// TypeScript extractor marks only exported declarations and records each
-/// exported destructuring binding as a symbol.
+/// 25 adds Rust constants, statics, type aliases, and `macro_rules!` definitions
+/// to the outline table. The TypeScript extractor marks only exported
+/// declarations and records each exported destructuring binding as a symbol.
 pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v14-resolver-precision+record-25";
 
 /// The language of a resolver configuration file the call graph reads raw,
@@ -913,6 +913,7 @@ fn outline_kind_name(kind: &crate::symbols::SymbolKind) -> &'static str {
         SymbolKind::Variable => "variable",
         SymbolKind::Heading => "heading",
         SymbolKind::FileSummary => "file_summary",
+        SymbolKind::Macro => "macro",
     }
 }
 
@@ -930,6 +931,7 @@ fn outline_kind(name: &str) -> Option<crate::symbols::SymbolKind> {
         "variable" => SymbolKind::Variable,
         "heading" => SymbolKind::Heading,
         "file_summary" => SymbolKind::FileSummary,
+        "macro" => SymbolKind::Macro,
         _ => return None,
     })
 }
@@ -1138,12 +1140,56 @@ mod tests {
             SymbolKind::Variable,
             SymbolKind::Heading,
             SymbolKind::FileSummary,
+            SymbolKind::Macro,
         ] {
             let name = outline_kind_name(&kind);
             assert_eq!(serde_json::to_value(&kind).unwrap(), name);
             assert_eq!(outline_kind(name), Some(kind));
         }
-        assert_eq!(outline_kind("macro"), None);
+        assert_eq!(outline_kind("unknown_kind"), None);
+    }
+
+    #[test]
+    fn stored_macro_outline_does_not_change_callgraph_or_search_chunks() {
+        use crate::semantic_index::{symbols_to_chunks_with_caps, EmbedTextCaps};
+        use crate::symbols::SymbolKind;
+        use std::path::Path;
+
+        let source =
+            "macro_rules! fixture { () => { pub fn generated() {} }; }\npub fn stable() {}\n";
+        let (record, tree) = extract_with_tree(source.as_bytes(), "rust").unwrap();
+        let (surface_part, body_part) = record.encode();
+        let decoded = ContentRecord::decode(&surface_part, &body_part).unwrap();
+        let RecordBody::Parsed { surface, body } = decoded.data else {
+            panic!("Rust source must have a parsed record");
+        };
+        let outline: Vec<_> = body
+            .outline
+            .unwrap()
+            .iter()
+            .map(symbol_from_outline)
+            .collect::<Option<_>>()
+            .unwrap();
+        assert!(outline
+            .iter()
+            .any(|s| s.kind == SymbolKind::Macro && s.name == "fixture"));
+        assert!(surface.symbols.iter().any(|s| s.name == "generated"));
+        assert!(surface.symbols.iter().all(|s| s.name != "fixture"));
+
+        let tree = tree.unwrap();
+        let raw =
+            crate::parser::extract_symbols_from_tree(source, &tree.tree, LangId::Rust).unwrap();
+        assert!(raw.iter().all(|s| s.kind != SymbolKind::Macro));
+        let chunks = |symbols: &[crate::symbols::Symbol]| {
+            symbols_to_chunks_with_caps(
+                Path::new("project/fixture.rs"),
+                symbols,
+                source,
+                Path::new("project"),
+                EmbedTextCaps::default(),
+            )
+        };
+        assert_eq!(chunks(&outline), chunks(&raw));
     }
 
     /// Files of many languages: the repository's test fixtures and a sample

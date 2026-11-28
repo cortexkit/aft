@@ -1499,9 +1499,11 @@ fn build_file_data_from_tree_observed<'tree>(
     };
 
     // Get symbols (for call site extraction and export detection)
-    let mut symbols = crate::parser::extract_symbols_from_tree_with(&source, &tree, lang, nav)?;
+    let mut symbols =
+        crate::parser::extract_tree_symbols_with(source, tree, lang, nav, outline.is_some())?;
     if let Some(outline) = outline {
         outline.clone_from(&symbols);
+        symbols.retain(|symbol| symbol.kind != SymbolKind::Macro);
     }
     if lang == LangId::Luau {
         symbols.extend(

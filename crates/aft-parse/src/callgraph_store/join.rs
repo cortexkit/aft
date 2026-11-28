@@ -829,6 +829,7 @@ fn symbol_kind_name(kind: &SymbolKind) -> &'static str {
         SymbolKind::Variable => "variable",
         SymbolKind::Heading => "heading",
         SymbolKind::FileSummary => "file_summary",
+        SymbolKind::Macro => "macro",
     }
 }
 

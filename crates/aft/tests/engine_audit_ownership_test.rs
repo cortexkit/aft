@@ -43,6 +43,7 @@ const B_OWNED_EXACT: &[&str] = &[
     "crates/aft-index/src/semantic_index.rs",
     "crates/aft-index/src/semantic_index/query_worker.rs",
     "crates/aft-index/src/semantic_index/root_state.rs",
+    "crates/aft-index/src/semantic_index/symbol_encoding.rs",
     "benchmarks/aft-search/fixtures.json",
     "benchmarks/aft-search/real-query-manifest.json",
     "benchmarks/aft-search/real-query-baseline.json",

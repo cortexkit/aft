@@ -1,6 +1,7 @@
 pub mod anchored_lane;
 pub mod blocks;
 mod checkout_gaps;
+use super::symbol_render::search_symbol_kind_label as symbol_kind_label;
 pub mod comparator;
 pub mod confidence;
 pub mod data_file;
@@ -8574,7 +8575,7 @@ fn semantic_kind_multiplier(kind: &SymbolKind, strength: SemanticKindPriorStreng
             | SymbolKind::TypeAlias => 1.08,
             SymbolKind::Variable => 0.92,
             SymbolKind::FileSummary => 0.80,
-            SymbolKind::Heading => 1.0,
+            SymbolKind::Heading | SymbolKind::Macro => 1.0,
         },
         SemanticKindPriorStrength::Mixed => match kind {
             SymbolKind::Function
@@ -8586,7 +8587,7 @@ fn semantic_kind_multiplier(kind: &SymbolKind, strength: SemanticKindPriorStreng
             | SymbolKind::Enum
             | SymbolKind::TypeAlias => 1.03,
             SymbolKind::FileSummary => 0.90,
-            SymbolKind::Variable | SymbolKind::Heading => 1.0,
+            SymbolKind::Variable | SymbolKind::Heading | SymbolKind::Macro => 1.0,
         },
         SemanticKindPriorStrength::Inert => 1.0,
     }
@@ -10329,22 +10330,6 @@ fn grep_match_to_json(grep_match: &GrepMatch, source: &'static str) -> serde_jso
 
 fn display_line_number(line: u32) -> u32 {
     line.saturating_add(1)
-}
-
-fn symbol_kind_label(kind: &SymbolKind) -> &'static str {
-    match kind {
-        SymbolKind::Function => "function",
-        SymbolKind::Kernel => "kernel",
-        SymbolKind::Class => "class",
-        SymbolKind::Method => "method",
-        SymbolKind::Struct => "struct",
-        SymbolKind::Interface => "interface",
-        SymbolKind::Enum => "enum",
-        SymbolKind::TypeAlias => "type_alias",
-        SymbolKind::Variable => "variable",
-        SymbolKind::Heading => "heading",
-        SymbolKind::FileSummary => "file-summary",
-    }
 }
 
 fn semantic_status_label(status: &SemanticIndexStatus) -> &'static str {
