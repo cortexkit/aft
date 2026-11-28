@@ -327,6 +327,7 @@ struct State {
     /// existed already or are counted twice; counting them all against the
     /// walk's entry limit errs toward walking again.
     absorbed_entries: usize,
+    has_scanned: bool,
 }
 
 /// What a create, remove or rename batch is checked against for one cached
@@ -370,6 +371,8 @@ fn input_directories(root: &Path, inputs: &HashSet<PathBuf>) -> HashSet<PathBuf>
 #[derive(Default)]
 struct Flight {
     state: Mutex<State>,
+    /// A different key for this root was resident when this flight was created.
+    had_other_config: bool,
     /// Different configurations need different answers, but must not walk the
     /// same physical root concurrently.
     root_scan: Arc<Mutex<()>>,
@@ -794,9 +797,13 @@ impl ApplicabilityCache {
         );
         let flight = {
             let mut entries = self.entries.lock();
-            if !entries.contains_key(&key) {
+            let had_other_config = if !entries.contains_key(&key) {
+                let found = entries.keys().any(|(cached_root, _)| cached_root == root);
                 evict_least_recently_used(&mut entries);
-            }
+                found
+            } else {
+                false
+            };
             let root_scan = entries
                 .iter()
                 .find(|((cached_root, _), _)| cached_root == root)
@@ -804,6 +811,7 @@ impl ApplicabilityCache {
                 .unwrap_or_default();
             let flight = Arc::clone(entries.entry(key).or_insert_with(|| {
                 Arc::new(Flight {
+                    had_other_config,
                     root_scan,
                     ..Flight::default()
                 })
@@ -905,10 +913,10 @@ impl ApplicabilityCache {
                 }
                 let generation = state.generation;
                 let absorbed_triggers = std::mem::take(&mut state.pending_triggers);
-                let cause = state
-                    .cause
-                    .take()
-                    .map_or("cold_or_config", InvalidationCause::label);
+                let invalidation = state.cause.take();
+                let cause = invalidation.map_or("cold_or_config", InvalidationCause::label);
+                let retry_incomplete = state.incomplete.is_some();
+                let first_flight_scan = !std::mem::replace(&mut state.has_scanned, true);
                 let trigger_path = serde_json::to_string(
                     &state
                         .trigger_path
@@ -942,6 +950,31 @@ impl ApplicabilityCache {
                 "LSP applicability full walk root={} cause={} root_walk_number={} duration_micros={} dependencies={} success={} absorbed_triggers={} trigger_path={} trigger_path_candidates={}",
                 root.display(), cause, root_walk_number, elapsed.as_micros(), inputs.len(), result.is_ok(), absorbed_triggers, trigger_path, trigger_path_candidates
             );
+                let debug_cause = || match invalidation {
+                    Some(InvalidationCause::DependencyValidation) => "dependency_validation".into(),
+                    Some(reason) => format!("watcher_event watcher_reason={}", reason.label()),
+                    None if retry_incomplete => "incomplete_retry".into(),
+                    None if root_walk_number == 1 => "new_checkout".into(),
+                    None if first_flight_scan && flight.had_other_config => {
+                        let bytes = serde_json::to_vec(&config_key).expect("config serializes");
+                        let key = blake3::hash(&bytes).to_hex();
+                        format!("config_key_changed key={}", &key[..16])
+                    }
+                    None if first_flight_scan => "cache_entry_missing".into(),
+                    None => "unknown".into(),
+                };
+                crate::slog_debug!(
+                    "LSP applicability walk miss root={root:?} cause={} entries={} elapsed_ms={:.3}",
+                    debug_cause(),
+                    match &result {
+                        Ok(walk) => walk.entries().to_string(),
+                        Err(ApplicabilityResolutionError::EntryLimitReached { entries, .. }) => {
+                            entries.to_string()
+                        }
+                        Err(_) => "unknown".to_owned(),
+                    },
+                    elapsed.as_secs_f64() * 1000.0,
+                );
                 let input_dirs = Arc::new(input_directories(
                     &crate::path_identity::normalize_path(root),
                     &inputs,
