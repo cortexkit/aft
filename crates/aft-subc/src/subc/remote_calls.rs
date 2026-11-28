@@ -3,9 +3,11 @@
 use super::*;
 use crate::agent_data::transport::{EntorhinalRegistry, ModuleTransport};
 use cortexkit_project_identity::{EnumerateReply, RootKeyKind as RegistryKeyKind};
+use cortexkit_role_tool_provider::catalog::CatalogTool;
 use subc_protocol::scope::{
     FederatedPeerClass, FederatedProject, RemoteClaim, RootKeyKind, ScopeKind, ScopeStamp,
 };
+use tool_provider::{remote_pins, CatalogPreset};
 
 #[path = "remote_consent.rs"]
 pub(super) mod authorization;
@@ -66,6 +68,22 @@ fn tool_unavailable() -> ErrorBody {
         "remote_tool_not_available",
         "This tool isn't available to agents on other computers.",
     )
+}
+
+fn preset_operation(
+    preset: CatalogPreset,
+    name: &str,
+) -> Option<(&'static str, crate::db::remote_grant_rows::Mode)> {
+    dispatch::operation(name).filter(|_| remote_pins::preset_serves(preset, name))
+}
+
+pub(super) fn catalog_serves_remotely(preset: CatalogPreset, tool: &CatalogTool) -> bool {
+    match preset_operation(preset, &tool.name) {
+        None => false,
+        Some(("bash", _)) => remote_bash::PLATFORM_SUPPORTED,
+        Some(("edit", _)) => !dispatch::requires_hashline_patch(&tool.input_schema),
+        Some(_) => true,
+    }
 }
 
 fn is_callosum(principal: Option<&Principal>) -> bool {

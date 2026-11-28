@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["tool-provider-catalog-selectors", "tool-provider-remote-mark"],
+  "note": "Catalog selectors and federation metadata change which tool entries are advertised, not search routing, matching, or ranking."
+}

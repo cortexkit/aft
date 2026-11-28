@@ -1524,6 +1524,9 @@ fn render_catalog_answer(
         }
     }
     versions::prepare_catalog(&mut answer.tools);
+    for tool in &mut answer.tools {
+        tool.remote = super::remote_calls::catalog_serves_remotely(preset, tool);
+    }
     // Every description names the tools of this catalog and no other.
     render_tool_references(&mut answer.tools);
     declare_result_format(&mut answer.tools, super::result_body::DECLARE_RESULT_FORMAT);
@@ -1611,9 +1614,17 @@ fn render_catalog_answer(
         rendered.composition_digest = composition;
         answer.system_text = Some(rendered);
     }
+    let digest = catalog_content_digest(
+        serde_json::to_value(&answer).expect("catalog is JSON"),
+        preset,
+    );
+    answer.generation = digest.clone();
+    answer.catalog_digest = digest;
+    Ok((answer, registration))
+}
+
+fn catalog_content_digest(mut content: Value, preset: CatalogPreset) -> String {
     // Exclude generation and catalog_digest to avoid hashing the digest itself.
-    // The commons helper canonicalizes the remaining JSON before hashing it.
-    let mut content = serde_json::to_value(&answer).expect("catalog is JSON");
     content.as_object_mut().unwrap().remove("generation");
     content.as_object_mut().unwrap().remove("catalog_digest");
     // The preset is part of the fingerprint, so two presets can never share a
@@ -1626,10 +1637,7 @@ fn render_catalog_answer(
             .unwrap()
             .insert("preset".into(), json!(preset.name()));
     }
-    let digest = composition_digest(&content).expect("catalog has canonical bytes");
-    answer.generation = digest.clone();
-    answer.catalog_digest = digest;
-    Ok((answer, registration))
+    composition_digest(&content).expect("catalog has canonical bytes")
 }
 
 pub(super) fn declare_result_format(tools: &mut [CatalogTool], enabled: bool) {
@@ -5252,6 +5260,10 @@ mod tests {
                 false,
             )
             .unwrap();
+            let reply = catalog_with_linux_shell_mark(
+                reply,
+                CatalogPreset::parse("preset", Some(preset)).unwrap(),
+            );
             files.insert(
                 format!("{preset}.catalog.json"),
                 format!("{}\n", serde_json::to_string_pretty(&reply).unwrap()),
@@ -5551,6 +5563,26 @@ mod tests {
         }
     }
 
+    // Catalog fixtures are recorded on Linux, the only host serving remote
+    // shells. Check the native omission before comparing with the Linux bytes.
+    fn catalog_with_linux_shell_mark(mut reply: Value, preset: CatalogPreset) -> Value {
+        if !cfg!(target_os = "linux") {
+            if let Some(bash) = reply["tools"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|tool| tool["name"] == "bash")
+            {
+                assert!(bash.get("remote").is_none());
+                bash["remote"] = json!(true);
+                let digest = catalog_content_digest(reply.clone(), preset);
+                reply["generation"] = json!(digest);
+                reply["catalog_digest"] = json!(digest);
+            }
+        }
+        reply
+    }
+
     fn check_catalog_golden(fixture: &Value) {
         let disabled: Vec<String> =
             serde_json::from_value(fixture["disabled_tools"].clone()).unwrap();
@@ -5628,6 +5660,8 @@ mod tests {
             "{}",
             fixture["name"]
         );
+        let preset = CatalogPreset::parse("preset", request["preset"].as_str()).unwrap();
+        let actual = catalog_with_linux_shell_mark(actual, preset);
         assert!(
             serde_json::to_vec(&actual).unwrap() == serde_json::to_vec(&fixture["reply"]).unwrap(),
             "full catalog bytes differ for {}: {}; regenerate with: {}",
@@ -6803,6 +6837,48 @@ mod tests {
             errors::invalid_request_field(&error),
             Some("params.tools[0]")
         );
+    }
+
+    #[test]
+    fn catalog_remote_marks_shell_and_edit_only_where_their_calls_can_run() {
+        let (_, preset) = validate_catalog_request(json!({"preset":"head"})).unwrap();
+        let render = |hashline| {
+            let (request, _) =
+                validate_catalog_request(model_request("head", "claude-opus-5-5")).unwrap();
+            catalog_for_route(
+                request,
+                preset,
+                &[],
+                true,
+                (true, true),
+                crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                false,
+                HeadSettings {
+                    hashline,
+                    ..HeadSettings::UNCONFIGURED
+                },
+            )
+            .unwrap()
+            .answer
+        };
+        let ordinary = render(false);
+        assert_eq!(tool(&ordinary, "edit")["remote"], true);
+        assert_eq!(tool(&ordinary, "write")["remote"], true);
+        assert!(tool(&ordinary, "read")["input_schema"]["properties"]
+            .get("ref")
+            .is_some());
+        assert_eq!(tool(&ordinary, "read")["remote"], true);
+        let bash = tool(&ordinary, "bash");
+        assert!(bash["input_schema"]["properties"].get("runon").is_some());
+        if cfg!(target_os = "linux") {
+            assert_eq!(bash["remote"], true);
+        } else {
+            assert!(bash.get("remote").is_none());
+        }
+        let hashline = render(true);
+        let edit = tool(&hashline, "edit");
+        assert!(edit["input_schema"]["properties"].get("patch").is_some());
+        assert!(edit.get("remote").is_none());
     }
 
     fn catalog_with(body: Value, head: HeadSettings) -> Value {

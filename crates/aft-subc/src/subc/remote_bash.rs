@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) const BACKGROUND: &str = "Remote shells can't run in the background.";
 pub(super) const TIME_LIMIT: &str = "The command was stopped at the remote time limit.";
 pub(super) const MAX_RUNTIME: Duration = Duration::from_secs(600);
+pub(super) const PLATFORM_SUPPORTED: bool = cfg!(target_os = "linux");
 const NON_LINUX_REFUSAL: &str = "Remote shells run only on Linux computers for now.";
 
 #[cfg(all(test, target_os = "linux"))]
@@ -42,7 +43,7 @@ impl Shell {
         {
             return Err(tool_unavailable());
         }
-        if !cfg!(target_os = "linux") {
+        if !PLATFORM_SUPPORTED {
             return Err(unavailable());
         }
         let workdir = args["workdir"]
@@ -100,7 +101,7 @@ impl Shell {
 }
 
 pub(super) fn unavailable() -> ErrorBody {
-    if cfg!(target_os = "linux") {
+    if PLATFORM_SUPPORTED {
         ErrorBody::new("sandbox_unavailable", tool_unavailable().message)
     } else {
         non_linux_refusal()

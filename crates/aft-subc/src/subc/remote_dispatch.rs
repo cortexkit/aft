@@ -9,6 +9,14 @@ use cortexkit_role_tool_provider::errors;
 #[path = "remote_edit_paths.rs"]
 mod edit_paths;
 
+const HASHLINE_PATCH: &str = "patch";
+
+pub(super) fn requires_hashline_patch(schema: &Value) -> bool {
+    schema["required"]
+        .as_array()
+        .is_some_and(|fields| fields.iter().any(|field| field == HASHLINE_PATCH))
+}
+
 fn read_operation(wire_name: &str) -> Option<&'static str> {
     match crate::tool_gate::canonical_tool_name(wire_name)? {
         "read" => Some("read"),
@@ -93,7 +101,7 @@ impl FileTool {
         // A hashline patch needs anchors from a prior read. Remote file tools
         // use fresh sessions and cannot share those anchors, so only standard
         // edits run here even if the caller pins the hashline edit schema.
-        if operation == "edit" && call.arguments.get("patch").is_some() {
+        if operation == "edit" && call.arguments.get(HASHLINE_PATCH).is_some() {
             return Err(tool_unavailable());
         }
         let mut nonce = [0; 16];

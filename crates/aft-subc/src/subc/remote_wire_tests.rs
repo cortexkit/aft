@@ -424,6 +424,16 @@ async fn remote_wire_admission_audit_read_and_pairing_custody() {
 
         let mut expected = vec!["read", "read"];
         let mut corr = 40;
+        let catalog = tool_provider::catalog(json!({"preset":"head"}), &[], false).unwrap();
+        let entry = |name| {
+            catalog["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"].as_str() == Some(name))
+                .unwrap()
+        };
+        assert_eq!(entry("read")["remote"], true);
         for (name, args, command) in [
             ("grep", json!({"pattern":"pairing"}), "grep"),
             ("glob", json!({"pattern":"*.txt"}), "glob"),
@@ -445,6 +455,7 @@ async fn remote_wire_admission_audit_read_and_pairing_custody() {
                 "ast_search",
             ),
         ] {
+            assert_eq!(entry(name)["remote"], true, "{name}");
             let encoded = pin(name, CatalogPreset::Head, false, false, None);
             let (wire, digest, semantics) = {
                 let parsed = SchemaPin::parse(&encoded).unwrap();
@@ -483,6 +494,7 @@ async fn remote_wire_admission_audit_read_and_pairing_custody() {
         }
         let conflicts_pin =
             SchemaPin::parse(&pin("conflicts", CatalogPreset::Head, false, false, None)).unwrap();
+        assert!(entry("conflicts").get("remote").is_none());
         for name in ["conflicts", "aft_conflicts"] {
             refusal(
                 daemon
