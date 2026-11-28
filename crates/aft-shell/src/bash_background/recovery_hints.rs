@@ -53,9 +53,10 @@ fn recovery_hint(recovery: &RecoveryContext) -> String {
         };
     }
 
-    // AFT stores stdout/stderr separately and combines them in memory. Class caps,
-    // middle truncation, and mixed stdout/stderr renders are not line-offset
-    // portable. Only a single-file contiguous-prefix drop may use `tail -n +N`.
+    // AFT stores stdout/stderr separately and combines them in memory. Per-class
+    // caps (line drops reported as `+N more <class>`), middle truncation, and mixed
+    // stdout/stderr renders do not preserve file line offsets. Only a contiguous
+    // prefix dropped from one file may use `tail -n +N`.
     if recovery.offset_hint_eligible
         && !recovery.byte_truncated
         && recovery.dropped_by_class.is_empty()
