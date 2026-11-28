@@ -542,7 +542,7 @@ fn delete_file_with_backup(
             ctx,
             req.session(),
             path,
-            "apply_patch: pre-delete backup",
+            &format!("{}: pre-delete backup", req.host_tool_names().patch()),
             Some(op_id),
         )
         .map_err(|error| error.to_string())?;
@@ -792,7 +792,10 @@ fn apply_add(
         &resolved.source.abs,
         &after,
         op_id,
-        "apply_patch: file created by add hunk",
+        &format!(
+            "{}: file created by add hunk",
+            req.host_tool_names().patch()
+        ),
         backed_paths,
         true,
         write_warnings,
@@ -887,7 +890,7 @@ fn apply_update(
             &resolved.source.abs,
             &new_content,
             op_id,
-            "apply_patch: pre-update backup",
+            &format!("{}: pre-update backup", req.host_tool_names().patch()),
             backed_paths,
             target_created_in_call,
             write_warnings,
@@ -949,7 +952,7 @@ fn apply_move_update(
         &dest.abs,
         &new_content,
         op_id,
-        "apply_patch: move destination backup",
+        &format!("{}: move destination backup", req.host_tool_names().patch()),
         backed_paths,
         dest_created_in_call,
         write_warnings,
@@ -979,7 +982,7 @@ fn apply_move_update(
             ctx,
             req.session(),
             &resolved.source.abs,
-            "apply_patch: move source backup",
+            &format!("{}: move source backup", req.host_tool_names().patch()),
             Some(op_id),
         ) {
             let rollback = rollback_move_destination(
