@@ -32,7 +32,7 @@
     "reason": "Split semantic search command responsibilities pending; AFT crate split lane."
   },
   "crates/aft-index/src/semantic_index.rs": {
-    "lines": 10400,
+    "lines": 10404,
     "reason": "Split semantic indexing by area pending; AFT crate split lane."
   },
   "crates/aft-parse/src/parser.rs": {
@@ -40,7 +40,7 @@
     "reason": "Split parser support by language pending; AFT crate split lane."
   },
   "crates/aft-github/src/gh_shim.rs": {
-    "lines": 8026,
+    "lines": 8025,
     "reason": "Split GitHub shim policy and commands pending; AFT crate split lane."
   },
   "crates/aft-subc/src/subc/consent_tests.rs": {

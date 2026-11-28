@@ -909,7 +909,6 @@ pub struct ModelLoadHold {
 
 #[cfg(any(test, feature = "test-support"))]
 impl ModelLoadHold {
-    #[cfg(test)]
     fn wait_for(&self, what: &str, ready: impl Fn(&ModelLoadState) -> bool) -> usize {
         let (state, _) = self
             .gate
@@ -924,13 +923,11 @@ impl ModelLoadHold {
         state.loads
     }
 
-    #[cfg(test)]
     #[doc(hidden)]
     pub fn wait_for_load(&self) {
         self.wait_for("the model load", |state| state.loads > 0);
     }
 
-    #[cfg(test)]
     #[doc(hidden)]
     pub fn loads_after_done_rounds(&self, count: usize) -> usize {
         self.wait_for("the fill rounds to finish", |state| {

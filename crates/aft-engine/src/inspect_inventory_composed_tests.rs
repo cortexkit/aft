@@ -1,5 +1,6 @@
 use crate::inspect::inventory::BACKGROUND_JOB_LISTING_HOOK;
 use crate::path_identity::canonicalize_normalized;
+use aft_inspect::inspect::compatibility_test::InspectManagerTest;
 use std::{path::Path, sync::Arc};
 
 fn write(root: &Path, relative: &str, contents: &str) {

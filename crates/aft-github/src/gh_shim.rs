@@ -8002,7 +8002,6 @@ pub(crate) mod speech_dispatch_support;
 mod composed_manifest_fixture {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
-    use sha2::{Digest, Sha256};
     include!("gh_shim_speech/manifest_fixture.rs");
 }
 

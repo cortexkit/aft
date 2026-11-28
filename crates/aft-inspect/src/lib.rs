@@ -33,7 +33,7 @@ use aft_base::windows_command;
 #[cfg(test)]
 use aft_base::{
     config_resolve, durability, executable_cache, file_identity, git_probe, test_allocations,
-    test_env, test_support, walk_profile,
+    test_env, test_support,
 };
 #[cfg(test)]
 use aft_index::watcher_filter;

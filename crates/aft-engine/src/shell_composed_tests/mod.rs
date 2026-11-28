@@ -39,7 +39,7 @@ fn head_tail_decisions_skip_whole_file_reads_they_cannot_use() {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_awaited_finish_without_a_pointer_does_not_wait_for_sqlite() {
-    crate::bash_background::awaited_work::an_awaited_finish_without_a_pointer_does_not_wait_for_sqlite(|root| {
+    crate::bash_background::registry::awaited_work::an_awaited_finish_without_a_pointer_does_not_wait_for_sqlite(|root| {
         let app = crate::context::App::default_shared();
         let ctx = crate::context::AppContext::from_app(
             app.clone(),

@@ -1537,8 +1537,9 @@ impl VectorPlane {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_members_lock_for_test(&self, run: impl FnOnce()) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_members_lock_for_test(&self, run: impl FnOnce()) {
         let _members = self.members.lock().unwrap();
         run();
     }

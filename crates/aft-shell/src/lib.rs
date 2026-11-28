@@ -63,12 +63,12 @@ use aft_base::{durability, test_support, walk_boundary};
 use aft_base::{logging, test_env};
 #[cfg(test)]
 use aft_db::reader_floor;
+#[cfg(unix)]
+use aft_db::root_identity;
 use aft_db::{
     access_policy, db, fs_lock, path_identity, persisted_format, production_storage,
     sandbox_profile, write_ledger,
 };
-#[cfg(unix)]
-use aft_db::{root_cache, root_identity};
 use aft_edit::{backup, edit, file_read_exact, format};
 #[cfg(unix)]
 use aft_github::{gh_shim, gh_shim_worker_endpoints};

@@ -1,12 +1,6 @@
 use super::{coauthor, inject};
 use crate::config::Config;
-use std::{
-    collections::HashMap,
-    ffi::{OsStr, OsString},
-    fs,
-    path::Path,
-    process::Command,
-};
+use std::{collections::HashMap, fs, path::Path};
 
 const GIT_CO_AUTHOR_LINE_ENV: &str = "AFT_GIT_CO_AUTHOR_LINE";
 

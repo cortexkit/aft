@@ -43,13 +43,6 @@ pub(crate) const CHILD_KEYS: [&str; 6] = [
 #[cfg(unix)]
 const MAX_FRAME: usize = 65_536;
 #[cfg(unix)]
-const MAX_RESPONSE: usize = 2_097_152;
-// A UTF-8 body byte can expand to six JSON bytes (for example, NUL becomes
-// \u0000). Leave one request frame for the typed result's metadata and wrapper.
-#[cfg(unix)]
-const MAX_ENCODED_RESPONSE: usize =
-    crate::gh_shim::read_contract::MAX_REPLY_BYTES as usize * 6 + MAX_FRAME;
-#[cfg(unix)]
 const FRAME_DEADLINE: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const CONNECTIONS: usize = 4;

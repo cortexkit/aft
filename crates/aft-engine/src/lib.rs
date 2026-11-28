@@ -236,8 +236,6 @@ pub mod production_storage;
 pub mod project_content;
 pub use aft_base::project_walk;
 pub use aft_base::protocol;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use aft_base::walk_profile;
 #[doc(hidden)]
 pub mod provisional_identity_retry;
 pub use aft_base::pty_render;
@@ -295,7 +293,6 @@ use aft_base::view_storage_reserve;
 #[allow(unused_imports)]
 pub(crate) use aft_base::volume;
 pub(crate) use aft_base::walk_boundary;
-pub(crate) use aft_base::watcher_markers;
 pub use aft_base::write_counters;
 pub use aft_index::url_fetch;
 #[doc(hidden)]
@@ -314,8 +311,6 @@ pub use aft_base::worker_jail_canary;
 pub use aft_shell::windows_shell;
 #[cfg(test)]
 mod gate_hermeticity_tests;
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use aft_base::search_hot_path_measurements as search_test_counts;
 #[cfg(test)]
 pub(crate) use aft_base::test_allocations;
 #[cfg(any(test, feature = "test-support"))]

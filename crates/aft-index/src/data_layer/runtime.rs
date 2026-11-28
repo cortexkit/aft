@@ -560,7 +560,7 @@ struct Work {
     #[cfg(any(test, feature = "test-support"))]
     refreshes_started: std::sync::atomic::AtomicUsize,
     /// How many times fresh-view readers checked for a ready view.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fresh_view_checks: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     refresh_hold: Arc<AtomicBool>,
@@ -1676,7 +1676,7 @@ impl DataCheckout {
             refreshing: Arc::new(AtomicBool::new(false)),
             #[cfg(any(test, feature = "test-support"))]
             refreshes_started: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             fresh_view_checks: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             refresh_hold: Arc::new(AtomicBool::new(false)),
@@ -1823,7 +1823,8 @@ impl DataCheckout {
 
     /// A new watcher is already live. Compare disk on the owning maintenance
     /// lane before telling its caller the unobserved interval is covered.
-    pub(crate) fn rescan_watcher_gap(&self, done: impl FnOnce(bool) + Send + 'static) {
+    #[doc(hidden)]
+    pub fn rescan_watcher_gap(&self, done: impl FnOnce(bool) + Send + 'static) {
         let work = Arc::clone(&self.work);
         self.work
             .runner

@@ -24,7 +24,8 @@ pub(super) fn todo_parse_gap(reason: &str) -> PathTodos {
 impl Checkout {
     /// Re-read unavailable grammar members even when stat and content are
     /// unchanged. A ready event is not a filesystem edit.
-    pub(crate) fn retry_grammar_gaps(&self) -> Result<bool, DataError> {
+    #[doc(hidden)]
+    pub fn retry_grammar_gaps(&self) -> Result<bool, DataError> {
         self.retry_grammar_gaps_inner(false)
     }
 
@@ -103,7 +104,8 @@ impl Checkout {
         })
     }
 
-    pub(crate) fn has_unpublished_grammar_changes(&self) -> bool {
+    #[doc(hidden)]
+    pub fn has_unpublished_grammar_changes(&self) -> bool {
         cfg!(feature = "wasm-grammars")
             && self
                 .live
