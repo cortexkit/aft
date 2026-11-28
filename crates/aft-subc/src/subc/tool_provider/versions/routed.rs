@@ -12,7 +12,7 @@ use crate::subc::{
 };
 
 use super::super::{admission_trusted, admit_on_route, head_catalog_key, route_head_call_name};
-use super::{rename_pin, CallerRole};
+use super::{rename_pin, shipped_major, CallerRole};
 
 pub(in crate::subc) fn route_call(
     call: &mut ToolCallRequest,
@@ -67,7 +67,33 @@ pub(in crate::subc) fn admit_routed_call(
         channel,
         head_catalog_key(identity).is_some(),
     )
-    .map_err(|error| wire_refusal(error, sent_pin))
+    .map_err(|error| {
+        let error = wire_refusal(error, sent_pin);
+        if error.code == errors::TOOL_MAJOR_CHANGED {
+            let detail = error.detail.as_ref().expect("major refusal detail");
+            let tool = detail["tool"].as_str().expect("major refusal tool");
+            let expected = detail["expected"].as_str().expect("sent pin");
+            let current = detail["current"].as_str().expect("current pin");
+            log::info!(
+                "tool_major_changed tool={tool:?} sent_major={} current_major={} session={:?} harness={:?}",
+                pin_major(expected),
+                pin_major(current),
+                identity.session,
+                identity.harness,
+            );
+        }
+        error
+    })
+}
+
+fn pin_major(encoded: &str) -> u64 {
+    match VersionedSchemaPin::parse(encoded).expect("major refusal pin parses") {
+        VersionedSchemaPin::Tp2(pin) => pin.major,
+        VersionedSchemaPin::Tp1(_) => {
+            shipped_major(encoded).expect("admitted legacy pin has a major")
+        }
+        _ => unreachable!("unrecognized versioned pin"),
+    }
 }
 
 pub(super) fn wire_refusal(error: ErrorBody, sent_pin: Option<&str>) -> ErrorBody {

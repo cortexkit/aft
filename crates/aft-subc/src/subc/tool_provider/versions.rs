@@ -1,5 +1,6 @@
 //! Tool versions are independent of the legacy catalog's semantics counters.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
@@ -8,7 +9,7 @@ use cortexkit_role_tool_provider::{
     catalog::{CatalogTool, ToolVersion},
     errors,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
 
 use super::{legacy_file_path_digests, served_tools, CallerRole, CatalogPreset, ServedTool};
@@ -20,7 +21,7 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("apply_patch", INITIAL),
     ("ast_replace", INITIAL),
     ("ast_search", INITIAL),
-    ("bash", ToolVersion::new(2, 0, 0)),
+    ("bash", ToolVersion::new(1, 1, 0)),
     ("bash_kill", INITIAL),
     ("bash_status", INITIAL),
     ("bash_watch", INITIAL),
@@ -98,6 +99,20 @@ pub(super) fn version(name: &str) -> ToolVersion {
     version
 }
 
+pub(super) fn validator_schema(tool: &CatalogTool) -> Cow<'_, Value> {
+    if tool.name != "bash" {
+        return Cow::Borrowed(&tool.input_schema);
+    }
+    // Advertise a required description to new callers, but let calls that
+    // omit it keep using the command as their row title.
+    let mut schema = tool.input_schema.clone();
+    schema["required"]
+        .as_array_mut()
+        .expect("bash has required arguments")
+        .retain(|field| field != "description");
+    Cow::Owned(schema)
+}
+
 pub(super) fn prepare_catalog(tools: &mut [CatalogTool]) {
     #[cfg(feature = "test-hooks")]
     let publish = VERSION_PROBE.unwrap_or(PUBLISH_TOOL_VERSIONS);
@@ -154,9 +169,28 @@ pub(super) fn admit_pin(
                 &entry.catalog
             })
     };
+    let candidates = [
+        head_watch,
+        Some(preferred),
+        Some(&served.catalog),
+        served.with_runon.as_ref(),
+        served.with_ref.as_ref(),
+    ];
     let major = match &pin {
         VersionedSchemaPin::Tp2(pin) => pin.major,
         VersionedSchemaPin::Tp1(pin) => {
+            // The required-description bash schema briefly shipped as major 2
+            // (#1536, 2026-11-28) before bash returned to major 1. Resolve
+            // exact tp1 matches in the current catalog first; keep the frozen
+            // major for historical view lookup.
+            if call.name == "bash"
+                && pin.tool == "bash"
+                && candidates.iter().flatten().any(|tool| {
+                    tool.schema_digest == pin.schema_digest && tool.semantics == pin.semantics
+                })
+            {
+                return Ok(());
+            }
             // The head-only watch grammar is not a worker tool, and the
             // hashline edit grammar is only available on a hashline route.
             let other_grammar = (head_watch.is_none()
@@ -186,17 +220,11 @@ pub(super) fn admit_pin(
             ))
         }
     };
-    let current = [
-        head_watch,
-        Some(preferred),
-        Some(&served.catalog),
-        served.with_runon.as_ref(),
-        served.with_ref.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|tool| tool.schema_digest == digest(&pin))
-    .unwrap_or(preferred);
+    let current = candidates
+        .into_iter()
+        .flatten()
+        .find(|tool| tool.schema_digest == digest(&pin))
+        .unwrap_or(preferred);
     if major != current.version.expect("served tool has a version").major {
         return Err(errors::tool_major_changed(
             &call.name,

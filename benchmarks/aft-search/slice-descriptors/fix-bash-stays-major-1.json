@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["bash-major-one-compatibility"],
+  "note": "Bash stays on major 1 so active sessions can use their existing pins. The advertised description stays required; admission accepts its omission and keeps the command-based title fallback. Search ranking and routing are unchanged."
+}
