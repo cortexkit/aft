@@ -85,6 +85,20 @@ type PermissionAskFrame = {
 const windowsTest = process.platform === "win32" ? test : test.skip;
 let tmpRoot: string | null = null;
 
+function gitDiscoveryCacheTest(name: string, run: () => Promise<void>): void {
+  test(name, async () => {
+    // The suite sets a discovery ceiling for git in its isolated home. These
+    // fixtures live outside it and need the cache used with default discovery.
+    const ceiling = process.env.GIT_CEILING_DIRECTORIES;
+    delete process.env.GIT_CEILING_DIRECTORIES;
+    try {
+      await run();
+    } finally {
+      if (ceiling !== undefined) process.env.GIT_CEILING_DIRECTORIES = ceiling;
+    }
+  });
+}
+
 afterEach(async () => {
   if (tmpRoot) {
     await rm(tmpRoot, { recursive: true, force: true });
@@ -459,31 +473,137 @@ describe("permission audit regressions", () => {
     expect(calls).toHaveLength(2);
   });
 
-  test("aft_search still probes git when the project is not a repository top level", async () => {
-    // The project sits inside the AFT checkout without its own repository, so
-    // a path in it belongs to the enclosing repository, whose root is outside
-    // the project: only git can tell, and the external-root ask must fire.
-    const { project } = await makeProjectAndExternalDirs();
-    await mkdir(path.join(project, "src"), { recursive: true });
-    const askCalls: AskCall[] = [];
-    const { tools } = createHarness(semanticTools, () => ({ success: true, text: "ok" }));
-    const sdkCtx = createSdkContext(
-      project,
-      recordingAsk(askCalls),
-      // A distinct session: the ask's decision is cached per session and root,
-      // and the AFT checkout root is the external root other tests ask about.
-      "permission-audit-git-probe-session",
-    );
+  gitDiscoveryCacheTest(
+    "aft_search probes git once when the project is not a repository top level",
+    async () => {
+      // The project has no repository of its own, but the enclosing directory
+      // does. The external-root permission applies to that enclosing directory.
+      const { project } = await makeProjectAndExternalDirs();
+      const repo = path.dirname(project);
+      execFileSync("git", ["init", "-q", repo]);
+      await mkdir(path.join(project, "src"), { recursive: true });
+      const askCalls: AskCall[] = [];
+      const { tools } = createHarness(semanticTools, () => ({ success: true, text: "ok" }));
+      const sdkCtx = createSdkContext(
+        project,
+        recordingAsk(askCalls),
+        "permission-audit-git-probe-session",
+      );
 
-    const probesBefore = _permissionsInternalsForTest.gitRootProbeCount();
-    await tools.aft_search.execute(
-      { query: "TODO", hint: "literal", path: path.join(project, "src") },
-      sdkCtx,
-    );
+      const probesBefore = _permissionsInternalsForTest.gitRootProbeCount();
+      for (const query of ["TODO", "FIXME"]) {
+        await tools.aft_search.execute(
+          { query, hint: "literal", path: path.join(project, "src") },
+          sdkCtx,
+        );
+      }
 
-    expect(_permissionsInternalsForTest.gitRootProbeCount() - probesBefore).toBe(1);
-    expect(askCalls.filter((call) => call.permission === "aft_search_external")).toHaveLength(1);
-  });
+      expect(_permissionsInternalsForTest.gitRootProbeCount() - probesBefore).toBe(1);
+      expect(askCalls.filter((call) => call.permission === "aft_search_external")).toEqual([
+        expect.objectContaining({ metadata: expect.objectContaining({ root: repo }) }),
+      ]);
+    },
+  );
+
+  gitDiscoveryCacheTest(
+    "aft_search rechecks its permission root when an ancestor gains or loses .git",
+    async () => {
+      const { project, external } = await makeProjectAndExternalDirs();
+      execFileSync("git", ["init", "-q", external]);
+      const nested = path.join(external, "nested");
+      const target = path.join(nested, "src");
+      await mkdir(target, { recursive: true });
+      const askedRoots: unknown[] = [];
+      const sdkCtx = createSdkContext(project, async (ask) => {
+        if (ask.permission !== "aft_search_external") return;
+        askedRoots.push(ask.metadata?.root);
+        if (ask.metadata?.root === nested) throw new DeniedError({ ruleset: [] });
+      });
+      const { calls, tools } = createHarness(semanticTools);
+      const args = { query: "TODO", path: target };
+
+      const probesBefore = _permissionsInternalsForTest.gitRootProbeCount();
+      await tools.aft_search.execute(args, sdkCtx);
+      execFileSync("git", ["init", "-q", nested]);
+      const denied = await tools.aft_search.execute(args, sdkCtx);
+      await rm(path.join(nested, ".git"), { recursive: true });
+      await tools.aft_search.execute(args, sdkCtx);
+
+      expect(parsePermissionDenied(denied).message).toContain(nested);
+      expect(askedRoots).toEqual([external, nested]);
+      expect(calls).toHaveLength(2);
+      expect(_permissionsInternalsForTest.gitRootProbeCount() - probesBefore).toBe(3);
+    },
+  );
+
+  gitDiscoveryCacheTest(
+    "aft_search does not reuse a git root after the target directory disappears",
+    async () => {
+      const { project, external } = await makeProjectAndExternalDirs();
+      execFileSync("git", ["init", "-q", external]);
+      const target = path.join(external, "src");
+      await mkdir(target);
+      const askCalls: AskCall[] = [];
+      const sdkCtx = createSdkContext(project, recordingAsk(askCalls));
+      const { tools } = createHarness(semanticTools);
+
+      await tools.aft_search.execute({ query: "TODO", path: target }, sdkCtx);
+      await rm(target, { recursive: true });
+      await tools.aft_search.execute({ query: "TODO", path: target }, sdkCtx);
+
+      expect(
+        askCalls
+          .filter((call) => call.permission === "aft_search_external")
+          .map((call) => call.metadata?.root),
+      ).toEqual([external, target]);
+    },
+  );
+
+  gitDiscoveryCacheTest(
+    "aft_search caches a negative git probe, not the fallback path's permission",
+    async () => {
+      const { project, external } = await makeIndependentProjectAndExternalDirs();
+      const targets = [path.join(external, "first.ts"), path.join(external, "second.ts")];
+      const askCalls: AskCall[] = [];
+      const sdkCtx = createSdkContext(project, recordingAsk(askCalls));
+      const { tools } = createHarness(semanticTools);
+
+      const probesBefore = _permissionsInternalsForTest.gitRootProbeCount();
+      for (const target of targets) {
+        await writeFile(target, "");
+        await tools.aft_search.execute({ query: "TODO", path: target }, sdkCtx);
+      }
+
+      expect(_permissionsInternalsForTest.gitRootProbeCount() - probesBefore).toBe(1);
+      expect(
+        askCalls
+          .filter((call) => call.permission === "aft_search_external")
+          .map((call) => call.metadata?.root),
+      ).toEqual(targets);
+    },
+  );
+
+  gitDiscoveryCacheTest(
+    "aft_search reuses git discovery but still checks every V2 external permission",
+    async () => {
+      const { project, external } = await makeProjectAndExternalDirs();
+      execFileSync("git", ["init", "-q", external]);
+      const askCalls: AskCall[] = [];
+      const sdkCtx = {
+        ...createSdkContext(project, recordingAsk(askCalls)),
+        hostVersion: 2 as const,
+      };
+      const { tools } = createHarness(semanticTools);
+
+      const probesBefore = _permissionsInternalsForTest.gitRootProbeCount();
+      for (const query of ["TODO", "FIXME"]) {
+        await tools.aft_search.execute({ query, path: external }, sdkCtx);
+      }
+
+      expect(_permissionsInternalsForTest.gitRootProbeCount() - probesBefore).toBe(1);
+      expect(askCalls.filter((call) => call.permission === "aft_search_external")).toHaveLength(2);
+    },
+  );
 
   test("aft_search external-root permission asks once per root and caches denial", async () => {
     const { project, external } = await makeProjectAndExternalDirs();

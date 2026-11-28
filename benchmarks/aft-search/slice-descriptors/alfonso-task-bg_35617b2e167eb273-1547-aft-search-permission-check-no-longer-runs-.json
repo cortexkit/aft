@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["packages/opencode-plugin/src/__tests__/permission-layer-audit.test.ts"],
+  "note": "OpenCode reuses asynchronous Git root discovery for search permissions. Permission rules, search routing, and ranking are unchanged."
+}

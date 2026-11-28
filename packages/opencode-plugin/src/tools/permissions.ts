@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { execFileSync, relativePathEscapesRoot } from "@cortexkit/aft-bridge";
+import { execFile, relativePathEscapesRoot } from "@cortexkit/aft-bridge";
 import type { ToolContext } from "@opencode-ai/plugin";
 
 import { PermissionStepAbort } from "../permissions/v2.js";
@@ -554,27 +554,110 @@ function targetStaysInsideGitToplevel(root: string | undefined, canonicalTarget:
   );
 }
 
-function gitRootForNearestExistingParent(resolved: string): string | undefined {
-  gitRootProbeCount += 1;
-  const nearest = normalizeNearestExistingParent(resolved);
-  let cwd = nearest;
+const GIT_ROOT_CACHE_LIMIT = 512;
+const gitRootCache = new Map<string, { stamp: string; result: Promise<string | undefined> }>();
+
+function hasGitDiscoveryOverride(): boolean {
+  return (
+    process.env.GIT_DIR !== undefined ||
+    process.env.GIT_WORK_TREE !== undefined ||
+    process.env.GIT_CEILING_DIRECTORIES !== undefined ||
+    process.env.GIT_DISCOVERY_ACROSS_FILESYSTEM !== undefined
+  );
+}
+
+async function dotGitStamp(directory: string): Promise<string | undefined> {
   try {
-    if (fs.statSync(nearest).isFile()) cwd = path.dirname(nearest);
-  } catch {
-    // `normalizeNearestExistingParent` should return an existing path when it
-    // can, but keep the permission check best-effort and let Rust report
-    // `not_a_git_root` for unusual races.
+    const { dev, ino, mode, size, mtimeMs, ctimeMs } = await fs.promises.stat(
+      path.join(directory, ".git"),
+    );
+    return `${dev}:${ino}:${mode}:${size}:${mtimeMs}:${ctimeMs}`;
+  } catch (error) {
+    // An unreadable entry is not evidence of an absent repository.
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "" : undefined;
   }
+}
+
+async function gitDiscoveryStamp(cwd: string): Promise<string | undefined> {
+  // A nested repository can appear at any ancestor of cwd, not just at cwd.
+  // Track the .git entries, not configuration changes inside an unchanged entry.
+  const stamps: Promise<string | undefined>[] = [];
+  for (let dir = cwd; ; dir = path.dirname(dir)) {
+    stamps.push(dotGitStamp(dir));
+    if (dir === path.dirname(dir)) break;
+  }
+  const entries = await Promise.all(stamps);
+  return entries.includes(undefined) ? undefined : entries.join("|");
+}
+
+async function probeGitRoot(cwd: string): Promise<{ root?: string } | undefined> {
+  gitRootProbeCount += 1;
   try {
-    const out = execFileSync("git", ["rev-parse", "--show-toplevel"], {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    return out ? normalizePath(out) : undefined;
+    return await new Promise((resolve) => {
+      execFile(
+        "git",
+        ["rev-parse", "--show-toplevel"],
+        { cwd, encoding: "utf8" },
+        (error, stdout, stderr) => {
+          if (!error) {
+            const root = stdout.trim();
+            resolve({ root: root ? normalizePath(root) : undefined });
+          } else if (
+            error.code === 128 &&
+            stderr.startsWith("fatal: not a git repository (or any ")
+          ) {
+            // An ordinary negative result can be cached; a failed spawn or trust check cannot.
+            resolve({});
+          } else {
+            resolve(undefined);
+          }
+        },
+      );
+    });
   } catch {
     return undefined;
   }
+}
+
+async function gitRootForSearchTarget(canonicalTarget: string): Promise<string | undefined> {
+  let cwd = canonicalTarget;
+  let hasDirectory = false;
+  try {
+    const target = await fs.promises.stat(cwd);
+    if (target.isFile()) {
+      cwd = path.dirname(cwd);
+      hasDirectory = true;
+    } else {
+      hasDirectory = target.isDirectory();
+    }
+  } catch {
+    // A missing cwd can have the same .git stamp as a directory; don't reuse that answer.
+  }
+
+  const stamp =
+    hasDirectory && !hasGitDiscoveryOverride() ? await gitDiscoveryStamp(cwd) : undefined;
+  if (stamp === undefined) return (await probeGitRoot(cwd))?.root;
+
+  const cached = gitRootCache.get(cwd);
+  if (cached?.stamp === stamp) return cached.result;
+  if (cached) gitRootCache.delete(cwd);
+
+  const result: Promise<string | undefined> = probeGitRoot(cwd).then(async (probe) => {
+    // Don't keep an answer if the repository layout changed while Git was running.
+    if (
+      (!probe || (await gitDiscoveryStamp(cwd)) !== stamp) &&
+      gitRootCache.get(cwd)?.result === result
+    ) {
+      gitRootCache.delete(cwd);
+    }
+    return probe?.root;
+  });
+  if (gitRootCache.size >= GIT_ROOT_CACHE_LIMIT) {
+    const oldest = gitRootCache.keys().next().value;
+    if (oldest !== undefined) gitRootCache.delete(oldest);
+  }
+  gitRootCache.set(cwd, { stamp, result });
+  return result;
 }
 
 /**
@@ -613,7 +696,8 @@ export async function assertAftSearchExternalPermission(
     return undefined;
   }
 
-  const externalRoot = gitRootForNearestExistingParent(resolved) ?? canonicalTarget;
+  // A validated directory-cache hit supplies the decision key without starting Git.
+  const externalRoot = (await gitRootForSearchTarget(canonicalTarget)) ?? canonicalTarget;
 
   if (directory && containsPath(directory, externalRoot)) return undefined;
   if (
@@ -646,6 +730,7 @@ export async function assertAftSearchExternalPermission(
 
   const sessionKey = (context as { sessionID?: string }).sessionID ?? "unknown-session";
   const cacheKey = `${sessionKey}\0${externalRoot}`;
+  // V2 delegates every allow and deny to the host so its permission hooks run.
   const cacheDecisions = (context as ToolRuntime).hostVersion !== 2;
   if (cacheDecisions && aftSearchExternalDecisionCache.has(cacheKey)) {
     return aftSearchExternalDecisionCache.get(cacheKey);
