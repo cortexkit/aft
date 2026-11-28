@@ -152,11 +152,11 @@ pub fn an_edit_updates_the_call_graph_without_a_rebuild(entry_points: &dyn Entry
         callers_of(&cold.view().unwrap(), "src/util.rs", "callee"),
         after
     );
-    let mut cold_snapshot = cold
-        .view()
-        .unwrap()
-        .rows_dead_code_snapshot(entry_points)
-        .unwrap();
+    let mut cold_snapshot = crate::data_layer::dead_code::stream::Rows::fixture_snapshot(
+        &cold.view().unwrap(),
+        entry_points,
+    )
+    .unwrap();
     refreshed_snapshot.generated_at = None;
     cold_snapshot.generated_at = None;
     assert_eq!(
