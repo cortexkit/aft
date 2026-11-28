@@ -169,9 +169,12 @@ fn nix_function_signature(source: &str, node: Node) -> Option<String> {
 /// which never occur inside a multi-byte UTF-8 sequence, so slicing the
 /// source at those positions is always on a char boundary. Nix identifiers
 /// may contain apostrophes, so a `''` run preceded by an identifier
-/// character is part of a name (`a''b`), not an indented-string open;
+/// character is part of a name (`a''b`), not an indented-string open.
 /// `ast_grep_hints.rs`'s `NixApostropheGuard` tracks the same lexical fact
-/// for the hint scanner — edit the two together.
+/// for the hint scanner — edit the two together, noting this fold is the
+/// simpler machine: name continuation here is only `[A-Za-z0-9_']`, so a
+/// `''` after a `-` (e.g. a hyphenated name `a-''b`) opens a string here
+/// even though the guard's dash run-history rule keeps it identifier-live.
 fn collapse_commas_outside_strings(header: &str) -> String {
     let bytes = header.as_bytes();
     let mut out = String::with_capacity(header.len());

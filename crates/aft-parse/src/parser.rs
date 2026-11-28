@@ -9486,6 +9486,21 @@ mod tests {
     }
 
     #[test]
+    fn nix_signature_comma_collapse_spares_triple_apostrophe_identifier() {
+        // In a run of three or more apostrophes inside a name, the guard must
+        // also read a preceding `'` as a name byte; otherwise the later pair
+        // of the run re-opens a phantom string and the wrapped-formal comma
+        // stays uncollapsed.
+        let symbols = nix_symbols("{\n  join = { a'''b\n  , c ? \"keep , x\"\n  }: { };\n}\n");
+        let join = symbols.iter().find(|symbol| symbol.name == "join").unwrap();
+        assert_eq!(
+            join.signature.as_deref(),
+            Some("join = { a'''b, c ? \"keep , x\" }:"),
+            "an apostrophe run inside an identifier must never open a string"
+        );
+    }
+
+    #[test]
     fn nix_signature_comma_collapse_spares_string_defaults() {
         let symbols = nix_symbols("{\n  join = { a\n  , b ? \"keep , comma\"\n  }: { };\n}\n");
         let join = symbols.iter().find(|symbol| symbol.name == "join").unwrap();
