@@ -23,8 +23,10 @@ use aft_edit::format;
 
 #[cfg(all(test, unix))]
 use aft_base::executable_cache;
+#[cfg(any(test, feature = "test-support"))]
+use aft_base::test_env;
 #[cfg(test)]
-use aft_base::{subc_fake, test_env, test_support};
+use aft_base::{subc_fake, test_support};
 
 #[path = "cache_location.rs"]
 mod cache_location;

@@ -17,15 +17,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Condvar, Mutex};
 
-use crate::artifact_publish_epoch::ArtifactPublishEpoch;
-
 use crate::config::{Config, IndexKind};
 
 use crate::db::standing_roots::{self, StandingRootRecord};
 
 use crate::scoped_key::{reject_duplicate_artifact_keys, ResolvedStandingRoot};
-
-use crate::standing_publication_lease::StandingPublicationLease;
 
 /// Configuration snapshots are observed only at standing maintenance-pass
 /// boundaries. This keeps a pass internally coherent while allowing the next

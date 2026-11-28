@@ -382,7 +382,7 @@ impl Meaning {
             .is_some_and(|current| Arc::ptr_eq(&current.plane, plane))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn plane_for_test(&self) -> Arc<VectorPlane> {
         Arc::clone(&lock(&self.plane).as_ref().unwrap().plane)
     }
