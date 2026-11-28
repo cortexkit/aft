@@ -117,8 +117,13 @@ fn bash_admission_accepts_old_pin_with_description() {
 
 #[test]
 fn bash_admission_accepts_legacy_pins_without_description() {
-    for semantics in [2, 3] {
-        let pin = format!("tp1:bash:{BASH_V1_LOCAL}:{semantics}");
+    for (digest, semantics) in [
+        (BASH_V1_LOCAL, 2),
+        (BASH_V1_LOCAL, 3),
+        (BASH_V2_LOCAL, 3),
+        (BASH_V2_REMOTE, 3),
+    ] {
+        let pin = format!("tp1:bash:{digest}:{semantics}");
         let call = bash_call(Some(pin), json!({"command":"printf old-bash"}));
         assert_eq!(admit(&call).unwrap(), CallerRole::Head);
     }
@@ -155,16 +160,18 @@ fn bash_admission_only_relaxes_the_advertised_description_requirement() {
 
 #[test]
 fn bash_admission_refuses_the_briefly_served_major_two_pin() {
-    let sent = format!("tp2:bash:{BASH_V2_LOCAL}:2");
-    let current = format!("tp2:bash:{BASH_V2_LOCAL}:1");
-    let call = bash_call(Some(sent.clone()), json!({"command":"printf old-bash"}));
-    let refusal = admit(&call).unwrap_err();
-    assert_eq!(refusal.code, "tool_major_changed");
-    assert_eq!(refusal.message, "this tool changed incompatibly");
-    assert_eq!(
-        refusal.detail,
-        Some(json!({"tool":"bash","expected":sent,"current":current}))
-    );
+    for digest in [BASH_V2_LOCAL, BASH_V2_REMOTE] {
+        let sent = format!("tp2:bash:{digest}:2");
+        let current = format!("tp2:bash:{digest}:1");
+        let call = bash_call(Some(sent.clone()), json!({"command":"printf old-bash"}));
+        let refusal = admit(&call).unwrap_err();
+        assert_eq!(refusal.code, "tool_major_changed");
+        assert_eq!(refusal.message, "this tool changed incompatibly");
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"tool":"bash","expected":sent,"current":current}))
+        );
+    }
 }
 
 #[test]

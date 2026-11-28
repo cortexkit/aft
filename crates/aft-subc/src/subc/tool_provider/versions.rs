@@ -169,9 +169,28 @@ pub(super) fn admit_pin(
                 &entry.catalog
             })
     };
+    let candidates = [
+        head_watch,
+        Some(preferred),
+        Some(&served.catalog),
+        served.with_runon.as_ref(),
+        served.with_ref.as_ref(),
+    ];
     let major = match &pin {
         VersionedSchemaPin::Tp2(pin) => pin.major,
         VersionedSchemaPin::Tp1(pin) => {
+            // The required-description bash schema briefly shipped as major 2
+            // (#1536, 2026-11-28) before bash returned to major 1. Resolve
+            // exact tp1 matches in the current catalog first; keep the frozen
+            // major for historical view lookup.
+            if call.name == "bash"
+                && pin.tool == "bash"
+                && candidates.iter().flatten().any(|tool| {
+                    tool.schema_digest == pin.schema_digest && tool.semantics == pin.semantics
+                })
+            {
+                return Ok(());
+            }
             // The head-only watch grammar is not a worker tool, and the
             // hashline edit grammar is only available on a hashline route.
             let other_grammar = (head_watch.is_none()
@@ -201,17 +220,11 @@ pub(super) fn admit_pin(
             ))
         }
     };
-    let current = [
-        head_watch,
-        Some(preferred),
-        Some(&served.catalog),
-        served.with_runon.as_ref(),
-        served.with_ref.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|tool| tool.schema_digest == digest(&pin))
-    .unwrap_or(preferred);
+    let current = candidates
+        .into_iter()
+        .flatten()
+        .find(|tool| tool.schema_digest == digest(&pin))
+        .unwrap_or(preferred);
     if major != current.version.expect("served tool has a version").major {
         return Err(errors::tool_major_changed(
             &call.name,
