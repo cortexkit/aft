@@ -265,6 +265,56 @@ fn stage_files_with_conflict_markers(repo: &Path) {
     git(repo, &["add", "."]);
 }
 
+#[test]
+fn explicit_worktree_root_preserves_default_conflicts_from_worktree_and_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let worktree = dir.path().join("worktree");
+    fs::create_dir(&repo).unwrap();
+    stage_files_with_conflict_markers(&repo);
+    git(&repo, &["commit", "-m", "conflict fixture"]);
+    git(
+        &repo,
+        &["worktree", "add", "--detach", worktree.to_str().unwrap()],
+    );
+    write_file(&repo, "primary-only.txt", MARKERS);
+    git(&repo, &["add", "primary-only.txt"]);
+
+    let (mut aft, default) = configure_and_conflicts(&worktree);
+    assert_eq!(default["success"], true);
+    assert_eq!(default["checked_root"], repo_toplevel(&worktree));
+    assert_eq!(default["file_count"], 2);
+    assert_eq!(default["conflict_count"], 2);
+    assert_eq!(default["unmerged_count"], 0);
+    let text = response_text(&default);
+    assert!(text.contains(INSIDE));
+    assert!(text.contains(OUTSIDE));
+    assert!(!text.contains("primary-only.txt"));
+
+    let request = json!({
+        "id": "conflicts",
+        "command": "git_conflicts",
+        "params": {"path": worktree},
+    })
+    .to_string();
+    assert_eq!(aft.send(&request), default);
+    assert!(aft.shutdown().success());
+
+    // The configured project folder contains the selected worktree.
+    let mut parent_aft = AftProcess::spawn();
+    assert_eq!(parent_aft.configure(dir.path())["success"], true);
+    assert_eq!(parent_aft.send(&request), default);
+    assert!(parent_aft.shutdown().success());
+
+    let (mut scoped_aft, scoped) = configure_and_conflicts(&worktree.join("packages/scope[1]"));
+    assert_eq!(scoped["success"], true);
+    assert_eq!(scoped["file_count"], 1);
+    assert!(response_text(&scoped).contains(INSIDE));
+    assert!(!response_text(&scoped).contains(OUTSIDE));
+    assert_eq!(scoped_aft.send(&request), scoped);
+    assert!(scoped_aft.shutdown().success());
+}
+
 #[cfg(unix)]
 #[test]
 fn marker_sweep_does_not_open_unreadable_file_outside_project_subdir() {

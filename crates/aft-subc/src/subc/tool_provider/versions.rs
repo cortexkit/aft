@@ -26,7 +26,7 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("bash_watch", INITIAL),
     ("bash_write", INITIAL),
     ("callgraph", INITIAL),
-    ("conflicts", INITIAL),
+    ("conflicts", ToolVersion::new(1, 1, 0)),
     ("delete", INITIAL),
     ("edit", INITIAL),
     ("glob", INITIAL),
