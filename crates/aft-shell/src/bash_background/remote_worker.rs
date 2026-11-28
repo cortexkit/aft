@@ -1,5 +1,57 @@
 use super::*;
 
+pub(super) async fn prepare_worktree_inputs(
+    client: &ExecRemoteClient,
+    request: &mut RunRequest,
+    timings: &mut exec::LaunchTimings,
+) -> Option<String> {
+    timings.enter("worktree_include");
+    if !client.supports_named_ignored_files().await {
+        return None;
+    }
+    // Use the checkout the runner snapshots, not the repository or command cwd.
+    // Freeze these paths with the request so a keyed replay sends the same inputs.
+    let root = PathBuf::from(&request.workspace_key);
+    let inputs = tokio::task::spawn_blocking(move || worktree_inputs::select(&root))
+        .await
+        .unwrap_or_else(|_| worktree_inputs::unavailable());
+    request.ignored_files = inputs.paths;
+    inputs.report
+}
+
+/// Report snapshot inputs and what the runner reported after the command.
+pub(crate) fn remote_report(metadata: &PersistedTask) -> Option<String> {
+    let remote = metadata.remote.as_ref()?;
+    let mut reports: Vec<String> = remote
+        .capture_notes
+        .worktree_include_report
+        .clone()
+        .into_iter()
+        .collect();
+    if let Some(terminal) = remote.terminal.as_ref().filter(|terminal| {
+        !matches!(terminal.outcome, Outcome::RefusedBeforeStart { .. })
+            && terminal.ran != Some(Ran::None)
+    }) {
+        use super::super::return_files::{self, ReturnOutcome};
+        let returned = remote.returned_files.as_deref().unwrap_or_default();
+        // Both the runner and the return report name files relative to the
+        // checkout. Do not list a copied-back file as left on the server.
+        let copied_back: Vec<&str> = returned
+            .iter()
+            .filter(|entry| matches!(entry.outcome, ReturnOutcome::Returned { .. }))
+            .filter_map(|entry| entry.checkout_path.as_deref())
+            .collect();
+        if !returned.is_empty() {
+            reports.push(return_files::render_report_with_cap(
+                returned,
+                remote.return_max_bytes,
+            ));
+        }
+        reports.extend(render_terminal_report(terminal, &copied_back));
+    }
+    (!reports.is_empty()).then(|| reports.join("\n"))
+}
+
 /// Send a retry's resubmission. Tests can make it fail as a call that never
 /// reached the runner (see `seams::refuse_resubmission`).
 pub(super) async fn resubmit(

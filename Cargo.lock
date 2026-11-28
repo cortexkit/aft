@@ -185,6 +185,7 @@ dependencies = [
  "cortexkit-role-tool-provider-conformance",
  "cortexkit-test-support",
  "cortexkit-tree-sitter-scss",
+ "cortexkit-worktree-include",
  "crc32fast",
  "crossbeam-channel",
  "dekobon-tree-sitter-groovy",
@@ -1689,9 +1690,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-exec-remote-types"
-version = "0.2.23"
+version = "0.2.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5440c96eacd9800616f64c767487fcea31e9d8d055b9c7a489fc85bb997c2fed"
+checksum = "ec87edea5bdc865e66a6d39bbb90c1c09cd8bfdd01a63ee93af41629bd6897d7"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -1919,6 +1920,17 @@ checksum = "7e1ab239ee763e587b6213bde9320d0ffb7013808b827ef36c115bfd265799a1"
 dependencies = [
  "cc",
  "tree-sitter",
+]
+
+[[package]]
+name = "cortexkit-worktree-include"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f183a896fc9d6b181ab6c2556c50dfa356c35ce99495dd15efdec3303ce902e"
+dependencies = [
+ "ignore",
+ "libc",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

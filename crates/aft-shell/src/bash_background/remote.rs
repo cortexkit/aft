@@ -9,6 +9,9 @@ mod scope_fallback;
 #[path = "remote_worker.rs"]
 mod worker;
 #[cfg(unix)]
+#[path = "remote/worktree_inputs.rs"]
+mod worktree_inputs;
+#[cfg(unix)]
 pub use super::return_files::return_paths_root;
 #[cfg(unix)]
 use super::*;
@@ -30,6 +33,8 @@ use std::ffi::OsStr;
 #[cfg(unix)]
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+#[cfg(unix)]
+pub(crate) use worker::remote_report;
 #[cfg(unix)]
 use worker::{resubmit, run_diagnosed, terminal_outcome, RemoteFinish};
 
@@ -136,6 +141,10 @@ fn remote_refusal_message(reason: &str, detail: Option<&str>, remote: &RemoteTas
     let message = match &remote.workspace_holder {
         _ if return_paths_unsupported(reason, detail) => {
             RETURN_PATHS_UNSUPPORTED_MESSAGE.to_string()
+        }
+        _ if matches!(reason, "named_ignored_files_disabled" | "named_ignored_file_rejected") => {
+            let reason = rendered_refusal_reason(reason, detail);
+            format!("runon refused: {reason}; command was not run")
         }
         Some(holder) if reason == "queue_wait_exceeded" => format!(
             "runon refused: your earlier job {} in this workspace is still running (task {}); this command waited behind it until the runner's queue wait limit passed and was not run; wait for task {} to end (bash_status shows it), then retry",
@@ -889,7 +898,7 @@ impl RemotePreStartRefusal {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteTask {
     #[serde(flatten)]
-    pub(super) copy_warning: super::super::persistence::RemoteCopyWarning,
+    pub(super) capture_notes: super::super::persistence::RemoteCaptureNotes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission: Option<KeyedSubmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2774,7 +2783,7 @@ impl BgTaskRegistry {
         metadata.status = BgTaskStatus::Running;
         metadata.execution_note = Some(format!("remote execution requested on {RUNNER_ID}"));
         metadata.remote = Some(RemoteTask {
-            copy_warning: Default::default(),
+            capture_notes: Default::default(),
             submission: None,
             requested_platform: launch.requested_platform.clone(),
             accepted_platform: None,
@@ -3639,8 +3648,11 @@ impl BgTaskRegistry {
             }
             fallback = Some(local);
             if remote.explicit_runon {
+                let report =
+                    worker::prepare_worktree_inputs(&client, &mut request, &mut timings).await;
                 let request_digest = save_retry_request(&task, &request)?;
                 sink.commit(|r| {
+                    r.capture_notes.worktree_include_report = report;
                     r.retry = Some(DrainingRetry {
                         request_digest,
                         attempts: 1,
@@ -5601,50 +5613,6 @@ fn append_output_loss(metadata: &mut PersistedTask) {
         if !note.contains(&warning) {
             note.push_str(&format!("\n{warning}"));
         }
-    }
-}
-
-/// What the runner reported about the workspace after a remote run, printed
-/// after the command's output. Writes on the server are never copied back,
-/// so changes are listed with a folder summary for long lists. A kind of
-/// change the runner reported as empty says nothing; a kind it did not report
-/// says so, on its own line, instead of reading as "nothing changed". `None`
-/// when the command did not run remotely or there is nothing to say.
-#[cfg(unix)]
-pub(crate) fn remote_report(
-    metadata: &crate::bash_background::persistence::PersistedTask,
-) -> Option<String> {
-    let remote = metadata.remote.as_ref()?;
-    let terminal = remote.terminal.as_ref()?;
-    if matches!(terminal.outcome, Outcome::RefusedBeforeStart { .. })
-        || terminal.ran == Some(Ran::None)
-    {
-        return None;
-    }
-    let returned_files = remote.returned_files.as_deref().unwrap_or_default();
-    // A file that was copied back is not also listed as left on the server.
-    // ck-motor reports `workspace_changes` relative to the checkout root with
-    // `/` separators on every platform. On Linux the list comes from `git
-    // status --porcelain -z --untracked-files=all` (renames as their
-    // destination, untracked files included); on Windows it lists every
-    // changed file inside the checkout, git-ignored ones too. Both name a
-    // returned file by its checkout-relative path, so the same filter applies.
-    let copied_back: Vec<&str> = returned_files
-        .iter()
-        .filter(|entry| {
-            matches!(
-                entry.outcome,
-                super::return_files::ReturnOutcome::Returned { .. }
-            )
-        })
-        .filter_map(|entry| entry.checkout_path.as_deref())
-        .collect();
-    let returned = (!returned_files.is_empty()).then(|| {
-        super::return_files::render_report_with_cap(returned_files, remote.return_max_bytes)
-    });
-    match (returned, render_terminal_report(terminal, &copied_back)) {
-        (Some(returned), Some(report)) => Some(format!("{returned}\n{report}")),
-        (returned, report) => returned.or(report),
     }
 }
 

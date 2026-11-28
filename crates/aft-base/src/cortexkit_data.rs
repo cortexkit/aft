@@ -57,13 +57,7 @@ pub fn floor(root: &Path, path: &Path, write: bool) -> Option<Floor> {
     {
         return Some(Floor::Database);
     }
-    if ["token", "secret", "credential"]
-        .iter()
-        .any(|word| folded.contains(word))
-        || [".pem", ".p12", ".key", ".jwt", ".nk", ".creds"]
-            .iter()
-            .any(|ext| folded.ends_with(ext))
-    {
+    if credential_name_folded(&folded) {
         return Some(Floor::Credential);
     }
 
@@ -74,4 +68,18 @@ pub fn floor(root: &Path, path: &Path, write: bool) -> Option<Floor> {
             .map(Floor::ReadOnly);
     }
     None
+}
+
+/// Whether a basename matches the names AFT protects in its own data directory.
+pub fn is_credential_name(name: &str) -> bool {
+    credential_name_folded(&name.to_ascii_lowercase())
+}
+
+fn credential_name_folded(name: &str) -> bool {
+    ["token", "secret", "credential"]
+        .iter()
+        .any(|word| name.contains(word))
+        || [".pem", ".p12", ".key", ".jwt", ".nk", ".creds"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
 }

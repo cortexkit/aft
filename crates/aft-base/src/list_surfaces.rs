@@ -841,6 +841,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "bounded internal mutation-index discovery, not a response list; ignored directories are pruned, examined counts are logged, and unfinished work schedules a background corpus replacement with the index marked not ready",
     },
     ExclusionEntry {
+        file: "bash_background/remote/worktree_inputs.rs",
+        enclosing_item: "select",
+        location_or_primitive: "IGNORED_FILES_MAX_COUNT and IGNORED_FILES_MAX_BYTES",
+        reason: "bounds the files named in the runner request, not a response list; the run report names skipped files with the reason",
+    },
+    ExclusionEntry {
         file: "backup.rs",
         enclosing_item: "discovery_limits, merge_disk_stack_heads, run_operation_discard",
         location_or_primitive: "MAX_SESSION_DISCOVERY_ENTRIES, examined >= entry_limit, BackupIoBudget::check, ROLLBACK_CLEANUP_ALLOWANCE",
