@@ -120,9 +120,15 @@ pub struct WatcherCounters {
     pub bash_flush: Arc<crate::watcher_backend::flush::FlushControl>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     matcher_wakes: Mutex<Vec<MatcherWake>>,
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     pub(super) backend_activity: Mutex<(u64, u64)>,
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
     pub(super) matcher_registration_gate: Mutex<Option<super::activity_tests::RegistrationGate>>,
     pub(super) bash_changes: super::change_sink::WatcherChanges,
     overflow_ignore_evidence: AtomicU8,
@@ -212,14 +218,15 @@ impl WatcherCounters {
             sender: Arc::downgrade(sender),
         });
         drop(wakes);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         super::activity_tests::pause_after_matcher_registration(self);
         // A publication either precedes this read or can now wake the backend.
         generation.load(Ordering::Acquire)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn wake_for_matcher(&self, generation: &Arc<AtomicU64>) {
+    #[doc(hidden)]
+    pub fn wake_for_matcher(&self, generation: &Arc<AtomicU64>) {
         self.matcher_wakes.lock().unwrap().retain(|wake| {
             let Some(sender) = wake.sender.upgrade() else {
                 return false;

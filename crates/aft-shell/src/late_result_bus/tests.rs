@@ -410,7 +410,7 @@ async fn late_result_bus_running_hold_wakes_when_task_already_finished() {
 #[test]
 fn late_result_bus_busy_ledger_counts_only_a_scan_deferral() {
     let (_dir, conn) = database();
-    let db = Mutex::new(conn);
+    let db = std::sync::Mutex::new(conn);
     let guard = db.lock().unwrap();
     let code = try_ledger(&db).err().expect("another read holds the mutex");
     let mut health = BusHealth {

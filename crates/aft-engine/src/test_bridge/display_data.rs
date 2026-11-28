@@ -194,12 +194,7 @@ pub mod surfaces {
         data.configure_meaning_without_fill_for_test(Some(config));
     }
 
-    pub fn reserve_build(
-        checkout: &crate::data_layer::checkout::Checkout,
-    ) -> Option<impl FnOnce() -> Result<(), crate::data_layer::checkout::DataError> + '_> {
-        let reserved = checkout.reserve_build()?;
-        Some(move || checkout.build_reserved(false, reserved).map(|_| ()))
-    }
+    pub use aft_index::data_layer::checkout::composed_checks::reserve_build;
 
     pub fn status_push(ctx: &AppContext) -> Option<crate::protocol::StatusPayload> {
         ctx.try_build_status_push_snapshot()

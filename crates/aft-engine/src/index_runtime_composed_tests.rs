@@ -197,3 +197,127 @@ fn wait_until(ready: impl Fn() -> bool) {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+fn eviction_context(root: &std::path::Path) -> impl FnOnce() -> bool {
+    let ctx = crate::context::AppContext::new(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config::default(),
+    );
+    ctx.set_canonical_cache_root(root.to_path_buf());
+    move || ctx.try_evict_idle_artifacts()
+}
+
+#[test]
+fn root_eviction_retires_query_embed_health_and_backend_probes() {
+    aft_index::semantic_index::eviction_test_driver::root_eviction_retires_query_embed_health_and_backend_probes(
+        eviction_context,
+    );
+}
+
+#[test]
+fn root_eviction_forgets_synapse_page_limits_and_lane_pauses() {
+    aft_index::synapse_embed::root_eviction_forgets_synapse_page_limits_and_lane_pauses(
+        eviction_context,
+    );
+}
+
+#[test]
+fn polling_a_running_fill_does_not_reload_the_model_when_the_followup_is_empty() {
+    use crate::config::{SemanticBackend, SemanticBackendConfig};
+    use crate::context::AppContext;
+    use crate::context::SemanticIndexStatus;
+    use crate::data_layer::meaning_query::DATA_LAYER_BUILD_STAGE;
+    use crate::data_layer::{
+        meaning,
+        meaning_query::{test_support, DataSemantic},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn widget_count() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    let (base_url, gate) = test_support::serve("never-held");
+    gate.open();
+    let config = crate::config::Config {
+        project_root: Some(root.clone()),
+        storage_dir: Some(storage.path().to_path_buf()),
+        indexes: crate::config::IndexesConfig {
+            trigram: true,
+            semantic: true,
+            callgraph: false,
+        },
+        semantic: SemanticBackendConfig {
+            backend: SemanticBackend::OpenAiCompatible,
+            model: "test-hashed".to_string(),
+            base_url: Some(base_url),
+            ..SemanticBackendConfig::default()
+        },
+        ..crate::config::Config::default()
+    };
+    let ctx = AppContext::new(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    ctx.set_canonical_cache_root(root.clone());
+    crate::semantic_admission::note_opened("data-layer-meaning-empty-followup", &root);
+    let held_build = crate::data_layer::runtime::hold_builds_for_test(&root);
+    let held_load = meaning::hold_model_loads_for_test(&root);
+
+    // Configure meaning before the text build publishes and starts the first fill.
+    assert!(matches!(
+        DataSemantic::current(&ctx).unwrap().status(),
+        SemanticIndexStatus::Building { stage, .. } if stage == DATA_LAYER_BUILD_STAGE
+    ));
+    drop(held_build);
+    held_load.wait_for_load();
+
+    // Polling during the held round requests a follow-up, even though the
+    // only file will already be embedded when that round starts.
+    assert!(matches!(
+        DataSemantic::current(&ctx).unwrap().status(),
+        SemanticIndexStatus::Building { stage, .. } if stage == meaning::STARTING_STAGE
+    ));
+    held_load.release();
+    let loads = held_load.loads_after_done_rounds(2);
+    let data = DataSemantic::probe(&ctx).unwrap();
+    let plane = data.serving().unwrap();
+    assert!(plane.complete());
+    assert_eq!(plane.coverage().files_embedded, 1);
+    assert_eq!(loads, 1, "the empty follow-up must not load the model");
+    eprintln!("model loads after two completed rounds: {loads}");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn matcher_fixture(
+    root: &std::path::Path,
+) -> (
+    aft_index::watcher_backend::activity_tests::MatcherFixture,
+    impl FnOnce(),
+) {
+    let ctx = crate::context::AppContext::new(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config {
+            project_root: Some(root.into()),
+            ..Default::default()
+        },
+    );
+    let fixture = (
+        ctx.shared_gitignore(),
+        ctx.gitignore_generation(),
+        ctx.index_watcher_counters(),
+    );
+    (fixture, move || ctx.clear_gitignore())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn idle_backend_observes_matcher_publication_without_file_events() {
+    aft_index::watcher_backend::activity_tests::idle_backend_observes_matcher_publication_without_file_events(matcher_fixture);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn backend_reads_initial_generation_after_registering_matcher_wake() {
+    aft_index::watcher_backend::activity_tests::backend_reads_initial_generation_after_registering_matcher_wake(matcher_fixture);
+}

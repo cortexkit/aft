@@ -132,7 +132,7 @@ pub fn an_edit_updates_the_call_graph_without_a_rebuild(entry_points: &dyn Entry
     // The dead-code snapshot follows the refreshed graph: `callee` is
     // still called (from src/extra.rs), and the snapshot equals a cold
     // build's.
-    let mut refreshed_snapshot = crate::data_layer::dead_code::stream::Rows::fixture_snapshot(
+    let mut refreshed_snapshot = super::super::dead_code::stream::Rows::fixture_snapshot(
         &checkout.view().unwrap(),
         entry_points,
     )
@@ -152,7 +152,7 @@ pub fn an_edit_updates_the_call_graph_without_a_rebuild(entry_points: &dyn Entry
         callers_of(&cold.view().unwrap(), "src/util.rs", "callee"),
         after
     );
-    let mut cold_snapshot = crate::data_layer::dead_code::stream::Rows::fixture_snapshot(
+    let mut cold_snapshot = super::super::dead_code::stream::Rows::fixture_snapshot(
         &cold.view().unwrap(),
         entry_points,
     )
@@ -225,7 +225,7 @@ pub fn a_built_checkout_answers_text_and_call_graph_queries_and_survives_a_resta
     ));
     assert_eq!(view.path_text(b"missing.rs").unwrap(), None);
     let snapshot =
-        crate::data_layer::dead_code::stream::Rows::fixture_snapshot(&view, entry_points).unwrap();
+        super::super::dead_code::stream::Rows::fixture_snapshot(&view, entry_points).unwrap();
     assert_eq!(snapshot.files.len(), 2, "{:?}", snapshot.files);
     assert!(
         snapshot
@@ -357,7 +357,7 @@ fn fold_answers(entry_points: &dyn EntryPoints, view: &CheckoutView, rounds: usi
         answers.push(format!("{pattern}: {:?}", candidates_for(view, pattern)));
     }
     let mut snapshot =
-        crate::data_layer::dead_code::stream::Rows::fixture_snapshot(&view, entry_points).unwrap();
+        super::super::dead_code::stream::Rows::fixture_snapshot(view, entry_points).unwrap();
     snapshot.generated_at = None;
     answers.push(format!("{snapshot:?}"));
     answers
@@ -669,4 +669,8 @@ pub fn outline_symbols_for_test(
     path: &[u8],
 ) -> Result<Option<crate::data_layer::outline::StoredOutline>, DataError> {
     view.outline_symbols(path)
+}
+pub fn reserve_build(checkout: &Checkout) -> Option<impl FnOnce() -> Result<(), DataError> + '_> {
+    let reserved = checkout.reserve_build()?;
+    Some(move || checkout.build_reserved(false, reserved).map(|_| ()))
 }

@@ -1,7 +1,8 @@
 use super::{counters::WatcherCounters, ProjectWatcher};
-use crate::{config::Config, context::AppContext, parser::TreeSitterProvider};
 use std::path::Path;
-use std::sync::{atomic::AtomicU64, mpsc, Arc, RwLock};
+#[cfg(test)]
+use std::sync::RwLock;
+use std::sync::{atomic::AtomicU64, mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -66,35 +67,24 @@ fn idle_backend_waits_without_collecting_exclusion_paths() {
     );
 }
 
-fn context_for(root: &Path) -> AppContext {
-    AppContext::new(
-        Box::new(TreeSitterProvider::new()),
-        Config {
-            project_root: Some(root.to_path_buf()),
-            ..Config::default()
-        },
-    )
-}
+pub type MatcherFixture = (
+    crate::watcher_filter::SharedGitignore,
+    Arc<AtomicU64>,
+    Arc<WatcherCounters>,
+);
 
-#[test]
-fn idle_backend_observes_matcher_publication_without_file_events() {
+pub fn idle_backend_observes_matcher_publication_without_file_events<F: FnOnce()>(
+    make_context: impl FnOnce(&Path) -> (MatcherFixture, F),
+) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let ctx = context_for(&root);
+    let ((matcher, generation, counters), clear) = make_context(&root);
     let (tx, _rx) = mpsc::channel();
-    let _watcher = ProjectWatcher::create(
-        root,
-        Vec::new(),
-        tx,
-        ctx.shared_gitignore(),
-        ctx.gitignore_generation(),
-    )
-    .unwrap();
-    let counters = ctx.watcher_counters();
+    let _watcher = ProjectWatcher::create(root, Vec::new(), tx, matcher, generation).unwrap();
     wait_until_backend_receives(&counters);
 
     let deadline = Instant::now() + Duration::from_millis(200);
-    ctx.clear_gitignore();
+    clear();
     while counters.backend_exclusions().matcher_generation != 1 {
         assert!(
             Instant::now() < deadline,
@@ -104,23 +94,21 @@ fn idle_backend_observes_matcher_publication_without_file_events() {
     }
 }
 
-#[test]
-fn backend_reads_initial_generation_after_registering_matcher_wake() {
+pub fn backend_reads_initial_generation_after_registering_matcher_wake<F: FnOnce()>(
+    make_context: impl FnOnce(&Path) -> (MatcherFixture, F),
+) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let ctx = context_for(&root);
-    let counters = ctx.watcher_counters();
+    let ((matcher, generation, counters), clear) = make_context(&root);
     let (reached, registered) = mpsc::channel();
     let (resume, release) = mpsc::channel();
     *counters.matcher_registration_gate.lock().unwrap() =
         Some(RegistrationGate { reached, release });
     let (tx, _rx) = mpsc::channel();
-    let matcher = ctx.shared_gitignore();
-    let generation = ctx.gitignore_generation();
     let create =
         thread::spawn(move || ProjectWatcher::create(root, Vec::new(), tx, matcher, generation));
     registered.recv_timeout(Duration::from_secs(5)).unwrap();
-    ctx.clear_gitignore();
+    clear();
     resume.send(()).unwrap();
     let _watcher = create.join().unwrap().unwrap();
     wait_until_backend_receives(&counters);

@@ -8351,7 +8351,7 @@ export function bannerUnused() {}
         // Every call row too, though dead code reads them file by file.
         let rows = |view: &crate::data_layer::checkout::CheckoutView| {
             parts(
-                &crate::data_layer::dead_code::stream::Rows::fixture_snapshot(
+                &crate::data_layer::DeadCodeRows::fixture_snapshot(
                     view,
                     &crate::inspect::InspectEntryPoints,
                 )

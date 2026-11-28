@@ -78,7 +78,8 @@ impl ChildCheckouts {
 
     /// The child checkouts bound so far. Waits for a bind in progress, as
     /// the root's own checkout does.
-    pub(crate) fn bound(&self) -> Vec<Arc<DataCheckout>> {
+    #[doc(hidden)]
+    pub fn bound(&self) -> Vec<Arc<DataCheckout>> {
         let slots = self
             .inner
             .lock()

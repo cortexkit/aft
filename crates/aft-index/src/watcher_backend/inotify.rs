@@ -377,7 +377,7 @@ impl ProjectWatcher {
                         }
                     }
 
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     super::activity_tests::note_backend_wait(&counters);
                     let deadline =
                         if pending_rebuild.is_some() || new_directory_files.since.is_some() {

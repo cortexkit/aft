@@ -1261,7 +1261,8 @@ impl BackupStore {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn set_temp_path_policy_for_tests(&mut self, enforce: bool) {
+    #[doc(hidden)]
+    pub fn set_temp_path_policy_for_tests(&mut self, enforce: bool) {
         self.enforce_temp_path_policy = enforce;
     }
 

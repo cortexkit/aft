@@ -1451,29 +1451,30 @@ pub fn grep_request(command: &str, binary: &str) -> Option<Value> {
     grep_request_from_parsed(parse(command).as_ref(), binary)
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-support")]
 thread_local! {
     static HEAD_TAIL_PREFLIGHT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts whole-file reads made while deciding a head/tail rewrite.
 fn record_head_tail_preflight_read() {
-    #[cfg(test)]
+    #[cfg(feature = "test-support")]
     HEAD_TAIL_PREFLIGHT_READS.with(|reads| reads.set(reads.get() + 1));
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-support")]
 fn reset_head_tail_preflight_reads() {
     HEAD_TAIL_PREFLIGHT_READS.with(|reads| reads.set(0));
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-support")]
 fn head_tail_preflight_reads() -> usize {
     HEAD_TAIL_PREFLIGHT_READS.with(std::cell::Cell::get)
 }
 
-#[cfg(test)]
-mod preflight_tests;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod preflight_tests;
 
 #[cfg(any(test, feature = "test-support"))]
 #[cfg(feature = "test-support")]

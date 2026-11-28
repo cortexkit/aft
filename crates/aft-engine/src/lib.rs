@@ -164,6 +164,8 @@ pub use aft_github::github_read;
 pub use aft_index::grammar;
 pub use aft_index::grep_executor;
 pub mod inspect;
+#[cfg(test)]
+mod inspect_inventory_composed_tests;
 #[doc(hidden)]
 pub mod interrupted_storage;
 pub use aft_base::inspect_category;

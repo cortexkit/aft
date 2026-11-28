@@ -119,6 +119,7 @@ fn stale_semantic_temp(path: &Path, boundary: &DeviceBoundary, now: SystemTime) 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn interrupted_run_cleanup_sweeps_only_old_unlocked_semantic_temps() {

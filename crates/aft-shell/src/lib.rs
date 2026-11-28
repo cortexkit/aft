@@ -1,5 +1,12 @@
 //! Shell execution, sandbox provisioning, and background task state.
 
+#[cfg(test)]
+use aft_base::test_allocations;
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: test_allocations::CountingAllocator = test_allocations::CountingAllocator;
+
 pub mod agent_child_env;
 pub mod bash_background;
 #[doc(hidden)]

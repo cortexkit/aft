@@ -32,3 +32,22 @@ fn drain_dispatch_does_not_wait_for_a_contended_manager() {
         },
     );
 }
+
+#[test]
+fn unversioned_closed_push_masks_status_until_a_certified_pull() {
+    crate::lsp::test_support::idle_fixture::unversioned_closed_push_masks_status_until_a_certified_pull(
+        |root| {
+            let ctx = crate::context::AppContext::new(
+                crate::context::default_language_provider_factory(),
+                crate::config::Config::default(),
+            );
+            ctx.set_canonical_cache_root(root);
+            ctx
+        },
+        crate::context::AppContext::lsp,
+        |ctx| {
+            let values = ctx.status_bar_count_values();
+            (values.errors, values.warnings, values.diagnostics_reason)
+        },
+    );
+}

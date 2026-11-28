@@ -1476,9 +1476,10 @@ fn codemode_gh_worker_run_keeps_scoped_reads_and_refuses_bot_comment() {
         &worker,
         ScopeAttributes::new().with_on_behalf_of_agent(Some("agent-fixture".into())),
     );
-    let ticket = crate::bash_background::registry::with_scope_spawn(Some(run), || {
-        crate::gh_shim_ticket::ScopedTicket::issue(session, "call", "/project")
-    });
+    let ticket =
+        crate::gh_shim_ticket::ScopedTicket::issue_with_scope(session, "call", "/project", &|| {
+            Some(run.clone())
+        });
     let value = ticket.value().unwrap();
     let routes = scopes_for(session, Some(worker.clone()));
     let transport = FakeTransport::scoped();

@@ -750,7 +750,10 @@ impl WatcherExclusionPaths {
     #[cfg(any(unix, test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn paths(&self) -> Vec<PathBuf> {
-        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        #[cfg(all(
+            any(test, feature = "test-support"),
+            any(target_os = "linux", target_os = "macos")
+        ))]
         EXCLUSION_TEST_PATHS.with(|calls| calls.set(calls.get() + 1));
         self.lasting
             .iter()
@@ -874,7 +877,10 @@ impl WatcherExclusionPaths {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    any(test, feature = "test-support"),
+    any(target_os = "linux", target_os = "macos")
+))]
 thread_local! {
     pub(crate) static EXCLUSION_TEST_PATHS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

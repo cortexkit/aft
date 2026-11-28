@@ -284,7 +284,7 @@ impl ProjectWatcher {
                         }
                     }
 
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     super::activity_tests::note_backend_wait(&counters);
                     let deadline = next_deadline(
                         (!active_flushes.is_empty()).then_some(next_flush),

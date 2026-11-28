@@ -1,4 +1,15 @@
 use aft_db::db::TrackedConnection;
+use std::sync::{Mutex, MutexGuard, TryLockError};
+
+#[doc(hidden)]
+pub fn try_ledger(
+    db: &Mutex<TrackedConnection>,
+) -> Result<MutexGuard<'_, TrackedConnection>, &'static str> {
+    db.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => "bus_ledger_busy",
+        TryLockError::Poisoned(_) => "bus_ledger_read",
+    })
+}
 
 /// Runs ledger reads on the runtime's owning AFT database connection.
 #[doc(hidden)]

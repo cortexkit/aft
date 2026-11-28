@@ -364,3 +364,80 @@ pub fn overflow_flycheck_inbox_for_maintenance_test(
     manager.drain_events();
     dropped + 1
 }
+
+pub fn unversioned_closed_push_masks_status_until_a_certified_pull<C>(
+    make_context: impl FnOnce(PathBuf) -> C,
+    lock: impl for<'a> Fn(&'a C) -> MutexGuard<'a, LspManager>,
+    status: impl Fn(&C) -> (Option<usize>, Option<usize>, Option<&'static str>),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_lsp(dir.path()).unwrap();
+    let file = root.join("broken.go");
+    let clean = root.join("clean.go");
+    std::fs::write(&file, "package main\nvar n int = \"error\"\n").unwrap();
+    std::fs::write(&clean, "package main\n").unwrap();
+    let key = ServerKey {
+        kind: ServerKind::Go,
+        root: root.clone(),
+    };
+    let ctx = make_context(root);
+    lock(&ctx).store_project_applicability(Default::default());
+    let pull = |file: &Path, items: serde_json::Value, count| {
+        let mut manager = lock(&ctx);
+        let version = manager
+            .documents
+            .entry(key.clone())
+            .or_default()
+            .open(file.to_path_buf());
+        let report =
+            decode_document_diagnostic_report(json!({"kind":"full", "items":items})).unwrap();
+        assert!(matches!(
+            manager.ingest_document_report(&key, file, Some(version), None, report),
+            PullFileOutcome::Full { diagnostic_count } if diagnostic_count == count
+        ));
+        manager
+            .close_inspect_documents(file, std::slice::from_ref(&key))
+            .unwrap();
+        assert!(!manager.documents[&key].is_open(file));
+    };
+    let status = || status(&ctx);
+    let error = json!([{
+        "range": {"start":{"line":1,"character":12},"end":{"line":1,"character":19}},
+        "severity": 1, "message": "type error"
+    }]);
+    // The clean row would keep the counts numeric if the unverified error
+    // were merely omitted.
+    pull(&clean, json!([]), 0);
+    pull(&file, error.clone(), 1);
+    assert_eq!(status(), (Some(1), Some(0), None));
+
+    for message in ["first unverified error", "new unverified error"] {
+        let mut manager = lock(&ctx);
+        manager.handle_publish_diagnostics(
+            key.kind.clone(),
+            key.root.clone(),
+            &json!({
+                "uri": uri_for_path(&file).unwrap(), "diagnostics": [{
+                    "range": {"start":{"line":1,"character":12},"end":{"line":1,"character":19}},
+                    "severity": 1, "message": message
+                }]
+            }),
+        );
+        let entry = manager
+            .diagnostics
+            .report_for_server_file(&key, &file)
+            .unwrap();
+        assert!(entry.stale && entry.version.is_none());
+        assert_eq!(entry.diagnostics[0].message, message);
+        drop(manager);
+        assert_eq!(status(), (None, None, Some("producer_reports_pending")));
+        assert_eq!(
+            status(),
+            (None, None, Some("producer_reports_pending")),
+            "cached counts"
+        );
+    }
+
+    pull(&file, error, 1);
+    assert_eq!(status(), (Some(1), Some(0), None));
+}

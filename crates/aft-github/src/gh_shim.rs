@@ -7998,6 +7998,15 @@ mod review_thread_tests;
 #[path = "gh_shim_speech/dispatch_test_support.rs"]
 pub(crate) mod speech_dispatch_support;
 #[cfg(feature = "test-support")]
+#[allow(dead_code)]
+mod composed_manifest_fixture {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use sha2::{Digest, Sha256};
+    include!("gh_shim_speech/manifest_fixture.rs");
+}
+
+#[cfg(feature = "test-support")]
 #[path = "gh_shim/composed_test_driver.rs"]
 #[doc(hidden)]
 pub mod composed_test_driver;

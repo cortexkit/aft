@@ -43,7 +43,8 @@ pub const OFF: &str = "off";
 pub const BUILDING: &str = "building";
 #[doc(hidden)]
 pub const READY: &str = "ready";
-pub(crate) const UNAVAILABLE: &str = "unavailable";
+#[doc(hidden)]
+pub const UNAVAILABLE: &str = "unavailable";
 
 /// Why a plane is off or unavailable.
 #[doc(hidden)]
@@ -226,7 +227,8 @@ impl DataStoreReport {
         }
     }
 
-    pub(crate) fn meaning_health(
+    #[doc(hidden)]
+    pub fn meaning_health(
         &self,
         backend_available: bool,
     ) -> Option<SemanticHealthComponentSnapshot> {
@@ -2018,166 +2020,6 @@ pub(crate) mod tests {
             "/work: index skipped 2 unreadable folders"
         );
         assert_eq!(INDEX_GAP_NOTE.replace("{folders}", &folder_count(2)).replace("{paths}", "a: permission denied\nb: operation not permitted"), "(Index skipped 2 unreadable folders; results may miss files in them:\na: permission denied\nb: operation not permitted\n)");
-    }
-
-    /// As [`context`], with `edit` applied to its configuration.
-    fn context_with(
-        root: &Path,
-        storage: &Path,
-        edit: impl FnOnce(&mut crate::config::Config),
-    ) -> AppContext {
-        let config = root_fixture_config(root, storage, edit);
-        let ctx = AppContext::new(Box::new(crate::parser::TreeSitterProvider::new()), config);
-        ctx.set_canonical_cache_root(root.to_path_buf());
-        ctx
-    }
-
-    /// Pauses the initial build after publication but before it starts a
-    /// meaning fill. Published planes alone do not mean the build job ended.
-    /// Sending on, or dropping, the returned sender lets the build continue.
-    fn context_before_automatic_fill(
-        root: &Path,
-        storage: &Path,
-    ) -> (AppContext, std::sync::mpsc::Sender<()>) {
-        let held_build = super::super::runtime::hold_builds_for_test(root);
-        let ctx = context(root, storage);
-        let checkout = ctx.data_checkout().unwrap();
-        let (published, publication) = std::sync::mpsc::channel();
-        let (resume, continuation) = std::sync::mpsc::channel();
-        let continuation = std::sync::Mutex::new(Some(continuation));
-        checkout.on_status_change(std::sync::Arc::new(move || {
-            let continuation = continuation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(continuation) = continuation {
-                let _ = published.send(());
-                let _ = continuation.recv();
-            }
-        }));
-        drop(held_build);
-        publication
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the initial build did not publish");
-        (ctx, resume)
-    }
-
-    #[test]
-    fn an_idle_release_drops_the_checkout_and_its_next_use_serves_the_publication() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let ctx = context(&root, storage.path());
-        assert!(ctx.data_checkout().is_some());
-        settled(&ctx);
-
-        // The reaper's release after `idle.checkout_hours` without a call.
-        assert!(ctx.try_release_idle_checkout_views());
-        assert!(matches!(
-            ctx.probe_data_checkout(),
-            Some(DataCheckoutProbe::NotBound)
-        ));
-        // The state stayed on disk: the next use binds it and answers at
-        // once, without a build.
-        let checkout = ctx.data_checkout().unwrap();
-        assert!(checkout.view().is_some());
-        assert!(!checkout.checkout().needs_build());
-    }
-
-    #[test]
-    fn git_withheld_meaning_reports_unavailable_even_without_other_indexes() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let ctx = context_with(&root, storage.path(), |config| {
-            config.indexes.trigram = false;
-            config.indexes.callgraph = false;
-            config.indexes.semantic = true;
-        });
-        let reason = format!(
-            "{}: fatal: detected dubious ownership",
-            crate::root_identity::key::GIT_IDENTITY_UNAVAILABLE_REASON
-        );
-        ctx.set_degraded_reasons(vec![reason.clone()]);
-        assert!(ctx.data_checkout().is_none());
-        let report = report(&ctx).unwrap();
-        assert_eq!(report.text.status, OFF);
-        assert_eq!(report.callgraph.status, OFF);
-        let health = report.meaning_health(false).unwrap();
-        assert_eq!(health.status, UNAVAILABLE);
-        assert_eq!(health.reason.as_deref(), Some(reason.as_str()));
-        assert_eq!(warm_meaning(&ctx), Some(WarmState::Failed(reason)));
-    }
-
-    #[test]
-    fn roots_configure_leaves_unindexed_and_switched_off_indexes_bind_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let ctx = context(&root, storage.path());
-        let plane = |ctx: &AppContext, key: &str| {
-            let payload = ctx.build_status_snapshot();
-            (
-                payload[key]["status"].as_str().unwrap().to_string(),
-                payload[key]["reason"].as_str().map(str::to_string),
-            )
-        };
-        let unavailable = |reason: &str| (UNAVAILABLE.to_string(), Some(reason.to_string()));
-        let off = |reason: Option<&str>| (OFF.to_string(), reason.map(str::to_string));
-
-        // The home folder and a filesystem root, as configure marks them.
-        ctx.set_degraded_reasons(vec!["home_root".to_string()]);
-        assert!(ctx.data_checkout().is_none());
-        assert!(matches!(
-            ctx.probe_data_checkout(),
-            Some(DataCheckoutProbe::Withheld(Withheld::Home))
-        ));
-        assert_eq!(plane(&ctx, "search_index"), unavailable(reason::HOME_ROOT));
-        assert_eq!(
-            plane(&ctx, "callgraph_store"),
-            unavailable(reason::HOME_ROOT)
-        );
-        ctx.set_degraded_reasons(vec!["root_too_broad".to_string()]);
-        assert!(ctx.data_checkout().is_none());
-        assert_eq!(
-            plane(&ctx, "callgraph_store"),
-            off(Some(reason::ROOT_TOO_BROAD))
-        );
-        assert!(
-            !storage.path().join("data").exists(),
-            "no store was opened for either"
-        );
-
-        // Both indexes switched off: nothing to build.
-        let none = context_with(&root, storage.path(), |config| {
-            config.indexes.trigram = false;
-            config.indexes.callgraph = false;
-        });
-        assert!(none.data_checkout().is_none());
-        assert_eq!(plane(&none, "search_index"), off(None));
-        assert!(!storage.path().join("data").exists());
-
-        // The text index alone switched off: the call graph is built, and
-        // grep gets no view, so it walks the folder.
-        let graph_only = context_with(&root, storage.path(), |config| {
-            config.indexes.trigram = false;
-        });
-        assert!(graph_only.data_checkout().is_some());
-        let settled_graph = {
-            let started = Instant::now();
-            loop {
-                let report = report(&graph_only).unwrap();
-                if report.callgraph.status == READY || started.elapsed() > Duration::from_secs(60) {
-                    break report;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
-        assert_eq!(
-            (settled_graph.text.status, settled_graph.callgraph.status),
-            (OFF, READY)
-        );
-        assert!(graph_only.data_view().is_none());
     }
 
     fn failed_with(failure: Option<(&'static str, bool)>) -> Option<DataFailure> {

@@ -43,7 +43,8 @@ impl ModuleTransport {
         }
     }
 
-    pub(crate) async fn github_coauthor(self, agent_id: &str) -> Result<Option<String>, ()> {
+    #[doc(hidden)]
+    pub async fn github_coauthor(self, agent_id: &str) -> Result<Option<String>, ()> {
         #[derive(serde::Deserialize)]
         struct GitHubIdentity {
             coauthor_line: Option<String>,

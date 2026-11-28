@@ -18,10 +18,7 @@ impl LedgerDatabase for SharedDatabase {
             .app
             .open_db(&self.path)
             .map_err(|_| "bus_ledger_open")?;
-        let conn = db.try_lock().map_err(|error| match error {
-            std::sync::TryLockError::WouldBlock => "bus_ledger_busy",
-            std::sync::TryLockError::Poisoned(_) => "bus_ledger_read",
-        })?;
+        let conn = try_ledger(&db)?;
         read(&conn)
     }
 }

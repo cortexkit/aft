@@ -46,7 +46,8 @@ impl PendingLspChangeQueue {
         })
     }
 
-    pub(crate) fn has_worker(&self) -> bool {
+    #[doc(hidden)]
+    pub fn has_worker(&self) -> bool {
         self.queue.lock().is_some()
     }
 

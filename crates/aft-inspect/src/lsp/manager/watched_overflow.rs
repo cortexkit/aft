@@ -1,13 +1,13 @@
 use super::*;
 
 impl LspManager {
-    pub(crate) fn pending_change_slot(
-        &self,
-    ) -> super::super::pending_changes::PendingLspChangeSlot {
+    #[doc(hidden)]
+    pub fn pending_change_slot(&self) -> super::super::pending_changes::PendingLspChangeSlot {
         self.pending_change_slot.clone()
     }
 
-    pub(crate) fn deliver_pending_watched_backlog(&mut self) {
+    #[doc(hidden)]
+    pub fn deliver_pending_watched_backlog(&mut self) {
         if self.delivering_watched_changes {
             return;
         }
@@ -62,7 +62,8 @@ impl LspManager {
             .map(|client| (client.instance, client.watched_epoch))
     }
 
-    pub(crate) fn retain_current_watched_observations(
+    #[doc(hidden)]
+    pub fn retain_current_watched_observations(
         &self,
         snapshots: &mut Vec<AcceptedDiagnosticSnapshot>,
     ) {

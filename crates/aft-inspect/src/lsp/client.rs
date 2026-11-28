@@ -3373,8 +3373,9 @@ fn stop_tracked_child(
     }
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn kill_lsp_child_group(child: &mut Child) {
+#[cfg(all(unix, any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub fn kill_lsp_child_group(child: &mut Child) {
     let registry = LspChildRegistry::new();
     registry.track(child.id());
     let process = registry.tracked_processes().pop().unwrap();

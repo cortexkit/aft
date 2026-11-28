@@ -24,8 +24,9 @@ use rows::GraphRows;
 use rows::{assemble, file_nodes};
 use targets::Targets;
 
-#[cfg(test)]
-mod tests;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod tests;
 
 #[cfg(feature = "test-hooks")]
 pub(crate) mod artifact;
@@ -166,7 +167,8 @@ impl<'a> Rows<'a> {
     }
 
     #[cfg(any(test, feature = "test-support", feature = "test-hooks"))]
-    pub(crate) fn fixture_snapshot(
+    #[doc(hidden)]
+    pub fn fixture_snapshot(
         view: &'a CheckoutView,
         entry_points: &dyn EntryPoints,
     ) -> Result<CallgraphSnapshot, String> {

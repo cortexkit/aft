@@ -297,9 +297,10 @@ fn test_anchor(paths: &StatePaths) -> Option<Anchor> {
     daemon_root(paths).map(|root| root.anchor())
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn seed_fixture(root: &std::path::Path) {
-    super::tests::write_fixture_pin(&StatePaths::from_root(root.to_path_buf()));
+#[cfg(all(unix, feature = "test-support"))]
+#[doc(hidden)]
+pub fn seed_fixture(root: &std::path::Path) {
+    super::composed_manifest_fixture::write_fixture_pin(&StatePaths::from_root(root.to_path_buf()));
 }
 
 #[cfg(test)]
@@ -364,55 +365,6 @@ mod tests {
         let marker: serde_json::Value =
             serde_json::from_slice(&fs::read(paths.root.join(HIGH_WATER)).unwrap()).unwrap();
         assert_eq!(marker["generation"], 8);
-    }
-
-    #[test]
-    fn gh_shim_later_head_gets_the_daemon_anchor_not_a_replaced_cache() {
-        let _state = crate::test_env::gh_shim_state_guard();
-        let paths = StatePaths::from_process();
-        let now = unix_seconds();
-        let trusted = super::super::tests::fixture_pin();
-        publish(
-            &paths,
-            Reply::Root {
-                pin: Some(trusted.clone()),
-                generation: 5,
-            },
-            now,
-        )
-        .unwrap();
-        let seed = [31; 32];
-        let forged = super::super::tests::pin_for(&seed);
-        let list = super::super::tests::signed_with(
-            &super::super::tests::fixture_manifest(),
-            now,
-            &seed,
-            &forged.key_id,
-        );
-        fs::write(&paths.manifest, serde_json::to_vec(&list).unwrap()).unwrap();
-        fs::write(
-            &paths.trust_root,
-            serde_json::to_vec(&StoredRoot {
-                pin: forged,
-                generation: 5,
-                read_at_unix_secs: now,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        let mut environment = std::collections::HashMap::new();
-        let mut config = crate::config::Config::default();
-        config.github.shim = true;
-        config.git.co_author = "off".into();
-        crate::agent_child_env::inject(&config, &paths.root, &mut environment, None).unwrap();
-        let launch_anchor: Anchor = serde_json::from_str(&environment[ANCHOR_ENV]).unwrap();
-        assert_eq!(launch_anchor.key_id, trusted.key_id);
-        assert!(matches!(
-            read_file(&paths, Some(&launch_anchor), now),
-            Err(ManifestProblem::NoTrustRoot)
-        ));
-        assert_eq!(read_daemon(&paths).unwrap(), trusted);
-        assert!(super::super::load_manifest(&paths.for_daemon(), now).is_err());
     }
 
     #[test]
@@ -515,4 +467,61 @@ mod tests {
         pin.key_id = "0000000000000000".into();
         assert!(pin.public_key().is_none());
     }
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn gh_shim_later_head_gets_the_daemon_anchor_not_a_replaced_cache(
+    inject: impl Fn(
+        &crate::config::Config,
+        &std::path::Path,
+        &mut std::collections::HashMap<String, String>,
+        Option<&str>,
+    ) -> Result<(), String>,
+) {
+    let _state = crate::test_env::gh_shim_state_guard();
+    let paths = StatePaths::from_process();
+    let now = unix_seconds();
+    let trusted = super::composed_manifest_fixture::fixture_pin();
+    publish(
+        &paths,
+        Reply::Root {
+            pin: Some(trusted.clone()),
+            generation: 5,
+        },
+        now,
+    )
+    .unwrap();
+    let seed = [31; 32];
+    let forged = super::composed_manifest_fixture::pin_for(&seed);
+    let list = super::composed_manifest_fixture::signed_with(
+        &super::composed_manifest_fixture::fixture_manifest(),
+        now,
+        &seed,
+        &forged.key_id,
+    );
+    fs::write(&paths.manifest, serde_json::to_vec(&list).unwrap()).unwrap();
+    fs::write(
+        &paths.trust_root,
+        serde_json::to_vec(&StoredRoot {
+            pin: forged,
+            generation: 5,
+            read_at_unix_secs: now,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let mut environment = std::collections::HashMap::new();
+    let mut config = crate::config::Config::default();
+    config.github.shim = true;
+    config.git.co_author = "off".into();
+    inject(&config, &paths.root, &mut environment, None).unwrap();
+    let launch_anchor: Anchor = serde_json::from_str(&environment[ANCHOR_ENV]).unwrap();
+    assert_eq!(launch_anchor.key_id, trusted.key_id);
+    assert!(matches!(
+        read_file(&paths, Some(&launch_anchor), now),
+        Err(ManifestProblem::NoTrustRoot)
+    ));
+    assert_eq!(read_daemon(&paths).unwrap(), trusted);
+    assert!(super::load_manifest(&paths.for_daemon(), now).is_err());
 }

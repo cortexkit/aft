@@ -10,6 +10,9 @@ use subc_protocol::BindIdentity;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 #[path = "awaited_work_test_support.rs"]
 mod test_support;
+#[cfg(all(unix, feature = "test-support"))]
+#[doc(hidden)]
+pub use test_support::an_awaited_finish_without_a_pointer_does_not_wait_for_sqlite;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionScope {

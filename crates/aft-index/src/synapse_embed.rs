@@ -2027,37 +2027,6 @@ fn hex_sha256(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn root_eviction_forgets_synapse_page_limits_and_lane_pauses() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let ctx = crate::context::AppContext::new(
-            Box::new(crate::parser::TreeSitterProvider::new()),
-            crate::config::Config::default(),
-        );
-        ctx.set_canonical_cache_root(root.clone());
-        let model = "fake-embeddings";
-        shrink_page_rows(&root, model, 64);
-        share_lane_pause(
-            &root,
-            &LanePause {
-                lane_id: "test".into(),
-                fingerprint: None,
-                retry_after_ms: None,
-                paused_until_ms: u64::MAX,
-                reason: "test pause".into(),
-                cause: PauseCause::Transient,
-                safe_to_retry_same_request: false,
-                record_id: 0,
-            },
-        );
-        assert_eq!(page_row_limit(&root, model, 64), 32);
-        assert!(lane_pause_for_root(&root).is_some());
-
-        assert!(ctx.try_evict_idle_artifacts());
-        assert_eq!(page_row_limit(&root, model, 64), 64);
-        assert!(lane_pause_for_root(&root).is_none());
-    }
 
     #[tokio::test(start_paused = true)]
     async fn audit10_47_transport_label_does_not_turn_missing_route_into_timeout() {
@@ -3054,4 +3023,35 @@ impl SynapseRerankTransport {
             }
         })
     }
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn root_eviction_forgets_synapse_page_limits_and_lane_pauses<F: FnOnce() -> bool>(
+    make_evict: impl FnOnce(&Path) -> F,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let evict = make_evict(&root);
+    let model = "fake-embeddings";
+    shrink_page_rows(&root, model, 64);
+    share_lane_pause(
+        &root,
+        &LanePause {
+            lane_id: "test".into(),
+            fingerprint: None,
+            retry_after_ms: None,
+            paused_until_ms: u64::MAX,
+            reason: "test pause".into(),
+            cause: PauseCause::Transient,
+            safe_to_retry_same_request: false,
+            record_id: 0,
+        },
+    );
+    assert_eq!(page_row_limit(&root, model, 64), 32);
+    assert!(lane_pause_for_root(&root).is_some());
+
+    assert!(evict());
+    assert_eq!(page_row_limit(&root, model, 64), 64);
+    assert!(lane_pause_for_root(&root).is_none());
 }

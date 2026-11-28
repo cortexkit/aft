@@ -89,6 +89,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+futures-util = "0.3"
 aft-base = { path = "../aft-base", version = "0.68.1", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.68.1", features = ["test-support"] }
 aft-github = { path = "../aft-github", version = "0.68.1", features = ["test-support"] }

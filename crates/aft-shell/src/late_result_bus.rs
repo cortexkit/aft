@@ -34,7 +34,7 @@ use crate::db::call_ledger::{Key, LATE_RESULTS_PAGE_MAX, UNACKED_RESULTS_MAX};
 mod database;
 
 #[doc(hidden)]
-pub use database::LedgerDatabase;
+pub use database::{try_ledger, LedgerDatabase};
 
 #[doc(hidden)]
 pub mod display;

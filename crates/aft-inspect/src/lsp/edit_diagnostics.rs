@@ -78,22 +78,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        let write = WriteResult {
-            markdown_table_advisory: None,
-            syntax_valid: None,
-            syntax_skipped_reason: None,
-            syntax_error_line: None,
-            formatted: false,
-            format_skipped_reason: None,
-            validate_requested: false,
-            validation_errors: Vec::new(),
-            validate_skipped_reason: None,
-            rolled_back: false,
-            lsp_outcome: Some(Arc::new(outcome)),
-            reformatted_excerpt: None,
-            final_text: None,
-            write_warnings: Vec::new(),
-        };
+        let write =
+            WriteResult::for_append(None, None, None, false, None, Some(Arc::new(outcome)), None);
         let mut reply = serde_json::json!({});
         write.append_lsp_diagnostics_to(&mut reply);
         assert_eq!(serde_json::to_string(&reply).unwrap(), concat!(

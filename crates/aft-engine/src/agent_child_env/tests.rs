@@ -1,6 +1,5 @@
 use super::{coauthor, inject};
 use crate::config::Config;
-use crate::executable_cache::write_executable;
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},

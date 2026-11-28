@@ -1318,3 +1318,7 @@ async fn optional_worker_broker_failed_seed_rolls_back_without_spawn_authority()
     );
     ticket.abandon_worker_read();
 }
+use aft_github::gh_shim_worker_broker::{
+    test_wire::{failure_text, read_reply, write_frame},
+    Envelope,
+};

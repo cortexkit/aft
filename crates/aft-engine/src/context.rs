@@ -3265,7 +3265,7 @@ impl AppContext {
             watcher_runtime_identity: parking_lot::Mutex::new(None),
             watcher_counters: RwLock::new(watcher_counters),
             lsp_rust_worker_policy: lsp_manager.rust_worker_policy(),
-            lsp_diagnostics_activity: Arc::clone(&lsp_manager.diagnostics_activity),
+            lsp_diagnostics_activity: lsp_manager.diagnostics_activity(),
             lsp_manager: Arc::new(parking_lot::Mutex::new(lsp_manager)),
             project_applicability_epoch: Arc::new(AtomicU64::new(0)),
             project_applicability_progress: Arc::default(),

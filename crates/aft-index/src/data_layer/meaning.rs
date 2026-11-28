@@ -925,18 +925,21 @@ impl ModelLoadHold {
     }
 
     #[cfg(test)]
-    pub(crate) fn wait_for_load(&self) {
+    #[doc(hidden)]
+    pub fn wait_for_load(&self) {
         self.wait_for("the model load", |state| state.loads > 0);
     }
 
     #[cfg(test)]
-    pub(crate) fn loads_after_done_rounds(&self, count: usize) -> usize {
+    #[doc(hidden)]
+    pub fn loads_after_done_rounds(&self, count: usize) -> usize {
         self.wait_for("the fill rounds to finish", |state| {
             state.done_rounds >= count
         })
     }
 
-    pub(crate) fn release(&self) {
+    #[doc(hidden)]
+    pub fn release(&self) {
         lock(&self.gate.state).released = true;
         self.gate.changed.notify_all();
     }

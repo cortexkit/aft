@@ -78,6 +78,8 @@ pub fn binding_many_roots_shares_waiting_threads_and_eviction_removes_deadlines(
     let mut works = Vec::new();
     for _ in 0..ROOTS {
         let fixture = PublicationFixture::new(QUIET, QUIET);
+        // The checkout can publish its first view before the build clears retry state.
+        fixture.handle.wait_for_memory_profile_idle_for_test();
         fixture.handle.quiet.changed();
         fixture.handle.work.settle.changed();
         // Keep real retry registrations pending while all roots are bound.

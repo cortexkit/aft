@@ -427,3 +427,30 @@ use serde_json::json;
 use crate::context::AppContext;
 use crate::data_layer::status::SemanticFillHealth;
 use crate::data_layer::surfaces::{fixtures::*, *};
+
+/// As [`context`], with `edit` applied to its configuration.
+
+#[test]
+fn git_withheld_meaning_reports_unavailable_even_without_other_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let ctx = context_with(&root, storage.path(), |config| {
+        config.indexes.trigram = false;
+        config.indexes.callgraph = false;
+        config.indexes.semantic = true;
+    });
+    let reason = format!(
+        "{}: fatal: detected dubious ownership",
+        crate::root_identity::key::GIT_IDENTITY_UNAVAILABLE_REASON
+    );
+    ctx.set_degraded_reasons(vec![reason.clone()]);
+    assert!(ctx.data_checkout().is_none());
+    let report = report(&ctx).unwrap();
+    assert_eq!(report.text.status, OFF);
+    assert_eq!(report.callgraph.status, OFF);
+    let health = report.meaning_health(false).unwrap();
+    assert_eq!(health.status, UNAVAILABLE);
+    assert_eq!(health.reason.as_deref(), Some(reason.as_str()));
+    assert_eq!(warm_meaning(&ctx), Some(WarmState::Failed(reason)));
+}

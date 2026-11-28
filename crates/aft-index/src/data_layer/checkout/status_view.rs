@@ -63,7 +63,8 @@ impl Checkout {
     }
 
     /// Read readiness and the corresponding query view under one lock.
-    pub(crate) fn status_view(&self) -> (CheckoutStatus, Option<CheckoutView>) {
+    #[doc(hidden)]
+    pub fn status_view(&self) -> (CheckoutStatus, Option<CheckoutView>) {
         let live = self.live.read().expect("no panics while holding it");
         let view = self.view_from_live(&live);
         let status = self.status_from_view(view.as_ref(), live.building, live.failure.is_some());
@@ -82,8 +83,9 @@ impl Checkout {
         (status, view, live.failure.clone())
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_live_write_lock_for_test(&self, run: impl FnOnce()) {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_live_write_lock_for_test(&self, run: impl FnOnce()) {
         let _owner = self.write_live();
         run();
     }

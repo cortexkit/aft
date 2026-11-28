@@ -1,15 +1,13 @@
 use super::*;
 use crate::bash_rewrite::RewriteDecision;
-use crate::config::Config;
-use crate::context::default_language_provider_factory;
-use crate::hashline::integration::RegistrationRequest;
-use crate::protocol::DEFAULT_SESSION_ID;
 use std::fs;
 
 /// Deciding a head/tail rewrite must not load a file larger than the
 /// preflight budget, and a session that cannot rewrite reads nothing.
-#[test]
-fn head_tail_decisions_skip_whole_file_reads_they_cannot_use() {
+pub fn head_tail_decisions_skip_whole_file_reads_they_cannot_use<P: RewriteHost>(
+    make_context: impl FnOnce(&Path) -> P,
+    enable_reads: impl FnOnce(&P, &Path),
+) {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("src")).unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
@@ -18,14 +16,7 @@ fn head_tail_decisions_skip_whole_file_reads_they_cannot_use() {
     let big = fs::File::create(root.join("src/big.log")).unwrap();
     big.set_len(64 * 1024 * 1024).unwrap();
     drop(big);
-    let ctx = AppContext::new(
-        default_language_provider_factory(),
-        Config {
-            project_root: Some(root.clone()),
-            experimental_bash_rewrite: true,
-            ..Default::default()
-        },
-    );
+    let ctx = make_context(&root);
 
     // No hashline session: tail -n +N declines before any read.
     reset_head_tail_preflight_reads();
@@ -35,15 +26,7 @@ fn head_tail_decisions_skip_whole_file_reads_they_cannot_use() {
     ));
     assert_eq!(head_tail_preflight_reads(), 0);
 
-    ctx.hashline_bindings().register(
-        &root,
-        DEFAULT_SESSION_ID.to_string(),
-        RegistrationRequest {
-            configured_enabled: true,
-            edit_slot_survives: true,
-            read_slot_survives: true,
-        },
-    );
+    enable_reads(&ctx, &root);
     reset_head_tail_preflight_reads();
     assert!(matches!(
         HeadRule.decide("head -n 1 src/big.log", "big", None, &ctx),

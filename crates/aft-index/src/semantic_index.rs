@@ -10641,35 +10641,6 @@ pub(crate) mod tests {
     const RUST_QUERY_BASELINE_OUTPUT_HASH: &str =
         "36315439db74ed8e186076f79ed261079b2b13a4443ed4272861a2518c78d98b";
 
-    #[test]
-    fn root_eviction_retires_query_embed_health_and_backend_probes() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
-        let ctx = crate::context::AppContext::new(
-            Box::new(crate::parser::TreeSitterProvider::new()),
-            crate::config::Config::default(),
-        );
-        ctx.set_canonical_cache_root(root.clone());
-        record_query_embed_observation(Some(&root), 73, true);
-        root_backend_probes().lock().unwrap().insert(
-            root.clone(),
-            RootBackendProbe {
-                base_url: "http://localhost".to_string(),
-                started: Instant::now(),
-                in_flight: false,
-                finished: Some((Instant::now(), Ok(()))),
-            },
-        );
-        assert_eq!(query_embed_health_snapshot(&root).query_embed_timeouts, 1);
-
-        assert!(ctx.try_evict_idle_artifacts());
-        assert_eq!(
-            query_embed_health_snapshot(&root),
-            QueryEmbedHealthSnapshot::default()
-        );
-        assert!(!root_backend_probes().lock().unwrap().contains_key(&root));
-    }
-
     struct CountingLocalProvider {
         calls: Arc<AtomicUsize>,
         threads: Arc<Mutex<Vec<std::thread::ThreadId>>>,
@@ -16641,3 +16612,7 @@ mod embedding_backend_retry_status_tests {
         assert!(embedding_backend_build_health(&root).is_none());
     }
 }
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod eviction_test_driver;

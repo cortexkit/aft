@@ -185,3 +185,18 @@ fn agent_session_bash_ticket_relays_to_that_session_with_exact_bodies() {
 
     let _ = ctx.bash_background().kill(&task_id, "ses-agent");
 }
+
+#[test]
+fn gh_shim_manifest_sync_wakes_when_a_bound_route_launches_with_live_shim_enabled() {
+    crate::gh_shim::manifest_sync::gh_shim_manifest_sync_wakes_when_a_bound_route_launches_with_live_shim_enabled(
+            concat!(module_path!(), "::gh_shim_manifest_sync_wakes_when_a_bound_route_launches_with_live_shim_enabled").trim_start_matches("aft_engine::"),
+            crate::agent_child_env::inject,
+    );
+}
+
+#[test]
+fn gh_shim_later_head_gets_the_daemon_anchor_not_a_replaced_cache() {
+    crate::gh_shim::trust_root::gh_shim_later_head_gets_the_daemon_anchor_not_a_replaced_cache(
+        crate::agent_child_env::inject,
+    );
+}

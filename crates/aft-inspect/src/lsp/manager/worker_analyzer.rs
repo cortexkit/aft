@@ -18,7 +18,8 @@ pub struct DiagnosticsActivity {
 pub struct DiagnosticsActivityGuard(Arc<parking_lot::Mutex<DiagnosticsActivity>>);
 
 impl DiagnosticsActivityGuard {
-    pub(crate) fn begin(activity: &Arc<parking_lot::Mutex<DiagnosticsActivity>>) -> Self {
+    #[doc(hidden)]
+    pub fn begin(activity: &Arc<parking_lot::Mutex<DiagnosticsActivity>>) -> Self {
         activity.lock().active += 1;
         Self(Arc::clone(activity))
     }
@@ -42,7 +43,13 @@ fn reclaim_priority(
 }
 
 impl LspManager {
-    pub(crate) fn enable_background_document_pulls(
+    #[doc(hidden)]
+    pub fn diagnostics_activity(&self) -> Arc<parking_lot::Mutex<DiagnosticsActivity>> {
+        Arc::clone(&self.diagnostics_activity)
+    }
+
+    #[doc(hidden)]
+    pub fn enable_background_document_pulls(
         &mut self,
         owner: Weak<parking_lot::Mutex<LspManager>>,
     ) {
@@ -51,10 +58,8 @@ impl LspManager {
         self.background_pull_owner = owner;
     }
 
-    pub(crate) fn set_server_capacity(
-        &mut self,
-        capacity: Arc<parking_lot::Mutex<ServerCapacity>>,
-    ) {
+    #[doc(hidden)]
+    pub fn set_server_capacity(&mut self, capacity: Arc<parking_lot::Mutex<ServerCapacity>>) {
         self.capacity = capacity;
     }
 

@@ -1,20 +1,12 @@
 use super::*;
 
-#[cfg(test)]
-#[tokio::test]
-async fn an_awaited_finish_without_a_pointer_does_not_wait_for_sqlite() {
-    use crate::context::{App, AppContext};
+pub async fn an_awaited_finish_without_a_pointer_does_not_wait_for_sqlite<D>(
+    setup: impl FnOnce(&std::path::Path) -> (BgTaskRegistry, D),
+) where
+    D: FnOnce() -> std::sync::Arc<std::sync::Mutex<aft_db::db::TrackedConnection>>,
+{
     let dir = tempfile::tempdir().unwrap();
-    let app = App::default_shared();
-    let ctx = AppContext::from_app(
-        app.clone(),
-        crate::config::Config {
-            project_root: Some(dir.path().into()),
-            storage_dir: Some(dir.path().into()),
-            ..Default::default()
-        },
-    );
-    let registry = ctx.bash_background().clone();
+    let (registry, open_db) = setup(dir.path());
     let key = registry.seed_awaited_task_for_test(dir.path(), dir.path());
     let task = registry.task(&key).unwrap();
     {
@@ -30,7 +22,7 @@ async fn an_awaited_finish_without_a_pointer_does_not_wait_for_sqlite() {
             .persist_task_locked(&task, &state.metadata, &mut db)
             .unwrap();
     }
-    let pool = app.open_db(&dir.path().join("aft.db")).unwrap();
+    let pool = open_db();
     registry.set_db_pool(pool.clone());
     let busy_store = pool.lock().unwrap();
     let saved = tokio::time::timeout(

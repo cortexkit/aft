@@ -3,8 +3,12 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use crate::watcher_filter::SharedGitignore;
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-mod activity_tests;
+#[cfg(all(
+    any(test, feature = "test-support"),
+    any(target_os = "linux", target_os = "macos")
+))]
+#[doc(hidden)]
+pub mod activity_tests;
 pub(crate) mod cookie;
 #[doc(hidden)]
 pub mod counters;

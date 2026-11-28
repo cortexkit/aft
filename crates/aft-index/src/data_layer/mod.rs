@@ -92,3 +92,7 @@ pub mod text_scope;
 #[doc(hidden)]
 pub mod dead_code_reads;
 pub mod dead_code_snapshot;
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use dead_code::stream::tests as dead_code_stream_tests;

@@ -1,6 +1,5 @@
 use super::*;
 use crate::data_layer::checkout::{Checkout, DataLayer};
-use crate::inspect::InspectEntryPoints;
 use aft_store::ids::{Digest128, FamilyId};
 
 fn with_view(
@@ -23,10 +22,9 @@ fn with_view(
     test(&checkout.view().unwrap());
 }
 
-#[test]
-fn streamed_dead_code_detects_per_file_export_mismatch() {
+pub fn streamed_dead_code_detects_per_file_export_mismatch(entry_points: &dyn EntryPoints) {
     with_view([("lib.ts".into(), "export function kept() {}\n")], |view| {
-        let rows = Rows::new(view, &InspectEntryPoints).unwrap();
+        let rows = Rows::new(view, entry_points).unwrap();
         let mut rollup = DeadCodeGraph::open_lazy(view.root(), &rows.source);
         rollup.prepare_stream().unwrap();
         let file = rows.file("lib.ts").unwrap();
@@ -40,8 +38,7 @@ fn streamed_dead_code_detects_per_file_export_mismatch() {
     });
 }
 
-#[test]
-fn streamed_dead_code_detects_cross_file_call_mismatch() {
+pub fn streamed_dead_code_detects_cross_file_call_mismatch(entry_points: &dyn EntryPoints) {
     with_view(
         [
             (
@@ -54,7 +51,7 @@ fn streamed_dead_code_detects_cross_file_call_mismatch() {
             ),
         ],
         |view| {
-            let rows = Rows::new(view, &InspectEntryPoints).unwrap();
+            let rows = Rows::new(view, entry_points).unwrap();
             let mut rollup = DeadCodeGraph::open_lazy(view.root(), &rows.source);
             rollup.prepare_stream().unwrap();
             let caller = "main.ts";
@@ -74,8 +71,9 @@ fn streamed_dead_code_detects_cross_file_call_mismatch() {
     );
 }
 
-#[test]
-fn streamed_dead_code_drops_full_files_independent_of_file_count() {
+pub fn streamed_dead_code_drops_full_files_independent_of_file_count(
+    entry_points: &dyn EntryPoints,
+) {
     for count in [2, 64] {
         with_view(
             (0..count).map(|index| {
@@ -85,8 +83,8 @@ fn streamed_dead_code_drops_full_files_independent_of_file_count() {
                 )
             }),
             |view| {
-                let rows = Rows::new(view, &InspectEntryPoints).unwrap();
-                let snapshot = view.dead_code_snapshot_shared(&InspectEntryPoints).unwrap();
+                let rows = Rows::new(view, entry_points).unwrap();
+                let snapshot = view.dead_code_snapshot_shared(entry_points).unwrap();
                 let mut visited = 0;
                 rows.compare(&snapshot, |_, file| -> Result<(), String> {
                     visited += 1;
@@ -104,8 +102,7 @@ fn streamed_dead_code_drops_full_files_independent_of_file_count() {
 }
 
 #[cfg(feature = "test-hooks")]
-#[test]
-fn streamed_dead_code_artifact_matches_snapshot_json_bytes() {
+pub fn streamed_dead_code_artifact_matches_snapshot_json_bytes(entry_points: &dyn EntryPoints) {
     use serde_json::json;
 
     with_view([
@@ -115,7 +112,7 @@ fn streamed_dead_code_artifact_matches_snapshot_json_bytes() {
         ("iface.go".into(), "package exactness\ntype Required interface { Run() }\ntype Thing struct {}\nfunc (Thing) Run() {}\nfunc invoke(value Required) { value.Run() }\n"),
         ("vars.go".into(), "package exactness\nvar one = 1\nfunc init() {}\n"),
     ], |view| {
-        let snapshot = Rows::fixture_snapshot(view, &InspectEntryPoints).unwrap();
+        let snapshot = Rows::fixture_snapshot(view, entry_points).unwrap();
         assert!(snapshot.outbound_calls.iter().any(|call| call.target.ends_with("lib.ts::sink")));
         assert!(snapshot.go_initializers.iter().any(|group| !group.targets.is_empty()));
         let initializers = snapshot.go_initializers.iter().map(|group| json!({
@@ -131,8 +128,8 @@ fn streamed_dead_code_artifact_matches_snapshot_json_bytes() {
         })).unwrap();
         let out = tempfile::tempdir().unwrap();
         let path = out.path().join("dead-code.json");
-        let rows = Rows::new(view, &InspectEntryPoints).unwrap();
-        artifact::write(&path, &rows, &view.dead_code_snapshot_shared(&InspectEntryPoints).unwrap()).unwrap();
+        let rows = Rows::new(view, entry_points).unwrap();
+        artifact::write(&path, &rows, &view.dead_code_snapshot_shared(entry_points).unwrap()).unwrap();
         let candidate = std::fs::read(path).unwrap();
         assert_eq!(std::str::from_utf8(&candidate).unwrap(), std::str::from_utf8(&expected).unwrap());
     });

@@ -1906,59 +1906,6 @@ fn task_scope_gc_keeps_only_unresolved_record() {
     assert!(!slots.get(&key).unwrap().done);
 }
 
-#[test]
-#[ignore = "requires a systemd user manager"]
-fn task_scope_actor_created_after_daemon_attach_has_named_membership() {
-    require_manager();
-    let root = tempfile::tempdir().unwrap();
-    let app = crate::context::App::default_shared();
-    let first = crate::context::AppContext::from_app(app.clone(), crate::config::Config::default());
-    assert!(!first.is_daemon_mode());
-    app.set_subc_connection_file(root.path().join("connection.json"));
-    let second = crate::context::AppContext::from_app(
-        app,
-        crate::config::Config {
-            project_root: Some(root.path().join("second")),
-            ..Default::default()
-        },
-    );
-    assert!(second.is_daemon_mode());
-    let registry = second.bash_background();
-    let id = registry
-        .spawn_with_shell_in_slot_typed(
-            SpawnPlan::Unsandboxed,
-            "echo ready; sleep 60",
-            super::super::BashShell::Bash,
-            PathBuf::from("/bin/bash"),
-            "second-root".into(),
-            root.path().to_owned(),
-            HashMap::from([(LINUX_SCOPE_ENV.into(), "1".into())]),
-            super::super::HardKill::After(Duration::from_secs(90)),
-            None,
-            root.path().to_owned(),
-            super::super::TaskSlot::Background { max: 8 },
-            false,
-            false,
-            Some(root.path().to_owned()),
-            true,
-        )
-        .unwrap();
-    let _stop = StopOnDrop::new(id.clone());
-    let task = registry.task(&id).unwrap();
-    until(|| {
-        std::fs::read_to_string(&task.paths.stdout)
-            .unwrap_or_default()
-            .contains("ready")
-    });
-    let pid = task.lock_state().unwrap().metadata.child_pid.unwrap();
-    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
-    registry.kill(&id, "second-root").unwrap();
-    assert!(
-        super::super::task_scope::matches_membership(&id, &text),
-        "new actor missed the shared daemon fact: {text}"
-    );
-}
-
 /// A terminal command gets a task scope like a piped one, so a kill can reach
 /// descendants that leave its process group. The fake launcher stands in for
 /// `systemd-run --scope`: it records its arguments and runs the command.

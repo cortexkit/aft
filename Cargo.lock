@@ -548,6 +548,7 @@ dependencies = [
  "cortexkit-test-support",
  "crossbeam-channel",
  "filetime",
+ "futures-util",
  "getrandom 0.3.4",
  "glob",
  "http-body-util",
