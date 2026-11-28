@@ -63,9 +63,11 @@ fn not_working() -> ErrorBody {
     )
 }
 
+const TOOL_UNAVAILABLE_CODE: &str = "remote_tool_not_available";
+
 fn tool_unavailable() -> ErrorBody {
     ErrorBody::new(
-        "remote_tool_not_available",
+        TOOL_UNAVAILABLE_CODE,
         "This tool isn't available to agents on other computers.",
     )
 }

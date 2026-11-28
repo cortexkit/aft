@@ -680,24 +680,28 @@ async fn remote_edit_and_scope_end_enforce_attributed_authority() {
             peer.call(0, 705, remote_bind(5, "pairing-A", &[HELD, RESULT, YIELD]))
                 .await,
         );
-        for (corr, args, code) in [
+        for (corr, args, code, message) in [
             (
                 780,
                 json!({"command":"exit 9", "background":true}),
                 "invalid_request",
+                "Remote shells can't run in the background.",
             ),
             (
                 781,
                 json!({"command":"exit 9", "pty":true}),
                 "invalid_request",
+                "'pty' isn't available for shells on another computer.",
             ),
             (
                 782,
                 json!({"command":"exit 9", "sandbox":"host"}),
                 "remote_tool_not_available",
+                "'sandbox' isn't available for shells on another computer.",
             ),
         ] {
-            refusal(peer.call(4, corr, tool("bash", args, corr)).await, code);
+            let error = refusal(peer.call(4, corr, tool("bash", args, corr)).await, code);
+            assert_eq!(error.message, message);
         }
         let runon = request(
             "bash",
@@ -706,7 +710,11 @@ async fn remote_edit_and_scope_end_enforce_attributed_authority() {
             "forbidden-runon",
             pin("bash", CatalogPreset::Head, true, false, None),
         );
-        refusal(peer.call(4, 783, runon).await, "remote_tool_not_available");
+        let error = refusal(peer.call(4, 783, runon).await, "remote_tool_not_available");
+        assert_eq!(
+            error.message,
+            "'runon' isn't available for shells on another computer."
+        );
         #[cfg(target_os = "linux")]
         {
             std::os::unix::fs::symlink(storage.path(), root.as_path().join("outside-link"))

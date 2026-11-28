@@ -530,9 +530,13 @@ async fn remote_wire_admission_audit_read_and_pairing_custody() {
             });
         let mut enabled_ref = read("head", "a.txt", "ref-on");
         enabled_ref["arguments"]["ref"] = json!("HEAD");
-        refusal(
+        let error = refusal(
             daemon.call(2, corr, enabled_ref).await,
             "revision_reads_disabled",
+        );
+        assert_eq!(
+            error.message,
+            "'ref' isn't available for reads on another computer."
         );
         assert_eq!(*READS.lock().unwrap(), expected);
         // Remote scope admission confirms liveness before validating the

@@ -77,6 +77,15 @@ pub fn disabled(req: &RawRequest) -> Response {
     )
 }
 
+#[doc(hidden)]
+pub fn unavailable_remotely(req: &RawRequest) -> Response {
+    Response::error(
+        &req.id,
+        DISABLED_CODE,
+        "'ref' isn't available for reads on another computer.",
+    )
+}
+
 /// One call's view of a git revision: the revision resolved to a commit once,
 /// and the files of that commit copied out so far.
 #[doc(hidden)]

@@ -12,6 +12,27 @@ pub(super) const MAX_RUNTIME: Duration = Duration::from_secs(600);
 pub(super) const PLATFORM_SUPPORTED: bool = cfg!(target_os = "linux");
 const NON_LINUX_REFUSAL: &str = "Remote shells run only on Linux computers for now.";
 
+fn check_remote_arguments(args: &Value) -> Result<(), ErrorBody> {
+    let unavailable = |argument, code| {
+        ErrorBody::new(
+            code,
+            format!("'{argument}' isn't available for shells on another computer."),
+        )
+    };
+    if args["background"] == true {
+        return Err(ErrorBody::new("invalid_request", BACKGROUND));
+    }
+    if args["pty"] == true {
+        return Err(unavailable("pty", "invalid_request"));
+    }
+    for argument in ["sandbox", "runon", "shell"] {
+        if args.get(argument).is_some() {
+            return Err(unavailable(argument, TOOL_UNAVAILABLE_CODE));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(test, target_os = "linux"))]
 tokio::task_local! {
     pub(super) static TEST_LAUNCHER: PathBuf;
@@ -34,15 +55,7 @@ impl Shell {
         ctx: &AppContext,
     ) -> Result<(Self, Preflight), ErrorBody> {
         let args = call.arguments;
-        if args["background"] == true || args["pty"] == true {
-            return Err(ErrorBody::new("invalid_request", BACKGROUND));
-        }
-        if args.get("sandbox").is_some()
-            || args.get("runon").is_some()
-            || args.get("shell").is_some()
-        {
-            return Err(tool_unavailable());
-        }
+        check_remote_arguments(&args)?;
         if !PLATFORM_SUPPORTED {
             return Err(unavailable());
         }
@@ -205,6 +218,29 @@ impl Drop for Job {
 
 #[cfg(test)]
 mod tests {
+    use super::{check_remote_arguments, json, BACKGROUND};
+
+    #[test]
+    fn remote_shell_refusals_name_the_unavailable_argument() {
+        let background = check_remote_arguments(&json!({"background": true})).unwrap_err();
+        assert_eq!(background.code, "invalid_request");
+        assert_eq!(background.message, BACKGROUND);
+        for (argument, value, code) in [
+            ("pty", json!(true), "invalid_request"),
+            ("sandbox", json!("host"), "remote_tool_not_available"),
+            ("runon", json!("linux"), "remote_tool_not_available"),
+            ("shell", json!("powershell"), "remote_tool_not_available"),
+        ] {
+            let refusal = check_remote_arguments(&json!({(argument): value})).unwrap_err();
+            assert_eq!(refusal.code, code);
+            assert_eq!(
+                refusal.message,
+                format!("'{argument}' isn't available for shells on another computer.")
+            );
+        }
+        assert!(check_remote_arguments(&json!({"pty":false, "background":false})).is_ok());
+    }
+
     #[test]
     fn pins_non_linux_shell_refusal() {
         let refusal = if cfg!(target_os = "linux") {
