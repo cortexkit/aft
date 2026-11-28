@@ -177,7 +177,9 @@ pub fn separator() -> char {
     /// under the wrong parent.
     #[test]
     fn nix_stored_outline_reads_back_exact_parent_paths() {
-        let source = include_str!("../../tests/fixtures/nix_module.nix");
+        // The fixture lives in the aft crate's fixtures dir, alongside the
+        // rust_trait_methods.rs this file already includes the same way.
+        let source = include_str!("../../../aft/tests/fixtures/nix_module.nix");
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         write(&root, "nix_module.nix", source);
@@ -192,20 +194,20 @@ pub fn separator() -> char {
             .expect("read the stored outline")
             .expect("the published Nix record carries an outline");
         assert_eq!(
-            stored.content,
-            ContentKey::of(source.as_bytes()),
+            stored.content(),
+            aft_store::ids::ContentKey::of(source.as_bytes()),
             "the outline belongs to the file's published content"
         );
 
         let by_name = |name: &str| {
             stored
-                .symbols
+                .symbols()
                 .iter()
                 .find(|symbol| symbol.name == name)
                 .unwrap_or_else(|| {
                     panic!(
                         "{name} missing from {:?}",
-                        stored.symbols.iter().map(|s| &s.name).collect::<Vec<_>>()
+                        stored.symbols().iter().map(|s| &s.name).collect::<Vec<_>>()
                     )
                 })
         };
