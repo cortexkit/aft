@@ -3056,6 +3056,54 @@ pub(crate) mod tests {
         ));
     }
 
+    #[test]
+    fn glob_listing_observes_ignore_edits_before_the_quiet_publication() {
+        use crate::data_layer::text_scope::ViewScope;
+        use crate::pattern_compile::{compile, CompileOpts, CompileResult};
+
+        let fixture = PublicationFixture::new(QUIET, QUIET);
+        let root = fixture.handle.root();
+        let ignore = root.join(".aftignore");
+        let keep = root.join("keep/a.txt");
+        let denied = root.join("denied/b.txt");
+        for path in [&keep, &denied] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "zzneedle\n").unwrap();
+        }
+        std::fs::write(&ignore, "keep/\n").unwrap();
+        fixture.handle.checkout().build().unwrap();
+        fixture.handle.quiet.use_manual_clock_for_test();
+        let CompileResult::Ok(pattern) = compile("zzneedle", CompileOpts::default()) else {
+            panic!("needle did not compile");
+        };
+        let assert_listing = |view, expected: &Path| {
+            let scope = ViewScope::of(view, root).unwrap();
+            let (files, _, _) = scope
+                .candidates(&pattern)
+                .unwrap()
+                .glob_profiled("**/*.txt", root, false);
+            assert_eq!(files, [expected], "grep candidates");
+            let rows: Vec<_> = scope
+                .listing_rows()
+                .map(|(path, _)| path)
+                .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+                .collect();
+            assert_eq!(rows, [expected], "bounded glob input");
+            let (files, _, _) = scope.listing().glob_profiled("**/*.txt", root, false);
+            assert_eq!(files, [expected], "unbounded glob listing");
+        };
+        assert_listing(fixture.handle.view().unwrap(), &denied);
+
+        std::fs::write(&ignore, "denied/\n").unwrap();
+        fixture.note_paths(&[ignore]);
+        fixture.handle.quiet.advance_for_test(QUIET - Duration::from_secs(1));
+        assert_eq!(fixture.publications(), 0);
+        let view = fixture.handle.view().unwrap();
+        assert!(view.state().get(b"denied/b.txt").is_some());
+        assert!(view.state().get(b"keep/a.txt").is_none());
+        assert_listing(view, &keep);
+    }
+
     /// Every bound checkout hears every AFT edit. An edit outside a checkout's
     /// root must leave its quiet and settle deadlines alone.
     #[test]
