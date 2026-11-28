@@ -1,0 +1,122 @@
+//! PATH shims for commands looked up by scripts running in worker shells.
+
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+use crate::exec_remote::types::{Platform, RunRequest};
+use crate::sandbox_spawn::SpawnPlan;
+
+const PROGRAMS: [&str; 2] = ["yes", "stress"];
+const PATH_MARKER: &str = "AFT_WORKER_SHIMS_DIR";
+const REFUSAL: &str = "is refused in worker shells: synthetic CPU load is not allowed. Prove timing with a paused clock or an awaited event instead.";
+
+fn script(program: &str) -> String {
+    format!("#!/bin/sh\nprintf '%s\\n' '{program} {REFUSAL}' >&2\nexit 1\n")
+}
+
+pub(crate) struct Shims(PathBuf);
+
+pub(crate) fn install(storage_root: &Path) -> Result<Shims, String> {
+    // Keep the worker entries out of gh's shared PATH directory. Use the
+    // stable storage path rather than one tied to a particular AFT executable.
+    let dir = storage_root.join(super::SHIMS_DIR_NAME).join("worker");
+    for program in PROGRAMS {
+        super::write_hook_if_changed(&dir.join(program), script(program).as_bytes())?;
+    }
+    let dir = dir
+        .canonicalize()
+        .map_err(|error| format!("failed to resolve worker shims {}: {error}", dir.display()))?;
+    Ok(Shims(dir))
+}
+
+impl Shims {
+    pub(crate) fn prepend_path(
+        &self,
+        environment: &mut HashMap<String, String>,
+    ) -> Result<(), String> {
+        // A script using an absolute path (for example /usr/bin/yes) bypasses
+        // PATH lookup. The separate shell guard still checks literal commands.
+        let inherited = environment
+            .get("PATH")
+            .map(OsStr::new)
+            .unwrap_or_else(|| crate::effective_path::effective_path());
+        let entries = std::iter::once(self.0.clone())
+            .chain(std::env::split_paths(inherited).filter(|entry| entry != &self.0));
+        let path = std::env::join_paths(entries)
+            .map_err(|error| format!("failed to construct worker child PATH: {error}"))?;
+        environment.insert("PATH".into(), path.to_string_lossy().into_owned());
+        environment.insert(PATH_MARKER.into(), self.0.to_string_lossy().into_owned());
+        Ok(())
+    }
+
+    pub(crate) fn grant_execution(&self, plan: &mut SpawnPlan) -> Result<(), String> {
+        if let SpawnPlan::Launcher { profile, .. } = plan {
+            // Grant only the two generated executables, not the rest of AFT's
+            // private storage. The worker must not be able to replace them.
+            let files = PROGRAMS.map(|program| self.0.join(program));
+            #[cfg(target_os = "linux")]
+            if profile.mode == crate::config::SandboxMode::Strict {
+                crate::sandbox_spawn::add_linux_payload_read_grants(profile, &files)?;
+            }
+            #[cfg(target_os = "macos")]
+            profile.data_policy.read_files.extend(files);
+            profile.write_deny.push(self.0.clone());
+        }
+        Ok(())
+    }
+}
+
+fn without_shim_path(path: &OsStr, dir: &Path) -> Result<OsString, std::env::JoinPathsError> {
+    std::env::join_paths(std::env::split_paths(path).filter(|entry| entry != dir))
+}
+
+pub(super) fn scrub_inherited_path() {
+    // When a worker starts a new AFT daemon, remove the inherited shims so
+    // shells launched for primary sessions in that daemon do not get them.
+    if let Some(dir) = std::env::var_os(PATH_MARKER) {
+        if let Some(path) = std::env::var_os("PATH") {
+            if let Ok(path) = without_shim_path(&path, Path::new(&dir)) {
+                std::env::set_var("PATH", path);
+            }
+        }
+        std::env::remove_var(PATH_MARKER);
+    }
+}
+
+pub(crate) fn remote_request(mut request: RunRequest, shims: Option<&Shims>) -> RunRequest {
+    if let Some(shims) = shims {
+        if let Some(path) = request.env.get_mut("PATH") {
+            if let Ok(cleaned) = without_shim_path(OsStr::new(path), &shims.0) {
+                *path = cleaned.to_string_lossy().into_owned();
+            }
+        }
+        // Windows does not have a native `yes` to intercept. Do not alter the
+        // command sent to its runner (or the command stored for local fallback).
+        if request.platform != Some(Platform::Windows) {
+            request.command = wrap_remote_command(&request.command);
+        }
+    }
+    request
+}
+
+fn wrap_remote_command(command: &str) -> String {
+    // The runner owns PATH and TMPDIR; bootstrap the same scripts in the
+    // remote job's scratch instead of forwarding a path from the caller.
+    let mut wrapped = String::from(
+        "_aft_worker_shims=$(mktemp -d \"${TMPDIR:-/tmp}/aft-worker-shims.XXXXXXXX\") || exit 125\n",
+    );
+    for program in PROGRAMS {
+        wrapped.push_str(&format!(
+            "cat >\"$_aft_worker_shims/{program}\" <<'AFT_WORKER_SHIM' || exit 125\n{}AFT_WORKER_SHIM\n",
+            script(program)
+        ));
+    }
+    wrapped.push_str(
+        "chmod u+x \"$_aft_worker_shims/yes\" \"$_aft_worker_shims/stress\" || exit 125\n\
+         export PATH=\"$_aft_worker_shims${PATH:+:$PATH}\"\n\
+         unset _aft_worker_shims\n",
+    );
+    wrapped.push_str(command);
+    wrapped
+}

@@ -5268,7 +5268,7 @@ fn compute_linux_profile(
 }
 
 #[cfg(target_os = "linux")]
-fn add_linux_payload_read_grants(
+pub(crate) fn add_linux_payload_read_grants(
     profile: &mut SandboxProfile,
     payload_grants: &[PathBuf],
 ) -> Result<(), String> {

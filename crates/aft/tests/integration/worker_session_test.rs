@@ -141,6 +141,60 @@ fn foreground_bash(
     (response, started.elapsed())
 }
 
+#[cfg(unix)]
+#[test]
+fn worker_shell_shims_refuse_subprocesses_but_leave_the_head_path_alone() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let mut aft = AftProcess::spawn();
+    let configure = aft.send(
+        &json!({
+            "id": "shim-config", "command": "configure", "harness": "opencode",
+            "project_root": project.path(), "storage_dir": storage.path(),
+            "config": crate::test_helpers::user_config(json!({
+                "sandbox": { "profile": { "head": "strict" } }
+            })),
+        })
+        .to_string(),
+    );
+    assert_eq!(configure["success"], true, "{configure:?}");
+
+    // Verify lookup before spawning so even a broken shim never launches real
+    // yes or stress. Python bounds each child; AFT's timeout kills the task's
+    // process group if Python, Bash, or a descendant fails to exit.
+    let command = r#"python3 -c 'import pathlib, shutil, subprocess
+for name in ("yes", "stress"):
+    found = shutil.which(name)
+    assert found and pathlib.Path(found).parent.parts[-2:] == ("shims", "worker"), found
+    result = subprocess.run([name], timeout=2, capture_output=True, text=True)
+    assert result.returncode == 1 and not result.stdout, result
+    print(result.stderr, end="")'"#;
+    let (worker, _) = foreground_bash(
+        &mut aft,
+        "worker-shims",
+        json!({ "command": command, "timeout": 5000, "foreground_orchestrate": true,
+                "wait": true, "compressed": false }),
+        true,
+    );
+    assert_eq!(worker["exit_code"], 0, "{worker:?}");
+    let output = worker["output"].as_str().unwrap();
+    for name in ["yes", "stress"] {
+        let line = format!("{name} is refused in worker shells: synthetic CPU load is not allowed. Prove timing with a paused clock or an awaited event instead.");
+        assert!(output.lines().any(|actual| actual == line), "{worker:?}");
+    }
+
+    let (head, _) = foreground_bash(
+        &mut aft,
+        "head-unshimmed",
+        json!({ "command": "yes | head -1", "timeout": 5000, "foreground_orchestrate": true,
+                "wait": true, "compressed": false }),
+        false,
+    );
+    assert_eq!(head["exit_code"], 0, "{head:?}");
+    assert_eq!(head["output"].as_str().unwrap().trim(), "y", "{head:?}");
+    assert!(aft.shutdown().success());
+}
+
 fn status_of(aft: &mut AftProcess, task_id: &str) -> Value {
     aft.send_with_timeout(
         &json!({

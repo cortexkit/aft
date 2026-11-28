@@ -258,7 +258,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         log::debug!("bash description: {description}");
     }
 
-    // `runon` sends the whole line, as written, to the remote runner. Every
+    // `runon` sends the whole line to the remote runner. Every
     // reason that cannot happen is refused here, before any local work (even
     // resolving a local shell).
     crate::bash_background::enter_runon_phase("routing_validation");
@@ -475,8 +475,18 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             }
         };
         let shell_path = std::fs::canonicalize(&shell_path).unwrap_or_else(|_| shell_path.clone());
+        let mut overrides = params.env.clone();
+        let child_storage =
+            crate::bash_background::storage_dir(ctx.config().storage_dir.as_deref());
+        if req.worker_session() {
+            if let Err(error) =
+                crate::agent_child_env::inject_worker_host_shims(&child_storage, &mut overrides)
+            {
+                return Response::error(&req.id, "child_environment_unavailable", error);
+            }
+        }
         let mut environment =
-            crate::sandbox_spawn::approved_payload_environment(&params.env, &std::env::temp_dir());
+            crate::sandbox_spawn::approved_payload_environment(&overrides, &std::env::temp_dir());
         if let Some(grant_id) = params
             .permissions_granted
             .iter()
@@ -508,11 +518,19 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     crate::shell_env_provider::host_preflight(ctx, &cwd, &mut overrides);
                 if let Err(error) = crate::agent_child_env::inject(
                     ctx.config().as_ref(),
-                    &crate::bash_background::storage_dir(ctx.config().storage_dir.as_deref()),
+                    &child_storage,
                     &mut overrides,
                     None,
                 ) {
                     return Response::error(&req.id, "child_environment_unavailable", error);
+                }
+                if req.worker_session() {
+                    if let Err(error) = crate::agent_child_env::inject_worker_host_shims(
+                        &child_storage,
+                        &mut overrides,
+                    ) {
+                        return Response::error(&req.id, "child_environment_unavailable", error);
+                    }
                 }
                 environment = crate::sandbox_spawn::approved_payload_environment(
                     &overrides,
@@ -692,6 +710,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut response = crate::bash_background::spawn_with_secrets(
         &req.id,
         req.session(),
+        req.worker_session(),
         &execution_command,
         params.shell,
         shell_path,

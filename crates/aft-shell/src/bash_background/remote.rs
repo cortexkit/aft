@@ -6,7 +6,11 @@ mod scope_fallback;
 #[path = "remote_worker.rs"]
 mod worker;
 #[cfg(unix)]
+pub use super::return_files::return_paths_root;
+#[cfg(unix)]
 use super::*;
+#[cfg(unix)]
+use crate::agent_child_env::worker_shell;
 use crate::exec_remote::types::*;
 #[cfg(unix)]
 use crate::exec_remote::{
@@ -2720,6 +2724,7 @@ impl BgTaskRegistry {
             compressed,
             root,
             false,
+            None,
         )
         .map_err(|error| error.to_string())
     }
@@ -2742,6 +2747,7 @@ impl BgTaskRegistry {
         compressed: bool,
         root: Option<PathBuf>,
         linux_scope: bool,
+        worker_shims: Option<&worker_shell::Shims>,
     ) -> Result<String, RegistryError> {
         let mut timings = super::super::take_runon_timings();
         timings.enter("task_setup");
@@ -2994,7 +3000,7 @@ impl BgTaskRegistry {
                         return Err(RemoteRequestError::EditsCheckout(message));
                     }
                 }
-                Ok(request)
+                Ok(worker_shell::remote_request(request, worker_shims))
             });
         let fallback = LocalFallback {
             plan,

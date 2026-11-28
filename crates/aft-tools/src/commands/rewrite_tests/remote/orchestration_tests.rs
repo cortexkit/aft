@@ -1595,6 +1595,72 @@ async fn runon_network_is_present_on_wire_only_when_requested() {
 }
 
 #[tokio::test]
+async fn worker_shell_shims_wrap_only_the_unix_worker_runon_command() {
+    use std::process::Command;
+
+    let project = tempfile::tempdir().unwrap();
+    let ctx = restarted_context(project.path());
+    // Check the PATH entry before invoking it: a broken wrapper must never
+    // start a real load generator. The outer timeout kills the process group.
+    let command = r#"python3 -c 'import pathlib, shutil, subprocess
+for name in ("yes", "stress"):
+    found = shutil.which(name)
+    assert found and pathlib.Path(found).parent.name.startswith("aft-worker-shims."), found
+    result = subprocess.run([name], timeout=2, capture_output=True, text=True)
+    assert result.returncode == 1 and not result.stdout, result
+    print(result.stderr, end="")'"#;
+    let mut runs = Vec::new();
+    for (runon, worker, script) in [
+        ("linux", true, Script::Plain),
+        ("linux", false, Script::Plain),
+        ("windows", true, Script::Windows { code: Some(0), acknowledge: true }),
+    ] {
+        let daemon = daemon(script, "exec-remote/v1").await;
+        let response = handle_with_policy(
+            &ctx,
+            Some(launch(daemon.connection().clone())),
+            serde_json::json!({
+                "command": command, "runon": runon, "worker_session": worker,
+                "compressed": false,
+            }),
+        );
+        assert!(response.success, "{response:?}");
+        terminal(ctx.bash_background(), response.data["task_id"].as_str().unwrap()).await;
+        let captured = exec_runs(&daemon);
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        runs.extend(captured);
+    }
+    assert_eq!(runs[1]["command"], command);
+    assert_eq!(runs[2]["command"], command);
+    let wrapped = runs[0]["command"].as_str().unwrap();
+    assert_ne!(wrapped, command);
+    assert!(runs[0]["env"]["PATH"].as_str().is_none_or(|path| !path.contains("/shims/worker")));
+
+    // Execute the actual wire command as the runner does, with an unrelated
+    // PATH and a job-owned temporary directory. No caller shim is reachable.
+    let scratch = tempfile::tempdir().unwrap();
+    let output = Command::new("python3")
+        .args(["-c", r#"import os, signal, subprocess, sys
+child = subprocess.Popen(["/bin/bash", "-c", sys.argv[1]], start_new_session=True)
+try:
+    sys.exit(child.wait(timeout=5))
+except subprocess.TimeoutExpired:
+    os.killpg(child.pid, signal.SIGKILL)
+    child.wait()
+    raise"#, wrapped])
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", scratch.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    for name in ["yes", "stress"] {
+        assert!(stdout.lines().any(|line| line.starts_with(&format!("{name} is refused in worker shells:"))), "{stdout:?}");
+    }
+}
+
+#[tokio::test]
 async fn runon_timeout_uses_the_task_limit_and_preserves_long_explicit_timeouts() {
     for (timeout_ms, expected_seconds) in [(None, 30 * 60), (Some(7_201_000), 7_201)] {
         let daemon = daemon(Script::Plain, "exec-remote/v1").await;
