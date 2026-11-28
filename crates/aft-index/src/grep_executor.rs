@@ -1143,7 +1143,8 @@ thread_local! {
 }
 
 #[cfg(feature = "test-support")]
-pub(crate) fn with_before_directory_walk_for_test<R>(
+#[doc(hidden)]
+pub fn with_before_directory_walk_for_test<R>(
     before_walk: impl FnOnce() + 'static,
     run: impl FnOnce() -> R,
 ) -> R {

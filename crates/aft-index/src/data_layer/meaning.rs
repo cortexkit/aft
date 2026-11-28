@@ -901,7 +901,8 @@ fn model_load_gate_for_test(root: &Path) -> Option<Arc<ModelLoadGate>> {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) struct ModelLoadHold {
+#[doc(hidden)]
+pub struct ModelLoadHold {
     root: PathBuf,
     gate: Arc<ModelLoadGate>,
 }
@@ -952,7 +953,8 @@ impl Drop for ModelLoadHold {
 /// Holds model loads under `root` until released or dropped. Explicitly
 /// releasing the guard leaves counting enabled until the guard drops.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn hold_model_loads_for_test(root: &Path) -> ModelLoadHold {
+#[doc(hidden)]
+pub fn hold_model_loads_for_test(root: &Path) -> ModelLoadHold {
     let gate = Arc::new(ModelLoadGate::default());
     assert!(lock(model_load_gates_for_test())
         .insert(root.to_path_buf(), Arc::clone(&gate))

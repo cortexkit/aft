@@ -11,7 +11,8 @@ pub(crate) fn try_lock_root_state<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, 
 }
 
 /// Forget a retired root without making the daemon frame loop wait on a probe.
-pub(crate) fn try_retire_root_embedding_state(root: &Path) -> bool {
+#[doc(hidden)]
+pub fn try_retire_root_embedding_state(root: &Path) -> bool {
     let (Some(mut probes), Some(mut health)) = (
         try_lock_root_state(root_backend_probes()),
         try_lock_root_state(query_embed_health_registry()),

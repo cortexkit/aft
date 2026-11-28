@@ -109,7 +109,8 @@ mod worker_analyzer;
 mod workspace_pulls;
 use memory::DiagnosticMergeCache;
 pub use worker_analyzer::start_applicable_server_unlocked;
-pub(crate) use worker_analyzer::{DiagnosticsActivity, DiagnosticsActivityGuard};
+#[doc(hidden)]
+pub use worker_analyzer::{DiagnosticsActivity, DiagnosticsActivityGuard};
 
 use background_document_pulls::{run_background_document_pulls, ClosedDocumentPulls};
 

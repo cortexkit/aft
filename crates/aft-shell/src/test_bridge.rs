@@ -13,6 +13,24 @@ pub mod completion_queue {
 pub use crate::pinned_dir::with_openat_file_hook;
 pub use crate::pinned_dir::work_counts;
 
+#[cfg(unix)]
+pub fn watch_pty_write_start_for_test(task_id: &str) -> crossbeam_channel::Receiver<()> {
+    background::pty_process::watch_pty_write_start_for_test(task_id)
+}
+
+#[cfg(unix)]
+pub fn take_stderr_scans(path: &Path) -> (usize, u64) {
+    background::buffer::take_stderr_scans(path)
+}
+
+#[cfg(unix)]
+pub fn scoped_listing_failure(pgid: i32) -> impl Drop {
+    background::process::group_listing_test::scoped_listing_failure(pgid)
+}
+
+#[cfg(unix)]
+pub use registry::runon_capture::set_test_cap;
+
 pub fn canonical_root_path(path: &Path) -> std::io::Result<PathBuf> {
     persistence::canonical_root_path(path)
 }

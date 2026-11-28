@@ -682,7 +682,8 @@ pub(crate) fn resolve_root_identity_with_recheck(
 pub const PROVISIONAL_IDENTITY_REASON: &str =
     "identity provisional: aft.db was busy at bind; indexes start once the database is free";
 /// Replaces [`PROVISIONAL_IDENTITY_REASON`] once the background retry gives up.
-pub(crate) const PROVISIONAL_IDENTITY_EXHAUSTED_REASON: &str = "identity provisional: aft.db stayed busy or unreadable for 5 minutes after bind, so this folder has no search, semantic or call-graph index. Close whatever holds aft.db open (usually another AFT process in a long write), then reopen this folder's session to bind it again";
+#[doc(hidden)]
+pub const PROVISIONAL_IDENTITY_EXHAUSTED_REASON: &str = "identity provisional: aft.db stayed busy or unreadable for 5 minutes after bind, so this folder has no search, semantic or call-graph index. Close whatever holds aft.db open (usually another AFT process in a long write), then reopen this folder's session to bind it again";
 #[doc(hidden)]
 pub const GIT_IDENTITY_UNAVAILABLE_REASON: &str = "identity provisional: git_identity_unavailable";
 
@@ -1965,8 +1966,8 @@ impl Drop for GitRootCommitProbeOverrideGuard {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn git_root_commit_probe_override_lock_for_test() -> crate::test_env::ProcessEnvLockGuard
-{
+#[doc(hidden)]
+pub fn git_root_commit_probe_override_lock_for_test() -> crate::test_env::ProcessEnvLockGuard {
     // Share the reentrant lock used by hermetic_git_env_guard so tests can
     // protect Git environment settings and probe overrides in either order.
     crate::test_env::process_env_lock()

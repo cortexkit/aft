@@ -26,7 +26,7 @@ pub(crate) use crate::executor::root_lifecycle::SubcLifecycleAdmission;
 pub(crate) use crate::watcher_backend::counters::WatcherCounters;
 pub use crate::watcher_backend::counters::{watcher_counters_for_root, WatcherCountersSnapshot};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) use aft_base::test_support::memory_walk::memory_walk_now_for_test;
 #[cfg(feature = "test-support")]
 pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_test;

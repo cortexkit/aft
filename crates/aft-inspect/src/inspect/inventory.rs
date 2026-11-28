@@ -403,7 +403,8 @@ pub(super) fn inherited() -> Option<Arc<InspectInventory>> {
 /// Installed around the admission, it lets the job's enqueue filter this list
 /// instead of walking under the lock. It carries no manifests; install it
 /// only around that enqueue.
-pub(crate) fn for_background_job(root: &Path) -> Arc<InspectInventory> {
+#[doc(hidden)]
+pub fn for_background_job(root: &Path) -> Arc<InspectInventory> {
     #[cfg(test)]
     if let Some(hook) = BACKGROUND_JOB_LISTING_HOOK.with(|hook| hook.borrow_mut().take()) {
         hook();

@@ -590,7 +590,9 @@ fn root_backend_probes() -> &'static Mutex<HashMap<PathBuf, RootBackendProbe>> {
 }
 
 mod root_state;
-pub(crate) use root_state::{try_lock_root_state, try_retire_root_embedding_state};
+pub(crate) use root_state::try_lock_root_state;
+#[doc(hidden)]
+pub use root_state::try_retire_root_embedding_state;
 
 /// Check the backend while the index builds, including before a build reaches
 /// the backend, without waiting on the network.

@@ -1,6 +1,7 @@
 //! Runtime implementations of the index and read-policy interfaces.
 
 use super::*;
+use crate::data_layer::callgraph_query_host::CallgraphQueryHost;
 use crate::data_layer::checkout::PlaneStatus;
 use crate::data_layer::host::{IndexHost, TextView};
 use crate::read_policy::ReadPolicy;

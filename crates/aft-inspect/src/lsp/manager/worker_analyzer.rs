@@ -8,12 +8,14 @@ const CAPACITY_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const CAPACITY_RECHECK_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
-pub(crate) struct DiagnosticsActivity {
+#[doc(hidden)]
+pub struct DiagnosticsActivity {
     active: usize,
     last_finished: Option<Instant>,
 }
 
-pub(crate) struct DiagnosticsActivityGuard(Arc<parking_lot::Mutex<DiagnosticsActivity>>);
+#[doc(hidden)]
+pub struct DiagnosticsActivityGuard(Arc<parking_lot::Mutex<DiagnosticsActivity>>);
 
 impl DiagnosticsActivityGuard {
     pub(crate) fn begin(activity: &Arc<parking_lot::Mutex<DiagnosticsActivity>>) -> Self {
