@@ -13,9 +13,8 @@ use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::{
     call::check_versioned_call,
     catalog::{
-        check_capability_params, check_model_param, composition_digest, schema_digest,
-        select_by_capabilities, select_tools, session_capabilities, system_text_digest,
-        CatalogAnswer, CatalogRequest, CatalogTool, Reply, SystemTextAnswer,
+        check_model_param, composition_digest, schema_digest, select_tools, session_capabilities,
+        system_text_digest, CatalogAnswer, CatalogRequest, CatalogTool, Reply, SystemTextAnswer,
     },
     describe::{Major, RoleDescribe},
     errors, SystemTextFacts,
@@ -224,20 +223,12 @@ pub(super) fn describe() -> Value {
         .with_capabilities(vec![
             "tool-catalog-confine/v1".into(),
             cortexkit_role_tool_provider::CATALOG_MODEL.into(),
-            cortexkit_role_tool_provider::CATALOG_CAPABILITY_FILTER.into(),
             cortexkit_role_tool_provider::CATALOG_TOOLS.into(),
             "tool-views/v1".into(),
             cortexkit_role_tool_provider::SYSTEM_TEXT_FACTS_V1.into(),
             SESSION_NOTICES.into(),
             super::call_yield::CALL_YIELD.into(),
-        ])
-        .with_tool_capabilities(
-            METADATA
-                .iter()
-                .chain(PRESET_ONLY_METADATA)
-                .filter_map(|(_, tag, _)| (!tag.is_empty()).then_some(*tag))
-                .chain([super::call_yield::CALL_YIELD_TOOL_TAG]),
-        ),
+        ]),
     )
     .expect("the commons role declaration is JSON")
 }
@@ -803,13 +794,11 @@ pub(super) fn validate_catalog_request_with_default(
         Some(preset) => CatalogPreset::parse("preset", Some(preset))?,
         None => default,
     };
-    // Capability filters cannot also select a model, which picks the edit tools.
-    check_capability_params(&request.params)?;
     check_model_param(&request.params)?;
     if let Some(key) = request
         .params
         .keys()
-        .find(|key| !matches!(key.as_str(), "model" | "capabilities" | "tools"))
+        .find(|key| !matches!(key.as_str(), "model" | "tools"))
     {
         return Err(errors::invalid_request(
             &format!("params.{key}"),
@@ -1359,27 +1348,15 @@ fn render_catalog(
     options: RenderOptions,
 ) -> Result<RenderedCatalog, ErrorBody> {
     let digest_only = request.digest_only == Some(true);
-    let ordinary_request = request.params.contains_key("capabilities").then(|| {
-        let mut ordinary = request.clone();
-        ordinary.params.remove("capabilities");
-        ordinary
-    });
-    let render = |request| {
-        render_catalog_answer(
-            request,
-            preset,
-            disabled,
-            powershell_available,
-            offers,
-            worker_wait_max_ms,
-            options,
-        )
-    };
-    let (mut answer, registration) = render(request)?;
-    // A filter changes the answer's digest, not the generation of the catalog it narrows.
-    if let Some(ordinary) = ordinary_request {
-        answer.generation = render(ordinary)?.0.generation;
-    }
+    let (answer, registration) = render_catalog_answer(
+        request,
+        preset,
+        disabled,
+        powershell_available,
+        offers,
+        worker_wait_max_ms,
+        options,
+    )?;
     let bash_in_catalog = answer.tools.iter().any(|tool| tool.name == "bash");
     let answer = if digest_only {
         json!({"generation": answer.generation, "catalog_digest": answer.catalog_digest})
@@ -1482,12 +1459,6 @@ fn render_catalog_answer(
                 tool.name = "aft_outline".into();
             }
         }
-    }
-    if request.params.contains_key("capabilities") {
-        answer.tools = select_by_capabilities(&request.params, &answer.tools)?
-            .into_iter()
-            .cloned()
-            .collect();
     }
     // A runner head's edit mode follows the same rule as a plugin session's:
     // hashline edits need the configured mode, an `edit` to take the patch
@@ -4880,8 +4851,11 @@ mod tests {
     #[test]
     fn system_text_names_exactly_the_tools_served_beside_it() {
         let broca = json!({"system_text": {"preset": "broca", "params": {"worker": true}}});
-        let mut reader = filtered_catalog_request("reader", &["code.read/v1", "code.search/v1"]);
-        reader["system_text"] = json!({"preset": "reader"});
+        let reader = json!({
+            "preset": "reader",
+            "params": {"tools": ["glob", "grep", "read", "search"]},
+            "system_text": {"preset": "reader"},
+        });
         for (request, disabled, available) in [
             (broca.clone(), vec![], false),
             (broca.clone(), vec![], true),
@@ -6579,223 +6553,11 @@ mod tests {
                 true,
             )
             .unwrap_err();
-            assert_eq!(errors::invalid_request_field(&error), Some("params.model"));
-            assert_eq!(error.message, "unknown catalog filter parameter");
-        }
-    }
-
-    fn filtered_catalog_request(preset: &str, tags: &[&str]) -> Value {
-        use cortexkit_role_tool_provider::catalog::params_for_capabilities;
-        json!({"preset": preset, "params": params_for_capabilities(tags)})
-    }
-
-    fn check_filtered_head_catalog(tags: &[&str], expected: &[&str]) {
-        let mut request = filtered_catalog_request("head", tags);
-        request["system_text"] = json!({"preset": "head"});
-        let catalog = |body| super::catalog(body, &[], true).unwrap();
-        let full = catalog(json!({"preset": "head", "system_text": {"preset": "head"}}));
-        let answer = catalog(request.clone());
-        let names: BTreeSet<_> = answer["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, expected.iter().copied().collect());
-        assert_eq!(answer["system_text"]["tool_names"], json!(expected));
-        assert_eq!(answer["generation"], full["generation"]);
-        assert_ne!(answer["catalog_digest"], full["catalog_digest"]);
-        request["digest_only"] = json!(true);
-        assert_eq!(
-            catalog(request),
-            json!({"generation": answer["generation"], "catalog_digest": answer["catalog_digest"]})
-        );
-    }
-
-    #[test]
-    fn catalog_capability_filter_selects_head_read() {
-        check_filtered_head_catalog(&["code.read/v1"], &["read"]);
-    }
-
-    #[test]
-    fn catalog_capability_filter_selects_head_search_tools() {
-        check_filtered_head_catalog(&["code.search/v1"], &["glob", "grep", "search"]);
-    }
-
-    #[test]
-    fn catalog_capability_filter_with_no_tags_selects_no_tools() {
-        check_filtered_head_catalog(&[], &[]);
-    }
-
-    #[test]
-    fn catalog_capability_filter_refuses_malformed_tags() {
-        let ordering = "capability tags must be sorted bytewise with no repeats";
-        let cases = [
-            (
-                json!(["code.search/v1", "code.read/v1"]),
-                "params.capabilities",
-                ordering,
-            ),
-            (
-                json!(["code.read/v1", "code.read/v1"]),
-                "params.capabilities",
-                ordering,
-            ),
-            (
-                json!([false]),
-                "params.capabilities[0]",
-                "capability tag must be a string",
-            ),
-        ];
-        let actual: Vec<_> = cases
-            .iter()
-            .map(|(tags, _, _)| {
-                let error =
-                    catalog(json!({"params": {"capabilities": tags}}), &[], true).unwrap_err();
-                (
-                    error.code.clone(),
-                    errors::invalid_request_field(&error).unwrap().to_owned(),
-                    error.message,
-                )
-            })
-            .collect();
-        assert_eq!(
-            actual,
-            cases.map(|(_, field, message)| (
-                errors::INVALID_REQUEST.to_owned(),
-                field.to_owned(),
-                message.to_owned()
-            ))
-        );
-    }
-
-    #[test]
-    fn catalog_capability_filter_cannot_add_an_omitted_tool() {
-        for (request, disabled, capability) in [
-            (
-                filtered_catalog_request("reader", &["code.edit/v1"]),
-                vec![],
-                "code.edit/v1",
-            ),
-            (
-                filtered_catalog_request("head", &["code.read/v1"]),
-                vec!["read".to_owned()],
-                "code.read/v1",
-            ),
-        ] {
-            let error = catalog(request, &disabled, true).unwrap_err();
-            assert_eq!(error.code, errors::INVALID_REQUEST);
             assert_eq!(
                 errors::invalid_request_field(&error),
-                Some("params.capabilities[0]")
+                Some("params.capabilities")
             );
-            assert_eq!(error.detail.unwrap()["capability"], capability);
-        }
-    }
-
-    #[test]
-    fn catalog_capability_filter_preserves_route_schema_variants() {
-        let render = |body| {
-            let (request, preset) = validate_catalog_request(body).unwrap();
-            catalog_for_request(
-                request,
-                preset,
-                &[],
-                false,
-                true,
-                true,
-                crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-            )
-            .unwrap()
-        };
-        let ordinary = render(json!({"preset":"head"}));
-        let filtered = render(filtered_catalog_request(
-            "head",
-            &["shell.exec/v1", "code.read/v1"],
-        ));
-        for (name, argument) in [("bash", "runon"), ("read", "ref")] {
-            let selected = tool(&filtered, name);
-            assert!(selected["input_schema"]["properties"]
-                .get(argument)
-                .is_some());
-            assert_eq!(
-                selected["schema_digest"],
-                tool(&ordinary, name)["schema_digest"]
-            );
-        }
-        assert_eq!(filtered["generation"], ordinary["generation"]);
-    }
-
-    #[test]
-    fn catalog_capability_filter_describe_tags_match_all_presets_and_variants() {
-        use cortexkit_role_tool_provider::{describe::check_describe, CATALOG_CAPABILITY_FILTER};
-
-        let declaration = check_describe(&describe()).unwrap();
-        assert!(declaration
-            .capabilities
-            .iter()
-            .any(|cap| cap == CATALOG_CAPABILITY_FILTER));
-        let mut union = BTreeSet::new();
-        for preset in CatalogPreset::ALL {
-            for (runon, revision_reads) in [(false, false), (true, true)] {
-                for tool in tools_for_session(preset, &[], true, runon, revision_reads) {
-                    union.extend(tool.capabilities);
-                }
-            }
-        }
-        assert!(!union.is_empty());
-        assert_eq!(
-            declaration.tool_capabilities,
-            union.into_iter().collect::<Vec<_>>()
-        );
-    }
-
-    #[allow(deprecated)] // AFT still serves the legacy filter and its published vectors.
-    #[test]
-    fn catalog_capability_filter_matches_published_vectors() {
-        let (_, vectors) = cortexkit_role_tool_provider::vectors::FILES
-            .iter()
-            .find(|(path, _)| path.ends_with("catalog-capabilities.json"))
-            .expect("the provider contract publishes legacy capability-filter vectors");
-        let vectors: Value = serde_json::from_str(vectors).unwrap();
-        for case in vectors["accept"].as_array().unwrap() {
-            let tools: Vec<_> = case["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|tool| {
-                    let mut entry = CatalogTool::new(
-                        tool["name"].as_str().unwrap(),
-                        "",
-                        1,
-                        json!({"type": "object"}),
-                    );
-                    entry.capabilities =
-                        serde_json::from_value(tool["capabilities"].clone()).unwrap();
-                    entry
-                })
-                .collect();
-            let (request, _) = validate_catalog_request(json!({"params": case["params"]})).unwrap();
-            let selected = select_by_capabilities(&request.params, &tools).unwrap();
-            let names: Vec<_> = selected.iter().map(|tool| tool.name.as_str()).collect();
-            let expected = case.get("selected").cloned().unwrap_or_else(|| {
-                assert_eq!(case["filter_request"], false);
-                json!(tools
-                    .iter()
-                    .map(|tool| tool.name.as_str())
-                    .collect::<Vec<_>>())
-            });
-            assert_eq!(json!(names), expected, "{}", case["name"]);
-        }
-        for case in vectors["refuse"].as_array().unwrap() {
-            let error = catalog(json!({"params": case["params"]}), &[], true).unwrap_err();
-            assert_eq!(error.code, case["error"]["code"], "{}", case["name"]);
-            assert_eq!(
-                json!(error.detail),
-                case["error"]["detail"],
-                "{}",
-                case["name"]
-            );
+            assert_eq!(error.message, "unsupported catalog parameter");
         }
     }
 
@@ -7803,35 +7565,6 @@ pub(in crate::subc) mod route_tests {
     }
 
     #[tokio::test]
-    async fn catalog_capability_filter_serves_just_reader_read_and_search_on_the_real_handler() {
-        let (_dir, root) = test_support::test_root("reader-capability-catalog");
-        let reply = exchange_with_actor(
-            json!({
-                "op": "tool.catalog",
-                "preset": "reader",
-                "params": {"capabilities": ["code.read/v1", "code.search/v1"]},
-                "system_text": {"preset": "reader"},
-            }),
-            test_support::route_identity(&root, "reader-capability-catalog"),
-            test_support::test_ctx(),
-            &Arc::new(DispatchPathMetrics::new()),
-            |_, _| panic!("catalog must not dispatch a tool call"),
-        )
-        .await;
-        let answer: Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(reply.header.ty, FrameType::Response, "{answer}");
-        let mut names: Vec<_> = answer["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect();
-        names.sort_unstable();
-        assert_eq!(names, ["glob", "grep", "read", "search"]);
-        assert_eq!(answer["system_text"]["tool_names"], json!(names));
-    }
-
-    #[tokio::test]
     async fn catalog_tools_serves_exact_reader_names_on_the_real_handler() {
         let (_dir, root) = test_support::test_root("reader-tool-catalog");
         let root = &root;
@@ -7873,28 +7606,6 @@ pub(in crate::subc) mod route_tests {
             errors::invalid_request_field(&error),
             Some("params.tools[3]")
         );
-    }
-
-    #[tokio::test]
-    async fn catalog_capability_filter_refuses_params_the_route_would_normally_strip() {
-        use cortexkit_role_tool_provider::catalog::params_for_capabilities;
-
-        let (_dir, root) = test_support::test_root("mixed-capability-catalog");
-        let mut params = params_for_capabilities(["code.read/v1"]);
-        params.insert("scope".into(), json!("read"));
-        let reply = exchange_with_actor(
-            json!({"op":"tool.catalog", "preset":"reader", "params": params}),
-            test_support::route_identity(&root, "mixed-capability-catalog"),
-            test_support::test_ctx(),
-            &Arc::new(DispatchPathMetrics::new()),
-            |_, _| panic!("catalog must not dispatch a tool call"),
-        )
-        .await;
-        let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(reply.header.ty, FrameType::Error);
-        assert_eq!(error.code, errors::INVALID_REQUEST);
-        assert_eq!(errors::invalid_request_field(&error), Some("params.scope"));
-        assert_eq!(error.message, "unknown catalog filter parameter");
     }
 
     #[tokio::test]

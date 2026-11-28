@@ -98,10 +98,6 @@ pub(super) fn catalog(
     identity: &RouteIdentity,
     ctx: &AppContext,
 ) -> Result<Value, subc_protocol::ErrorBody> {
-    // Check before catalog_inner strips the routing params used by ordinary requests.
-    if let Some(params) = body.get("params").and_then(Value::as_object) {
-        cortexkit_role_tool_provider::catalog::check_capability_params(params)?;
-    }
     // The transport already gave this open a bounded asynchronous wait. Do not
     // re-enter the open or silently skip a required preset/policy persistence.
     let needs_database = catalog_needs_database(&body, identity);

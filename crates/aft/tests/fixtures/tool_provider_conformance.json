@@ -120,27 +120,11 @@
       "capabilities": [
         "tool-catalog-confine/v1",
         "tool-catalog-model/v1",
-        "tool-catalog-capability-filter/v1",
         "tool-catalog-tools/v1",
         "tool-views/v1",
         "system-text-facts/v1",
         "session-notices/v1",
         "call-yield/v1"
-      ],
-      "tool_capabilities": [
-        "aft:code.ast_grep/v1",
-        "aft:code.imports/v1",
-        "aft:git.conflicts/v1",
-        "aft:safety/v1",
-        "call.yield/v1",
-        "code.callgraph/v1",
-        "code.diagnostics/v1",
-        "code.edit/v1",
-        "code.files/v1",
-        "code.outline/v1",
-        "code.read/v1",
-        "code.search/v1",
-        "shell.exec/v1"
       ]
     },
     "presets": {
