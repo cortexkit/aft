@@ -370,7 +370,7 @@ fn surface_audit_locks_the_only_request_schema_change_and_runtime_hooks() {
     assert_eq!(properties["topK"]["maximum"], 50);
     assert!(properties["path"]["description"]
         .as_str()
-        .is_some_and(|description| description.contains("not a subdirectory filter")));
+        .is_some_and(|description| description.contains("limits all results to that folder")));
     assert_eq!(
         search["description"]
             .as_str()
