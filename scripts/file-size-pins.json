@@ -8,11 +8,11 @@
     "reason": "Split remote execution tests by scenario pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/subc_bridge_test.rs": {
-    "lines": 16281,
+    "lines": 16200,
     "reason": "Split bridge integration tests by tool family pending; AFT crate split lane."
   },
   "crates/aft-subc/src/subc/mod.rs": {
-    "lines": 12344,
+    "lines": 12325,
     "reason": "Split daemon orchestration by area pending; AFT crate split lane."
   },
   "crates/aft-engine/src/context.rs": {
@@ -80,7 +80,7 @@
     "reason": "Split inspect command assembly by area pending; AFT crate split lane."
   },
   "crates/aft-subc/src/subc/health.rs": {
-    "lines": 5229,
+    "lines": 5225,
     "reason": "Split daemon health monitoring responsibilities pending; AFT crate split lane."
   }
 }

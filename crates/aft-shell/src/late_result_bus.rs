@@ -27,11 +27,14 @@ use serde::Serialize;
 
 use subc_client_rs::{ConnectionState, ConsumerOptions, SubcConsumer};
 
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 
 use crate::db::call_ledger::{Key, LATE_RESULTS_PAGE_MAX, UNACKED_RESULTS_MAX};
 
+mod connection_health;
 mod database;
+
+pub use connection_health::ConnectionHealth;
 
 #[doc(hidden)]
 pub use database::{try_ledger, LedgerDatabase};
@@ -188,6 +191,7 @@ impl Drop for Worker {
 pub fn start(
     database: Arc<dyn LedgerDatabase + Send + Sync>,
     connection: PathBuf,
+    health: ConnectionHealth,
 ) -> Option<Worker> {
     status::initialize();
     let (stop, stopped) = oneshot::channel();
@@ -204,7 +208,7 @@ pub fn start(
             };
             runtime.block_on(async {
                 tokio::select! {
-                    _ = run(database, connection, stopped) => {},
+                    _ = run(database, connection, stopped, health) => {},
                     _ = readers::sweep_cards() => {},
                 }
             });
@@ -229,6 +233,7 @@ async fn run(
     database: Arc<dyn LedgerDatabase + Send + Sync>,
     path: PathBuf,
     mut stopped: oneshot::Receiver<()>,
+    health: ConnectionHealth,
 ) {
     let mut delay = Duration::from_secs(1);
     let consumer = loop {
@@ -256,10 +261,14 @@ async fn run(
             Ordering::Relaxed,
         );
     });
-    tokio::select! {
-        _ = &mut stopped => {},
-        _ = drive(database, consumer.clone(), daemon_connected.clone()) => {},
-        _ = display::watch_reader(consumer.clone(), daemon_connected) => {},
+    {
+        let (clients, current_client) = watch::channel(None);
+        tokio::select! {
+            _ = &mut stopped => {},
+            _ = drive(database, consumer.clone(), daemon_connected.clone(), &clients) => {},
+            _ = display::watch_reader(consumer.clone(), daemon_connected) => {},
+            _ = connection_health::monitor(health, current_client) => {},
+        }
     }
     // Bound transport cleanup even if the daemon or NATS stopped responding.
     let _ = tokio::time::timeout(IO_TIMEOUT, consumer.close()).await;
@@ -271,6 +280,7 @@ async fn drive(
     database: Arc<dyn LedgerDatabase + Send + Sync>,
     consumer: Arc<SubcConsumer>,
     daemon_connected: Arc<AtomicBool>,
+    clients: &watch::Sender<Option<Arc<BusClient>>>,
 ) {
     let mut state = DeliveryState::default();
     let mut bus = None;
@@ -289,6 +299,7 @@ async fn drive(
             client.connection_changes().has_changed().is_err()
         }) {
             services = None;
+            clients.send_replace(None);
             bus = None;
         }
         if bus.is_none() {
@@ -297,7 +308,9 @@ async fn drive(
                 .await
             {
                 Ok(Ok(client)) => {
-                    bus = Some(Arc::new(client));
+                    let client = Arc::new(client);
+                    clients.send_replace(Some(client.clone()));
+                    bus = Some(client);
                     delay = Duration::from_secs(1);
                 }
                 Ok(Err(error)) => {
@@ -322,7 +335,6 @@ async fn drive(
         } else if services.is_none() {
             services = Some(readers::Services::start(Arc::clone(client)));
         }
-        HEALTH.lock().connected = connected;
         display::publish_one(client.as_ref(), hooks()).await;
         let mut publisher = RealPublisher(client);
         let due = state.due();
@@ -803,7 +815,6 @@ impl BusHealth {
         if self.warned.insert(code) {
             log::warn!("bus failure: {code}");
         }
-        self.connected = false;
         self.publish_failures = self.publish_failures.saturating_add(1);
         self.last_error = Some(code);
     }

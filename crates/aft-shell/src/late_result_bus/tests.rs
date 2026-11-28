@@ -408,6 +408,17 @@ async fn late_result_bus_running_hold_wakes_when_task_already_finished() {
 }
 
 #[test]
+fn fleet_health_publish_failure_does_not_disconnect() {
+    let mut health = BusHealth {
+        connected: true,
+        ..Default::default()
+    };
+    health.record_failure("bus_publish");
+    assert_eq!(health.publish_failures, 1);
+    assert!(health.connected, "a failed publish is not a disconnect");
+}
+
+#[test]
 fn late_result_bus_busy_ledger_counts_only_a_scan_deferral() {
     let (_dir, conn) = database();
     let db = std::sync::Mutex::new(conn);
@@ -430,7 +441,6 @@ fn late_result_bus_busy_ledger_counts_only_a_scan_deferral() {
     assert_eq!(health.scan_deferrals, 2);
     assert_eq!(health.publish_failures, 1);
     assert_eq!(health.last_error, Some("bus_publish_timeout"));
-    assert!(!health.connected);
 }
 
 #[tokio::test]

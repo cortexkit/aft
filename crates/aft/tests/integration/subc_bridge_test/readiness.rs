@@ -1,9 +1,155 @@
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use subc_client_rs::config::{ConfigGetReply, ConfigStatus, ConfigView, CONFIG_GATE_CAPABILITY};
 use subc_protocol::manifest::ProviderRole;
 use subc_protocol::session::{ModuleControlRequestFromModule, ModuleControlResponseToModule};
-use subc_protocol::{Frame, FrameType};
+use subc_protocol::{Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, PROTOCOL_VERSION};
+use subc_transport::authenticate_server;
 use tokio::net::TcpStream;
 
-use super::{control_flags, read_any_frame_timeout, send_frame};
+use super::{
+    control_flags, read_any_frame_timeout, send_frame, FakeDaemonInput, FakeDaemonSession,
+    FAKE_DAEMON_VERSION,
+};
+
+pub(super) async fn open_healthy_fake_daemon_session(input: FakeDaemonInput) -> FakeDaemonSession {
+    let (mut session, _) = open_fake_daemon_session_with_features(
+        input,
+        &["catalog.update", "scope.describe", "scope.watch"],
+        &[CONFIG_GATE_CAPABILITY, "config.settings.projects/v1"],
+    )
+    .await;
+    let stream = &mut session.stream;
+    reply_to_settings(stream, "config.declare", json!({"op": "config.declare"})).await;
+    let active = ConfigView::new(
+        1,
+        json!({
+            "indexes": {"trigram": false, "semantic": false, "callgraph": false},
+            "inspect": {"enabled": false},
+            "storage": {"cache_dir": {"kind": "main_disk"}},
+        }),
+        Default::default(),
+        vec![],
+        ConfigStatus::Active,
+    );
+    reply_to_settings(
+        stream,
+        "config.get",
+        json!(ConfigGetReply::new(Some(active), None)),
+    )
+    .await;
+    let catalog = read_any_frame_timeout(stream, "initial settings catalog").await;
+    assert_eq!(catalog.header.ty, FrameType::Request);
+    assert_eq!(catalog.header.channel, 0);
+    let body: Value = serde_json::from_slice(&catalog.body).expect("initial settings catalog body");
+    assert_eq!(body["op"], "catalog.update");
+    assert_eq!(body["ready"], false);
+    ack_catalog_update(stream, catalog.header.corr).await;
+    let (corr, _) = read_ready_catalog_update(&mut session.stream).await;
+    ack_catalog_update(&mut session.stream, corr).await;
+    session
+}
+
+async fn reply_to_settings(stream: &mut TcpStream, op: &str, reply: Value) {
+    let request = read_any_frame_timeout(stream, op).await;
+    assert_eq!(request.header.ty, FrameType::Request);
+    assert_eq!(request.header.channel, 0);
+    let body: Value = serde_json::from_slice(&request.body).expect("settings request body");
+    assert_eq!(body["op"], op);
+    send_frame(
+        stream,
+        Frame::build(
+            FrameType::Response,
+            control_flags(),
+            0,
+            0,
+            request.header.corr,
+            serde_json::to_vec(&reply).expect("settings reply body"),
+        )
+        .expect("settings reply frame"),
+    )
+    .await;
+}
+
+pub(super) async fn open_fake_daemon_session_with_features(
+    input: FakeDaemonInput,
+    advertised_ops: &[&str],
+    capabilities: &[&str],
+) -> (FakeDaemonSession, ModuleHelloBody) {
+    let FakeDaemonInput {
+        listener,
+        key,
+        daemon_id,
+        root1,
+        root2,
+        failed_root,
+        push_burst_root,
+        slow_root,
+        callgraph_root,
+        callgraph_file,
+        state,
+        app,
+        executor,
+        lifecycle_events,
+        ..
+    } = input;
+    let (mut stream, _) = listener.accept().await.expect("accept aft client");
+    authenticate_server(
+        &mut stream,
+        &key,
+        &daemon_id,
+        FAKE_DAEMON_VERSION,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("authenticate aft client");
+
+    let hello = read_any_frame_timeout(&mut stream, "ModuleHello").await;
+    assert_eq!(hello.header.ty, FrameType::Hello);
+    let hello_body: ModuleHelloBody = serde_json::from_slice(&hello.body).expect("hello body");
+    send_frame(
+        &mut stream,
+        Frame::build(
+            FrameType::HelloAck,
+            control_flags(),
+            0,
+            0,
+            hello.header.corr,
+            serde_json::to_vec(&ModuleHelloAckBody {
+                negotiated_ver: PROTOCOL_VERSION,
+                subc_ops: advertised_ops.iter().map(|op| (*op).into()).collect(),
+                subc_capabilities: capabilities
+                    .iter()
+                    .map(|capability| (*capability).into())
+                    .collect(),
+                storage: None,
+                machine_id: None,
+            })
+            .expect("hello ack body"),
+        )
+        .expect("hello ack frame"),
+    )
+    .await;
+
+    (
+        FakeDaemonSession {
+            stream,
+            root1,
+            root2,
+            failed_root,
+            push_burst_root,
+            slow_root,
+            callgraph_root,
+            callgraph_file,
+            state,
+            app,
+            executor,
+            lifecycle_events,
+        },
+        hello_body,
+    )
+}
 
 pub(super) async fn read_ready_catalog_update(stream: &mut TcpStream) -> (u64, Vec<ProviderRole>) {
     let flip = read_any_frame_timeout(stream, "catalog.update request").await;

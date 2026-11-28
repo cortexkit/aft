@@ -23,12 +23,12 @@ mod allocator;
 use allocator::CachedAllocatorObservation;
 #[path = "health/contention.rs"]
 mod contention;
-use contention::{
-    root_health_rollup_state, scheduler_contention_degraded, RootContention,
-    EXECUTOR_SCHEDULER_CONTENTION_DETAIL,
-};
+#[cfg(test)]
+use contention::EXECUTOR_SCHEDULER_CONTENTION_DETAIL;
+use contention::{root_health_rollup_state, scheduler_contention_degraded, RootContention};
 #[path = "health/demand.rs"]
 mod demand;
+pub(super) mod dependencies;
 pub(super) mod index_planes;
 use index_planes::data_store_failure_reason;
 #[path = "health/legacy_root.rs"]
@@ -2871,6 +2871,7 @@ struct RetentionCountSample {
 }
 
 pub(super) struct HealthRollupCache {
+    dependencies: dependencies::Dependencies,
     origin: Instant,
     #[cfg(test)]
     clock_ms: AtomicU64,
@@ -2951,6 +2952,7 @@ impl HealthRollupCache {
 
     pub(super) fn new() -> Self {
         Self {
+            dependencies: dependencies::Dependencies::default(),
             origin: Instant::now(),
             #[cfg(test)]
             clock_ms: AtomicU64::new(u64::MAX),
@@ -5287,16 +5289,8 @@ fn assemble_health_report(
 
     let gap_health = dispatch_path_metrics.watch_delivery.health();
     let watch_gap_unresolved = gap_health["status"] != "ok";
-    let warning = if watch_gap_unresolved {
-        Some(format!(
-            "watch delivery is degraded: {}",
-            gap_health["reason"].as_str().unwrap_or("retry_overflow")
-        ))
-    } else if scheduler_busy {
-        Some(EXECUTOR_SCHEDULER_CONTENTION_DETAIL.to_string())
-    } else {
-        rollup.detail.clone()
-    };
+    let warning = contention::delivery_warning(&gap_health, watch_gap_unresolved, scheduler_busy)
+        .or_else(|| rollup.detail.clone());
     let detail = match (indexing_detail, warning) {
         (Some(indexing), Some(warning)) if !warning.contains("warming background indexes") => {
             Some(format!("{indexing}; {warning}"))
@@ -5304,7 +5298,7 @@ fn assemble_health_report(
         (Some(indexing), _) => Some(indexing),
         (None, warning) => warning,
     };
-    HealthReport {
+    let mut report = HealthReport {
         status: if scheduler_degraded || watch_gap_unresolved {
             HealthStatus::Degraded
         } else {
@@ -5312,7 +5306,9 @@ fn assemble_health_report(
         },
         detail,
         metrics: Some(Value::Object(metrics)),
-    }
+    };
+    cache.dependencies.apply(&mut report);
+    report
 }
 
 fn grouped_count(count: u64) -> String {
