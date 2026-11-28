@@ -236,6 +236,9 @@ pub enum Script {
     PlacementWait {
         job_id: bool,
     },
+    PlacementCancelStalls {
+        started: bool,
+    },
     /// Delay route opening before the client can submit exec.run.
     GatedRoute,
     /// Drop the connection on the first `exec.run`, before any stream record:
@@ -661,6 +664,33 @@ pub(super) async fn daemon_with_route_restart(
                                 replies.push(reply(FrameType::StreamEnd, Value::Null));
                             }
                         }
+                        "exec.run" | "exec.attach" if matches!(script, Script::PlacementCancelStalls { .. }) => {
+                            if body["method"] == "exec.run" {
+                                let progress = Progress::new(ProgressPhase::PlacementWait, 0, None).unwrap().with_job_id(id());
+                                replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(progress)).unwrap()));
+                            } else {
+                                assert_eq!(body["params"]["job_id"], id().to_string());
+                                let queued = Progress::new(ProgressPhase::QueueWait, 11, None).unwrap().with_job_id(id());
+                                replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(queued)).unwrap()));
+                                let (outcome, ran) = if matches!(script, Script::PlacementCancelStalls { started: true }) {
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap()));
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(0, 123, 1))).unwrap()));
+                                    (Outcome::OutcomeUnknown, Ran::Remote)
+                                } else {
+                                    (Outcome::Cancelled, Ran::None)
+                                };
+                                let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), outcome, 0, 0, 0).with_ran(ran))).unwrap());
+                                let end = reply(FrameType::StreamEnd, Value::Null);
+                                let writer = writer.clone();
+                                let gate = server_completion_gate.clone();
+                                producers.push(tokio::spawn(async move {
+                                    gate.notified().await;
+                                    let mut writer = writer.lock().await;
+                                    let _ = subc_transport::write_frame(&mut *writer, &terminal).await;
+                                    let _ = subc_transport::write_frame(&mut *writer, &end).await;
+                                }));
+                            }
+                        }
                         "exec.attach" if matches!(script, Script::AttachUntilCancelled) && !cancelled => {},
                         "exec.run" | "exec.attach" => {
                             let attaching = body["method"] == "exec.attach";
@@ -867,7 +897,7 @@ pub(super) async fn daemon_with_route_restart(
                         _ => panic!("unexpected caller operation {body}"),
                     }
                 },
-                FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::AttachUntilCancelled) => {},
+                FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::AttachUntilCancelled) => {},
                 FrameType::Cancel => {cancelled = true; stop.store(true,std::sync::atomic::Ordering::SeqCst);},
                 _ => {},
             }

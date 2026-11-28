@@ -30,12 +30,17 @@ pub(super) fn take_reattach_budget(root: &Path) -> Option<Duration> {
 }
 
 pub(super) struct ReattachClock {
+    pub(super) wall_epoch_ms: u64,
     pub(super) ticks: tokio::sync::watch::Sender<Duration>,
     pub(super) resets: tokio::sync::watch::Sender<u64>,
     pub(super) waits: tokio::sync::watch::Sender<u64>,
 }
 
 impl ReattachClock {
+    pub(super) fn wall_time_ms(&self, tick: Duration) -> u64 {
+        self.wall_epoch_ms.saturating_add(super::duration_ms(tick))
+    }
+
     pub(super) fn now(&self) -> Duration {
         *self.ticks.borrow()
     }

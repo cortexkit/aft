@@ -101,7 +101,7 @@ impl BgTaskRegistry {
         owed: bool,
         saves: &mut KillStateSave,
     ) -> Result<bool, String> {
-        self.reserve_remote_cancel(task, owed, saves, false)
+        self.reserve_remote_cancel(task, owed, saves, false, false)
             .map(|reserved| reserved.is_some())
     }
 
@@ -111,17 +111,24 @@ impl BgTaskRegistry {
         owed: bool,
         saves: &mut KillStateSave,
         reply_kill: bool,
+        bound_placement_wait: bool,
     ) -> Result<Option<bool>, String> {
         let mut reply_reserved = false;
         {
             let mut db = DeferredDbWrites::new(self, task);
             let mut state = task.state.lock().map_err(|_| "task lock poisoned")?;
             if !state.metadata.is_terminal() {
+                let deadline = bound_placement_wait
+                    .then(|| placement_now_ms(state.metadata.project_root.as_deref()))
+                    .map(|now| now.saturating_add(duration_ms(REMOTE_PLACEMENT_CANCEL_WAIT)));
                 let Some(remote) = state.metadata.remote.as_mut() else {
                     return Ok(None);
                 };
                 let first = !remote.cancel_requested;
                 request_cancel(remote, &task.paths, owed);
+                if let Some(deadline) = deadline.filter(|_| unstarted_job(remote)) {
+                    remote.cancel_placement_deadline_ms.get_or_insert(deadline);
+                }
                 if first && reply_kill {
                     reply_reserved = self.reserve_awaited_kill_reply(task, &mut state);
                 }
@@ -132,6 +139,7 @@ impl BgTaskRegistry {
                 );
             }
         }
+        task.remote_cancel_notify.notify_waiters();
         task.remote_cancel_notify.notify_one();
         Ok(Some(reply_reserved))
     }
@@ -182,7 +190,7 @@ impl BgTaskRegistry {
             return Ok(snapshot);
         }
         let Some(reply_reserved) =
-            self.reserve_remote_cancel(task, false, &mut saves, reply_kill)?
+            self.reserve_remote_cancel(task, false, &mut saves, reply_kill, true)?
         else {
             return self.kill(&task.task_id, &task.session_id);
         };
@@ -231,4 +239,171 @@ pub(super) fn request_cancel(remote: &mut RemoteTask, paths: &TaskPaths, owed: b
         write_owed_cancel_marker(paths);
         remote.cancel_pending = true;
     }
+}
+
+const REMOTE_PLACEMENT_CANCEL_WAIT: Duration = Duration::from_secs(2 * 60);
+const REMOTE_PLACEMENT_CANCEL_ACK_WAIT: Duration = Duration::from_secs(5);
+const REMOTE_LATE_TERMINAL_DRAIN: Duration = Duration::from_secs(5);
+
+fn unstarted_job(remote: &RemoteTask) -> bool {
+    remote.job_id.is_some()
+        && !remote.accepted
+        && remote.started.is_none()
+        && !remote.host_connect_seen
+        && !remote.output_received
+        && remote.last_seq.is_none()
+        && !remote.submission.as_ref().is_some_and(|s| s.reattached)
+        && remote.terminal.is_none()
+        && remote.gap_recovery.is_none()
+}
+
+pub(super) async fn cancel_job(
+    client: &ExecRemoteClient,
+    task: &BgTask,
+    job_id: Uuid,
+) -> Result<(), String> {
+    let placement = task.state.lock().is_ok_and(|state| {
+        state.metadata.remote.as_ref().is_some_and(|remote| {
+            remote.cancel_placement_deadline_ms.is_some() && unstarted_job(remote)
+        })
+    });
+    let cancel = client.cancel_job(job_id);
+    // Leave time to attach for terminal proof even when the cancel RPC stalls.
+    let result = if placement {
+        tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, cancel)
+            .await
+            .map_err(|_| "runner confirmation timed out".to_string())?
+    } else {
+        cancel.await
+    };
+    result.map(|_| ()).map_err(|error| error.to_string())
+}
+
+fn placement_now_ms(_root: Option<&Path>) -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(clock) = _root.and_then(seams::reattach_clock) {
+        return clock.wall_time_ms(clock.now());
+    }
+    unix_millis()
+}
+
+pub(super) async fn wait_placement_cancel(task: &BgTask) {
+    let (deadline_ms, _root) = loop {
+        // Register before checking the saved intent so the first kill cannot
+        // slip between reading it and beginning to wait.
+        let notified = task.remote_cancel_notify.notified();
+        let saved = task.state.lock().ok().and_then(|state| {
+            let deadline = state
+                .metadata
+                .remote
+                .as_ref()?
+                .cancel_placement_deadline_ms?;
+            Some((deadline, state.metadata.project_root.clone()))
+        });
+        if let Some(saved) = saved {
+            break saved;
+        }
+        notified.await;
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    let clock = _root.as_deref().and_then(seams::reattach_clock);
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(clock) = clock {
+        let mut ticks = clock.ticks.subscribe();
+        let _ = ticks
+            .wait_for(|now| clock.wall_time_ms(*now) >= deadline_ms)
+            .await;
+    } else {
+        sleep_until_placement_deadline(deadline_ms).await;
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    sleep_until_placement_deadline(deadline_ms).await;
+
+    // Acceptance or terminal proof can arrive while the cancel is pending.
+    // That job stays on the normal runner recovery path.
+    if !task.state.lock().is_ok_and(|state| {
+        !state.metadata.is_terminal()
+            && state
+                .metadata
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.cancel_requested && unstarted_job(remote))
+    }) {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn sleep_until_placement_deadline(deadline_ms: u64) {
+    let remaining = deadline_ms.saturating_sub(unix_millis());
+    tokio::time::sleep(Duration::from_millis(remaining).min(REMOTE_PLACEMENT_CANCEL_WAIT)).await;
+}
+
+pub(super) async fn discard_late_terminal(mut stream: exec::RemoteStream, task: &BgTask) {
+    // Briefly read any remaining runner records without updating the saved
+    // result or opening another attach request after local completion.
+    let mut probe = CancelProbe::default();
+    let _ = tokio::time::timeout(REMOTE_LATE_TERMINAL_DRAIN, async {
+        loop {
+            let progress = stream.next(&mut probe).await;
+            if let Some(terminal) = probe.terminal.as_ref() {
+                crate::slog_info!(
+                    "runon: discarded late runner terminal task_id={} job_id={}",
+                    task.task_id,
+                    terminal.job_id,
+                );
+                break;
+            }
+            if !matches!(
+                progress,
+                Ok(StreamProgress::AdmissionProgress | StreamProgress::Record)
+            ) {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+/// Collect runner terminal proof without writing task artifacts.
+#[derive(Default)]
+pub(super) struct CancelProbe {
+    pub(super) terminal: Option<TerminalRecord>,
+}
+
+impl OutputSink for CancelProbe {
+    fn accepted(&mut self, _: &Accepted) -> io::Result<()> {
+        Ok(())
+    }
+    fn output(&mut self, _: u64, _: OutputStream, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    fn truncated(&mut self, _: u64) -> io::Result<()> {
+        Ok(())
+    }
+    fn unknown_output(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    fn gap_recovery(&mut self, recovery: &exec::GapRecovery) -> io::Result<()> {
+        self.terminal = Some(recovery.terminal.clone());
+        Ok(())
+    }
+    fn terminal(&mut self, record: &TerminalRecord, _: &Verdict) -> io::Result<()> {
+        self.terminal = Some(record.clone());
+        Ok(())
+    }
+}
+
+// The tool reply wait holds an executor thread; the worker follows the job
+// after that wait ends. Reserve time for the tool to build and send its reply.
+const REMOTE_KILL_SETTLE_CAP: Duration = Duration::from_secs(5);
+pub(super) const REMOTE_KILL_REPLY_MARGIN: Duration = Duration::from_secs(2);
+
+fn remote_kill_settle_bound() -> Duration {
+    crate::bounded_io::current().map_or(REMOTE_KILL_SETTLE_CAP, |budget| {
+        budget
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(REMOTE_KILL_REPLY_MARGIN)
+            .min(REMOTE_KILL_SETTLE_CAP)
+    })
 }

@@ -63,6 +63,14 @@ impl BgTaskRegistry {
     }
 }
 
+/// Keep the runner connection alive while the worker discards late results
+/// from the existing subscription after finishing the task locally.
+#[derive(Default)]
+pub(super) struct ActiveRemote {
+    pub(super) client: Option<ExecRemoteClient>,
+    pub(super) stream: Option<exec::RemoteStream>,
+}
+
 pub(super) fn run(
     registry: BgTaskRegistry,
     task: Arc<BgTask>,
@@ -78,7 +86,29 @@ pub(super) fn run(
             .enable_all()
             .build()
             .map_err(|e| e.to_string())
-            .and_then(|rt| rt.block_on(registry.run_remote_task(task.clone(), initial, timings)))
+            .and_then(|rt| {
+                rt.block_on(async {
+                    let mut active = ActiveRemote::default();
+                    let result = tokio::select! {
+                        biased;
+                        result = registry.run_remote_task(task.clone(), initial, timings, &mut active) => Some(result),
+                        () = source_cancel::wait_placement_cancel(&task) => None,
+                    };
+                    if let Some(result) = result {
+                        return result;
+                    }
+                    registry.remote_terminal_with_note(
+                        &task,
+                        Verdict::Cancelled,
+                        None,
+                        Some("cancelled before start; runner did not confirm cancellation"),
+                    );
+                    if let Some(stream) = active.stream.take() {
+                        source_cancel::discard_late_terminal(stream, &task).await;
+                    }
+                    Ok(())
+                })
+            })
     };
     #[cfg(any(test, feature = "test-support"))]
     let result = seams::capture_remote_launch_logs(&task, run);
