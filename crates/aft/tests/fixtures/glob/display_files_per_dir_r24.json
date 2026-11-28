@@ -9,7 +9,7 @@
   ],
   "files_list_envelope": {
     "causes": ["cap"],
-    "narrow": ["path"],
+    "narrow": ["path", "pattern"],
     "reason": "cap",
     "shown": 5,
     "total": {
@@ -19,6 +19,7 @@
     "unit": "files"
   },
   "no_files_matched_scope": false,
+  "rendered_files": 5,
   "skipped_foreign_mounts": 0,
   "text": "21 files matching **/*.rs\n\ndir1/ (21 files)\n  file01.rs, file02.rs, file03.rs, file04.rs, file05.rs, ...",
   "total": 21,

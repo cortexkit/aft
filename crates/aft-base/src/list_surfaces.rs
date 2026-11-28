@@ -340,7 +340,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
         mode: "",
         list_id: "payload.files",
         unit: Unit::Files,
-        narrow: &["path"],
+        narrow: glob::GLOB_NARROW,
         reasons: &[
             ReasonEntry {
                 reason: Reason::TimeLimit,
@@ -359,7 +359,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Cap,
                 kind: ReasonKind::Selecting,
-                predicate_name: "DEFAULT_MAX_RESULTS, MAX_DIRECTORY_SECTIONS, MAX_DISPLAY_DIRECTORIES, MAX_DISPLAY_FILES_PER_DIRECTORY, handle_glob, handle_glob_inner, bounded_indexed_glob, presence_stat_budget, account_for_unretained_glob_candidates, format_glob_text, format_glob_output, format_glob_selected, rendered_glob_file_count",
+                predicate_name: "DEFAULT_MAX_RESULTS, LIST_BODY_BYTES, handle_glob, handle_glob_inner, bounded_indexed_glob, presence_stat_budget, account_for_unretained_glob_candidates, format_glob_text, format_glob_output, format_glob_selected, rendered_glob_file_count",
             },
         ],
     },

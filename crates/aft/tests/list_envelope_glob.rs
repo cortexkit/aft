@@ -7,7 +7,7 @@ use aft::context::AppContext;
 use aft::list_envelope::{derive_wire_key, render_trailer, ListEnvelope, Reason, Total, Unit};
 use aft::list_surfaces::glob::{
     build_glob_envelope, build_glob_envelope_with_time_limit, DEFAULT_MAX_RESULTS, GLOB_LIST_ID,
-    GLOB_NARROW, GLOB_UNIT, MAX_DISPLAY_DIRECTORIES, MAX_DISPLAY_FILES_PER_DIRECTORY,
+    GLOB_NARROW, GLOB_UNIT,
 };
 use aft::parser::TreeSitterProvider;
 use aft::protocol::{RawRequest, Response};
@@ -81,7 +81,7 @@ fn executor_cap_fixture_renders_cap_trailer_and_envelope() {
 
     // Trailer format: shown <n> of ≥<count> files (cap) · narrow: path
     assert!(
-        rendered.contains("shown 5 of ≥105 files (cap) · narrow: path"),
+        rendered.contains("shown 5 of ≥105 files (cap) · narrow: path, pattern"),
         "rendered text must contain cap trailer, got:\n{rendered}"
     );
     assert!(
@@ -93,7 +93,7 @@ fn executor_cap_fixture_renders_cap_trailer_and_envelope() {
     assert_eq!(envelope_val["unit"], "files");
     assert_eq!(envelope_val["reason"], "cap");
     assert_eq!(envelope_val["causes"], json!(["cap"]));
-    assert_eq!(envelope_val["narrow"], json!(["path"]));
+    assert_eq!(envelope_val["narrow"], json!(["path", "pattern"]));
     assert_eq!(envelope_val["shown"], 5);
     assert_eq!(
         envelope_val["total"],
@@ -124,7 +124,7 @@ fn walk_truncation_plus_cap_renders_one_walk_trailer_with_both_causes() {
 
     // Walk truncation plus cap renders one (walk) trailer with causes: ["walk","cap"]
     assert!(
-        rendered.contains("shown 5 of ≥105 files (walk) · narrow: path"),
+        rendered.contains("shown 5 of ≥105 files (walk) · narrow: path, pattern"),
         "walk+cap must render (walk) trailer due to Reason::Walk precedence over Cap, got:\n{rendered}"
     );
     assert!(
@@ -136,7 +136,7 @@ fn walk_truncation_plus_cap_renders_one_walk_trailer_with_both_causes() {
     assert_eq!(envelope_val["unit"], "files");
     assert_eq!(envelope_val["reason"], "walk");
     assert_eq!(envelope_val["causes"], json!(["walk", "cap"]));
-    assert_eq!(envelope_val["narrow"], json!(["path"]));
+    assert_eq!(envelope_val["narrow"], json!(["path", "pattern"]));
     assert_eq!(envelope_val["shown"], 5);
     assert_eq!(
         envelope_val["total"],
@@ -167,7 +167,7 @@ fn r25_skipped_foreign_mounts_alone_renders_walk_trailer() {
 
     // Test that skipped_foreign_mounts alone causes a walk trailer: shown 12 of ≥12 files (walk) · narrow: path with causes: ["walk"]
     assert!(
-        rendered.contains("shown 12 of ≥12 files (walk) · narrow: path"),
+        rendered.contains("shown 12 of ≥12 files (walk) · narrow: path, pattern"),
         "skipped_foreign_mounts alone must render shown 12 of ≥12 files (walk) · narrow: path, got:\n{rendered}"
     );
 
@@ -175,7 +175,7 @@ fn r25_skipped_foreign_mounts_alone_renders_walk_trailer() {
     assert_eq!(envelope_val["unit"], "files");
     assert_eq!(envelope_val["reason"], "walk");
     assert_eq!(envelope_val["causes"], json!(["walk"]));
-    assert_eq!(envelope_val["narrow"], json!(["path"]));
+    assert_eq!(envelope_val["narrow"], json!(["path", "pattern"]));
     assert_eq!(envelope_val["shown"], 12);
     assert_eq!(
         envelope_val["total"],
@@ -211,7 +211,7 @@ fn walk_truncated_alone_renders_walk_trailer() {
     let rendered = format_response_with_context("glob", &resp, &ctx);
 
     assert!(
-        rendered.contains("shown 12 of ≥12 files (walk) · narrow: path"),
+        rendered.contains("shown 12 of ≥12 files (walk) · narrow: path, pattern"),
         "walk_truncated alone must render walk trailer, got:\n{rendered}"
     );
 
@@ -233,7 +233,7 @@ fn walk_truncated_alone_renders_walk_trailer() {
 }
 
 #[test]
-fn r24_display_selector_above_max_display_files_per_directory() {
+fn exact_cap_trailer_uses_reported_count_for_one_group() {
     let fixture_str = include_str!("fixtures/glob/display_files_per_dir_r24.json");
     let data: Value = serde_json::from_str(fixture_str).expect("valid fixture");
 
@@ -256,7 +256,7 @@ fn r24_display_selector_above_max_display_files_per_directory() {
 
     // Render: shown 5 of 21 files (cap) · narrow: path with Exact
     assert!(
-        rendered.contains("shown 5 of 21 files (cap) · narrow: path"),
+        rendered.contains("shown 5 of 21 files (cap) · narrow: path, pattern"),
         "must render exact total with rendered count 5, got:\n{rendered}"
     );
 
@@ -264,7 +264,7 @@ fn r24_display_selector_above_max_display_files_per_directory() {
     assert_eq!(envelope_val["unit"], "files");
     assert_eq!(envelope_val["reason"], "cap");
     assert_eq!(envelope_val["causes"], json!(["cap"]));
-    assert_eq!(envelope_val["narrow"], json!(["path"]));
+    assert_eq!(envelope_val["narrow"], json!(["path", "pattern"]));
     assert_eq!(envelope_val["shown"], 5);
     assert_eq!(
         envelope_val["total"],
@@ -275,7 +275,7 @@ fn r24_display_selector_above_max_display_files_per_directory() {
 }
 
 #[test]
-fn r24_display_selector_above_max_display_directories() {
+fn exact_cap_trailer_uses_reported_count_for_multiple_groups() {
     let fixture_str = include_str!("fixtures/glob/display_directories_r24.json");
     let data: Value = serde_json::from_str(fixture_str).expect("valid fixture");
 
@@ -283,7 +283,7 @@ fn r24_display_selector_above_max_display_directories() {
     assert_eq!(files_len, 21);
     assert!(files_len < DEFAULT_MAX_RESULTS);
 
-    // Seam reports rendered count: 6 displayed dirs * 3 files = 18
+    // The fixture records 18 rendered filenames out of 21.
     let rendered_count = report_rendered_row_count("glob", &data).expect("seam reports glob count");
     assert_eq!(rendered_count, 18);
 
@@ -298,7 +298,7 @@ fn r24_display_selector_above_max_display_directories() {
 
     // Render: shown 18 of 21 files (cap) · narrow: path with Exact
     assert!(
-        rendered.contains("shown 18 of 21 files (cap) · narrow: path"),
+        rendered.contains("shown 18 of 21 files (cap) · narrow: path, pattern"),
         "must render exact total with rendered count 18, got:\n{rendered}"
     );
 
@@ -306,7 +306,7 @@ fn r24_display_selector_above_max_display_directories() {
     assert_eq!(envelope_val["unit"], "files");
     assert_eq!(envelope_val["reason"], "cap");
     assert_eq!(envelope_val["causes"], json!(["cap"]));
-    assert_eq!(envelope_val["narrow"], json!(["path"]));
+    assert_eq!(envelope_val["narrow"], json!(["path", "pattern"]));
     assert_eq!(envelope_val["shown"], 18);
     assert_eq!(
         envelope_val["total"],
@@ -371,12 +371,15 @@ fn mutation_shown_sourced_from_json_array_length_reds() {
         Total::Exact(array_length),
         Unit::Files,
         vec![Reason::Cap],
-        &["path"],
+        &["path", "pattern"],
     );
     let mutated_trailer = render_trailer(&mutated_env).unwrap();
-    assert_eq!(mutated_trailer, "shown 21 of 21 files (cap) · narrow: path");
+    assert_eq!(
+        mutated_trailer,
+        "shown 21 of 21 files (cap) · narrow: path, pattern"
+    );
     assert_ne!(
-        mutated_trailer, "shown 5 of 21 files (cap) · narrow: path",
+        mutated_trailer, "shown 5 of 21 files (cap) · narrow: path, pattern",
         "mutation must produce different trailer text that fails the contract"
     );
 
@@ -393,15 +396,15 @@ fn mutation_shown_sourced_from_json_array_length_reds() {
         Total::Exact(array_length2),
         Unit::Files,
         vec![Reason::Cap],
-        &["path"],
+        &["path", "pattern"],
     );
     let mutated_trailer2 = render_trailer(&mutated_env2).unwrap();
     assert_eq!(
         mutated_trailer2,
-        "shown 21 of 21 files (cap) · narrow: path"
+        "shown 21 of 21 files (cap) · narrow: path, pattern"
     );
     assert_ne!(
-        mutated_trailer2, "shown 18 of 21 files (cap) · narrow: path",
+        mutated_trailer2, "shown 18 of 21 files (cap) · narrow: path, pattern",
         "mutation must produce different trailer text that fails the contract"
     );
 }
@@ -441,55 +444,61 @@ fn end_to_end_glob_complete_query_produces_no_envelope() {
 }
 
 #[test]
-fn end_to_end_glob_display_files_per_directory_cap() {
+fn end_to_end_glob_keeps_all_82_names_in_one_directory() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path();
-
-    let dir1 = root.join("dir1");
-    fs::create_dir_all(&dir1).unwrap();
-
-    // Create 21 files in dir1 to exceed the per-directory display limit of 5 files
-    for i in 1..=21 {
-        fs::write(dir1.join(format!("file_{i:02}.txt")), "data").unwrap();
+    let dir = tmp.path().join("fixtures");
+    fs::create_dir(&dir).unwrap();
+    let names: Vec<_> = (1..=82).map(|i| format!("file_{i:02}.txt")).collect();
+    for name in &names {
+        fs::write(dir.join(name), "data").unwrap();
     }
 
-    let ctx = test_context(root);
-    let req = glob_request(json!({ "pattern": "**/*.txt" }));
-
-    let resp = handle_glob(&req, &ctx);
+    let resp = handle_glob(
+        &glob_request(json!({ "pattern": "**/*.txt" })),
+        &test_context(tmp.path()),
+    );
     assert!(resp.success);
-
-    let envelope_val = resp
-        .data
-        .get("files_list_envelope")
-        .expect("envelope must be present");
-    assert_eq!(envelope_val["shown"], 5);
-    assert_eq!(
-        envelope_val["total"],
-        json!({ "kind": "exact", "value": 21 })
-    );
-    assert_eq!(envelope_val["unit"], "files");
-    assert_eq!(envelope_val["reason"], "cap");
-    assert_eq!(envelope_val["causes"], json!(["cap"]));
-    assert_eq!(envelope_val["narrow"], json!(["path"]));
-
-    let fmt_ctx = FormatContext::default();
-    let rendered = format_response_with_context("glob", &resp, &fmt_ctx);
-    assert_eq!(rendered.lines().next(), Some("21 files matching **/*.txt"));
-    assert!(
-        rendered.contains("shown 5 of 21 files (cap) · narrow: path"),
-        "rendered text must contain cap trailer with exact total, got:\n{rendered}"
-    );
-
-    assert_no_bare_list_envelope_key(&resp.data);
+    assert_eq!(resp.data["files"].as_array().unwrap().len(), names.len());
+    let rendered = format_response_with_context("glob", &resp, &FormatContext::default());
+    for name in names {
+        assert!(rendered.contains(&name), "missing {name} in:\n{rendered}");
+    }
+    assert!(resp.data.get("files_list_envelope").is_none());
 }
 
 #[test]
-fn end_to_end_glob_display_directories_cap() {
+fn end_to_end_glob_budget_cut_suggests_path_and_pattern() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut dir = tmp.path().to_path_buf();
+    for _ in 0..11 {
+        dir.push("a".repeat(210));
+    }
+    fs::create_dir_all(&dir).unwrap();
+    for i in 1..=20 {
+        fs::write(dir.join(format!("file_{i:02}.txt")), "data").unwrap();
+    }
+
+    let resp = handle_glob(
+        &glob_request(json!({ "pattern": "**/*.txt" })),
+        &test_context(tmp.path()),
+    );
+    assert!(resp.success);
+    assert_eq!(resp.data["files"].as_array().unwrap().len(), 20);
+    let envelope = &resp.data["files_list_envelope"];
+    let shown = envelope["shown"].as_u64().expect("cut by the body budget");
+    assert!((1..20).contains(&shown));
+    assert_eq!(envelope["total"], json!({ "kind": "exact", "value": 20 }));
+    assert_eq!(envelope["narrow"], json!(["path", "pattern"]));
+    let rendered = format_response_with_context("glob", &resp, &FormatContext::default());
+    assert!(rendered.ends_with(&format!(
+        "shown {shown} of 20 files (cap) · narrow: path, pattern"
+    )));
+}
+
+#[test]
+fn end_to_end_glob_keeps_all_directory_groups() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
-
-    // Create 7 directories exceeding the maximum display limit of 6 directories, each with 3 files (21 files total)
     for d in 1..=7 {
         let dir = root.join(format!("d{d}"));
         fs::create_dir_all(&dir).unwrap();
@@ -500,32 +509,15 @@ fn end_to_end_glob_display_directories_cap() {
 
     let ctx = test_context(root);
     let req = glob_request(json!({ "pattern": "**/*.txt" }));
-
     let resp = handle_glob(&req, &ctx);
     assert!(resp.success);
-
-    let envelope_val = resp
-        .data
-        .get("files_list_envelope")
-        .expect("envelope must be present");
-    assert_eq!(envelope_val["shown"], 18);
-    assert_eq!(
-        envelope_val["total"],
-        json!({ "kind": "exact", "value": 21 })
-    );
-    assert_eq!(envelope_val["unit"], "files");
-    assert_eq!(envelope_val["reason"], "cap");
-    assert_eq!(envelope_val["causes"], json!(["cap"]));
-    assert_eq!(envelope_val["narrow"], json!(["path"]));
-
-    let fmt_ctx = FormatContext::default();
-    let rendered = format_response_with_context("glob", &resp, &fmt_ctx);
-    assert!(
-        rendered.contains("shown 18 of 21 files (cap) · narrow: path"),
-        "rendered text must contain cap trailer with exact total, got:\n{rendered}"
-    );
-
-    assert_no_bare_list_envelope_key(&resp.data);
+    assert!(resp.data.get("files_list_envelope").is_none());
+    let rendered = format_response_with_context("glob", &resp, &FormatContext::default());
+    for d in 1..=7 {
+        assert!(rendered.contains(&format!(
+            "d{d}/ (3 files)\n  file_1.txt, file_2.txt, file_3.txt"
+        )));
+    }
 }
 
 #[test]
@@ -552,11 +544,11 @@ fn end_to_end_glob_executor_cap_renders_at_least_trailer() {
         .data
         .get("files_list_envelope")
         .expect("envelope must be present");
-    assert_eq!(envelope_val["shown"], 5); // 1 dir, capped at 5 files per dir
+    assert_eq!(envelope_val["shown"], DEFAULT_MAX_RESULTS);
     assert_eq!(envelope_val["unit"], "files");
     assert_eq!(envelope_val["reason"], "cap");
     assert_eq!(envelope_val["causes"], json!(["cap"]));
-    assert_eq!(envelope_val["narrow"], json!(["path"]));
+    assert_eq!(envelope_val["narrow"], json!(["path", "pattern"]));
 
     // Total must be AtLeast(total)
     let total_kind = envelope_val["total"]["kind"].as_str().unwrap();
@@ -569,11 +561,11 @@ fn end_to_end_glob_executor_cap_renders_at_least_trailer() {
         Some("≥100 files matching **/*.txt")
     );
     assert!(
-        rendered.contains("shown 5 of ≥"),
-        "rendered text must contain shown 5 of ≥..., got:\n{rendered}"
+        rendered.contains("shown 100 of ≥"),
+        "rendered text must contain shown 100 of ≥..., got:\n{rendered}"
     );
     assert!(
-        rendered.contains("files (cap) · narrow: path"),
+        rendered.contains("files (cap) · narrow: path, pattern"),
         "rendered text must contain trailer reason (cap) and narrow: path, got:\n{rendered}"
     );
     assert!(
@@ -592,10 +584,8 @@ fn end_to_end_glob_executor_cap_renders_at_least_trailer() {
 fn surface_registration_constants_and_types() {
     assert_eq!(GLOB_LIST_ID, "payload.files");
     assert_eq!(GLOB_UNIT, Unit::Files);
-    assert_eq!(GLOB_NARROW, &["path"]);
+    assert_eq!(GLOB_NARROW, &["path", "pattern"]);
     assert_eq!(DEFAULT_MAX_RESULTS, 100);
-    assert_eq!(MAX_DISPLAY_FILES_PER_DIRECTORY, 5);
-    assert_eq!(MAX_DISPLAY_DIRECTORIES, 6);
 
     let wire_key = derive_wire_key(GLOB_LIST_ID, false);
     assert_eq!(wire_key, "files_list_envelope");
@@ -640,7 +630,7 @@ fn surface_registration_constants_and_types() {
     assert_eq!(env_time.causes, vec![Reason::TimeLimit]);
     assert_eq!(
         render_trailer(&env_time).as_deref(),
-        Some("shown 1 of ≥1 files (time limit) · narrow: path")
+        Some("shown 1 of ≥1 files (time limit) · narrow: path, pattern")
     );
 
     // Walk + Cap

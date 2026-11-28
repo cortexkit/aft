@@ -189,7 +189,7 @@ fn seam_reports_rendered_row_counts_back_to_producers() {
     assert_eq!(rendered_grep_match_count(&grep_data), 7);
     assert_eq!(report_rendered_row_count("grep", &grep_data), Some(7));
 
-    // Glob display selector
+    // Glob grouping doesn't change the row count.
     let mut files = Vec::new();
     for i in 1..=10 {
         files.push(format!("dir1/file{i}.rs"));
@@ -201,20 +201,18 @@ fn seam_reports_rendered_row_counts_back_to_producers() {
     // 20 files -> <= 20 flat files -> 20 rendered rows
     assert_eq!(rendered_glob_file_count(&glob_data), 20);
 
-    // >20 files: 8 files in dir1, 8 files in dir2, 8 files in dir3 = 24 files
     let mut files_large = Vec::new();
     for dir in ["d1", "d2", "d3", "d4", "d5", "d6", "d7"] {
         for i in 1..=8 {
             files_large.push(format!("{dir}/file{i}.rs"));
         }
     }
-    let glob_large_data = json!({ "files": files_large });
-    // 7 directories (> MAX_DISPLAY_DIRECTORIES 6), each with 8 files (> MAX_DISPLAY_FILES_PER_DIRECTORY 5)
-    // 6 displayed directories * 5 displayed files = 30 rendered rows
-    assert_eq!(rendered_glob_file_count(&glob_large_data), 30);
+    let mut glob_large_data = json!({ "files": files_large });
+    assert_eq!(rendered_glob_file_count(&glob_large_data), 56);
+    glob_large_data["rendered_files"] = json!(31);
     assert_eq!(
         report_rendered_row_count("glob", &glob_large_data),
-        Some(30)
+        Some(31)
     );
 }
 

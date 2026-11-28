@@ -345,7 +345,7 @@ pub const SURFACE_SPECS: &[SurfaceSpec] = &[
         mode: "",
         list_id: "payload.files",
         unit: Unit::Files,
-        narrow: &["path"],
+        narrow: &["path", "pattern"],
         reasons: GLOB_REASONS,
     },
     SurfaceSpec {

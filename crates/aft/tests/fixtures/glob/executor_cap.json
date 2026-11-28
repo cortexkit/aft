@@ -24,7 +24,7 @@
   ],
   "files_list_envelope": {
     "causes": ["cap"],
-    "narrow": ["path"],
+    "narrow": ["path", "pattern"],
     "reason": "cap",
     "shown": 5,
     "total": {
