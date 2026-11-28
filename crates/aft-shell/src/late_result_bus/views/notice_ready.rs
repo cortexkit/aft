@@ -29,8 +29,7 @@ struct Startup {
     overflow_warned: bool,
 }
 
-/// The startup gate opens only after the durable bucket acknowledges all of
-/// AFT's notice views. A reconnect does not revoke a successful publication.
+/// The gate opens only when the attached bucket has all of AFT's notice views.
 #[derive(Default)]
 pub struct NoticeViewsReady {
     startup: watch::Sender<Startup>,
@@ -38,6 +37,16 @@ pub struct NoticeViewsReady {
 }
 
 impl NoticeViewsReady {
+    pub(super) fn invalidate(&self) {
+        self.startup.send_if_modified(|startup| {
+            if startup.status != Publication::Published {
+                return false;
+            }
+            startup.status = Publication::Waiting;
+            true
+        });
+    }
+
     pub(crate) fn confirm(&self) {
         self.startup.send_if_modified(|startup| {
             if startup.status != Publication::Waiting {
@@ -108,23 +117,32 @@ impl NoticeViewsReady {
     /// Only one drain task may consume these records.
     pub async fn next_pending(&self) -> Option<PullRecord> {
         let mut ready = self.startup.subscribe();
-        drop(
-            ready
+        loop {
+            let status = ready
                 .wait_for(|startup| match startup.status {
                     Publication::Waiting => false,
                     Publication::Published => !startup.pending.is_empty(),
                     Publication::Failed => true,
                 })
                 .await
-                .ok()?,
-        );
-        let mut record = None;
-        self.startup.send_if_modified(|startup| {
-            record = startup.pending.pop_front();
-            startup.overflow_warned = false;
-            false
-        });
-        record
+                .ok()?
+                .status;
+            if status == Publication::Failed {
+                return None;
+            }
+            let mut record = None;
+            self.startup.send_if_modified(|startup| {
+                // The bucket can detach after the drain wakes but before it pops.
+                if startup.status == Publication::Published {
+                    record = startup.pending.pop_front();
+                    startup.overflow_warned = false;
+                }
+                false
+            });
+            if record.is_some() {
+                return record;
+            }
+        }
     }
 }
 
