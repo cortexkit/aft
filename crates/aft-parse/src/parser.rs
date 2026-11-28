@@ -9471,6 +9471,21 @@ mod tests {
     }
 
     #[test]
+    fn nix_signature_comma_collapse_spares_apostrophe_identifiers() {
+        // Nix identifiers may contain apostrophes, so a doubled apostrophe
+        // inside a name (`a''b`) must not desync the comma fold's string
+        // tracking into a bogus indented-string open; only a quote-delimited
+        // `''` opens one.
+        let symbols = nix_symbols("{\n  join = { a''b\n  , c ? \"keep , x\"\n  }: { };\n}\n");
+        let join = symbols.iter().find(|symbol| symbol.name == "join").unwrap();
+        assert_eq!(
+            join.signature.as_deref(),
+            Some("join = { a''b, c ? \"keep , x\" }:"),
+            "a doubled apostrophe inside an identifier must not open a string"
+        );
+    }
+
+    #[test]
     fn nix_signature_comma_collapse_spares_string_defaults() {
         let symbols = nix_symbols("{\n  join = { a\n  , b ? \"keep , comma\"\n  }: { };\n}\n");
         let join = symbols.iter().find(|symbol| symbol.name == "join").unwrap();

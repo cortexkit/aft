@@ -167,7 +167,11 @@ fn nix_function_signature(source: &str, node: Node) -> Option<String> {
 /// Collapse `" ,"` to `","` outside `"…"` strings (honoring backslash
 /// escapes) and `''…''` indented strings. Only ASCII bytes are matched,
 /// which never occur inside a multi-byte UTF-8 sequence, so slicing the
-/// source at those positions is always on a char boundary.
+/// source at those positions is always on a char boundary. Nix identifiers
+/// may contain apostrophes, so a `''` run preceded by an identifier
+/// character is part of a name (`a''b`), not an indented-string open;
+/// `ast_grep_hints.rs`'s `NixApostropheGuard` tracks the same lexical fact
+/// for the hint scanner — edit the two together.
 fn collapse_commas_outside_strings(header: &str) -> String {
     let bytes = header.as_bytes();
     let mut out = String::with_capacity(header.len());
@@ -177,7 +181,13 @@ fn collapse_commas_outside_strings(header: &str) -> String {
     while i < bytes.len() {
         match (state, bytes[i]) {
             (0, b'"') => state = 1,
-            (0, b'\'') if bytes.get(i + 1) == Some(&b'\'') => {
+            (0, b'\'')
+                if bytes.get(i + 1) == Some(&b'\'')
+                    && !matches!(
+                        i.checked_sub(1).map_or(b' ', |p| bytes[p]),
+                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'\''
+                    ) =>
+            {
                 state = 2;
                 i += 1;
             }
