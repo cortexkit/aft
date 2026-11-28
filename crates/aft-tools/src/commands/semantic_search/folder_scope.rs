@@ -37,7 +37,8 @@ pub(super) fn resolve(
         )
     };
     if let Err(response) = validate(&requested) {
-        // Keep the established refusal that names the external checkout root.
+        // If the refused path is in another checkout, name that checkout's
+        // root in the error. Resolving it here does not authorize a search.
         if response.data["code"] == "path_outside_root" {
             if let Ok(root) = ctx.resolve_external_git_root(project_root, raw, is_protected) {
                 if root != project_root {
