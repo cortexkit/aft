@@ -8,12 +8,11 @@
 //! uses the view's paths and modification times; its single-checkout page
 //! needs only the rows that its presence check could examine.
 //!
-//! A path changed since the publication is listed as it is on disk now:
-//! with its current modification time when it is a file, and not at all
-//! when the change was a deletion or the path is now a symlink or a folder.
-//! A path that went from disk with no change recorded for it stays listed,
-//! so a reply that reads it says it was not on disk, as today's replies do
-//! for an index that is out of date.
+//! For paths changed since publication, the checkout's live membership
+//! decides which paths are eligible. An eligible file has its current
+//! modification time; it is left out if it is now a symlink or a folder.
+//! If a file disappears from disk but remains in the checkout view's
+//! membership, it stays listed so the reply can report it missing.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -85,16 +84,18 @@ impl ViewScope {
             .into_iter()
             .filter(|path| in_scope(&relative, path))
             .map(|path| {
-                let now = match absolute(&root, &path).map(std::fs::symlink_metadata) {
-                    Some(Ok(metadata)) if metadata.is_file() => {
-                        OnDisk::File(metadata.len(), metadata.modified().unwrap_or(UNIX_EPOCH))
-                    }
-                    Some(Ok(_)) => OnDisk::Absent,
-                    // The text plane holds nothing for a recorded deletion.
-                    _ => match view.path_text(&path) {
-                        Ok(None) => OnDisk::Absent,
+                // The scan that supplies grep's candidates also records membership.
+                // A newly ignored file is no longer a member even if it still exists.
+                let now = if view.current_state().get(&path).is_none() {
+                    OnDisk::Absent
+                } else {
+                    match absolute(&root, &path).map(std::fs::symlink_metadata) {
+                        Some(Ok(metadata)) if metadata.is_file() => {
+                            OnDisk::File(metadata.len(), metadata.modified().unwrap_or(UNIX_EPOCH))
+                        }
+                        Some(Ok(_)) => OnDisk::Absent,
                         _ => OnDisk::Stale,
-                    },
+                    }
                 };
                 (path, now)
             })

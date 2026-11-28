@@ -3096,7 +3096,10 @@ pub(crate) mod tests {
 
         std::fs::write(&ignore, "denied/\n").unwrap();
         fixture.note_paths(&[ignore]);
-        fixture.handle.quiet.advance_for_test(QUIET - Duration::from_secs(1));
+        fixture
+            .handle
+            .quiet
+            .advance_for_test(QUIET - Duration::from_secs(1));
         assert_eq!(fixture.publications(), 0);
         let view = fixture.handle.view().unwrap();
         assert!(view.state().get(b"denied/b.txt").is_some());
