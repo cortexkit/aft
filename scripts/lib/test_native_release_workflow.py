@@ -289,8 +289,12 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertNotIn("select-native-release-artifact", commands(build))
                 self.assertIn("pack-binary", commands(build))
                 e2e = jobs[f"e2e-{platform}"]
-                self.assertEqual(e2e["needs"], f"build-{platform}")
-                self.assertNotIn("if", e2e)
+                if platform == "win32-x64":
+                    self.assertEqual(set(e2e["needs"]), {"narli-window", f"build-{platform}"})
+                    self.assertEqual(e2e.get("if"), "needs.narli-window.outputs.allowed == 'true'")
+                else:
+                    self.assertEqual(e2e["needs"], f"build-{platform}")
+                    self.assertNotIn("if", e2e)
                 self.assertNotIn("continue-on-error", e2e)
                 self.assertNotIn("cargo build", commands(e2e))
                 self.assertIn(harness, commands(e2e))
@@ -464,9 +468,14 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         required = {name for name in self.jobs if name.startswith(("build-", "e2e-"))}
         self.assertEqual(set(self.rehearsal["needs"]), required)
         self.assertNotIn("gate", self.rehearsal["needs"])
+        narli_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
+        self.assertTrue(narli_jobs <= required)
         for name in required:
             with self.subTest(job=name):
-                self.assertNotIn("if", self.jobs[name])
+                if name in narli_jobs:
+                    self.assertEqual(self.jobs[name].get("if"), "needs.narli-window.outputs.allowed == 'true'")
+                else:
+                    self.assertNotIn("if", self.jobs[name])
                 self.assertNotIn("continue-on-error", self.jobs[name])
         self.assertEqual(self.rehearsal["permissions"], {"contents": "read", "actions": "read"})
         self.assertNotIn("secrets.", json.dumps(self.rehearsal))
