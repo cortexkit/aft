@@ -302,7 +302,8 @@ pub fn capture_active() -> bool {
 fn canonical_slog_target(target: &str) -> std::borrow::Cow<'_, str> {
     match target.split_once("::") {
         Some((
-            "aft_base" | "aft_db" | "aft_parse" | "aft_engine" | "aft_tools" | "aft_subc",
+            "aft_base" | "aft_db" | "aft_parse" | "aft_engine" | "aft_tools" | "aft_subc"
+            | "aft_edit" | "aft_index" | "aft_inspect" | "aft_github" | "aft_shell",
             module,
         )) => format!("aft::{module}").into(),
         _ => target.into(),
@@ -3574,6 +3575,7 @@ pub mod tests {
             ),
         ] {
             let canonical = canonical_slog_target(new);
+            let old = canonical_slog_target(old);
             assert_eq!(canonical, old);
             let filter = env_logger::Builder::new()
                 .parse_filters(&format!("info,{old}=debug"))
@@ -3585,8 +3587,8 @@ pub mod tests {
                         &log::Metadata::builder().target(target).level(level).build(),
                     )
                 };
-                assert_eq!(matches(old), enabled, "{old} at {level}");
-                assert_eq!(matches(&canonical), matches(old), "{new} at {level}");
+                assert_eq!(matches(&old), enabled, "{old} at {level}");
+                assert_eq!(matches(&canonical), matches(&old), "{new} at {level}");
             }
         }
     }

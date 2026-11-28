@@ -1,5 +1,10 @@
 //! Project indexes, search execution, and filesystem watchers.
 
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: aft_base::test_allocations::CountingAllocator =
+    aft_base::test_allocations::CountingAllocator;
+
 // Keep local module paths for implementations shared with the lower crates.
 #[cfg(any(test, feature = "test-support"))]
 use aft_base::search_hot_path_measurements as search_test_counts;

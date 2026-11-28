@@ -1786,3 +1786,24 @@ impl OutageDaemon {
         &self.connects
     }
 }
+
+/// Check the packaged acceptance bytes, independent of the workspace lockfile.
+pub fn assert_accepted_021_vector() {
+    use sha2::{Digest, Sha256};
+    let canonical = include_bytes!("fixtures/frames/accepted.jcs");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(canonical)),
+        include_str!("fixtures/frames/accepted.sha256")
+    );
+    let mut value: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/frames/accepted.json")).unwrap();
+    // This vector contains only ASCII strings and small integers. Sorting its
+    // object keys checks the JSON Canonicalization Scheme order independently of serde.
+    value.as_object_mut().unwrap().sort_keys();
+    assert_eq!(serde_json::to_vec(&value).unwrap(), canonical);
+    let record: StreamRecord = serde_json::from_value(value).unwrap();
+    let StreamRecord::Accepted(accepted) = record else {
+        panic!("accepted vector must decode as acceptance")
+    };
+    assert_eq!(accepted.env_not_forwarded, Some(Vec::new()));
+}

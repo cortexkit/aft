@@ -1,5 +1,6 @@
 #[test]
-fn exec_remote_single_locked_contract_is_pinned() {
+fn accepted_021_vector_and_single_locked_contract_are_pinned() {
+    aft_shell::test_bridge::remote_wire::assert_accepted_021_vector();
     let lock = std::path::Path::new(crate::test_support::manifest_dir()).join("../../Cargo.lock");
     let lock: toml::Value = std::fs::read_to_string(lock).unwrap().parse().unwrap();
     let packages: Vec<_> = lock["package"]
@@ -9,7 +10,7 @@ fn exec_remote_single_locked_contract_is_pinned() {
         .filter(|p| p["name"].as_str() == Some("cortexkit-exec-remote-types"))
         .collect();
     assert_eq!(packages.len(), 1);
-    assert_eq!(packages[0]["version"].as_str(), Some("0.2.22"));
+    assert_eq!(packages[0]["version"].as_str(), Some("0.2.23"));
 }
 
 #[test]
@@ -27,5 +28,5 @@ fn exec_remote_published_vectors_use_one_locked_contract() {
         .filter(|package| package["name"].as_str() == Some("cortexkit-exec-remote-types"))
         .map(|package| package["version"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(versions, ["0.2.22"], "exactly one caller contract version");
+    assert_eq!(versions, ["0.2.23"], "exactly one caller contract version");
 }

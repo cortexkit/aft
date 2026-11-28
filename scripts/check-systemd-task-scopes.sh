@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cargo --version
-for selection in aft-engine:20 aft-tools:1; do
+for selection in aft-engine:1 aft-shell:19 aft-tools:1; do
   package=${selection%:*}
   expected=${selection#*:}
   inventory="$RUNNER_TEMP/task-scope-$package-inventory.txt"
