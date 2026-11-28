@@ -109,6 +109,132 @@ fn response_text(resp: &Value) -> &str {
     resp["text"].as_str().expect("response text")
 }
 
+fn call_conflicts(aft: &mut AftProcess, arguments: Value) -> Value {
+    let reply = aft.send(
+        &json!({
+            "id": "conflicts-tool",
+            "command": "tool_call",
+            "name": "conflicts",
+            "arguments": arguments,
+        })
+        .to_string(),
+    );
+    assert_eq!(reply["success"], true, "conflicts response: {reply:?}");
+    reply
+}
+
+#[test]
+fn long_conflict_line_does_not_hide_the_next_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    create_merge_conflicts(repo, &["doctor-manifest.json", "src/test.rs"]);
+    let prefix = format!("{{\"value\":\"{}é", "a".repeat(1989));
+    assert_eq!(prefix.chars().count(), 2000);
+    let json_line = format!("{prefix}{}\"}}", "b".repeat(150 * 1024));
+    write_file(
+        repo,
+        "doctor-manifest.json",
+        &format!("<<<<<<< HEAD\n{json_line}\n=======\n{{}}\n>>>>>>> theirs\n"),
+    );
+    let rust_conflict = format!(
+        "<<<<<<< HEAD\n{}=======\n{}>>>>>>> theirs\n",
+        "let ours = true;\n".repeat(92),
+        "let theirs = true;\n".repeat(94),
+    );
+    write_file(repo, "src/test.rs", &rust_conflict);
+
+    let mut aft = AftProcess::spawn();
+    assert_eq!(aft.configure(repo)["success"], true);
+    let reply = call_conflicts(&mut aft, json!({}));
+    let text = response_text(&reply);
+    assert!(text.contains(&format!("   2: {prefix}... (truncated)\n")));
+    let numbered_rust: String = rust_conflict
+        .lines()
+        .enumerate()
+        .map(|(i, line)| format!("{:>4}: {line}\n", i + 1))
+        .collect();
+    assert!(text.contains(&format!("[1 conflict] ──\n{}", numbered_rust.trim_end())));
+    assert!(!text.contains("[output cut"));
+    assert!(!text.contains(" · narrow: "));
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn over_budget_conflicts_keep_each_file_and_allow_narrowing() {
+    const FILES: usize = 12;
+    const LINES_PER_FILE: usize = 90;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    init_repo(repo);
+    let filler = format!("{}\n", "x".repeat(160));
+    for i in 0..FILES {
+        let content = format!(
+            "<<<<<<< HEAD\nours {i}\n{}=======\ntheirs {i}\n{}>>>>>>> branch\n\
+             <<<<<<< HEAD\nsecond ours {i}\n||||||| base\nsecond base {i}\n=======\nsecond theirs {i}\n>>>>>>> branch\n",
+            filler.repeat(39),
+            filler.repeat(39),
+        );
+        assert_eq!(content.lines().count(), LINES_PER_FILE);
+        write_file(repo, &format!("file-{i:02}.txt"), &content);
+    }
+    git(repo, &["add", "."]);
+
+    let mut aft = AftProcess::spawn();
+    assert_eq!(aft.configure(repo)["success"], true);
+    let reply = call_conflicts(&mut aft, json!({}));
+    let text = response_text(&reply);
+    assert!(text.len() < 50 * 1024);
+    assert!(!text.contains("[output cut"));
+    for i in 0..FILES {
+        let (_, section) = text
+            .split_once(&format!("── file-{i:02}.txt [2 conflicts] ──\n"))
+            .expect("each file must be shown");
+        let section = section.split("\n── ").next().unwrap();
+        for line in [
+            "   1: <<<<<<< HEAD".to_string(),
+            format!("   2: ours {i}"),
+            "  42: =======".to_string(),
+            format!("  43: theirs {i}"),
+            "  83: >>>>>>> branch".to_string(),
+            format!("  85: second ours {i}"),
+            "  86: ||||||| base".to_string(),
+            format!("  87: second base {i}"),
+            format!("  89: second theirs {i}"),
+            "  90: >>>>>>> branch".to_string(),
+        ] {
+            assert!(section.lines().any(|row| row == line), "missing {line}");
+        }
+    }
+    let numbered_rows = |text: &str| {
+        text.lines()
+            .filter(|line| {
+                line.split_once(": ")
+                    .is_some_and(|(number, _)| number.trim().parse::<usize>().is_ok())
+            })
+            .count()
+    };
+    let shown = numbered_rows(text);
+    let total = FILES * LINES_PER_FILE;
+    assert!(shown < total);
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("shown "))
+            .count(),
+        1
+    );
+    assert!(text.ends_with(&format!(
+        "shown {shown} of {total} lines (budget) · narrow: path"
+    )));
+
+    let narrow = call_conflicts(&mut aft, json!({"path": "file-11.txt"}));
+    let narrow = response_text(&narrow);
+    assert!(narrow.contains("── file-11.txt [2 conflicts] ──"));
+    assert!(!narrow.contains("file-00.txt"));
+    assert_eq!(numbered_rows(narrow), LINES_PER_FILE);
+    assert!(!narrow.contains(" · narrow: "));
+    assert!(aft.shutdown().success());
+}
+
 #[test]
 fn unmerged_conflicts_are_limited_to_the_project_subdir() {
     let dir = tempfile::tempdir().unwrap();

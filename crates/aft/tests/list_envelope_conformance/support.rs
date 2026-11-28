@@ -341,6 +341,18 @@ pub const SURFACE_SPECS: &[SurfaceSpec] = &[
     },
     SurfaceSpec {
         requires: None,
+        command: "conflicts",
+        mode: "",
+        list_id: "payload.lines",
+        unit: Unit::Lines,
+        narrow: &["path"],
+        reasons: &[ReasonSpec {
+            reason: Reason::Budget,
+            kind: ReasonKind::Selecting,
+        }],
+    },
+    SurfaceSpec {
+        requires: None,
         command: "glob",
         mode: "",
         list_id: "payload.files",
@@ -531,6 +543,7 @@ fn build_case_envelope(surface: SurfaceSpec, fired: &[Reason]) -> Option<ListEnv
                 build_grep_envelope_with_counted(page(2, 2), false, false, 0)
             }
         }
+        ("conflicts", "") => aft::list_surfaces::conflicts::build_conflict_lines_envelope(15, 21),
         ("glob", "") if has(Reason::TimeLimit) => {
             let total = if has(Reason::Cap) { 2 } else { 1 };
             build_glob_envelope_with_time_limit(
@@ -635,6 +648,7 @@ fn expected_total(surface: SurfaceSpec, fired: &[Reason]) -> Total {
                 Total::Exact(2 + counted)
             }
         }
+        ("conflicts", "") => Total::Exact(21),
         ("glob", "") if has(Reason::TimeLimit) => {
             Total::AtLeast(if has(Reason::Cap) { 2 } else { 1 })
         }
@@ -1031,6 +1045,15 @@ fn ignored_entries_fixture() -> Value {
     reply
 }
 
+fn conflict_lines_fixture() -> Value {
+    let envelope = aft::list_surfaces::conflicts::build_conflict_lines_envelope(5, 8).unwrap();
+    let trailer = aft::list_surfaces::render_envelope_trailer(&envelope).unwrap();
+    json!({
+        "text": format!("── src/lib.rs [1 conflict] ──\n   1: <<<<<<< HEAD\n   2: ours\n   5: =======\n   6: theirs\n   8: >>>>>>> branch\n\n{trailer}"),
+        "lines_list_envelope": envelope,
+    })
+}
+
 pub fn capped_fixtures() -> Vec<FixtureRecord> {
     let mut fixtures = Vec::new();
     push_root_fixture(
@@ -1211,6 +1234,16 @@ pub fn capped_fixtures() -> Vec<FixtureRecord> {
         "bash.output",
         bash_reply,
         "bash_output_list_envelope",
+    );
+
+    push_root_fixture(
+        &mut fixtures,
+        "conflicts/line_budget",
+        "conflicts",
+        "",
+        "payload.lines",
+        conflict_lines_fixture(),
+        "lines_list_envelope",
     );
 
     for case in kind_bound_cases()
@@ -1917,6 +1950,13 @@ fn changed_files_fixture(mode: &str) -> Value {
 pub fn capped_parity_fixtures() -> Vec<CappedParityFixture> {
     vec![
         CappedParityFixture {
+            name: "conflicts/line_budget",
+            command: "conflicts",
+            mode: "",
+            list_id: "payload.lines",
+            reply: conflict_lines_fixture(),
+        },
+        CappedParityFixture {
             name: "grep/ignored_entries",
             command: "grep",
             mode: "",
@@ -2143,7 +2183,10 @@ pub fn render_transports(fixture: &CappedParityFixture) -> (String, String) {
             .unwrap_or("")
             .replace(&format!("\n\n{GLOB_TRUNCATED_MESSAGE}"), "")
             .replace(GLOB_TRUNCATED_MESSAGE, "")
-    } else if matches!(fixture.command, "callgraph" | "read" | "ast_search") {
+    } else if matches!(
+        fixture.command,
+        "callgraph" | "read" | "ast_search" | "conflicts"
+    ) {
         let wire_key = derive_wire_key(fixture.list_id, false);
         let env: Option<ListEnvelope> = fixture
             .reply
@@ -2712,6 +2755,7 @@ fn surface_matches_file(command: &str, file: &str) -> bool {
     match command {
         "grep" => file == "commands/grep.rs" || file == "subc_format.rs",
         "glob" => file == "commands/glob.rs" || file == "subc_format.rs",
+        "conflicts" => file == "commands/conflicts/render.rs",
         "callgraph" => file == "data_layer/callgraph_store_adapter.rs" || file == "subc_format.rs",
         "search" => {
             file == "commands/semantic_search/mod.rs"

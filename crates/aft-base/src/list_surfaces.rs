@@ -4,6 +4,7 @@ pub mod bash;
 pub mod call_tree;
 pub mod callers;
 pub mod callgraph;
+pub mod conflicts;
 pub mod glob;
 pub mod grep;
 pub mod impact;
@@ -333,6 +334,19 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry { reason: Reason::Walk, kind: ReasonKind::Bounding, predicate_name: "MAX_IGNORE_PROBE_ENTRIES, ignored_entries_in_folder" },
             ReasonEntry { reason: Reason::Cap, kind: ReasonKind::Selecting, predicate_name: "MAX_IGNORED_SCOPE_NAMES, ignored_entries_in_folder" },
         ],
+    },
+    SurfaceEntry {
+        requires: None,
+        command: "conflicts",
+        mode: "",
+        list_id: "payload.lines",
+        unit: Unit::Lines,
+        narrow: &["path"],
+        reasons: &[ReasonEntry {
+            reason: Reason::Budget,
+            kind: ReasonKind::Selecting,
+            predicate_name: "MAX_DISPLAY_CONFLICT_BYTES, render_conflicts, select_conflict_lines",
+        }],
     },
     SurfaceEntry {
         requires: None,
