@@ -38,6 +38,7 @@ pub trait IndexHost: Send + Sync {
     fn cache_dir(&self) -> PathBuf;
     fn cached_artifact_cache_key(&self, root: &Path) -> Option<String>;
     fn semantic_building(&self) -> bool;
+    fn semantic_building_now(&self) -> bool;
     /// `None` means the status is being updated.
     fn try_semantic_index_status(&self) -> Option<SemanticIndexStatus>;
     /// `None` means the resident index is being updated.
@@ -106,6 +107,9 @@ impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
     }
     fn semantic_building(&self) -> bool {
         (**self).semantic_building()
+    }
+    fn semantic_building_now(&self) -> bool {
+        (**self).semantic_building_now()
     }
     fn try_semantic_index_status(&self) -> Option<SemanticIndexStatus> {
         (**self).try_semantic_index_status()

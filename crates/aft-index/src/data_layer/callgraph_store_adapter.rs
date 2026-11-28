@@ -1057,7 +1057,7 @@ pub fn macro_gap_paths(
     if Path::new(file).extension().and_then(|ext| ext.to_str()) != Some("rs") {
         return Ok(Vec::new());
     }
-    let fence = crate::context::confinement::capture();
+    let fence = super::read_fence::capture();
     let sites = store
         .ref_sites_named(
             crate::calls::MACRO_MENTION_OVERFLOW_KEY,

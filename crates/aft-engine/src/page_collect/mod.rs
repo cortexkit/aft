@@ -14,7 +14,7 @@
 //! [`PageSource`] (the session-policy reader lives in `subc::page_collect`),
 //! and the snapshot store.
 
-pub(crate) mod scan;
+pub(crate) use aft_parse::page_scan as scan;
 #[doc(hidden)]
 pub mod snapshot;
 

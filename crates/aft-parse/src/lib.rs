@@ -65,4 +65,6 @@ pub mod imports;
 pub mod indent;
 pub mod line_matcher;
 pub mod luau;
+#[doc(hidden)]
+pub mod page_scan;
 pub mod parser;

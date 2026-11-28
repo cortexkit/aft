@@ -123,12 +123,21 @@ pub(crate) mod launch_types;
 pub(crate) use launch_types::{LaunchContext, PreparedLaunch};
 
 thread_local! {static LAUNCH:RefCell<Option<LaunchContext>>=const{RefCell::new(None)};}
+
+type CoauthorScope = fn(Option<&str>) -> Box<dyn std::any::Any>;
+static COAUTHOR_SCOPE: OnceLock<CoauthorScope> = OnceLock::new();
+
+#[doc(hidden)]
+pub fn register_coauthor_scope(enter: CoauthorScope) {
+    let _ = COAUTHOR_SCOPE.set(enter);
+}
+
 #[doc(hidden)]
 pub fn with_launch<T>(seed: Option<LaunchSeed>, storage: &Path, run: impl FnOnce() -> T) -> T {
-    let _coauthor = crate::agent_child_env::coauthor::enter(
-        seed.as_ref()
-            .and_then(|seed| seed.coauthor_agent.as_deref()),
-    );
+    let agent = seed
+        .as_ref()
+        .and_then(|seed| seed.coauthor_agent.as_deref());
+    let _coauthor = COAUTHOR_SCOPE.get().map(|enter| enter(agent));
     struct Restore(Option<LaunchContext>);
     impl Drop for Restore {
         fn drop(&mut self) {

@@ -727,10 +727,10 @@ fn resolve_grep_scope_for_root(
     let mut explicit_single_file = false;
     for root in &search_roots {
         let Ok(metadata) = crate::bounded_io::metadata(root) else {
-            return Err(crate::context::path_approval::missing_read_response(
+            return Err(Response::error(
                 req_id,
-                root,
-                Some(crate::context::WorkerSearchTool::Grep),
+                "path_not_found",
+                format!("grep: search path does not exist: {}", root.display()),
             ));
         };
         explicit_single_file = search_roots.len() == 1

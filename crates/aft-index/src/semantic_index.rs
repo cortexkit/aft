@@ -604,11 +604,7 @@ pub(crate) use root_state::{try_lock_root_state, try_retire_root_embedding_state
 pub fn check_remote_backend_while_building(
     ctx: &dyn crate::data_layer::host::IndexHost,
 ) -> RemoteBackendCheck {
-    let building = ctx
-        .semantic_index_status()
-        .try_read()
-        .is_ok_and(|status| matches!(&*status, SemanticIndexStatus::Building { .. }));
-    if !building {
+    if !ctx.semantic_building_now() {
         return RemoteBackendCheck::NotApplicable;
     }
     let Some(root) = ctx.canonical_cache_root_opt() else {

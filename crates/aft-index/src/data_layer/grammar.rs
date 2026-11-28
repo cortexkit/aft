@@ -146,7 +146,7 @@ impl GapReply {
             "callgraph_off" => saved,
             "invalid_utf8" => serde_json::json!({
                 "code": "invalid_utf8",
-                "message": crate::inspect::scanners::source_text::NOT_VALID_UTF8,
+                "message": "not valid UTF-8",
             }),
             _ => return None,
         };

@@ -57,7 +57,7 @@ pub mod access_policy;
 pub use aft_base::alert_records;
 pub use aft_edit::agent_data;
 pub use aft_inspect::alert_state;
-pub use aft_shell::agent_child_env;
+pub mod agent_child_env;
 // The `aft` binary installs its allocator; the library sets the operation
 // labels it attributes allocations to.
 pub use aft_base::alloc_trace;

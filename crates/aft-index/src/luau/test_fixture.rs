@@ -12,12 +12,13 @@ pub fn ready() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("grammars");
         crate::private_storage::create_dir_all(&root).unwrap();
-        let manifest = crate::grammar::manifest();
+        let manifest = crate::grammar::manifest("luau").unwrap();
         crate::private_storage::write(root.join(format!("{}.wasm", manifest.sha256)), WASM)
             .unwrap();
         let mut config = crate::config::Config::default();
         config.storage_dir = Some(directory.path().to_path_buf());
-        crate::grammar::configure(&config).stored().unwrap();
+        crate::grammar::configure(&config);
+        crate::grammar::registry("luau").unwrap().stored().unwrap();
         directory
     });
 }

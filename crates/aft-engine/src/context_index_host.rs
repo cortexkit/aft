@@ -78,6 +78,11 @@ impl IndexHost for AppContext {
             SemanticIndexStatus::Building { .. }
         )
     }
+    fn semantic_building_now(&self) -> bool {
+        self.semantic_index_status()
+            .try_read()
+            .is_ok_and(|status| matches!(&*status, SemanticIndexStatus::Building { .. }))
+    }
     fn try_semantic_index_status(&self) -> Option<SemanticIndexStatus> {
         match self.semantic_index_status().try_read() {
             Ok(guard) => Some(guard.clone()),

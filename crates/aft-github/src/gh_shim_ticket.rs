@@ -947,6 +947,7 @@ mod tests {
                     "test_has_no_launch",
                 )),
                 lifecycle,
+                coauthor_agent: None,
                 session: session.into(),
                 harness: "fixture".into(),
                 project_root: "/project".into(),

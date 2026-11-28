@@ -20,6 +20,7 @@ test-hooks = []
 aft-base = { path = "../aft-base", version = "0.68.1" }
 aft-db = { path = "../aft-db", version = "0.68.1" }
 aft-edit = { path = "../aft-edit", version = "0.68.1" }
+aft-parse = { path = "../aft-parse", version = "0.68.1" }
 aft-store = { path = "../aft-store", version = "0.68.1" }
 apollo-parser = "0.8.6"
 base64 = "0.22"

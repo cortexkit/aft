@@ -58,8 +58,13 @@ const MANAGED_GIT_HOOK_NAMES: &[&str] = &[
 ];
 const GIT_CO_AUTHOR_ENV: &str = "AFT_GIT_CO_AUTHOR";
 const GIT_CO_AUTHOR_LINE_ENV: &str = "AFT_GIT_CO_AUTHOR_LINE";
+static COAUTHOR_LOOKUP: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
 #[doc(hidden)]
-pub mod coauthor;
+pub fn register_coauthor_lookup(lookup: fn() -> Option<String>) {
+    let _ = COAUTHOR_LOOKUP.set(lookup);
+}
+
 const STORAGE_DIR_ENV: &str = "AFT_STORAGE_DIR";
 const GH_SHIM_STATE_DIR_ENV: &str = "AFT_GH_SHIM_STATE_DIR";
 const SUBC_CREDENTIAL_ENV_PREFIX: &str = "SUBC_";
@@ -957,7 +962,7 @@ pub fn inject(
         append_managed_git_config(environment, storage_root);
         environment.insert(GIT_CO_AUTHOR_ENV.to_string(), config.git.co_author.clone());
         if config.git.co_author == "auto" {
-            if let Some(line) = coauthor::line() {
+            if let Some(line) = COAUTHOR_LOOKUP.get().and_then(|lookup| lookup()) {
                 environment.insert(GIT_CO_AUTHOR_LINE_ENV.to_owned(), line);
             }
         }
@@ -3027,84 +3032,6 @@ mod tests {
             "invoked\n"
         );
         assert_single_co_author_message(&commit_message(&repo), "chained merge subject");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn auto_hook_is_idempotent_and_chains_default_repository_hook() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("repo");
-        let storage = temp.path().join("storage");
-        initialize_repo(&repo);
-        let local_hook = repo.join(".git/hooks/prepare-commit-msg");
-        write_executable(
-            &local_hook,
-            "#!/bin/sh\nprintf '%s\\n' 'Local-Hook: default' >> \"$1\"\n",
-        );
-
-        let mut config = Config::default();
-        config.github.shim = false;
-        config.git.co_author = "auto".to_string();
-        let mut environment = HashMap::new();
-        let main = coauthor::scope_fixture(serde_json::json!({"agent_id":"main-agent"}));
-        let mut worker = coauthor::scope_fixture(
-            serde_json::json!({"on_behalf_of_agent":"delegating-agent","run_id":"test-program"}),
-        );
-        worker.kind = subc_protocol::scope::ScopeKind::Ephemeral;
-        let mut task = coauthor::scope_fixture(serde_json::json!({"agent_id":"worker-agent"}));
-        task.kind = subc_protocol::scope::ScopeKind::Worker;
-        task.scope_ref = "test-worker".into();
-        let sponsoring_head =
-            coauthor::scope_fixture(serde_json::json!({"agent_id":"delegating-agent"}));
-        coauthor::link_fixture(&mut task, &sponsoring_head);
-        coauthor::link_fixture(&mut worker, &task);
-        let missing =
-            coauthor::scope_fixture(serde_json::json!({"agent_id":"agent-without-github"}));
-        coauthor::with_fixture(
-            |id| {
-                Ok(match id {
-                    "main-agent" => Some("Main Bot <main@example.test>".into()),
-                    "delegating-agent" => Some("Worker Bot <worker@example.test>".into()),
-                    "agent-without-github" => None,
-                    _ => panic!("unexpected agent ID {id}"),
-                })
-            },
-            || {
-                let _main = coauthor::enter(coauthor::agent_id(&main, None, []));
-                inject(&config, &storage, &mut environment, None).unwrap();
-                assert_eq!(
-                    environment[GIT_CO_AUTHOR_LINE_ENV],
-                    "Main Bot <main@example.test>"
-                );
-                {
-                    let _missing = coauthor::enter(coauthor::agent_id(&missing, None, []));
-                    inject(&config, &storage, &mut environment, None).unwrap();
-                    assert!(!environment.contains_key(GIT_CO_AUTHOR_LINE_ENV));
-                }
-                let _worker =
-                    coauthor::enter(coauthor::agent_id(&worker, Some(&task), [&sponsoring_head]));
-                inject(&config, &storage, &mut environment, None).unwrap();
-                assert_eq!(
-                    environment[GIT_CO_AUTHOR_LINE_ENV],
-                    "Worker Bot <worker@example.test>"
-                );
-            },
-        );
-        run_git(
-            &repo,
-            &["commit", "--quiet", "-m", "mason: joint work"],
-            &environment,
-        );
-        run_git(
-            &repo,
-            &["commit", "--quiet", "--amend", "--no-edit"],
-            &environment,
-        );
-
-        let message = commit_message(&repo);
-        assert_eq!(message.matches("Co-authored-by:").count(), 1);
-        assert!(message.contains("Co-authored-by: Worker Bot <worker@example.test>"));
-        assert_eq!(message.matches("Local-Hook: default").count(), 2);
     }
 
     /// Every storage root (every test, every project) must share one hook set.

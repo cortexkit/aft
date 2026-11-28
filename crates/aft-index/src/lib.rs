@@ -1,7 +1,7 @@
 //! Project indexes, search execution, and filesystem watchers.
 
 // Keep local module paths for implementations shared with the lower crates.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use aft_base::search_hot_path_measurements as search_test_counts;
 #[allow(unused_imports)]
 use aft_base::*;
