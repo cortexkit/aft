@@ -12380,6 +12380,222 @@ mod tests {
         }
     }
 
+    fn subfolder_scope_fixture(root: &Path, git: bool) -> PathBuf {
+        let root = std::fs::canonicalize(root).expect("canonical root");
+        if git {
+            assert!(std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .expect("git init")
+                .success());
+        }
+        for directory in [
+            "a",
+            "b",
+            "c",
+            "scope-sibling",
+            "scope/one",
+            "scope/two",
+            "scope/three",
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::fs::write(
+                root.join(directory).join("scope_fixture.rs"),
+                "// Workers remove jobs in priority order.\npub fn scope_marker() {}\n",
+            )
+            .unwrap();
+        }
+        std::fs::create_dir(root.join("empty")).unwrap();
+        root
+    }
+
+    fn subfolder_scope_search(ctx: &AppContext, params: serde_json::Value) -> serde_json::Value {
+        let mut req = semantic_request_with_id("subfolder-scope-test", "", 2);
+        req.params = params;
+        response_value(handle_semantic_search(&req, ctx))
+    }
+
+    fn subfolder_scope_paths(reply: &serde_json::Value) -> Vec<String> {
+        assert_eq!(reply["success"], true, "{reply}");
+        reply["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .map(|row| row["file"].as_str().expect("file").replace('\\', "/"))
+            .collect()
+    }
+
+    fn assert_subfolder_scope_page(reply: &serde_json::Value, count: usize) {
+        let paths = subfolder_scope_paths(reply);
+        assert_eq!(paths.len(), count, "{reply}");
+        assert!(
+            paths.iter().all(|path| path.starts_with("scope/")),
+            "{reply}"
+        );
+        assert!(reply.get("external_root").is_none(), "{reply}");
+    }
+
+    #[test]
+    fn subfolder_scope_exact_pattern_split_regex_and_filename() {
+        let project = tempfile::tempdir().unwrap();
+        let root = subfolder_scope_fixture(project.path(), true);
+        let ctx = test_context(&root);
+        aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+        for (params, route, lane) in [
+            (
+                serde_json::json!({"query": "scope_marker"}),
+                None,
+                Some("exact"),
+            ),
+            (
+                serde_json::json!({"pattern": "scope_marker"}),
+                Some("regex"),
+                None,
+            ),
+            (
+                serde_json::json!({"query": "scope_marker", "pattern": "scope_marker"}),
+                Some("split"),
+                Some("pattern_definition"),
+            ),
+            (
+                serde_json::json!({"query": "^pub fn scope_marke[r]"}),
+                Some("regex"),
+                None,
+            ),
+            (
+                serde_json::json!({"query": "scope_fixture.rs"}),
+                None,
+                Some("path_lookup"),
+            ),
+        ] {
+            let mut params = params;
+            params["topK"] = serde_json::json!(2);
+            let full = subfolder_scope_search(&ctx, params.clone());
+            assert_eq!(subfolder_scope_paths(&full).len(), 2, "{full}");
+            params["path"] = serde_json::json!("scope");
+            let filtered = subfolder_scope_search(&ctx, params);
+            if let Some(route) = route {
+                assert_eq!(filtered["interpreted_as"], route, "{filtered}");
+            }
+            if let Some(lane) = lane {
+                assert!(
+                    filtered["structuredContent"]["plan"]["selected_lanes"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&serde_json::json!(lane)),
+                    "{filtered}"
+                );
+            }
+            assert_subfolder_scope_page(&filtered, 2);
+        }
+    }
+
+    #[test]
+    fn subfolder_scope_plain_workspace_pages_and_empty_results() {
+        let project = tempfile::tempdir().unwrap();
+        let root = subfolder_scope_fixture(project.path(), false);
+        let ctx = test_context(&root);
+        aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+        let first = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({
+                "pattern": "scope_marker", "path": root.join("scope"), "topK": 2,
+            }),
+        );
+        assert_subfolder_scope_page(&first, 2);
+        let next = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({
+                "pattern": "scope_marker", "path": "scope", "topK": 2, "offset": 2,
+            }),
+        );
+        assert_subfolder_scope_page(&next, 1);
+        assert!(!subfolder_scope_paths(&first).contains(&subfolder_scope_paths(&next)[0]));
+        let empty = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({
+                "pattern": "scope_marker", "path": "empty", "topK": 2,
+            }),
+        );
+        assert_subfolder_scope_page(&empty, 0);
+        assert!(
+            empty["text"]
+                .as_str()
+                .unwrap()
+                .contains("[pattern: no match]"),
+            "{empty}"
+        );
+    }
+
+    #[test]
+    fn subfolder_scope_leaves_project_root_files_and_external_roots_unchanged() {
+        let project = tempfile::tempdir().unwrap();
+        let root = subfolder_scope_fixture(project.path(), true);
+        let external = tempfile::tempdir().unwrap();
+        let external = subfolder_scope_fixture(external.path(), false);
+        let ctx = test_context(&root);
+        aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+        let baseline = subfolder_scope_search(&ctx, serde_json::json!({"pattern": "scope_marker"}));
+        let paths = subfolder_scope_paths(&baseline);
+        assert_eq!(paths.len(), 7, "{baseline}");
+        for path in [root.clone(), root.join("scope/one/scope_fixture.rs")] {
+            let reply = subfolder_scope_search(
+                &ctx,
+                serde_json::json!({
+                    "pattern": "scope_marker", "path": path,
+                }),
+            );
+            assert_eq!(subfolder_scope_paths(&reply), paths, "{reply}");
+        }
+        let reply = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({
+                "pattern": "scope_marker", "path": external.join("scope"),
+            }),
+        );
+        assert_eq!(
+            reply["external_root"],
+            serde_json::json!(external.join("scope")),
+            "{reply}"
+        );
+        assert_eq!(subfolder_scope_paths(&reply).len(), 3, "{reply}");
+    }
+
+    #[test]
+    fn subfolder_scope_ready_meaning_index_supplies_a_full_page() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = subfolder_scope_fixture(project.path(), true);
+        let (root, ctx) = data_layer_context(&root, storage.path());
+        let _fill =
+            aft_engine::test_bridge::display_data::meaning::fill_with_constant_vectors_for_test(
+                &root, 2,
+            );
+        wait_for_data_semantic(&ctx, |data| {
+            data.serving()
+                .is_some_and(|meaning| meaning.coverage().pending.is_empty())
+        });
+        let query = "how does the scheduler drain the queue";
+        let reply = with_precomputed_query_vector(query, vec![1.0, 0.0], || {
+            subfolder_scope_search(
+                &ctx,
+                serde_json::json!({
+                    "query": query, "path": "scope", "topK": 2,
+                }),
+            )
+        });
+        assert_eq!(reply["semantic_status"], "ready", "{reply}");
+        assert!(
+            reply["structuredContent"]["plan"]["selected_lanes"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("semantic")),
+            "{reply}"
+        );
+        assert_subfolder_scope_page(&reply, 2);
+    }
+
     /// A file past `semantic.max_files` has no vectors, so the search cannot
     /// find it. Once every admitted file is embedded the reply still names
     /// that gap instead of reading as complete.
