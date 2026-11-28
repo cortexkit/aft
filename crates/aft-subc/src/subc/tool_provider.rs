@@ -9229,9 +9229,8 @@ pub(in crate::subc) mod route_tests {
         let renamed: Vec<_> = METADATA
             .iter()
             .filter_map(|(bare, _, _)| {
-                crate::tool_gate::canonical_tool_name(bare)
-                    .filter(|plugin| plugin != bare)
-                    .map(|plugin| (*bare, plugin))
+                let plugin = runner_tool_name(bare);
+                (plugin != *bare).then_some((*bare, plugin))
             })
             .collect();
         let arguments = |bare: &str| match bare {

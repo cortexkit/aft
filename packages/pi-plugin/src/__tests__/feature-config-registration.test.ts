@@ -121,7 +121,7 @@ describe("Pi/OMP feature-config registration", () => {
 
   test("Pi and OMP do not expose status or a patch tool", () => {
     for (const harness of ["pi", "omp"] as const) {
-      const names = registeredNames({}, harness);
+      const names = registeredNames({ disabled_tools: [] }, harness);
       expect(names).not.toContain("status");
       expect(names).not.toContain("patch");
       expect(names).not.toContain("apply_patch");

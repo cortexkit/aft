@@ -1230,26 +1230,32 @@ mod tests {
             ),
             None
         );
-        // The snapshot predates the bash companion tools, which the catalog
-        // appends after `safety`.
-        expected["provides"][0]["tools"]
+        // Project the original HELLO snapshot onto the current inventory.
+        let tools = expected["provides"][0]["tools"]
             .as_array_mut()
-            .expect("tool provider tools")
-            .extend(
-                [
-                    ("bash_status", "pure"),
-                    ("bash_kill", "mutating"),
-                    ("bash_write", "mutating"),
-                ]
-                .map(|(name, mode)| {
-                    json!({
-                        "name": name,
-                        "description": "<embedded description>",
-                        "execution_mode": mode,
-                        "schema": "<embedded schema>",
-                    })
-                }),
-            );
+            .expect("tool provider tools");
+        tools.retain(|tool| tool["name"] != "status");
+        for tool in tools
+            .iter_mut()
+            .filter(|tool| tool["name"] == "apply_patch")
+        {
+            tool["name"] = json!("patch");
+        }
+        tools.extend(
+            [
+                ("bash_status", "pure"),
+                ("bash_kill", "mutating"),
+                ("bash_write", "mutating"),
+            ]
+            .map(|(name, mode)| {
+                json!({
+                    "name": name,
+                    "description": "<embedded description>",
+                    "execution_mode": mode,
+                    "schema": "<embedded schema>",
+                })
+            }),
+        );
         assert_eq!(actual, expected);
     }
 
