@@ -711,6 +711,14 @@ class ToolSchemaFenceTests(unittest.TestCase):
         head["zoom"]["properties"] = {"batch": {"type": "array"}}
         self.assertEqual(self.classify(head), "non_ranking")
 
+    def test_patch_rename_and_status_removal_are_non_ranking(self) -> None:
+        self.base["apply_patch"] = {"type": "object", "properties": {"patchText": {"type": "string"}}}
+        self.base["status"] = {"type": "object", "properties": {}}
+        head = copy.deepcopy(self.base)
+        head["patch"] = head.pop("apply_patch")
+        del head["status"]
+        self.assertEqual(self.classify(head), "non_ranking")
+
     def test_search_schema_change_stays_fenced(self) -> None:
         head = copy.deepcopy(self.base)
         head["search"]["properties"]["query"]["description"] = "New search guidance"

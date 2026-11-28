@@ -120,7 +120,7 @@ TOOL_SCHEMA_PATHS = (
 # Only these known tool entries can be excluded from the search surface. New
 # catalog keys remain shared until reviewed, rather than silently bypassing it.
 NON_SEARCH_SCHEMA_ENTRIES = frozenset({
-    "status", "bash", "powershell", "read", "write", "edit", "apply_patch",
+    "status", "bash", "powershell", "read", "write", "edit", "apply_patch", "patch",
     "grep", "glob", "outline", "zoom", "inspect", "callgraph", "conflicts",
     "ast_search", "ast_replace", "delete", "move", "import", "safety",
     "bash_status", "bash_kill", "bash_write",

@@ -333,10 +333,16 @@ mod tests {
         assert!(legacy.check_pin(&legacy_pin).unwrap());
         assert_eq!(current.template, legacy.template);
         assert_eq!(current.record_schema, legacy.record_schema);
-        assert_eq!(
-            current.template["row"]["catalog"]["digest"],
-            current::CATALOG_DIGEST
-        );
+        for (slot, source) in [
+            ("row", include_str!("tool_views/patch.row.ui")),
+            ("page", include_str!("tool_views/patch.page.ui")),
+        ] {
+            assert_eq!(
+                current.template[slot]["catalog"]["digest"],
+                current::CATALOG_DIGEST
+            );
+            assert_eq!(current.template[slot]["source"], source);
+        }
         assert!(!current.template.to_string().contains("apply_patch"));
         assert!(bus_snapshot().iter().any(|(pin, _)| pin == &new_pin));
     }
