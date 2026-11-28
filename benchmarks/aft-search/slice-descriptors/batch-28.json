@@ -2,11 +2,16 @@
   "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
-  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "harness-goldens",
+    "profile-grammar",
+    "packages/opencode-plugin/src/__tests__/permission-layer-audit.test.ts"
+  ],
   "schema_description_change": {
     "before": "fb03f2fd0877263b017debcbdfb36ae46ff7552297f8eeadc4c65cbd6d186fad",
     "after": "cf3d377cb68989860d3bdc350982b3dd46282554372ce7fc743eddebc609740e",
     "reason": "The path description now explains that a current-project folder scopes the search."
   },
-  "note": "Rust macro definitions are visible to outline and zoom but excluded from semantic search chunks. Only an explicit in-project folder changes search candidate scope. The shell, daemon, watcher, and other tool catalog changes do not change search ranking. Unscoped benchmark rows must stay byte-identical."
+  "note": "Rust macro definitions are visible to outline and zoom but excluded from semantic search chunks. Only an explicit in-project folder changes search candidate scope. Async cached Git discovery leaves OpenCode permission rules unchanged; the backup change measures retry sleeps in a test only. The shell, daemon, watcher, and other tool catalog changes do not change search ranking. Unscoped benchmark rows must stay byte-identical."
 }

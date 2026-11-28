@@ -606,7 +606,8 @@ async function probeGitRoot(cwd: string): Promise<{ root?: string } | undefined>
             error.code === 128 &&
             stderr.startsWith("fatal: not a git repository (or any ")
           ) {
-            // An ordinary negative result can be cached; a failed spawn or trust check cannot.
+            // An ordinary "not a git repository" answer can be cached; any other error,
+            // including a failed spawn or git refusing the directory, cannot.
             resolve({});
           } else {
             resolve(undefined);
