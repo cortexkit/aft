@@ -235,13 +235,12 @@ pub(super) fn describe() -> Value {
 // Each tool has explicit tags and result permissions: read and bash prohibit
 // replacement of line-addressed output, while powershell permits replacement.
 pub(super) const METADATA: &[(&str, &str, bool)] = &[
-    ("status", "", false),
     ("bash", "shell.exec/v1", true),
     ("powershell", "shell.exec/v1", false),
     ("read", "code.read/v1", true),
     ("write", "code.edit/v1", false),
     ("edit", "code.edit/v1", false),
-    ("apply_patch", "code.edit/v1", false),
+    ("patch", "code.edit/v1", false),
     ("grep", "code.search/v1", false),
     ("glob", "code.search/v1", false),
     ("search", "code.search/v1", false),
@@ -634,7 +633,7 @@ fn catalog_entry(
 }
 
 /// The entries a runner head is served in place of, or beside, the `head`
-/// preset's own (see [`runner_head_keeps`] for what marks a runner head).
+/// preset's own when its catalog request names a model.
 /// Like the preset tables they are fixed at build time, so their digests and
 /// validators never need request-scoped rebuilding.
 struct RunnerHeadTools {
@@ -795,8 +794,8 @@ pub(super) fn validate_catalog_request_with_default(
         None => default,
     };
     // `model` is the one parameter this validator accepts: AFT advertises
-    // `tool-catalog-model/v1`, and a `head` catalog picks its edit tools by
-    // it (see `runner_head_keeps`). A malformed selector is refused by name.
+    // `tool-catalog-model/v1` and picks its edit tools by model. A malformed
+    // selector is refused by name.
     check_model_param(&request.params)?;
     if let Some((key, _)) = request
         .params
@@ -1056,7 +1055,15 @@ fn tool_references(text: &str, served: &[String]) -> Vec<ToolReference> {
 /// Whether the served name `served` is the catalog tool `bare` under the name
 /// the plugins register it as (`ast_grep_search` for `ast_search`).
 fn same_tool(served: &str, bare: &str) -> bool {
-    crate::tool_gate::canonical_tool_name(bare).is_some_and(|canonical| canonical == served)
+    runner_tool_name(bare) == served
+}
+
+fn runner_tool_name(name: &str) -> &str {
+    // The configuration key still names OpenCode 1's slot.
+    if name == "patch" {
+        return name;
+    }
+    crate::tool_gate::canonical_tool_name(name).unwrap_or(name)
 }
 
 fn names_absent_tool(text: &str, served: &[String]) -> bool {
@@ -1258,14 +1265,14 @@ struct RenderOptions {
     head: HeadSettings,
 }
 
-/// Whether a model gets `apply_patch` in place of `edit` and `write`.
+/// Whether a model gets `patch` in place of `edit` and `write`.
 ///
 /// This is the rule OpenCode's host uses to choose its edit tools (`usePatch`
 /// in OpenCode's `packages/opencode/src/tool/registry.ts`): the model id
 /// contains `gpt-` and contains neither `oss` nor `gpt-4`. It is applied here
 /// without regard to case, so a runner head and an OpenCode head on the same
 /// model are offered the same edit tools.
-pub(crate) fn model_uses_apply_patch(model_id: &str) -> bool {
+pub(crate) fn model_uses_patch(model_id: &str) -> bool {
     let id = model_id.to_ascii_lowercase();
     id.contains("gpt-") && !id.contains("oss") && !id.contains("gpt-4")
 }
@@ -1276,24 +1283,11 @@ fn requested_model_id(request: &CatalogRequest) -> Option<&str> {
     request.params.get("model")?.get("model")?.as_str()
 }
 
-/// Whether a runner head's `head` catalog keeps `name`.
-///
-/// The model in the request is what marks a runner head. The OpenCode and Pi
-/// plugin heads never fetch this catalog (they register their own tools and
-/// only send calls), and Prefrontal core sends `params.model` only when it
-/// fetches the catalog for a runner head, never on a capability-filter
-/// request. A runner head gets the same AFT tools as an OpenCode head on the
-/// same model and settings: one edit-tool family, chosen by
-/// [`model_uses_apply_patch`]; no `status` tool, which the OpenCode plugin
-/// does not register; `bash_watch` while background bash is on; the hashline
-/// `edit` in hashline edit mode; and every tool under the name the plugin
-/// registers it as ([`crate::tool_gate::canonical_tool_name`]). A request
-/// without a model (an older core, a read-only display route) keeps every
-/// tool and name, as before.
-fn runner_head_keeps(name: &str, uses_patch: bool) -> bool {
+/// A catalog with a model offers only one editing family. A model-less
+/// catalog keeps both families so older callers can still choose either one.
+fn model_keeps(name: &str, uses_patch: bool) -> bool {
     match name {
-        "status" => false,
-        "apply_patch" => uses_patch,
+        "patch" => uses_patch,
         "edit" | "write" => !uses_patch,
         _ => true,
     }
@@ -1358,14 +1352,16 @@ fn render_catalog(
         runon,
         revision_reads,
     ));
-    // For a runner head, whether its model gets `apply_patch`.
-    let runner_head = (preset == CatalogPreset::Head)
-        .then(|| requested_model_id(&request).map(model_uses_apply_patch))
-        .flatten();
-    if let Some(uses_patch) = runner_head {
+    let model = requested_model_id(&request);
+    if let Some(model) = model {
+        let uses_patch = model_uses_patch(model);
         answer
             .tools
-            .retain(|tool| runner_head_keeps(&tool.name, uses_patch));
+            .retain(|tool| model_keeps(&tool.name, uses_patch));
+    }
+    // Only model-aware heads follow OpenCode's naming and shell/edit settings.
+    let runner_head = model.filter(|_| preset == CatalogPreset::Head);
+    if runner_head.is_some() {
         // As in the worker preset, `bash_watch` waits on the task ids `bash`
         // hands back, so it sits beside `bash_status` and is served only where
         // its own disable key and `bash` both leave it reachable.
@@ -1408,8 +1404,9 @@ fn render_catalog(
             .tools
             .retain(|tool| super::carrier_read_only::allowed(&tool.name));
         for tool in &mut answer.tools {
-            if let Some(canonical) = crate::tool_gate::canonical_tool_name(&tool.name) {
-                tool.name = canonical.into();
+            let name = runner_tool_name(&tool.name);
+            if name != tool.name {
+                tool.name = name.into();
             }
         }
     }
@@ -1454,8 +1451,9 @@ fn render_catalog(
     }
     if runner_head.is_some() {
         for tool in &mut answer.tools {
-            if let Some(canonical) = crate::tool_gate::canonical_tool_name(&tool.name) {
-                tool.name = canonical.into();
+            let name = runner_tool_name(&tool.name);
+            if name != tool.name {
+                tool.name = name.into();
             }
         }
     }
@@ -4418,28 +4416,26 @@ fn head_catalog_name(name: &str) -> Option<&'static str> {
     METADATA
         .iter()
         .map(|(bare, _, _)| *bare)
-        .find(|bare| *bare != name && crate::tool_gate::canonical_tool_name(bare) == Some(name))
+        .find(|bare| *bare != name && runner_tool_name(bare) == name)
 }
 
-/// Give a head's call made by a runner-head name the catalog tool it names.
-///
-/// Every v1 call is passed through here where it is decoded, before anything
-/// admits, records or dispatches it, so the rest of the call path only sees
-/// catalog names. The call names no model, so a head's call is renamed
-/// whichever catalog its head fetched; worker and reader calls, whose
-/// catalogs keep the catalog names, are not. A schema pin names its tool
-/// too, so a pin naming the call's tool is renamed with it.
+/// Normalize a runner's tool name before admission, recording and dispatch.
+/// Heads may use their plugin-style names; any preset may send the old patch
+/// spelling from a pinned catalog. A matching schema pin is renamed with it.
 pub(super) fn route_head_call_name(
     call: &mut cortexkit_role_tool_provider::call::ToolCallRequest,
     scoped_route: bool,
 ) -> Option<String> {
-    if !matches!(
+    let catalog_name = if call.name == "apply_patch" {
+        "patch"
+    } else if matches!(
         resolve_caller_role(call.preset.as_deref(), scoped_route, false),
         Ok(CallerRole::Head)
     ) {
+        head_catalog_name(&call.name)?
+    } else {
         return None;
-    }
-    let catalog_name = head_catalog_name(&call.name)?;
+    };
     let renamed_pin = call
         .schema_pin
         .as_deref()
@@ -4532,13 +4528,12 @@ mod tests {
             CallMode,
         };
         let table = [
-            ("status", false),
             ("bash", false),
             ("powershell", false),
             ("read", true),
             ("write", false),
             ("edit", false),
-            ("apply_patch", false),
+            ("patch", false),
             ("grep", true),
             ("glob", true),
             ("search", true),
@@ -4647,10 +4642,7 @@ mod tests {
         for preset in [CatalogPreset::Head, CatalogPreset::Worker] {
             for (base, remote, revision) in build_tools(preset) {
                 for tool in std::iter::once(base).chain(remote).chain(revision) {
-                    if !matches!(
-                        tool.name.as_str(),
-                        "bash" | "edit" | "write" | "apply_patch"
-                    ) {
+                    if !matches!(tool.name.as_str(), "bash" | "edit" | "write" | "patch") {
                         continue;
                     }
                     let pin = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
@@ -4689,7 +4681,8 @@ mod tests {
 
     #[test]
     fn admission_requires_session() {
-        let error = admit_plain(&call("status", json!({})), &[], true, "", true).unwrap_err();
+        let error =
+            admit_plain(&call("grep", json!({"pattern":"x"})), &[], true, "", true).unwrap_err();
         assert_eq!(error.code, errors::INVALID_REQUEST);
         assert_eq!(error.detail.unwrap()["field"], "session");
     }
@@ -4697,7 +4690,7 @@ mod tests {
     #[test]
     fn admission_refuses_arguments_outside_served_schema() {
         let error = admit_plain(
-            &call("status", json!({"not_served": true})),
+            &call("grep", json!({"pattern":"x", "not_served": true})),
             &[],
             true,
             "session",
@@ -4731,7 +4724,7 @@ mod tests {
 
     #[test]
     fn admission_refuses_malformed_schema_pin() {
-        let mut request = call("status", json!({}));
+        let mut request = call("grep", json!({"pattern":"x"}));
         request.schema_pin = Some("malformed".into());
         let error = admit_plain(&request, &[], true, "session", true).unwrap_err();
         assert_eq!(error.code, errors::INVALID_REQUEST);
@@ -5007,14 +5000,14 @@ mod tests {
     #[test]
     fn metadata_is_a_bijection_with_host_manifest_and_disable_keys() {
         let expected: BTreeSet<_> = METADATA.iter().map(|(name, _, _)| *name).collect();
-        assert_eq!(expected.len(), 24);
+        assert_eq!(expected.len(), 23);
         for available in [false, true] {
             let inventory = tools(&[], available);
-            assert_eq!(inventory.len(), if available { 24 } else { 23 });
+            assert_eq!(inventory.len(), if available { 23 } else { 22 });
             for tool in &inventory {
                 assert!(expected.contains(tool.name.as_str()));
                 assert_eq!(tool.semantics, if tool.name == "bash" { 3 } else { 1 });
-                assert_eq!(tool.capabilities.is_empty(), tool.name == "status");
+                assert!(!tool.capabilities.is_empty());
                 assert_eq!(
                     tool.result_ops,
                     matches!(tool.name.as_str(), "read" | "bash")
@@ -5027,13 +5020,10 @@ mod tests {
                     schema_digest(&tool.input_schema).unwrap(),
                     tool.schema_digest
                 );
-                if let Some(key) = crate::tool_gate::canonical_tool_name(&tool.name) {
-                    let filtered = tools(&[key.into()], available);
-                    assert!(!filtered.iter().any(|entry| entry.name == tool.name));
-                    assert_eq!(filtered.len(), inventory.len() - 1);
-                } else {
-                    assert_eq!(tool.name, "status");
-                }
+                let key = crate::tool_gate::canonical_tool_name(&tool.name).unwrap();
+                let filtered = tools(&[key.into()], available);
+                assert!(!filtered.iter().any(|entry| entry.name == tool.name));
+                assert_eq!(filtered.len(), inventory.len() - 1);
             }
             if available {
                 assert_eq!(
@@ -6140,10 +6130,10 @@ mod tests {
         }
     }
 
-    /// The rule OpenCode's host uses to give a model `apply_patch` instead of
+    /// The rule OpenCode's host uses to give a model `patch` instead of
     /// `edit` and `write`, checked on real model ids and without regard to case.
     #[test]
-    fn apply_patch_goes_to_gpt_models_except_oss_and_gpt_4() {
+    fn patch_goes_to_gpt_models_except_oss_and_gpt_4() {
         for (model, uses_patch) in [
             ("gpt-6.1-sol", true),
             ("gpt-6", true),
@@ -6156,7 +6146,7 @@ mod tests {
             ("gemini-3-pro", false),
             ("kimi-k3", false),
         ] {
-            assert_eq!(model_uses_apply_patch(model), uses_patch, "{model}");
+            assert_eq!(model_uses_patch(model), uses_patch, "{model}");
         }
     }
 
@@ -6171,9 +6161,7 @@ mod tests {
 
     /// The name a runner head's catalog serves a catalog tool under.
     fn plugin_name(bare: &str) -> String {
-        crate::tool_gate::canonical_tool_name(bare)
-            .unwrap_or(bare)
-            .to_string()
+        runner_tool_name(bare).to_string()
     }
 
     /// A runner head gets one edit family chosen by its model, no `status`,
@@ -6183,13 +6171,12 @@ mod tests {
     /// it was not offered.
     #[test]
     fn a_runner_head_gets_its_models_edit_tools_and_the_plugin_names() {
-        const EDIT_FAMILY: [&str; 3] = ["edit", "write", "apply_patch"];
+        const EDIT_FAMILY: [&str; 3] = ["edit", "write", "patch"];
         for available in [false, true] {
             let without = catalog(preset_request("head"), &[], available).unwrap();
-            assert!(names(&without).contains(&"status".to_string()));
             for (model, served_edit_tools) in [
-                ("gpt-5.5", &["apply_patch"][..]),
-                ("gpt-6.1-sol", &["apply_patch"][..]),
+                ("gpt-5.5", &["patch"][..]),
+                ("gpt-6.1-sol", &["patch"][..]),
                 ("claude-opus-5-5", &["write", "edit"][..]),
                 ("gpt-oss-120b", &["write", "edit"][..]),
                 ("kimi-k3", &["write", "edit"][..]),
@@ -6198,9 +6185,8 @@ mod tests {
                 let mut expected: Vec<String> = names(&without)
                     .into_iter()
                     .filter(|name| {
-                        name != "status"
-                            && (!EDIT_FAMILY.contains(&name.as_str())
-                                || served_edit_tools.contains(&name.as_str()))
+                        !EDIT_FAMILY.contains(&name.as_str())
+                            || served_edit_tools.contains(&name.as_str())
                     })
                     .map(|name| plugin_name(&name))
                     .collect();
@@ -6251,9 +6237,6 @@ mod tests {
                                 tool["name"]
                             );
                         }
-                        if *name == "apply_patch" {
-                            assert!(!text.contains(name), "{model}: {}", tool["name"]);
-                        }
                     }
                     for bare in &renamed {
                         for (before, after) in BARE_TOOL_REFERENCE_FORMS {
@@ -6293,35 +6276,100 @@ mod tests {
         }
     }
 
-    /// `status` leaves only a runner head's catalog: a head without a model
-    /// (an older core, a read-only display route) and every worker keep it.
     #[test]
-    fn only_a_runner_head_loses_the_status_tool() {
-        let has_status = |request: Value| {
-            names(&catalog(request, &[], true).unwrap()).contains(&"status".to_string())
-        };
-        assert!(has_status(json!({})));
-        assert!(has_status(preset_request("head")));
-        assert!(has_status(preset_request("worker")));
-        assert!(has_status(model_request("worker", "gpt-5.5")));
-        assert!(!has_status(model_request("head", "gpt-5.5")));
-        assert!(!has_status(model_request("head", "claude-opus-5-5")));
-        let mut presetless = model_request("head", "gemini-3-pro");
-        presetless.as_object_mut().unwrap().remove("preset");
-        presetless.as_object_mut().unwrap().remove("system_text");
-        assert!(!has_status(presetless));
+    fn catalog_tools_match_the_preset_and_model_matrix() {
+        let reader = [
+            "read",
+            "grep",
+            "glob",
+            "search",
+            "outline",
+            "zoom",
+            "callgraph",
+            "inspect",
+        ];
+        let bare_extras = [
+            "conflicts",
+            "ast_search",
+            "ast_replace",
+            "delete",
+            "move",
+            "import",
+            "safety",
+        ];
+        let head_names = [
+            "read",
+            "grep",
+            "glob",
+            "aft_search",
+            "aft_outline",
+            "aft_zoom",
+            "aft_callgraph",
+            "aft_inspect",
+            "aft_conflicts",
+            "ast_grep_search",
+            "ast_grep_replace",
+            "aft_delete",
+            "aft_move",
+            "aft_import",
+            "aft_safety",
+        ];
+        for preset in ["head", "worker", "reader"] {
+            for (model, edits) in [
+                (Some("gpt-5.5"), &["patch"][..]),
+                (Some("claude-opus-5-5"), &["edit", "write"][..]),
+                (None, &["edit", "write", "patch"][..]),
+            ] {
+                let request = model.map_or_else(
+                    || preset_request(preset),
+                    |model| model_request(preset, model),
+                );
+                let mut expected = if preset == "head" && model.is_some() {
+                    head_names.to_vec()
+                } else {
+                    reader.to_vec()
+                };
+                if preset != "reader" {
+                    expected.extend([
+                        "bash",
+                        "powershell",
+                        "bash_status",
+                        "bash_kill",
+                        "bash_write",
+                    ]);
+                    if preset == "worker" || model.is_some() {
+                        expected.push("bash_watch");
+                    }
+                    if preset == "worker" || model.is_none() {
+                        expected.extend(bare_extras);
+                    }
+                    expected.extend(edits.iter().copied());
+                }
+                expected.sort_unstable();
+                let reply = catalog(request, &[], true).unwrap();
+                let mut actual = names(&reply);
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "{preset} {model:?}");
+                assert!(
+                    !reply.to_string().contains("apply_patch"),
+                    "{preset} {model:?}"
+                );
+            }
+        }
+        assert!(!names(&catalog(json!({}), &[], true).unwrap())
+            .iter()
+            .any(|name| name == "status"));
     }
 
-    /// The model is applied only to the `head` preset. A worker or reader
-    /// request may name one, and is answered byte for byte as without it.
     #[test]
-    fn a_model_on_a_worker_or_reader_request_changes_nothing() {
-        for preset in ["worker", "reader"] {
-            assert_eq!(
-                catalog(model_request(preset, "gpt-5.5"), &[], true).unwrap(),
-                catalog(preset_request(preset), &[], true).unwrap(),
-                "{preset}"
-            );
+    fn catalog_legacy_disable_key_hides_patch() {
+        for preset in ["head", "worker"] {
+            let request = model_request(preset, "gpt-5.5");
+            assert!(names(&catalog(request.clone(), &[], true).unwrap())
+                .iter()
+                .any(|name| name == "patch"));
+            let filtered = catalog(request, &["apply_patch".into()], true).unwrap();
+            assert!(!names(&filtered).iter().any(|name| name == "patch"));
         }
     }
 
@@ -6765,7 +6813,7 @@ mod tests {
         assert_eq!(
             errors::invalid_request_field(
                 &admit_plain(
-                    &call("status", json!({"preset": "worker"})),
+                    &call("grep", json!({"pattern":"x", "preset": "worker"})),
                     &[],
                     true,
                     "session",
@@ -6777,7 +6825,7 @@ mod tests {
         );
         // Through admission, the call's own `preset` member decides.
         let with_preset = |preset: Option<&str>| {
-            let mut request = call("status", json!({}));
+            let mut request = call("safety", json!({"op":"list"}));
             request.preset = preset.map(str::to_string);
             request
         };
@@ -6945,7 +6993,7 @@ mod tests {
         // The same tools stay admitted for every other role.
         for role in [CallerRole::Head, CallerRole::Worker] {
             assert!(admit_as(
-                &call("status", json!({})),
+                &call("safety", json!({"op":"list"})),
                 &[],
                 true,
                 "session",
@@ -7279,12 +7327,7 @@ pub(in crate::subc) mod route_tests {
 
         let tools: Vec<_> = tools_for_session(CatalogPreset::Head, &[], false, true, false)
             .into_iter()
-            .filter(|tool| {
-                matches!(
-                    tool.name.as_str(),
-                    "bash" | "edit" | "write" | "apply_patch"
-                )
-            })
+            .filter(|tool| matches!(tool.name.as_str(), "bash" | "edit" | "write" | "patch"))
             .collect();
         assert_eq!(tools.len(), 4);
         let pins: Vec<_> = tools
@@ -9947,7 +9990,7 @@ pub(in crate::subc) mod route_tests {
         let _guard = EXCHANGE_LOCK.lock().await;
         ACTIONS.store(0, Ordering::SeqCst);
         let reply = exchange_with_scope(
-            json!({"name":"status", "arguments":{}}),
+            json!({"name":"grep", "arguments":{"pattern":"x"}}),
             RouteRole::ToolProviderV1,
             "session",
             vec![],
@@ -10711,7 +10754,7 @@ pub(in crate::subc) mod route_tests {
                 for scope in [None, Some(stamp("worker")), Some(stamp("head"))] {
                     ACTIONS.store(0, Ordering::SeqCst);
                     let scoped = scope.is_some();
-                    let mut body = json!({"name": "status", "arguments": {}});
+                    let mut body = json!({"name": "grep", "arguments": {"pattern":"x"}});
                     if let Some(preset) = preset {
                         body["preset"] = json!(preset);
                     }

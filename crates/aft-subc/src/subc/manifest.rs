@@ -332,7 +332,6 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
         .provides(vec![
             ProviderRole::ToolProvider {
                 tools: [
-                    Some(tool("status")),
                     Some(tool("bash")),
                     powershell_available.then(|| tool("powershell")),
                 ]
@@ -342,7 +341,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                     tool("read"),
                     tool("write"),
                     tool("edit"),
-                    tool("apply_patch"),
+                    tool("patch"),
                     tool("grep"),
                     tool("glob"),
                     tool("search"),
@@ -604,13 +603,12 @@ mod tests {
     }
 
     const CORE_TOOLS: &[&str] = &[
-        "status",
         "bash",
         "powershell",
         "read",
         "write",
         "edit",
-        "apply_patch",
+        "patch",
         "grep",
         "glob",
         "search",
@@ -716,17 +714,8 @@ mod tests {
             assert_eq!(by_name[name].schema["required"][0], "path", "{name}");
         }
 
-        let status = &by_name["status"].schema;
-        assert_eq!(
-            status.get("properties").and_then(|v| v.as_object()),
-            Some(&serde_json::Map::new()),
-            "status schema must have empty properties"
-        );
-        assert_eq!(
-            status.get("additionalProperties").and_then(|v| v.as_bool()),
-            Some(false),
-            "status schema must forbid additionalProperties"
-        );
+        assert!(!by_name.contains_key("status"));
+        assert!(!by_name.contains_key("apply_patch"));
     }
 
     /// A consumer may select `write` without `edit`, so the manifest's write
@@ -750,10 +739,10 @@ mod tests {
             "{edit}"
         );
         // A self reference stays.
-        let apply_patch = manifest_tool_description("apply_patch").unwrap();
+        let patch = manifest_tool_description("patch").unwrap();
         assert!(
-            apply_patch.starts_with("Use the `apply_patch` tool to edit files."),
-            "{apply_patch}"
+            patch.starts_with("Use the `patch` tool to edit files."),
+            "{patch}"
         );
     }
 
@@ -1036,7 +1025,6 @@ mod tests {
         // Readers warm AFT's own index/cache/symbol artifacts (internal ctx
         // mutation), not the user's observable workspace, so they are Pure.
         for name in [
-            "status",
             "read",
             "grep",
             "glob",
@@ -1061,7 +1049,7 @@ mod tests {
             "powershell",
             "write",
             "edit",
-            "apply_patch",
+            "patch",
             "ast_replace",
             "delete",
             "move",

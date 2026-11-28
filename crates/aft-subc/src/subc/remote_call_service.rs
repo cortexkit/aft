@@ -304,7 +304,11 @@ impl Service {
             .map(|stamp| self.scopes.begin_work(stamp))
             .unwrap_or_default();
         let received_at = ledger::now_ms();
-        let tool = body.get("name").and_then(Value::as_str).map(str::to_owned);
+        let tool = body
+            .get("name")
+            .and_then(Value::as_str)
+            .map(dispatch::public_name)
+            .map(str::to_owned);
         // Start the insert at ingress so a connection teardown that drops the
         // response job cannot erase an already received call from the audit.
         let insert = {

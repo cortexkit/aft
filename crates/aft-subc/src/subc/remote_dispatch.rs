@@ -29,13 +29,24 @@ fn edit_operation(wire_name: &str) -> Option<&'static str> {
     match crate::tool_gate::canonical_tool_name(wire_name)? {
         "write" => Some("write"),
         "edit" => Some("edit"),
-        "apply_patch" => Some("apply_patch"),
+        "apply_patch" => Some("patch"),
         "aft_delete" => Some("delete"),
         "aft_move" => Some("move"),
         "aft_import" => Some("import"),
         "ast_grep_replace" => Some("ast_replace"),
         "bash" => Some("bash"),
         _ => None,
+    }
+}
+
+/// Use the current name in consent cards and audit rows. Leave the original
+/// request untouched: pin validation checks the name in the sender's catalog,
+/// and replay compares the hash of the request to the one first received.
+pub(super) fn public_name(wire_name: &str) -> &str {
+    if edit_operation(wire_name) == Some("patch") {
+        "patch"
+    } else {
+        wire_name
     }
 }
 
@@ -137,7 +148,7 @@ impl FileTool {
             session,
             folder,
             mode,
-            tool: call.name,
+            tool: public_name(&call.name).to_owned(),
             args_hash: digest,
         };
         Ok((

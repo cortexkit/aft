@@ -760,7 +760,7 @@ fn created_deleted_moved_and_repeated_hunks_count_actual_final_states() {
 
 #[test]
 fn exact_file_producer_matches_frozen_example_before_the_canonical_limit() {
-    for tool in ["write", "apply_patch", "edit"] {
+    for tool in ["write", "patch", "apply_patch", "edit"] {
         let f = fixture(tool, &format!("display-file-exact-{tool}"));
         let _active = enter(Some(&f.key));
         let path = f._dir.path().join("src/a.rs");

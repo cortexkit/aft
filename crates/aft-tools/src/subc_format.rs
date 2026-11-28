@@ -425,7 +425,7 @@ pub(crate) fn format_response_unbounded(
     let mut text = match bare_name {
         "edit" => format_edit_response(data),
         "write" => format_write_response(data),
-        "apply_patch" => format_apply_patch(data),
+        "patch" | "apply_patch" => format_apply_patch(data),
         "read" => format_read(data, ctx.agent_specified_range),
         "grep" => format_grep(data),
         "glob" => format_glob_response(data),

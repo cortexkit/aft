@@ -315,16 +315,22 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
             } else {
                 variant.version.unwrap().major
             };
-            assert_eq!(shipped_major(&pin), Some(major), "{pin}");
+            let recorded = if variant.name == "patch" {
+                legacy_admission_major(&pin)
+            } else {
+                shipped_major(&pin)
+            };
+            assert_eq!(recorded, Some(major), "{pin}");
         }
     }
     assert_eq!(names, VERSIONS.iter().map(|(name, _)| *name).collect());
     for pin in crate::subc::tool_views::SHIPPED.keys() {
-        assert!(SHIPPED.contains_key(pin), "{pin}");
+        assert!(legacy_admission_major(pin).is_some(), "{pin}");
     }
     for key in SHIPPED.keys() {
+        let tool = SchemaPin::parse(key).unwrap().tool;
         assert!(
-            names.contains(SchemaPin::parse(key).unwrap().tool.as_str()),
+            names.contains(tool.as_str()) || matches!(tool.as_str(), "status" | "apply_patch"),
             "{key}"
         );
     }

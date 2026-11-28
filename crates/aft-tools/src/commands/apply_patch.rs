@@ -192,7 +192,11 @@ fn resolve_path(
 ) -> Result<ResolvedPath, Response> {
     // Checked on the raw spelling: once joined onto the project root below,
     // `issue://7` no longer looks like a GitHub address.
-    crate::commands::github_comments::reject_github_resource_path(&req.id, "apply_patch", path)?;
+    crate::commands::github_comments::reject_github_resource_path(
+        &req.id,
+        req.host_tool_names().patch(),
+        path,
+    )?;
     let input = resolve_patch_input(ctx, path);
     let validated = if preserve_final_component {
         ctx.validate_write_location(&req.id, &input)?
@@ -250,6 +254,8 @@ fn reject_symlink_leaf(
     path: &str,
     resolved: &ResolvedPath,
 ) -> Result<(), Response> {
+    let names = req.host_tool_names();
+    let tool = names.patch();
     let metadata = match fs::symlink_metadata(&resolved.abs) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -257,7 +263,7 @@ fn reject_symlink_leaf(
             return Err(Response::error(
                 &req.id,
                 "io_error",
-                format!("apply_patch: failed to inspect '{path}': {error}"),
+                format!("{tool}: failed to inspect '{path}': {error}"),
             ));
         }
     };
@@ -266,7 +272,7 @@ fn reject_symlink_leaf(
         return Err(Response::error(
             &req.id,
             "invalid_request",
-            format!("apply_patch: refusing to {action} '{path}'; symlink undo is not supported"),
+            format!("{tool}: refusing to {action} '{path}'; symlink undo is not supported"),
         ));
     }
 
@@ -1845,7 +1851,10 @@ pub fn handle_apply_patch(req: &RawRequest, ctx: &AppContext) -> Response {
             return Response::error(
                 &req.id,
                 "invalid_request",
-                "apply_patch: missing required param 'patch_text'",
+                format!(
+                    "{}: missing required param 'patch_text'",
+                    req.host_tool_names().patch()
+                ),
             );
         }
     };

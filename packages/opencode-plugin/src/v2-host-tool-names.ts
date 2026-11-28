@@ -6,7 +6,8 @@
  * name, and those names are `shell` and `patch`. OpenCode 2 also files shell
  * permission rules under `shell`. So on OpenCode 2 AFT's `bash` is registered
  * as `shell` and its `apply_patch` as `patch`, replacing the host's built-ins
- * under the same names. OpenCode 1 and Pi keep `bash` and `apply_patch`.
+ * under the same names. OpenCode 1 keeps `bash` and `apply_patch`; Pi does not
+ * register a patch tool.
  *
  * Only the name the host and the model see changes. Inside the plugin the
  * tool map, `disabled_tools`, the config keys and every call into AFT's engine

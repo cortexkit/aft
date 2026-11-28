@@ -90,7 +90,7 @@ fn tool_samples(name: &str, schema: &Value, record_schema: &RecordSchema) -> Vec
                 "detail":{"schema":"aft/files-detail/1","revision":1,"files":[{"change":"modified","path":path}],"hunks":[{"title":"Change 1 · line 1","oldStart":1,"newStart":1,"lines":[{"kind":"delete","text":"old"},{"kind":"add","text":"new"}]}]},
             })]
         }
-        "write" | "apply_patch" => {
+        "write" | "patch" | "apply_patch" => {
             let files: BTreeMap<String, Vec<Value>> =
                 fixture_json("tool_views/write-and-apply-patch-samples.json");
             files[name].clone()

@@ -76,6 +76,7 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         | "restore_checkpoint"
         | "safety_purge"
         | "write"
+        | "patch"
         | "apply_patch"
         | "delete_file"
         | "delete"

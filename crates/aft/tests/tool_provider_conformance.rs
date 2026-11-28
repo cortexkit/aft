@@ -50,8 +50,8 @@ fn legacy_fixtures() -> Value {
     serde_json::from_slice(&std::fs::read(legacy_fixtures_path()).unwrap()).unwrap()
 }
 
-/// PowerShell is optional; every other row remains mandatory for its preset.
-/// Selection follows the served catalog, not the test runner's PATH.
+/// PowerShell is optional and `status` is no longer an agent tool. Every
+/// remaining row must still match its archived reply byte for byte.
 fn legacy_rows_for_catalog<'a>(
     fixtures: &'a Value,
     preset: &str,
@@ -64,7 +64,7 @@ fn legacy_rows_for_catalog<'a>(
         "live {preset} catalog advertises powershell, but no pre-flip powershell baseline is available"
     );
     rows.iter()
-        .filter(|row| row["tool"] != "powershell" || powershell)
+        .filter(|row| row["tool"] != "status" && (row["tool"] != "powershell" || powershell))
         .map(|row| {
             // Windows reports a directory write as ERROR_ACCESS_DENIED rather
             // than Unix EISDIR. Pin that native error instead of normalizing it.
@@ -92,7 +92,8 @@ fn legacy_row_for_probe<'a>(
     tool: &str,
     arguments: &Value,
 ) -> &'a Value {
-    rows.iter().copied().find(|row| row["tool"] == tool && &row["arguments"] == arguments)
+    let archived_name = if tool == "patch" { "apply_patch" } else { tool };
+    rows.iter().copied().find(|row| row["tool"] == archived_name && &row["arguments"] == arguments)
         .unwrap_or_else(|| panic!("live {preset} catalog advertises {tool}, but no pre-flip legacy baseline matches arguments {arguments}"))
 }
 
@@ -343,12 +344,9 @@ fn legacy_mismatch_diagnostic_names_pointer_and_bounds_both_values() {
     assert!(legacy_mismatch_diagnostic(&expected, &expected).is_none());
 }
 
-/// Schema-valid calls that either read state or fail before mutating it. Apart
-/// from status's pinned snapshot, all responses come from real production paths,
-/// including argument validation before shell execution.
+/// Schema-valid calls that either read state or fail before mutating it.
 fn result_probes() -> Vec<CallSpec> {
     vec![
-        ("status".into(), json!({})),
         (
             "bash".into(),
             json!({"description":"Exercise the shell conformance case","command":"exit 7", "wait":true, "pty":true}),
@@ -363,7 +361,7 @@ fn result_probes() -> Vec<CallSpec> {
             json!({"path":".cortexkit", "content":"unused"}),
         ),
         ("edit".into(), json!({"path":".cortexkit"})),
-        ("apply_patch".into(), json!({"patchText":"not a patch"})),
+        ("patch".into(), json!({"patchText":"not a patch"})),
         ("grep".into(), json!({"pattern":"["})),
         (
             "glob".into(),
@@ -3631,13 +3629,7 @@ impl ToolProviderSubject for Subject {
         }))
     }
     fn quick_call(&self) -> CallSpec {
-        // The quick call's tool must be in the catalog under test, and the
-        // reader preset serves no `status`.
-        if self.preset == Some("reader") {
-            ("glob".into(), json!({"pattern": "*"}))
-        } else {
-            ("status".into(), json!({}))
-        }
+        ("glob".into(), json!({"pattern": "*"}))
     }
     /// The result probes cover every tool AFT marks read-only; the runner
     /// sends only those. One more read names a file outside the project,
