@@ -20,6 +20,12 @@ fn skip(report: &mut String, path: &str, reason: &str) {
 }
 
 pub(super) fn select(root: &Path) -> Inputs {
+    // Resolve checkout aliases before inspecting paths inside the checkout.
+    let root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Inputs::default(),
+        Err(_) => return unavailable(),
+    };
     let mut report = match fs::symlink_metadata(root.join(LIST)) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return report_only(format!("Skipped {LIST}: symlink."));
@@ -28,16 +34,9 @@ pub(super) fn select(root: &Path) -> Inputs {
         Err(_) => return report_only(format!("Could not read {LIST}.")),
         Ok(_) => format!("Read {LIST}."),
     };
-    if let Ok(resolved) = root.canonicalize() {
-        if resolved != root {
-            return report_only(format!("Skipped {LIST}: symlink."));
-        }
-    } else {
-        return unavailable();
-    }
     // Patterns matching nothing are not reported. Recheck only selected paths
     // so a file that disappears after selection can be reported as missing.
-    let selection = match cortexkit_worktree_include::select(root, &Options::default()) {
+    let selection = match cortexkit_worktree_include::select(&root, &Options::default()) {
         Ok(selection) => selection,
         Err(ListError::InvalidLine {
             line_number, line, ..
@@ -74,7 +73,7 @@ pub(super) fn select(root: &Path) -> Inputs {
             skip(&mut report, &entry.path, "secret-looking name");
             continue;
         }
-        let bytes = match current_size(root, Path::new(&entry.path)) {
+        let bytes = match current_size(&root, Path::new(&entry.path)) {
             Ok(bytes) => bytes,
             Err(reason) => {
                 skip(&mut report, &entry.path, reason);

@@ -5,7 +5,6 @@ use crate::exec_remote::types::{NAMED_IGNORED_FILES_CAPABILITY, SUBMISSION_KEY_C
 use crate::exec_remote::wire_fixture::{daemon_with_capabilities, Daemon, Script};
 use serde_json::json;
 use std::os::unix::fs::symlink;
-use std::time::Duration;
 
 async fn runner(script: Script, supports_ignored: bool) -> Daemon {
     let mut claims = vec!["exec-remote/v1", SUBMISSION_KEY_CAPABILITY];
@@ -123,6 +122,35 @@ fn worktree_include_rechecks_missing_and_outside_candidates() {
     assert_eq!(
         current_size(&root, Path::new("../other")),
         Err("outside the checkout")
+    );
+}
+
+#[test]
+fn worktree_include_resolves_checkout_reached_through_symlinked_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("parent");
+    let root = parent.join("repo");
+    git_fixture(&root);
+    install_list(&root, "ignored/\n");
+    let alias = dir.path().join("alias");
+    symlink(&parent, &alias).unwrap();
+    let checkout = alias.join("repo");
+
+    let inputs = select(&checkout);
+    assert_eq!(inputs.paths, ["ignored/input.txt"], "{:?}", inputs.report);
+    assert_eq!(
+        inputs.report.as_deref(),
+        Some("Read .worktreeinclude.\n  requested for upload: \"ignored/input.txt\"")
+    );
+
+    let list_target = dir.path().join("other-list");
+    fs::rename(root.join(LIST), &list_target).unwrap();
+    symlink(list_target, root.join(LIST)).unwrap();
+    let inputs = select(&checkout);
+    assert!(inputs.paths.is_empty());
+    assert_eq!(
+        inputs.report.as_deref(),
+        Some("Skipped .worktreeinclude: symlink.")
     );
 }
 
