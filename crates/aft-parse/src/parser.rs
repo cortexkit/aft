@@ -9471,6 +9471,17 @@ mod tests {
     }
 
     #[test]
+    fn nix_signature_comma_collapse_spares_string_defaults() {
+        let symbols = nix_symbols("{\n  join = { a\n  , b ? \"keep , comma\"\n  }: { };\n}\n");
+        let join = symbols.iter().find(|symbol| symbol.name == "join").unwrap();
+        assert_eq!(
+            join.signature.as_deref(),
+            Some("join = { a, b ? \"keep , comma\" }:"),
+            "the wrapped-formal comma collapse must spare string content"
+        );
+    }
+
+    #[test]
     fn nix_flake_outline_nests_outputs_one_level() {
         let source = "{\n  outputs = inputs@{ self, nixpkgs }: {\n    devShells.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.mkShell { };\n  };\n}\n";
         let symbols = nix_symbols(source);

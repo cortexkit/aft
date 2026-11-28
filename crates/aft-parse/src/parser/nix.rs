@@ -155,15 +155,51 @@ fn nix_function_signature(source: &str, node: Node) -> Option<String> {
     // The outline renders a signature instead of the name, as it does for
     // `fn foo(…)`, so the header keeps the binding name and stays one line even
     // when the formals span several.
-    let signature = header
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace(" ,", ",");
-    // Display-only collapse of wrapped-formal commas; it also rewrites a
-    // literal " ," inside a formal default's string. Cosmetic on a
-    // display field; quote-aware spans are out of scope here.
+    let signature =
+        collapse_commas_outside_strings(&header.split_whitespace().collect::<Vec<_>>().join(" "));
+    // Display-only collapse of wrapped-formal commas, quote-aware so a
+    // literal " ," inside a formal default's string stays content.
+    // `${…}` interpolation is not tracked, so a " ," inside interpolated
+    // code collapses like the surrounding header text does.
     Some(format!("{signature}:"))
+}
+
+/// Collapse `" ,"` to `","` outside `"…"` strings (honoring backslash
+/// escapes) and `''…''` indented strings. Only ASCII bytes are matched,
+/// which never occur inside a multi-byte UTF-8 sequence, so slicing the
+/// source at those positions is always on a char boundary.
+fn collapse_commas_outside_strings(header: &str) -> String {
+    let bytes = header.as_bytes();
+    let mut out = String::with_capacity(header.len());
+    // 0 = code, 1 = inside "...", 2 = inside ''...''.
+    let mut state = 0u8;
+    let (mut i, mut segment) = (0usize, 0usize);
+    while i < bytes.len() {
+        match (state, bytes[i]) {
+            (0, b'"') => state = 1,
+            (0, b'\'') if bytes.get(i + 1) == Some(&b'\'') => {
+                state = 2;
+                i += 1;
+            }
+            (0, b',') if i > segment && bytes[i - 1] == b' ' => {
+                out.push_str(&header[segment..i - 1]);
+                out.push(',');
+                i += 1;
+                segment = i;
+                continue;
+            }
+            (1, b'\\') if i + 1 < bytes.len() => i += 1,
+            (1, b'"') => state = 0,
+            (2, b'\'') if bytes.get(i + 1) == Some(&b'\'') => {
+                state = 0;
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push_str(&header[segment..]);
+    out
 }
 
 fn nix_emit_binding(
