@@ -5561,9 +5561,8 @@ fn run_engine_ranking(
 
     let key = CanonicalListKey {
         project_root: project_root.to_path_buf(),
-        snapshot_generation: folder_scope::memo_generation(generation.clone())
-            .as_str()
-            .to_string(),
+        search_folder: folder_scope::folder().as_deref().map(Path::to_path_buf),
+        snapshot_generation: generation.as_str().to_string(),
         normalized_query: exact_lane::normalize_exact_phrase(query),
         include_tests,
         split: split.map(|split| split.identity.clone()),
@@ -12360,21 +12359,24 @@ mod tests {
         response_value(handle_semantic_search(&req, ctx))
     }
 
-    fn subfolder_scope_paths(reply: &serde_json::Value) -> Vec<String> {
+    fn subfolder_scope_paths(reply: &serde_json::Value) -> Vec<PathBuf> {
         assert_eq!(reply["success"], true, "{reply}");
         reply["results"]
             .as_array()
             .expect("results")
             .iter()
-            .map(|row| row["file"].as_str().expect("file").replace('\\', "/"))
+            .map(|row| PathBuf::from(row["file"].as_str().expect("file")))
             .collect()
     }
 
-    fn assert_subfolder_scope_page(reply: &serde_json::Value, count: usize) {
+    fn assert_subfolder_scope_page(reply: &serde_json::Value, root: &Path, count: usize) {
         let paths = subfolder_scope_paths(reply);
         assert_eq!(paths.len(), count, "{reply}");
+        let folder = crate::path_identity::normalize_path(&root.join("scope"));
         assert!(
-            paths.iter().all(|path| path.starts_with("scope/")),
+            paths
+                .iter()
+                .all(|path| crate::path_identity::normalize_path(path).starts_with(&folder)),
             "{reply}"
         );
         assert!(reply.get("external_root").is_none(), "{reply}");
@@ -12431,7 +12433,7 @@ mod tests {
                     "{filtered}"
                 );
             }
-            assert_subfolder_scope_page(&filtered, 2);
+            assert_subfolder_scope_page(&filtered, &root, 2);
         }
     }
 
@@ -12447,14 +12449,14 @@ mod tests {
                 "pattern": "scope_marker", "path": root.join("scope"), "topK": 2,
             }),
         );
-        assert_subfolder_scope_page(&first, 2);
+        assert_subfolder_scope_page(&first, &root, 2);
         let next = subfolder_scope_search(
             &ctx,
             serde_json::json!({
                 "pattern": "scope_marker", "path": "scope", "topK": 2, "offset": 2,
             }),
         );
-        assert_subfolder_scope_page(&next, 1);
+        assert_subfolder_scope_page(&next, &root, 1);
         assert!(!subfolder_scope_paths(&first).contains(&subfolder_scope_paths(&next)[0]));
         let empty = subfolder_scope_search(
             &ctx,
@@ -12462,7 +12464,7 @@ mod tests {
                 "pattern": "scope_marker", "path": "empty", "topK": 2,
             }),
         );
-        assert_subfolder_scope_page(&empty, 0);
+        assert_subfolder_scope_page(&empty, &root, 0);
         assert!(
             empty["text"]
                 .as_str()
@@ -12537,7 +12539,15 @@ mod tests {
                 .contains(&serde_json::json!("semantic")),
             "{reply}"
         );
-        assert_subfolder_scope_page(&reply, 2);
+        assert_subfolder_scope_page(&reply, &root, 2);
+        assert!(
+            reply["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["semantic_score"].is_number()),
+            "{reply}"
+        );
     }
 
     #[test]
@@ -12549,7 +12559,7 @@ mod tests {
         let unscoped = subfolder_scope_search(&ctx, params.clone());
         params["path"] = serde_json::json!("scope");
         let scoped = subfolder_scope_search(&ctx, params);
-        assert_subfolder_scope_page(&scoped, 2);
+        assert_subfolder_scope_page(&scoped, &root, 2);
         assert_eq!(scoped["complete"], false, "{scoped}");
         for key in ["status", "semantic_status", "complete", "fully_degraded"] {
             assert_eq!(scoped[key], unscoped[key], "{key}: {scoped}");

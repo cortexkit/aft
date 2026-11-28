@@ -105,6 +105,7 @@ fn backend() -> BlockBuilder {
             snapshot_generation: "surface-generation".to_string(),
             normalized_query: "paged query".to_string(),
             include_tests: false,
+            search_folder: None,
             split: None,
         },
         policy(),
