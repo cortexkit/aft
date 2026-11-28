@@ -51,10 +51,10 @@ use std::os::windows::process::CommandExt;
 
 use super::buffer::{combine_streams, BgBuffer, DiskTruncation, StreamKind, TokenCountInput};
 use super::output::{
-    completion_preview_threshold, json_output_pointer, quote_path, retained_json_output_pointer,
-    COMPRESS_INPUT_CAP_BYTES, COMPRESS_INPUT_HEAD_BYTES, COMPRESS_INPUT_TAIL_BYTES,
-    FINAL_OUTPUT_BODY_CAP_BYTES, RAW_PASSTHROUGH_CAP_BYTES, RAW_PASSTHROUGH_HEAD_BYTES,
-    RAW_PASSTHROUGH_TAIL_BYTES, RUNNING_OUTPUT_PREVIEW_BYTES, STRUCTURED_OUTPUT_CAP_BYTES,
+    completion_preview_threshold, COMPRESS_INPUT_CAP_BYTES, COMPRESS_INPUT_HEAD_BYTES,
+    COMPRESS_INPUT_TAIL_BYTES, FINAL_OUTPUT_BODY_CAP_BYTES, RAW_PASSTHROUGH_CAP_BYTES,
+    RAW_PASSTHROUGH_HEAD_BYTES, RAW_PASSTHROUGH_TAIL_BYTES, RUNNING_OUTPUT_PREVIEW_BYTES,
+    STRUCTURED_OUTPUT_CAP_BYTES,
 };
 use super::persistence::{
     allocate_task_layout, delete_resolved_task, delete_task_bundle,
@@ -91,6 +91,9 @@ pub use live_delivery::RouteDeliverySessions;
 
 #[path = "display_bodies.rs"]
 mod display_bodies;
+#[path = "recovery_hints.rs"]
+mod recovery_hints;
+use recovery_hints::{is_recovery_marker, recovery_marker, structured_output_pointer};
 #[path = "lifecycle_scope.rs"]
 mod lifecycle_scope;
 #[path = "scope_runtime.rs"]
@@ -15399,90 +15402,6 @@ fn append_recovery_marker(body: &str, marker: &str) -> String {
     output
 }
 
-fn recovery_marker(recovery: &RecoveryContext) -> Option<String> {
-    let mut parts = Vec::new();
-    for (class, count) in &recovery.dropped_by_class {
-        let label = if *count == 1 {
-            class.singular()
-        } else {
-            class.plural()
-        };
-        parts.push(format!("+{count} more {label}"));
-    }
-    if recovery.byte_truncated {
-        parts.push("truncated output".to_string());
-    }
-    let disk_truncated_prefix_bytes = recovery.disk_truncated_prefix_bytes;
-    if disk_truncated_prefix_bytes > 0 {
-        parts.push(format!(
-            "truncated {disk_truncated_prefix_bytes} bytes from saved output prefix"
-        ));
-    } else if recovery.had_inner_drop && parts.is_empty() {
-        parts.push("omitted output".to_string());
-    }
-
-    if parts.is_empty() {
-        return None;
-    }
-
-    let hint = recovery_hint(recovery);
-    Some(format!("[{}; {hint}]", parts.join(", ")))
-}
-
-fn bash_status_recovery_hint(access: &ArtifactRecoveryAccess) -> String {
-    let task_id = serde_json::to_string(&access.task_id)
-        .unwrap_or_else(|_| format!("\"{}\"", access.task_id));
-    format!("use bash_status({{taskId: {task_id}}})")
-}
-
-fn recovery_hint(recovery: &RecoveryContext) -> String {
-    if !recovery.artifact_access.readable {
-        return bash_status_recovery_hint(&recovery.artifact_access);
-    }
-
-    // AFT stores stdout/stderr separately and combines them in memory. Class caps,
-    // middle truncation, and mixed stdout/stderr renders are not line-offset
-    // portable. Only a single-file contiguous-prefix drop may use `tail -n +N`.
-    if recovery.offset_hint_eligible
-        && !recovery.byte_truncated
-        && recovery.dropped_by_class.is_empty()
-        && !recovery.include_stderr_path
-    {
-        if let (Some(path), Some(line)) =
-            (recovery.output_path.as_deref(), recovery.offset_start_line)
-        {
-            return format!("see remaining: tail -n +{line} {}", quote_path(path));
-        }
-    }
-
-    let mut paths = Vec::new();
-    if let Some(path) = recovery.output_path.as_deref() {
-        paths.push(path);
-    }
-    if recovery.include_stderr_path {
-        if let Some(path) = recovery.stderr_path.as_deref() {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-    }
-
-    if paths.is_empty() {
-        return "full output unavailable".to_string();
-    }
-
-    let reads = paths
-        .into_iter()
-        .map(|path| format!("read {}", quote_path(path)))
-        .collect::<Vec<_>>()
-        .join(" and ");
-    if recovery.disk_truncated_prefix_bytes > 0 {
-        format!("retained output: {reads}")
-    } else {
-        format!("full output: {reads}")
-    }
-}
-
 fn strip_plain_truncation_marker_lines(input: &str) -> String {
     input
         .lines()
@@ -15518,41 +15437,6 @@ fn is_plain_truncation_marker(line: &str) -> bool {
         return false;
     };
     !bytes.is_empty() && bytes.chars().all(|ch| ch.is_ascii_digit())
-}
-
-fn is_recovery_marker(line: &str) -> bool {
-    line.starts_with('[')
-        && line.ends_with(']')
-        && (line.contains("full output: read ")
-            || line.contains("retained output: read ")
-            || line.contains("see remaining: tail -n +")
-            || line.contains("use bash_status({taskId:")
-            || line.contains("full output unavailable"))
-}
-
-fn structured_output_pointer(
-    total_bytes: u64,
-    output_path: &str,
-    truncated_prefix_bytes: u64,
-    artifact_access: &ArtifactRecoveryAccess,
-) -> String {
-    if artifact_access.readable {
-        return if truncated_prefix_bytes > 0 {
-            retained_json_output_pointer(total_bytes, output_path, truncated_prefix_bytes)
-        } else {
-            json_output_pointer(total_bytes, output_path)
-        };
-    }
-
-    let kb = total_bytes.div_ceil(1024);
-    let hint = bash_status_recovery_hint(artifact_access);
-    if truncated_prefix_bytes > 0 {
-        format!(
-            "[JSON output {kb} KB; truncated {truncated_prefix_bytes} bytes from saved output prefix; retained output: {hint}]"
-        )
-    } else {
-        format!("[JSON output {kb} KB; full output: {hint}]")
-    }
 }
 
 fn append_bash_output_envelope(
@@ -20276,6 +20160,48 @@ mod tests {
         assert!(is_recovery_marker(
             r#"[truncated 123 bytes from saved output prefix; retained output: read "/tmp/out"]"#
         ));
+    }
+
+    #[test]
+    fn recovery_marker_pages_stdout_when_artifacts_are_unreadable() {
+        let recovery = unreadable_recovery(false, 0);
+        let marker = recovery_marker(&recovery).expect("preview truncation must emit marker");
+        assert_eq!(
+            marker,
+            r#"[truncated output; use bash_status({taskId: "bash-test", outputOffset: 0})]"#
+        );
+        assert!(is_recovery_marker(&marker));
+    }
+
+    #[test]
+    fn recovery_marker_pages_both_streams_as_retained_when_prefix_is_lost() {
+        let recovery = unreadable_recovery(true, 4096);
+        let marker = recovery_marker(&recovery).expect("disk truncation must emit marker");
+        assert_eq!(
+            marker,
+            r#"[truncated output, truncated 4096 bytes from saved output prefix; retained output: use bash_status({taskId: "bash-test", outputOffset: 0, stderrOffset: 0})]"#
+        );
+        assert!(is_recovery_marker(&marker));
+    }
+
+    fn unreadable_recovery(include_stderr_path: bool, prefix_bytes: u64) -> RecoveryContext {
+        RecoveryContext {
+            final_lines: Vec::new(),
+            dropped_by_class: BTreeMap::new(),
+            had_inner_drop: false,
+            offset_hint_eligible: false,
+            offset_start_line: None,
+            byte_truncated: true,
+            disk_truncated_prefix_bytes: prefix_bytes,
+            output_path: None,
+            stderr_path: None,
+            include_stderr_path,
+            artifact_access: ArtifactRecoveryAccess {
+                task_id: "bash-test".to_string(),
+                readable: false,
+            },
+            failed_exit: false,
+        }
     }
 
     #[test]
