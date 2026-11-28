@@ -1599,7 +1599,9 @@ async fn worker_shell_shims_wrap_only_the_unix_worker_runon_command() {
     use std::process::Command;
 
     let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
     let ctx = restarted_context(project.path());
+    ctx.update_config(|config| config.storage_dir = Some(storage.path().into()));
     // Check the PATH entry before invoking it: a broken wrapper must never
     // start a real load generator. The outer timeout kills the process group.
     let command = r#"python3 -c 'import pathlib, shutil, subprocess

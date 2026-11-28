@@ -191,7 +191,8 @@ for name in ("yes", "stress"):
         false,
     );
     assert_eq!(head["exit_code"], 0, "{head:?}");
-    assert_eq!(head["output"].as_str().unwrap().trim(), "y", "{head:?}");
+    let stdout = std::fs::read_to_string(head["output_path"].as_str().unwrap()).unwrap();
+    assert_eq!(stdout, "y\n", "{head:?}");
     assert!(aft.shutdown().success());
 }
 
