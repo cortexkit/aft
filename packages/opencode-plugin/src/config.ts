@@ -678,7 +678,13 @@ const AftConfigFieldsSchema = z.object({
   formatter_timeout_secs: z.number().int().min(1).max(600).optional(),
   /** Auto-validate after edits: "syntax" (tree-sitter) or "full" (runs type checker). */
   validate_on_edit: z.enum(["syntax", "full"]).optional(),
-  /** Per-language formatter overrides. Keys: "typescript", "python", "rust", "go". */
+  /**
+   * Per-language formatter overrides. Keys: "typescript", "python", "rust",
+   * "go", "nix". `nixfmt` is accepted only under the "nix" key; paired with
+   * any other language it is refused (removing it restores that language's
+   * formatter detection). `nixfmt` is never auto-detected — configuring it
+   * under "nix" is the only way to run it.
+   */
   formatter: z
     .record(z.string(), FormatterEnum)
     .optional()

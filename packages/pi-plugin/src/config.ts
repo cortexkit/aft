@@ -478,6 +478,13 @@ export interface AftConfig {
   /** Maximum formatter subprocess wallclock seconds. Bounded 1..=600. Default 10. */
   formatter_timeout_secs?: number;
   validate_on_edit?: "syntax" | "full";
+  /**
+   * Language -> formatter overrides. Keys include "typescript", "python",
+   * "rust", "go", "nix". `nixfmt` is accepted only under the "nix" key;
+   * paired with any other language it is refused (removing it restores that
+   * language's formatter detection). `nixfmt` is never auto-detected —
+   * configuring it under "nix" is the only way to run it.
+   */
   formatter?: Record<string, Formatter>;
   checker?: Record<string, Checker>;
   /** Configure-time missing-tool warning delivery. Default: toast. */
