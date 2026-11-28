@@ -497,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn bash_catalog_redeclares_both_majors_without_changing_record_schemas() {
+    fn bash_views_keep_current_and_historical_pins_without_changing_record_schemas() {
         use crate::subc::tool_provider::{tools_for_session, CatalogPreset};
 
         // The canonical template hashes include the declared catalog digest.
@@ -525,14 +525,16 @@ mod tests {
             .values()
             .next()
             .unwrap()["recordSchema"];
-        for (remote, old_digest) in [
+        for (remote, old_digest, major_two_digest) in [
             (
                 false,
                 "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
+                "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
             ),
             (
                 true,
                 "019128a28f9f2724d2c086f93a1c74222b294ad95fee8b255fa799b257397a4f",
+                "b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629",
             ),
         ] {
             let bash = tools_for_session(CatalogPreset::Head, &[], true, remote, false)
@@ -540,30 +542,47 @@ mod tests {
                 .find(|tool| tool.name == "bash")
                 .unwrap();
             assert_eq!(bash.semantics, 3);
-            let new_major = bash.schema_pin().encode().unwrap();
-            let old_major = ToolMajorPin::new("bash", old_digest, 1).encode().unwrap();
+            let current = bash.schema_pin().encode().unwrap();
+            assert!(current.ends_with(":1"), "{current}");
+            let old_major_one = ToolMajorPin::new("bash", old_digest, 1).encode().unwrap();
+            // Calls admitted while major 2 was current could leave display records.
+            let historical_major_two = ToolMajorPin::new("bash", major_two_digest, 2)
+                .encode()
+                .unwrap();
             let pin = SchemaPin::new("bash", old_digest, BASH_SEMANTICS)
                 .encode()
                 .unwrap();
             let old = SchemaPin::new("bash", old_digest, 2).encode().unwrap();
-            let reply = answer(json!({"pins":[pin,old,new_major,old_major]})).unwrap();
-            assert!(new_major.ends_with(":2"));
+            let reply =
+                answer(json!({"pins":[pin,old,current,old_major_one,historical_major_two]}))
+                    .unwrap();
             assert_ne!(bash.schema_digest, old_digest);
-            for major in [&new_major, &old_major] {
-                assert_eq!(
-                    reply["views"][major]["record_schema"],
-                    reply["views"][&pin]["record_schema"]
+            for versioned_pin in [&current, &old_major_one, &historical_major_two] {
+                assert!(
+                    VERSIONED_VIEW_PINS.contains(versioned_pin),
+                    "{versioned_pin}"
                 );
                 assert_eq!(
-                    reply["views"][major]["template"],
-                    reply["views"][&pin]["template"]
+                    reply["views"][versioned_pin]["record_schema"],
+                    reply["views"][&pin]["record_schema"],
+                    "{versioned_pin}"
                 );
-                assert!(view(major).unwrap().check_pin(major).unwrap());
+                assert_eq!(
+                    reply["views"][versioned_pin]["template"], reply["views"][&pin]["template"],
+                    "{versioned_pin}"
+                );
+                assert!(view(versioned_pin)
+                    .unwrap()
+                    .check_pin(versioned_pin)
+                    .unwrap());
             }
-            assert_eq!(
-                reply["views"][&new_major]["tool"]["input_schema"]["required"],
-                json!(["command", "description"])
-            );
+            for versioned_pin in [&current, &historical_major_two] {
+                assert_eq!(
+                    reply["views"][versioned_pin]["tool"]["input_schema"]["required"],
+                    json!(["command", "description"]),
+                    "{versioned_pin}"
+                );
+            }
             assert_eq!(
                 reply["views"][&old]["record_schema"],
                 serde_json::to_value(&base[&old].history[0].record_schema).unwrap(),
