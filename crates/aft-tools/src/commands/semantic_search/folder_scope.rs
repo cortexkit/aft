@@ -86,7 +86,7 @@ pub(super) struct Restore(Option<Arc<Path>>);
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        FOLDER.with(|slot| slot.replace(self.0.take()));
+        FOLDER.with(|slot| slot.replace(std::mem::take(&mut self.0)));
     }
 }
 
