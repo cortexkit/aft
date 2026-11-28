@@ -192,12 +192,9 @@ pub fn is_escape(permission: &Permission) -> bool {
     matches!(permission, Permission::SandboxEscape { .. })
 }
 
-/// Real sandbox_escape approval requests stay disabled. Cingulate is the daemon module
-/// that shows approval cards on the person's approving device. It must first
-/// stop accepting approvals from a key that is not a real approving device;
-/// verify that route check before enabling this gate. Tests must install the
-/// fake explicitly; there is no fallback to the process's real transport even
-/// in a test build.
+/// Cingulate 0.28.5 only accepts `sandbox_escape` Run once approvals from a
+/// production-attested phone. Unit tests still require an explicitly installed
+/// fake and never fall back to the real transport.
 pub fn card_transport() -> Option<Arc<dyn ConsentTransport>> {
     #[cfg(test)]
     {
@@ -208,7 +205,7 @@ pub fn card_transport() -> Option<Arc<dyn ConsentTransport>> {
     }
     #[cfg(not(test))]
     {
-        None
+        super::transport()
     }
 }
 
