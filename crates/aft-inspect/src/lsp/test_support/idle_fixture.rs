@@ -1,14 +1,10 @@
+use super::*;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard};
-
-use crate::config::Config;
-use crate::lsp::client::LspClient;
-use crate::lsp::manager::{settled_lsp, LspManager};
-use crate::lsp::registry::ServerKind;
 
 pub struct IdleLspFixture {
     manager: Arc<Mutex<LspManager>>,

@@ -96,6 +96,10 @@ mod document_close;
 #[path = "manager/document_pull_lifetime.rs"]
 mod document_pull_lifetime;
 mod event_drain;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[path = "test_support/idle_fixture.rs"]
+pub mod idle_fixture;
 mod memory;
 mod provider_pulls;
 mod rust_compiler_retry;

@@ -3344,7 +3344,7 @@ fn stop_tracked_child(
     #[cfg(unix)]
     {
         registry.signal_client(process, false);
-        let grace = Instant::now() + crate::bash_background::process::TERMINATE_GRACE;
+        let grace = Instant::now() + aft_base::process::TERMINATE_GRACE;
         for (deadline, force) in [(grace, false), (grace + SHUTDOWN_TIMEOUT, true)] {
             if force {
                 registry.signal_client(process, true);

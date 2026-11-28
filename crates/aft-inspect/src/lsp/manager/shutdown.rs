@@ -139,7 +139,7 @@ impl LspManager {
             outcome.forced += pids.len();
             for pid in &pids {
                 if let Some(key) = keys_by_pid.get(pid) {
-                    if crate::bash_background::process::is_process_alive(*pid) {
+                    if aft_base::process::is_process_alive(*pid) {
                         slog_error!(
                             "error shutting down language server {:?} at {}: timed out waiting for shutdown",
                             key.kind,

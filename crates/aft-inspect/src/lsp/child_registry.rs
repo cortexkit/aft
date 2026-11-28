@@ -924,7 +924,7 @@ mod tests {
         let now = Instant::now();
         let reaped = registry.reap_orphans_at(now);
         let tracked = registry.pids();
-        let grace = crate::bash_background::process::TERMINATE_GRACE;
+        let grace = aft_base::process::TERMINATE_GRACE;
         let during_grace = registry.reap_orphans_at(now + grace / 2);
         let before_wait = registry.reap_orphans_at(now + grace);
         // Close stdin even on a missed escalation so the fixture always exits.

@@ -179,7 +179,7 @@ fn tree_stays_inside_storage(path: &Path, boundary: &DeviceBoundary) -> io::Resu
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::bash_background::process::ProcessIdentity;
+    use aft_base::process::ProcessIdentity;
 
     #[test]
     fn interrupted_run_cleanup_keeps_live_and_unprovable_typescript_dirs() {
