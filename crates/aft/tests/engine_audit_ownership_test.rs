@@ -324,6 +324,7 @@ fn slices() -> Vec<Slice> {
         Slice {
             id: "search-layer-boundaries",
             fence: vec![
+                FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/folder_scope.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/path_lookup.rs"),
                 FenceRule::Prefix("crates/aft-tools/src/commands/semantic_search/planner/"),
                 FenceRule::Exact("crates/aft-tools/src/commands/data_search.rs"),
@@ -334,6 +335,7 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Exact("crates/aft-index/src/grep_executor/git_exclude.rs"),
                 FenceRule::Exact("crates/aft-index/src/grep_executor/walk_coverage.rs"),
                 FenceRule::Exact("crates/aft-index/src/search_index/indexed_glob.rs"),
+                FenceRule::Exact("crates/aft-db/src/path_filters.rs"),
                 FenceRule::Exact("crates/aft-parse/src/parser/file_language.rs"),
                 FenceRule::Exact("crates/aft-parse/src/callgraph_store/dispatch_type_hints.rs"),
                 FenceRule::Exact("crates/aft-index/src/data_layer/checkout/lifetimes.rs"),
@@ -341,6 +343,7 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Exact("crates/aft-inspect/src/inspect/manager/flight_lifetime.rs"),
             ],
             landed_paths: vec![
+                "crates/aft-tools/src/commands/semantic_search/folder_scope.rs",
                 "crates/aft-tools/src/commands/semantic_search/path_lookup.rs",
                 "crates/aft-tools/src/commands/semantic_search/planner/mod.rs",
                 "crates/aft-tools/src/commands/semantic_search/planner/lane_plan.rs",
@@ -353,6 +356,7 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-index/src/grep_executor/git_exclude.rs",
                 "crates/aft-index/src/grep_executor/walk_coverage.rs",
                 "crates/aft-index/src/search_index/indexed_glob.rs",
+                "crates/aft-db/src/path_filters.rs",
                 "crates/aft-parse/src/parser/file_language.rs",
                 "crates/aft-parse/src/callgraph_store/dispatch_type_hints.rs",
                 "crates/aft-index/src/data_layer/checkout/lifetimes.rs",
@@ -414,6 +418,7 @@ fn constraint_paths(root: &Path) -> BTreeSet<String> {
         "crates/aft-index/src/search_index/exact_lane.rs".to_string(),
         "crates/aft-index/src/search_index/indexed_glob.rs".to_string(),
         "crates/aft-index/src/search_index/path_order_held_rows_for_test.rs".to_string(),
+        "crates/aft-db/src/path_filters.rs".to_string(),
         "crates/aft-subc/src/subc_tool_schemas.json".to_string(),
         "packages/opencode-plugin/src/__tests__/semantic.test.ts".to_string(),
         "packages/opencode-plugin/src/tools/semantic.ts".to_string(),

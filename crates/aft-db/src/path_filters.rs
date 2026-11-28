@@ -3,6 +3,7 @@
 pub struct PathFilters {
     includes: Option<GlobSet>,
     excludes: Option<GlobSet>,
+    directory: Option<PathBuf>,
 }
 
 #[doc(hidden)]
@@ -10,6 +11,7 @@ pub fn build_path_filters(include: &[String], exclude: &[String]) -> Result<Path
     Ok(PathFilters {
         includes: build_globset(include)?,
         excludes: build_globset(exclude)?,
+        directory: None,
     })
 }
 
@@ -21,8 +23,24 @@ pub(crate) fn relative_to_root(root: &Path, path: &Path) -> PathBuf {
 
 impl PathFilters {
     #[doc(hidden)]
+    pub fn with_directory(mut self, directory: Option<&Path>) -> Self {
+        self.directory = directory.map(normalize_path);
+        self
+    }
+
+    /// Keep ancestors of the selected folder so a project-root walk can
+    /// reach it, but never admit files from those ancestors.
+    #[doc(hidden)]
+    pub fn admits_walk_entry(&self, path: &Path, is_dir: bool) -> bool {
+        self.directory.as_ref().is_none_or(|directory| {
+            let path = normalize_path(path);
+            path.starts_with(directory) || (is_dir && directory.starts_with(&path))
+        })
+    }
+
+    #[doc(hidden)]
     pub fn matches(&self, root: &Path, path: &Path) -> bool {
-        if !crate::task_entry::safe_task_entry(path) {
+        if !self.admits_walk_entry(path, false) || !crate::task_entry::safe_task_entry(path) {
             return false;
         }
         if self.includes.is_none() && self.excludes.is_none() {

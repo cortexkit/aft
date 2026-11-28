@@ -176,6 +176,22 @@ fn bash_admission_refuses_the_briefly_served_major_two_pin() {
 }
 
 #[test]
+fn search_minor_bump_keeps_major_one_pins_live() {
+    let tool = &served_tools(CatalogPreset::Worker)
+        .iter()
+        .find(|tool| tool.catalog.name == "search")
+        .unwrap()
+        .catalog;
+    assert_eq!(tool.version, Some(ToolVersion::new(1, 1, 0)));
+    let previous = ToolMajorPin::new("search", "0".repeat(64), 1)
+        .encode()
+        .unwrap();
+    let mut call = ToolCallRequest::new("search", json!({"query":"load_config","path":"src"}));
+    call.schema_pin = Some(previous);
+    assert_eq!(admit(&call).unwrap(), CallerRole::Head);
+}
+
+#[test]
 fn tp2_same_major_uses_the_current_schema_and_existing_argument_refusals() {
     let current = read_tool();
     let mut newer = current.input_schema.clone();

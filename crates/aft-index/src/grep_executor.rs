@@ -951,6 +951,7 @@ fn scope_has_files_unbounded(
         ignored_target,
         false,
         Some(filter_root),
+        filters,
     ) else {
         return Some(false);
     };
@@ -1651,7 +1652,15 @@ impl WalkCoverage {
 /// does.
 #[doc(hidden)]
 pub fn fallback_project_walk_builder(search_root: &Path, coverage: WalkCoverage) -> WalkBuilder {
-    target_walk_builder(search_root, coverage, false, false, Some(search_root), None)
+    target_walk_builder(
+        search_root,
+        coverage,
+        false,
+        false,
+        Some(search_root),
+        None,
+        &PathFilters::default(),
+    )
 }
 
 /// The grep/glob directory walker for `search_root`, or `None` when a
@@ -1665,6 +1674,7 @@ fn fallback_target_walk_builder(
     ignored_target: bool,
     ignore_ancestors: bool,
     filter_root: Option<&Path>,
+    filters: &PathFilters,
 ) -> Option<WalkBuilder> {
     if !crate::data_layer::read_fence::admits_walk_root(search_root) {
         return None;
@@ -1676,6 +1686,7 @@ fn fallback_target_walk_builder(
         ignore_ancestors,
         filter_root,
         None,
+        filters,
     ))
 }
 
@@ -1688,6 +1699,7 @@ fn target_walk_builder(
     ignore_ancestors: bool,
     filter_root: Option<&Path>,
     max_depth: Option<usize>,
+    filters: &PathFilters,
 ) -> WalkBuilder {
     #[cfg(test)]
     TARGET_WALK_BUILDERS.with(|count| count.set(count.get() + 1));
@@ -1718,6 +1730,7 @@ fn target_walk_builder(
     // explicitly named ignored directory.
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(search_root);
     let permission_root = search_root.to_path_buf();
+    let filters = filters.clone();
     crate::data_layer::ignore_rules::apply_project_ignore_rules(
         &mut builder,
         search_root,
@@ -1729,10 +1742,16 @@ fn target_walk_builder(
     )
     .parents(!crate::data_layer::read_fence::active())
     .filter_entry(move |entry| {
+        let file_type = entry.file_type();
+        if !filters.admits_walk_entry(
+            entry.path(),
+            file_type.as_ref().is_some_and(std::fs::FileType::is_dir),
+        ) {
+            return false;
+        }
         if !crate::bounded_io::walk_path(entry.path()) {
             return false;
         }
-        let file_type = entry.file_type();
         if crate::project_content::is_excluded_with_file_type(entry.path(), file_type.as_ref()) {
             floor_disclosure.record_source_exclusion(entry.path());
             return false;
@@ -1966,6 +1985,7 @@ fn ignored_entries_in_folder(
         false,
         Some(filter_root),
         Some(1),
+        &PathFilters::default(),
     );
     let mut accepted = HashSet::new();
     for entry in builder.build() {
@@ -2107,6 +2127,7 @@ fn diagnose_scope_counts_unbounded(
         ignored_target,
         false,
         Some(filter_root),
+        filters,
     ) else {
         return Some(counts);
     };
@@ -2231,7 +2252,11 @@ pub fn bounded_glob_walk_in_named_ignored_folder(
 }
 
 #[doc(hidden)]
-pub fn source_first_fallback_walk_files(root: &Path, deadline: Instant) -> FallbackWalkOutcome {
+pub fn source_first_fallback_walk_files(
+    root: &Path,
+    deadline: Instant,
+    filters: &PathFilters,
+) -> FallbackWalkOutcome {
     let started = Instant::now();
     let mut files = Vec::new();
     let mut entries_visited = 0;
@@ -2239,7 +2264,15 @@ pub fn source_first_fallback_walk_files(root: &Path, deadline: Instant) -> Fallb
     let mut walk_truncated = false;
     let mut walk_time_limit_reached = false;
     'phases: for source_phase in [true, false] {
-        let builder = fallback_project_walk_builder(root, coverage.clone());
+        let builder = target_walk_builder(
+            root,
+            coverage.clone(),
+            false,
+            false,
+            Some(root),
+            None,
+            filters,
+        );
         for entry in builder.build() {
             entries_visited += 1;
             crate::tool_progress::report();
@@ -2403,6 +2436,7 @@ fn walk_files_unbounded(
         ignored_target,
         ignore_ancestors,
         Some(filter_root),
+        filters,
     ) else {
         return FallbackWalkOutcome {
             error: Some(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string()),
@@ -2586,6 +2620,7 @@ fn walk_each_file_unbounded<F: FnMut(&PathBuf)>(
         ignored_target,
         false,
         Some(filter_root),
+        filters,
     ) else {
         return FallbackWalkProgress {
             error: Some(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string()),
