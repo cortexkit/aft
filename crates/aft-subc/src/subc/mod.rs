@@ -10341,7 +10341,7 @@ async fn handle_tool_call_with_capabilities(
             Ok(pin) => pin,
             Err(error) => return send_provider_error(tx, metrics, frame, error).await,
         };
-        if let Err(error) = tool_provider::admit_call_mode(&call.name, &identity.call_mode) {
+        if let Err(error) = tool_provider::admit_pinned_mode(&call, &identity.call_mode) {
             return send_provider_error(tx, metrics, frame, error).await;
         }
         if let Err(error) = rich_ui::admission::reject_non_carrier(&call.arguments) {

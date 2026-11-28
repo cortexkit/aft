@@ -1612,6 +1612,19 @@ pub(super) fn admit_call_mode(
     Err(error)
 }
 
+pub(super) fn admit_pinned_mode(
+    call: &cortexkit_role_tool_provider::call::ToolCallRequest,
+    mode: &cortexkit_role_tool_provider::CallMode,
+) -> Result<(), ErrorBody> {
+    // Status supported classic and codemode, but was never a flow tool.
+    if *mode == cortexkit_role_tool_provider::CallMode::Codemode
+        && versions::accepts_retired_status_pin(call)
+    {
+        return Ok(());
+    }
+    admit_call_mode(&call.name, mode)
+}
+
 /// [`admit_for_session`] for a route whose catalog can only have served the
 /// standard `edit`, which takes find-and-replace and symbol arguments rather
 /// than a hashline patch.
@@ -4155,6 +4168,7 @@ fn admit_as(
     role: CallerRole,
     hashline_route: bool,
 ) -> Result<(), ErrorBody> {
+    let retired_status = versions::accepts_retired_status_pin(call);
     admit_role_name(
         &call.name,
         disabled,
@@ -4162,7 +4176,22 @@ fn admit_as(
         session,
         trusted,
         role,
+        retired_status,
     )?;
+    if retired_status {
+        // The old status schema accepted an empty object and no other arguments.
+        let arguments = call
+            .arguments
+            .as_object()
+            .ok_or_else(|| errors::invalid_request("arguments", "arguments must be an object"))?;
+        if let Some(key) = arguments.keys().next() {
+            return Err(errors::invalid_request(
+                key,
+                "argument is absent from the served schema",
+            ));
+        }
+        return Ok(());
+    }
     if native_completion_ack(&call.name) {
         return Ok(());
     }
@@ -4178,8 +4207,10 @@ pub(super) fn admit_role_name(
     session: &str,
     trusted: bool,
     role: CallerRole,
+    retired_status: bool,
 ) -> Result<(), ErrorBody> {
-    if !native_completion_ack(name)
+    if !retired_status
+        && !native_completion_ack(name)
         && !METADATA
             .iter()
             .chain(PRESET_ONLY_METADATA)
@@ -6982,7 +7013,7 @@ mod tests {
             ("write", json!({})),
             ("edit", json!({})),
             ("delete", json!({})),
-            ("status", json!({})),
+            ("move", json!({})),
         ] {
             let error = admit_reader(name, arguments).unwrap_err();
             assert_eq!(error.code, errors::UNKNOWN_TOOL, "{name}");
@@ -10837,7 +10868,7 @@ pub(in crate::subc) mod route_tests {
                 let label = format!("{role:?} scoped={}", scope.is_some());
                 let unknown = error_body(
                     &exchange_with_scope(
-                        json!({"name": "status", "arguments": {}, "preset": "main"}),
+                        json!({"name": "write", "arguments": {}, "preset": "main"}),
                         role,
                         "session",
                         vec![],
@@ -10854,7 +10885,7 @@ pub(in crate::subc) mod route_tests {
                 );
                 let refused = error_body(
                     &exchange_with_scope(
-                        json!({"name": "status", "arguments": {}, "preset": "reader"}),
+                        json!({"name": "write", "arguments": {}, "preset": "reader"}),
                         role,
                         "session",
                         vec![],
@@ -10864,7 +10895,7 @@ pub(in crate::subc) mod route_tests {
                 );
                 assert_eq!(refused.code, "unknown_tool", "{label}");
                 let detail = refused.detail.unwrap();
-                assert_eq!(detail["tool"], "status", "{label}");
+                assert_eq!(detail["tool"], "write", "{label}");
                 assert_eq!(detail["preset"], "reader", "{label}");
                 assert_eq!(ACTIONS.load(Ordering::SeqCst), 0, "{label} dispatched");
                 let reply = exchange_with_scope(

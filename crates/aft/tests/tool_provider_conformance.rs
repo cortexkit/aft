@@ -4423,6 +4423,47 @@ async fn live_patch_alias_executes_legacy_pins() {
     assert_eq!(response_json(&status)["code"], "unknown_tool");
 }
 
+#[tokio::test]
+async fn live_status_honors_shipped_pins_without_advertising_the_tool() {
+    let root = tempfile::tempdir().unwrap();
+    let subject = Subject::head();
+    let process = subject.spawn(root.path()).await.unwrap();
+    let route = subject
+        .route(&process, &subject.plain_stamp())
+        .await
+        .unwrap();
+    let tools = subject.served_tools.lock().unwrap().clone().unwrap();
+    assert!(tools.contains("glob"), "catalog did not load: {tools:?}");
+    assert!(!tools.contains("status"), "{tools:?}");
+
+    let digest = "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa";
+    for scheme in ["tp1", "tp2"] {
+        let pin = format!("{scheme}:status:{digest}:1");
+        let frame = route
+            .terminal(json!({"op":"tool.call", "name":"status", "schema_pin":pin, "arguments":{}}))
+            .await;
+        let reply = response_json(&frame);
+        assert_eq!(frame.header.ty, FrameType::Response, "{pin}: {reply}");
+        assert!(
+            reply["structuredContent"]["version"].is_string(),
+            "{pin}: {reply}"
+        );
+    }
+
+    let pin = format!("tp2:status:{digest}:1");
+    let frame = route.terminal(json!({"op":"tool.call", "name":"status", "schema_pin":pin, "arguments":{"extra":true}})).await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    assert_eq!(response_json(&frame)["code"], "invalid_request");
+    let wrong_major = format!("tp2:status:{digest}:2");
+    let frame = route
+        .terminal(
+            json!({"op":"tool.call", "name":"status", "schema_pin":wrong_major, "arguments":{}}),
+        )
+        .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    assert_eq!(response_json(&frame)["code"], "unknown_tool");
+}
+
 /// The published conformance suite passes for every catalog preset AFT
 /// serves (head, worker, reader): each one is a complete catalog, refuses an
 /// undefined preset, and admits its own quick call and schema pins. The shell

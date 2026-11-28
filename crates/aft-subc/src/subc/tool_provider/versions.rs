@@ -54,6 +54,27 @@ pub(in crate::subc) fn shipped_major(pin: &str) -> Option<u64> {
     SHIPPED.get(pin).copied()
 }
 
+pub(super) fn accepts_retired_status_pin(call: &ToolCallRequest) -> bool {
+    if call.name != "status" {
+        return false;
+    }
+    let Some(encoded) = call.schema_pin.as_deref() else {
+        return false;
+    };
+    match VersionedSchemaPin::parse(encoded) {
+        Ok(VersionedSchemaPin::Tp1(pin)) if pin.tool == "status" => {
+            shipped_major(encoded) == Some(1)
+        }
+        Ok(VersionedSchemaPin::Tp2(pin)) if pin.tool == "status" && pin.major == 1 => {
+            // Status was published with one schema and semantics version 1.
+            SchemaPin::new("status", pin.schema_digest, 1)
+                .encode()
+                .is_ok_and(|legacy| shipped_major(&legacy) == Some(pin.major))
+        }
+        _ => false,
+    }
+}
+
 fn legacy_admission_major(pin: &str) -> Option<u64> {
     shipped_major(pin).or_else(|| {
         let old_patch = rename_pin(pin, "patch", "apply_patch")?;
