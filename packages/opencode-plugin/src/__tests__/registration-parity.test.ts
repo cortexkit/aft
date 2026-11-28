@@ -466,7 +466,8 @@ describe("v0.49 production registration profiles", () => {
 
 describe("v0.49 canonical path and subc inventories", () => {
   test("subc bare names are checked independently from host registration", () => {
-    // The historical inventory predates the runner rename and removal of status.
+    // The inventory was recorded when runner catalogs still named the edit tool
+    // `apply_patch` and still offered `status`.
     const expected = manifest.subc_capability_inventory.bare_tools
       .filter((entry) => entry.name !== "status")
       .map((entry) => (entry.name === "apply_patch" ? "patch" : entry.name));
