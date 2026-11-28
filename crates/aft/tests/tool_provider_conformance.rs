@@ -4388,6 +4388,41 @@ async fn slice_a_real_module_conformance_inventory() {
     conformance_inventory(Subject::head()).await;
 }
 
+#[tokio::test]
+async fn live_patch_alias_executes_legacy_pins() {
+    let root = tempfile::tempdir().unwrap();
+    let subject = Subject::head();
+    let process = subject.spawn(root.path()).await.unwrap();
+    let route = subject
+        .route(&process, &subject.plain_stamp())
+        .await
+        .unwrap();
+    let digest = "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548";
+    for (scheme, name) in [
+        ("tp1", "apply_patch"),
+        ("tp2", "apply_patch"),
+        ("tp2", "patch"),
+    ] {
+        let path = format!("{scheme}-{name}.txt");
+        let patch =
+            format!("*** Begin Patch\n*** Add File: {path}\n+written by patch\n*** End Patch");
+        let pin = format!("{scheme}:{name}:{digest}:1");
+        let frame = route.terminal(json!({"op":"tool.call", "name":name, "schema_pin":pin, "arguments":{"patchText":patch}})).await;
+        let reply = response_json(&frame);
+        assert_eq!(frame.header.ty, FrameType::Response, "{pin}: {reply}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("project").join(path)).unwrap(),
+            "written by patch\n",
+            "{pin}: {reply}"
+        );
+    }
+    let status = route
+        .terminal(json!({"name":"status", "arguments":{}}))
+        .await;
+    assert_eq!(status.header.ty, FrameType::Error);
+    assert_eq!(response_json(&status)["code"], "unknown_tool");
+}
+
 /// The published conformance suite passes for every catalog preset AFT
 /// serves (head, worker, reader): each one is a complete catalog, refuses an
 /// undefined preset, and admits its own quick call and schema pins. The shell

@@ -662,31 +662,6 @@ async fn tool_provider_subc_e2e_role_versions_select_v1_and_leave_legacy_routes_
         .expect_err("status is not an agent tool on v1 routes");
     assert_eq!(refusal_code(&status).as_deref(), Some("unknown_tool"));
 
-    // The provider must execute old pins, not just accept a keyless alias.
-    let old_digest = "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548";
-    for (scheme, name) in [
-        ("tp1", "apply_patch"),
-        ("tp2", "apply_patch"),
-        ("tp2", "patch"),
-    ] {
-        let path = format!("{scheme}-{name}.txt");
-        let patch =
-            format!("*** Begin Patch\n*** Add File: {path}\n+written by patch\n*** End Patch");
-        let pin = format!("{scheme}:{name}:{old_digest}:1");
-        request(
-            &consumer,
-            &v1,
-            json!({"name":name, "schema_pin":pin, "arguments":{"patchText":patch}}),
-        )
-        .await
-        .unwrap_or_else(|error| panic!("{pin}: {error:?}"));
-        assert_eq!(
-            std::fs::read_to_string(project.join(path)).unwrap(),
-            "written by patch\n",
-            "{pin}"
-        );
-    }
-
     // Legacy routes: no role versions, and a declaration for some other role.
     let legacy = open(&consumer, &project, "e2e-legacy", None)
         .await
