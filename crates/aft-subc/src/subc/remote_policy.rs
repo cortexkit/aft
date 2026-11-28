@@ -98,6 +98,10 @@ pub(super) fn catalog(
     identity: &RouteIdentity,
     ctx: &AppContext,
 ) -> Result<Value, subc_protocol::ErrorBody> {
+    // Check before catalog_inner strips the routing params used by ordinary requests.
+    if let Some(params) = body.get("params").and_then(Value::as_object) {
+        cortexkit_role_tool_provider::catalog::check_capability_params(params)?;
+    }
     // The transport already gave this open a bounded asynchronous wait. Do not
     // re-enter the open or silently skip a required preset/policy persistence.
     let needs_database = catalog_needs_database(&body, identity);
@@ -293,13 +297,48 @@ fn catalog_inner(
             .with_detail(json!({"retryable": refusal.data["retryable"]})));
         }
     }
-    let unsaved_grants =
-        access_grants::catalog(original.get("allow_paths"), identity, ctx, &preset)?;
     // Only the worker's own scope saves its routing policy; a head previewing
     // a worker plan saves nothing.
     let freeze_key = policy_key(identity, Some(&preset))
         .ok()
         .filter(|_| !head_scope(identity));
+    let is_head_preview = head_scope(identity) && policy_key(identity, Some(&preset)).is_ok();
+    let render = |request, runon, confined| {
+        let mut head = tool_provider::HeadSettings::from_config(&ctx.config());
+        // A runner head's hashline catalog needs a record to decode later edits.
+        if tool_provider::head_catalog_key(identity).is_none() || ctx.db().is_none() {
+            head.hashline = false;
+        }
+        tool_provider::catalog_for_route(
+            request,
+            catalog_preset,
+            &identity.disabled_tools,
+            powershell,
+            (runon, ctx.config().revision_reads),
+            worker_wait_max_ms,
+            confined,
+            head,
+        )
+    };
+    if request.params.contains_key("tools")
+        && (original.contains_key("allow_paths")
+            || original.contains_key("mode")
+            || (freeze_key.is_some() && routing_policy.is_some()))
+    {
+        // Refusing a tool list must not save grants, mode, or routing policy.
+        // A worker can add root confinement but cannot remove saved confinement.
+        // A head preview uses only the plan it is previewing.
+        let asks_confine = routing_policy.as_ref().is_some_and(|p| p.confine.is_some());
+        let prospective_confined = if is_head_preview && routing_policy.is_some() {
+            asks_confine
+        } else {
+            (freeze_key.is_some() && asks_confine) || confined(ctx, identity)?
+        };
+        // Runon changes bash's schema, not the set of names being checked.
+        render(request.clone(), false, prospective_confined)?;
+    }
+    let unsaved_grants =
+        access_grants::catalog(original.get("allow_paths"), identity, ctx, &preset)?;
     if let Some(policy) = routing_policy.as_mut().filter(|p| !p.siblings.is_empty()) {
         // A fetch that saves nothing may also count the grants its own
         // allow_paths validated: the worker the plan launches will hold them.
@@ -421,9 +460,7 @@ fn catalog_inner(
     // Head-preset catalogs use the user setting; workers cannot borrow it.
     let remote_enabled = ctx.config().remote_exec.enabled;
     let project_off = ctx.config().remote_exec.project_off;
-    let preview = routing_policy
-        .as_ref()
-        .filter(|_| head_scope(identity) && policy_key(identity, Some(&preset)).is_ok());
+    let preview = routing_policy.as_ref().filter(|_| is_head_preview);
     let runon = catalog_runon_policy(
         ctx,
         identity,
@@ -437,44 +474,14 @@ fn catalog_inner(
     } else {
         confined(ctx, identity)?
     };
-    let mut head_settings = tool_provider::HeadSettings::from_config(&ctx.config());
-    // A runner head's hashline catalog is served only where its edit mode can
-    // be recorded, because its later calls are decoded by that record (see
-    // `tool_provider::record_runner_head_edit_mode`).
-    if tool_provider::head_catalog_key(identity).is_none() || ctx.db().is_none() {
-        head_settings.hashline = false;
-    }
-    let (answer, registration) = tool_provider::catalog_for_route(
-        request,
-        catalog_preset,
-        &identity.disabled_tools,
-        powershell,
-        (runon.is_ok(), ctx.config().revision_reads),
-        worker_wait_max_ms,
-        is_confined,
-        head_settings,
-    )?;
+    let tool_provider::RenderedCatalog {
+        answer,
+        registration,
+        bash_in_catalog,
+    } = render(request, runon.is_ok(), is_confined)?;
     if let Some(registration) = registration {
         tool_provider::record_runner_head_edit_mode(ctx, identity, registration)?;
     }
-    // Digest-only replies have no tools array. For those, use the renderer's
-    // tool selection and its confinement filter to describe the full catalog.
-    let bash_in_catalog = answer
-        .get("tools")
-        .and_then(Value::as_array)
-        .map(|tools| tools.iter().any(|tool| tool["name"] == "bash"))
-        .unwrap_or_else(|| {
-            !is_confined
-                && tool_provider::tools_for_session(
-                    catalog_preset,
-                    &identity.disabled_tools,
-                    powershell,
-                    runon.is_ok(),
-                    ctx.config().revision_reads,
-                )
-                .iter()
-                .any(|tool| tool.name == "bash")
-        });
     let served_runon = runon.and_then(|()| {
         if catalog_preset == tool_provider::CatalogPreset::Reader {
             Err("preset")
