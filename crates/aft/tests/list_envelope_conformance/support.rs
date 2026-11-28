@@ -2619,9 +2619,9 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     let subc_dir = manifest_path("../aft-subc/src");
     let parse_dir = manifest_path("../aft-parse/src");
     let base_dir = manifest_path("../aft-base/src");
-    let shell_dir = manifest.join("../aft-shell/src");
-    let index_dir = manifest.join("../aft-index/src");
-    let edit_dir = manifest.join("../aft-edit/src");
+    let shell_dir = manifest_path("../aft-shell/src");
+    let index_dir = manifest_path("../aft-index/src");
+    let edit_dir = manifest_path("../aft-edit/src");
     let mut paths = collect_rs_files(&tools_dir.join("commands"));
     paths.extend(collect_rs_files(&index_dir.join("search_state")));
     paths.extend(collect_rs_files(&index_dir.join("search_index")));
