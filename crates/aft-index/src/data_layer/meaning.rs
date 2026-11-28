@@ -571,7 +571,7 @@ impl Meaning {
         self.note_round_ended(&outcome);
         self.memory_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if matches!(outcome, Round::Done) {
             if let Some(gate) = model_load_gate_for_test(checkout.root()) {
                 lock(&gate.state).done_rounds += 1;
@@ -874,7 +874,6 @@ pub fn fill_without_model_for_test(root: &Path, dimensions: usize) -> impl Drop 
 #[derive(Default)]
 struct ModelLoadState {
     loads: usize,
-    #[cfg(test)]
     done_rounds: usize,
     released: bool,
 }
