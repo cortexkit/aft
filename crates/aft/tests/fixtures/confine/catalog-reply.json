@@ -1,9 +1,10 @@
 {
-  "generation": "db68ff6f0a0d7a6fdca0280eaea34e5f520e2e51edf5209836d2d78919143b27",
-  "catalog_digest": "db68ff6f0a0d7a6fdca0280eaea34e5f520e2e51edf5209836d2d78919143b27",
+  "generation": "fca695657e8fbd1b3ef81d3752382ef195c5b8e1f297bbdd74de9464b5096b6c",
+  "catalog_digest": "fca695657e8fbd1b3ef81d3752382ef195c5b8e1f297bbdd74de9464b5096b6c",
   "tools": [
     {
       "read_only": true,
+      "remote": true,
       "name": "read",
       "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
       "semantics": 1,
@@ -62,6 +63,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "grep",
       "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
       "semantics": 1,
@@ -103,6 +105,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "glob",
       "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
       "semantics": 1,
@@ -135,6 +138,7 @@
     },
     {
       "read_only": true,
+      "remote": true,
       "name": "aft_outline",
       "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
       "semantics": 1,
