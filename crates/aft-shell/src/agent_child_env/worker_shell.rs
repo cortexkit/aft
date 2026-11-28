@@ -71,6 +71,32 @@ fn without_shim_path(path: &OsStr, dir: &Path) -> Result<OsString, std::env::Joi
     std::env::join_paths(std::env::split_paths(path).filter(|entry| entry != dir))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn add_task_mktemp_path(
+    environment: &mut crate::sandbox_spawn::ChildEnvironment,
+    temp_dir: &Path,
+) {
+    let bin = temp_dir.join(".worker-bin");
+    if !bin.join("mktemp").is_file() {
+        return;
+    }
+    let mut entries = environment
+        .get(OsStr::new("PATH"))
+        .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    // Keep the PATH entry named by PATH_MARKER (the yes/stress shims) first.
+    let refusal_first = entries.first().is_some_and(|entry| {
+        environment
+            .get(OsStr::new(PATH_MARKER))
+            .map(OsString::as_os_str)
+            == Some(entry.as_os_str())
+    });
+    entries.insert(usize::from(refusal_first), bin);
+    if let Ok(path) = std::env::join_paths(entries) {
+        environment.insert("PATH".into(), path);
+    }
+}
+
 pub(super) fn scrub_inherited_path() {
     // When a worker starts a new AFT daemon, remove the inherited shims so
     // shells launched for primary sessions in that daemon do not get them.
@@ -119,4 +145,30 @@ fn wrap_remote_command(command: &str) -> String {
     );
     wrapped.push_str(command);
     wrapped
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    #[test]
+    fn worker_shell_shims_stay_first_when_the_task_adds_its_mktemp_helper() {
+        use super::*;
+
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join(".worker-bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("mktemp"), "").unwrap();
+        let shims = PathBuf::from("/storage/shims/worker");
+        let mut child = crate::sandbox_spawn::ChildEnvironment::from([
+            (PATH_MARKER.into(), shims.clone().into_os_string()),
+            (
+                "PATH".into(),
+                std::env::join_paths([shims.as_path(), Path::new("/usr/bin")]).unwrap(),
+            ),
+        ]);
+        add_task_mktemp_path(&mut child, temp.path());
+        assert_eq!(
+            std::env::split_paths(&child[OsStr::new("PATH")]).collect::<Vec<_>>(),
+            [shims, bin, PathBuf::from("/usr/bin")],
+        );
+    }
 }

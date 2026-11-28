@@ -162,10 +162,11 @@ fn worker_shell_shims_refuse_subprocesses_but_leave_the_head_path_alone() {
     // Verify lookup before spawning so even a broken shim never launches real
     // yes or stress. Python bounds each child; AFT's timeout kills the task's
     // process group if Python, Bash, or a descendant fails to exit.
-    let command = r#"python3 -c 'import pathlib, shutil, subprocess
+    let command = r#"python3 -c 'import os, pathlib, shutil, subprocess
 for name in ("yes", "stress"):
     found = shutil.which(name)
-    assert found and pathlib.Path(found).parent.parts[-2:] == ("shims", "worker"), found
+    first = pathlib.Path(os.environ["PATH"].split(os.pathsep)[0])
+    assert first.parts[-2:] == ("shims", "worker") and found == str(first / name), found
     result = subprocess.run([name], timeout=2, capture_output=True, text=True)
     assert result.returncode == 1 and not result.stdout, result
     print(result.stderr, end="")'"#;

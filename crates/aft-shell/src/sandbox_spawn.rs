@@ -6298,15 +6298,10 @@ fn isolated_environment_for_plan(
                 &mut environment,
             );
             #[cfg(target_os = "macos")]
-            if profile.temp_dir.join(".worker-bin/mktemp").is_file() {
-                let mut paths = vec![profile.temp_dir.join(".worker-bin")];
-                if let Some(path) = environment.get(OsStr::new("PATH")) {
-                    paths.extend(std::env::split_paths(path));
-                }
-                if let Ok(path) = std::env::join_paths(paths) {
-                    environment.insert(OsString::from("PATH"), path);
-                }
-            }
+            crate::agent_child_env::worker_shell::add_task_mktemp_path(
+                &mut environment,
+                &profile.temp_dir,
+            );
             // RUSTC_WRAPPER was emptied to disable out-of-sandbox compile servers.
             // Restore only the direct launcher whose executable this profile
             // resolved from operator config and explicitly made read-only.
