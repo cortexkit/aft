@@ -347,8 +347,8 @@ impl ExecRemoteClient {
                 });
             }
         }
-        // Recheck on the route that actually sends the saved request. A keyed
-        // retry must not silently change its inputs if the route changed.
+        // Recheck on the route that sends the saved request. A retry with the
+        // same submission key must not change its inputs if the route changed.
         if !request.ignored_files.is_empty() && !self.supports_named_ignored_files_on(route).await {
             return Err(Error::Protocol(
                 "the build server no longer accepts named ignored files".into(),

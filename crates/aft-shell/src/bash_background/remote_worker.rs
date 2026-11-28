@@ -10,7 +10,7 @@ pub(super) async fn prepare_worktree_inputs(
         return None;
     }
     // Use the checkout the runner snapshots, not the repository or command cwd.
-    // Freeze these paths with the request so a keyed replay sends the same inputs.
+    // Save these paths so retrying with the same submission key sends the same inputs.
     let root = PathBuf::from(&request.workspace_key);
     let inputs = tokio::task::spawn_blocking(move || worktree_inputs::select(&root))
         .await
