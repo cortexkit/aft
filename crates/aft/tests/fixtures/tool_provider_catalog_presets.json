@@ -10,8 +10,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "8d3c9b5e0ef71188b0c16f646723a1645e741efb1df4f9ff537f3210a7c0c347",
-      "catalog_digest": "8d3c9b5e0ef71188b0c16f646723a1645e741efb1df4f9ff537f3210a7c0c347",
+      "generation": "2ad7aa45016737ff84709750432f0c196da3ac90370339fb3894361250ccca61",
+      "catalog_digest": "2ad7aa45016737ff84709750432f0c196da3ac90370339fb3894361250ccca61",
       "tools": [
         {
           "name": "bash",
@@ -410,7 +410,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -1271,8 +1271,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "5d74c7538fba01fcf6724a6dede97d464a85a85b79833c7a5bd56cd698222cfe",
-      "catalog_digest": "5d74c7538fba01fcf6724a6dede97d464a85a85b79833c7a5bd56cd698222cfe",
+      "generation": "0bc7e76441fc20176cad342b8a56b5922996ffebf1d54c28cd0ddd717efc7f9b",
+      "catalog_digest": "0bc7e76441fc20176cad342b8a56b5922996ffebf1d54c28cd0ddd717efc7f9b",
       "tools": [
         {
           "name": "bash",
@@ -1745,7 +1745,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -2607,8 +2607,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "67a3f27bc40075a0a26ed2c930073ddbf30293ae80f6679d854d8612fe5a9b99",
-      "catalog_digest": "67a3f27bc40075a0a26ed2c930073ddbf30293ae80f6679d854d8612fe5a9b99",
+      "generation": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
+      "catalog_digest": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
       "tools": [
         {
           "read_only": true,
@@ -2782,7 +2782,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -3067,8 +3067,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "67a3f27bc40075a0a26ed2c930073ddbf30293ae80f6679d854d8612fe5a9b99",
-      "catalog_digest": "67a3f27bc40075a0a26ed2c930073ddbf30293ae80f6679d854d8612fe5a9b99",
+      "generation": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
+      "catalog_digest": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
       "tools": [
         {
           "read_only": true,
@@ -3242,7 +3242,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -3528,8 +3528,8 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "f8eb8674f0f61de96478b47dd2b3d3a781aee4484ffce0a1056f60c4bb168547",
-      "catalog_digest": "f8eb8674f0f61de96478b47dd2b3d3a781aee4484ffce0a1056f60c4bb168547",
+      "generation": "3a175a92a8506082098b367870579c854e404aec36a98f0cd2207f0113118067",
+      "catalog_digest": "3a175a92a8506082098b367870579c854e404aec36a98f0cd2207f0113118067",
       "tools": [
         {
           "name": "bash",
@@ -3940,7 +3940,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -4802,8 +4802,8 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "66374841874922040b017421ef3be9a80face7907a074014b8d657a38988da9a",
-      "catalog_digest": "66374841874922040b017421ef3be9a80face7907a074014b8d657a38988da9a",
+      "generation": "8297d1587faf72e1b2cdc3ca8f7ac85bb8a28f8423c91a527e377ebf6325a550",
+      "catalog_digest": "8297d1587faf72e1b2cdc3ca8f7ac85bb8a28f8423c91a527e377ebf6325a550",
       "tools": [
         {
           "name": "bash",
@@ -5288,7 +5288,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -6150,8 +6150,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "04eb090e791a9b2afa108ed68b29f51d49b7cc8ca3632fb0975f25c9cc08212d",
-      "catalog_digest": "04eb090e791a9b2afa108ed68b29f51d49b7cc8ca3632fb0975f25c9cc08212d",
+      "generation": "9ddb7b79b34283f1b1621bd2bd1725d381db051acd1c6cb2e8f3a2f6574677fd",
+      "catalog_digest": "9ddb7b79b34283f1b1621bd2bd1725d381db051acd1c6cb2e8f3a2f6574677fd",
       "tools": [
         {
           "name": "bash",
@@ -6550,7 +6550,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -7345,8 +7345,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "d8b0c7ec6ecf95a35bfc873efa0bd1f9369888e4177cba4452bf490cf1364692",
-      "catalog_digest": "d8b0c7ec6ecf95a35bfc873efa0bd1f9369888e4177cba4452bf490cf1364692",
+      "generation": "f14a9d8ec0995a9b489cf23e71b463aeaa9dee683bab28994bc03e0954f8de0c",
+      "catalog_digest": "f14a9d8ec0995a9b489cf23e71b463aeaa9dee683bab28994bc03e0954f8de0c",
       "tools": [
         {
           "name": "bash",
@@ -7819,7 +7819,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -8621,8 +8621,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "1b1e6e024a04618513bc00063b071af46fc7f9d1af61692b7e7cd6d7e1c30132",
-      "catalog_digest": "1b1e6e024a04618513bc00063b071af46fc7f9d1af61692b7e7cd6d7e1c30132",
+      "generation": "1d5379b00d554c03460a72272f7f4e7aed2ab7f0a9d246e85ff53bcc6a98538c",
+      "catalog_digest": "1d5379b00d554c03460a72272f7f4e7aed2ab7f0a9d246e85ff53bcc6a98538c",
       "tools": [
         {
           "name": "bash",
@@ -8906,7 +8906,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -9758,8 +9758,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "735b3e0b75a6358a4d0e1bfcde52a017df4348fe09fde31bb2df6b6cc753598f",
-      "catalog_digest": "735b3e0b75a6358a4d0e1bfcde52a017df4348fe09fde31bb2df6b6cc753598f",
+      "generation": "e29ce7b7a6a1a7b1084f4f3f7b3046e427390d4c1dc07e6b7120aef64bcf5573",
+      "catalog_digest": "e29ce7b7a6a1a7b1084f4f3f7b3046e427390d4c1dc07e6b7120aef64bcf5573",
       "tools": [
         {
           "name": "bash",
@@ -10131,7 +10131,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -10987,8 +10987,8 @@
       "hashline": true
     },
     "reply": {
-      "generation": "bbe3247a0513b8056be9f605d5c6bccdebfd6efbd0a3803a1e48f8c7889a23aa",
-      "catalog_digest": "bbe3247a0513b8056be9f605d5c6bccdebfd6efbd0a3803a1e48f8c7889a23aa",
+      "generation": "7c589ed3f3d78a2a96fa532278997c6a44f0afea1fd40e3b26f3f90b1691ffde",
+      "catalog_digest": "7c589ed3f3d78a2a96fa532278997c6a44f0afea1fd40e3b26f3f90b1691ffde",
       "tools": [
         {
           "name": "bash",
@@ -11306,7 +11306,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }

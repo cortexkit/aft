@@ -1,6 +1,6 @@
 {
-  "generation": "71aa07feff1dbfee42f8e9422decab098741812ae5fa71f0c29dc3a1544ebda1",
-  "catalog_digest": "71aa07feff1dbfee42f8e9422decab098741812ae5fa71f0c29dc3a1544ebda1",
+  "generation": "c636431fb9e9ebfd8c7b3de6c4130c57bba59a96a004cc665f54876281f7fec7",
+  "catalog_digest": "c636431fb9e9ebfd8c7b3de6c4130c57bba59a96a004cc665f54876281f7fec7",
   "tools": [
     {
       "name": "bash",
@@ -399,7 +399,7 @@
             "type": "boolean"
           },
           "path": {
-            "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+            "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
             "type": "string"
           }
         }
