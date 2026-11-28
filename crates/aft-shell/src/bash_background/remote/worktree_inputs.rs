@@ -66,6 +66,11 @@ pub(super) fn select(root: &Path) -> Inputs {
     let mut paths = Vec::new();
     let mut remaining = IGNORED_FILES_MAX_BYTES;
     for entry in selection.selected {
+        // Older ck-motor build runners interpret a leading colon as Git pathspec syntax.
+        if entry.path.starts_with(':') {
+            skip(&mut report, &entry.path, r#"name starts with ":""#);
+            continue;
+        }
         let name = entry.path.rsplit('/').next().unwrap_or_default();
         if cortexkit_worktree_include::is_credential_name(name)
             || aft_base::cortexkit_data::is_credential_name(name)

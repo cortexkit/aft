@@ -111,6 +111,29 @@ async fn worktree_include_reports_credentials_symlinks_and_both_caps() {
 }
 
 #[test]
+fn worktree_include_skips_paths_starting_with_a_colon() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_fixture(root);
+    install_list(root, "*.txt\nignored/\n");
+    fs::write(root.join(".gitignore"), "/ignored/\n/:*.txt\n").unwrap();
+    fs::write(root.join(":input.txt"), "not sent").unwrap();
+    fs::write(root.join("ignored/:input.txt"), "sent").unwrap();
+
+    let inputs = select(root);
+    assert_eq!(
+        inputs.paths,
+        ["ignored/:input.txt", "ignored/input.txt"],
+        "{:?}",
+        inputs.report
+    );
+    assert!(inputs
+        .report
+        .unwrap()
+        .contains(r#"skipped ":input.txt": name starts with ":""#));
+}
+
+#[test]
 fn worktree_include_rechecks_missing_and_outside_candidates() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
