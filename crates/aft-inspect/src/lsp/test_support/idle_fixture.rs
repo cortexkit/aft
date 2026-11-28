@@ -413,7 +413,7 @@ pub fn unversioned_closed_push_masks_status_until_a_certified_pull<C>(
 
     for message in ["first unverified error", "new unverified error"] {
         let mut manager = lock(&ctx);
-        manager.handle_publish_diagnostics(
+        manager.handle_publish_diagnostics_ordered(
             key.kind.clone(),
             key.root.clone(),
             &json!({
@@ -422,6 +422,7 @@ pub fn unversioned_closed_push_masks_status_until_a_certified_pull<C>(
                     "severity": 1, "message": message
                 }]
             }),
+            None,
         );
         let entry = manager
             .diagnostics
