@@ -1512,16 +1512,17 @@ class UnitShardPartitionCountTests(unittest.TestCase):
 set -euo pipefail
 if [[ $1 == --version ]]; then echo 'cargo fixture'; exit 0; fi
 case "$*" in
-  *' -p aft-engine --lib '*) count=20 ;;
+  *' -p aft-engine --lib '*) count=1 ;;
+  *' -p aft-shell --lib '*) count=19 ;;
   *' -p aft-tools --lib '*) count=1 ;;
   *) echo "unexpected test selection: $*" >&2; exit 9 ;;
 esac
 if [[ $* == *' --list' ]]; then
-  if [[ ${EMPTY_TASK_SCOPE_FIXTURE:-0} == 1 && $count == 1 ]]; then count=0; fi
+  if [[ ${EMPTY_TASK_SCOPE_FIXTURE:-0} == 1 && $* == *' -p aft-tools --lib '* ]]; then count=0; fi
   for ((i=0; i<count; i++)); do printf 'task_scope_case_%s: test\n' "$i"; done
 else
-  if [[ $count == 20 ]]; then
-    echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out'
+  if [[ $count == 19 ]]; then
+    echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out'
   fi
   printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n' "$count"
 fi
