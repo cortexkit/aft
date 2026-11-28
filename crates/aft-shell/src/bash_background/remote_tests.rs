@@ -798,6 +798,7 @@ fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
         cancel_placement_deadline_ms: None,
         host_connect_seen: false,
         cancel_pending: false,
@@ -2121,43 +2122,6 @@ async fn remote_cancel_placement_without_job_id_expires_with_truthful_warning() 
 }
 
 #[tokio::test]
-async fn remote_cancel_restart_with_progress_id_cancels_before_acceptance() {
-    let daemon = daemon(Script::PlacementWait { job_id: true }, "exec-remote/v1").await;
-    let dir = tempfile::tempdir().unwrap();
-    let (original, task_id, paths) = persist_accepted_with_snapshot(
-        dir.path(),
-        daemon.connection.clone(),
-        "printf must-not-run",
-    );
-    let mut saved = read_task(&paths.json).unwrap();
-    let remote = saved.remote.as_mut().unwrap();
-    remote.accepted = false;
-    remote.queue_position = None;
-    remote.cancel_requested = true;
-    write_task(&paths.json, &saved).unwrap();
-    original.dual_write_task(&paths, &saved);
-    drop(original);
-    let restarted = registry();
-    restarted.replay_session(dir.path(), "session").unwrap();
-    let done = terminal(&restarted, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Killed);
-    assert!(
-        done.output_preview
-            .contains("command never started on ck-motor"),
-        "{done:?}"
-    );
-    let requests = cancel_requests(&daemon);
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["params"]["job_id"], id().to_string());
-    assert!(!daemon
-        .log
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(_, body)| body["method"] == "exec.run"));
-}
-
-#[tokio::test]
 async fn remote_cancel_restart_without_job_id_does_not_claim_cancellation() {
     let daemon = daemon(Script::PlacementWait { job_id: false }, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
@@ -2674,6 +2638,7 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
         cancel_placement_deadline_ms: None,
         host_connect_seen: false,
         cancel_pending: false,
@@ -5031,6 +4996,7 @@ fn remote_phase_comes_from_runner_evidence() {
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
         cancel_placement_deadline_ms: None,
         host_connect_seen: false,
         cancel_pending: false,
@@ -5184,6 +5150,7 @@ fn remote_phase_note_says_submitting_then_queued_until_started() {
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
         cancel_placement_deadline_ms: None,
         host_connect_seen: false,
         cancel_pending: false,
@@ -5444,6 +5411,7 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
         cancel_placement_deadline_ms: None,
         host_connect_seen: false,
         cancel_pending: false,
@@ -8627,6 +8595,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
         cancel_placement_deadline_ms: None,
         host_connect_seen: false,
         cancel_pending: false,

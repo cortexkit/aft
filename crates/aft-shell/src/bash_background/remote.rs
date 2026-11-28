@@ -1,5 +1,8 @@
 //! Remote jobs use the ordinary task registry and its raw output artifacts.
 #[cfg(unix)]
+#[path = "remote/admission.rs"]
+mod admission;
+#[cfg(unix)]
 #[path = "remote_scope_fallback.rs"]
 mod scope_fallback;
 #[cfg(unix)]
@@ -28,7 +31,7 @@ use std::ffi::OsStr;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 #[cfg(unix)]
-use worker::{resubmit, run_diagnosed};
+use worker::{resubmit, run_diagnosed, terminal_outcome, RemoteFinish};
 
 pub(crate) trait RemoteOomKillText {
     fn message(&self) -> String;
@@ -921,6 +924,9 @@ pub struct RemoteTask {
     #[serde(default, skip_serializing_if = "remote_types::is_zero_u64")]
     pub output_limit_dropped_bytes: u64,
     pub cancel_requested: bool,
+    /// Admission limit plus recovery grace, counted from the first submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) admission_deadline_ms: Option<u64>,
     /// Wall-clock deadline set by `bash_kill` while the runner job is unstarted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cancel_placement_deadline_ms: Option<u64>,
@@ -1721,50 +1727,6 @@ fn open_task_artifact_for_remote(task: &BgTask, artifact: TaskArtifact) -> io::R
 }
 
 #[cfg(unix)]
-fn terminal_outcome(
-    verdict: Verdict,
-    error: Option<String>,
-) -> (BgTaskStatus, Option<i64>, Option<String>) {
-    match verdict {
-        Verdict::Exited { code } => (
-            if code == 0 {
-                BgTaskStatus::Completed
-            } else {
-                BgTaskStatus::Failed
-            },
-            Some(code),
-            None,
-        ),
-        Verdict::Signalled { signal } => (
-            BgTaskStatus::Failed,
-            128_i32.checked_add(signal).map(i64::from),
-            Some(format!("remote signal {signal}")),
-        ),
-        Verdict::DeadlineKilled => (
-            BgTaskStatus::TimedOut,
-            Some(124),
-            Some("remote deadline kill".into()),
-        ),
-        Verdict::Cancelled | Verdict::CancelKilled => {
-            (BgTaskStatus::Killed, None, Some("remote cancel".into()))
-        }
-        Verdict::HistoryExpired => (
-            BgTaskStatus::FateUnknown,
-            None,
-            Some("remote history_expired; prior outcome unavailable; command not rerun".into()),
-        ),
-        Verdict::RunLocally { .. } => (BgTaskStatus::Failed, None, error),
-        _ => (
-            BgTaskStatus::FateUnknown,
-            None,
-            error.or_else(|| {
-                Some("remote terminal proof reported outcome unknown; command not rerun".into())
-            }),
-        ),
-    }
-}
-
-#[cfg(unix)]
 pub(super) fn terminal_metadata_from_proof(metadata: &mut PersistedTask) -> Option<()> {
     let record = metadata.remote.as_ref()?.terminal.as_ref()?;
     let verdict = exec::grade(record);
@@ -1892,6 +1854,7 @@ impl OutputSink for TaskSink {
             .is_some_and(|remote| remote.job_id == Some(job_id));
         if !unchanged {
             self.commit(|remote| remote.job_id = Some(job_id))?;
+            self.task.remote_cancel_notify.notify_waiters();
         }
         Ok(())
     }
@@ -2833,6 +2796,7 @@ impl BgTaskRegistry {
             unknown_len: 0,
             output_limit_dropped_bytes: 0,
             cancel_requested: false,
+            admission_deadline_ms: None,
             cancel_placement_deadline_ms: None,
             host_connect_seen: false,
             cancel_pending: false,
@@ -3215,7 +3179,7 @@ impl BgTaskRegistry {
                         "executor does not advertise submission keys".into(),
                     ));
                 }
-                let result = run_diagnosed(client, &sink.task, &request, timings).await;
+                let result = run_diagnosed(self, client, &sink.task, &request, timings).await;
                 #[cfg(any(test, feature = "test-support"))]
                 let result = if result.is_ok() && seams::lose_submission_replies(_root) {
                     // A round trip confirms dispatch reached the fake executor
@@ -3704,7 +3668,7 @@ impl BgTaskRegistry {
                 self.cancel_before_dispatch(&task);
                 return Ok(());
             }
-            match run_diagnosed(client, &task, &request, timings).await {
+            match run_diagnosed(self, client, &task, &request, timings).await {
                 Ok(stream) => stream,
                 Err(exec::Error::CancelledBeforeCapture) => {
                     self.cancel_before_dispatch(&task);
@@ -4237,7 +4201,7 @@ impl BgTaskRegistry {
         }
         // A fresh submission gets its own signer-retry allowance, counted from now.
         let hinted = HintedRetry::start(root, request);
-        match resubmit(client, task, &keyed_request, root, timings).await {
+        match resubmit(self, client, task, &keyed_request, root, timings).await {
             Ok(stream) => Ok(Some((stream, hinted))),
             Err(exec::Error::CancelledBeforeCapture) => {
                 self.cancel_draining_retry(task);
@@ -4386,7 +4350,7 @@ impl BgTaskRegistry {
         timings.limit_admission(Duration::from_millis(
             retry.deadline_ms.saturating_sub(draining_now_ms(root)),
         ));
-        match resubmit(client, task, &request, root, timings).await {
+        match resubmit(self, client, task, &request, root, timings).await {
             Err(exec::Error::CancelledBeforeCapture) => {
                 self.cancel_draining_retry(task);
                 Ok(HintedRetryStep::Ended)
@@ -4627,15 +4591,19 @@ impl BgTaskRegistry {
     fn remote_terminal_with_note(
         &self,
         task: &Arc<BgTask>,
-        verdict: Verdict,
+        finish: impl Into<RemoteFinish>,
         error: Option<String>,
         execution_note: Option<&str>,
     ) {
         // Known terminal outcomes keep their status. Unknown outcomes reach
         // this point only after recovery was unavailable or exhausted.
-        let refused = matches!(&verdict, Verdict::RunLocally { .. });
-        let unknown = matches!(&verdict, Verdict::OutcomeUnknown);
-        let (status, code, mut reason) = terminal_outcome(verdict, error);
+        let finish = finish.into();
+        let refused = matches!(&finish, RemoteFinish::Runner(Verdict::RunLocally { .. }));
+        let unknown = matches!(&finish, RemoteFinish::Runner(Verdict::OutcomeUnknown));
+        let (status, code, mut reason) = match finish {
+            RemoteFinish::Runner(verdict) => terminal_outcome(verdict, error),
+            RemoteFinish::AdmissionExpired => (BgTaskStatus::Failed, None, None),
+        };
         let (session_id, job_id, status_label) = {
             let mut db = DeferredDbWrites::new(self, task);
             let Ok(mut state) = task.state.lock() else {

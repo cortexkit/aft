@@ -3,6 +3,7 @@ use super::*;
 /// Send a retry's resubmission. Tests can make it fail as a call that never
 /// reached the runner (see `seams::refuse_resubmission`).
 pub(super) async fn resubmit(
+    registry: &BgTaskRegistry,
     client: &ExecRemoteClient,
     task: &Arc<BgTask>,
     request: &RunRequest,
@@ -15,10 +16,11 @@ pub(super) async fn resubmit(
             "test: resubmission failed before it was sent".into(),
         ));
     }
-    run_diagnosed(client, task, request, timings).await
+    run_diagnosed(registry, client, task, request, timings).await
 }
 
 pub(super) async fn run_diagnosed(
+    registry: &BgTaskRegistry,
     client: &ExecRemoteClient,
     task: &Arc<BgTask>,
     request: &RunRequest,
@@ -37,7 +39,7 @@ pub(super) async fn run_diagnosed(
                 )
             })
     });
-    client
+    let stream = client
         .run_with_diagnostics(
             request,
             Some(exec::RunDiagnostics {
@@ -47,7 +49,63 @@ pub(super) async fn run_diagnosed(
                 timings,
             }),
         )
-        .await
+        .await?;
+    registry.record_admission_deadline(task, request);
+    Ok(stream)
+}
+
+pub(super) enum RemoteFinish {
+    Runner(Verdict),
+    AdmissionExpired,
+}
+
+impl From<Verdict> for RemoteFinish {
+    fn from(verdict: Verdict) -> Self {
+        Self::Runner(verdict)
+    }
+}
+
+pub(super) fn terminal_outcome(
+    verdict: Verdict,
+    error: Option<String>,
+) -> (BgTaskStatus, Option<i64>, Option<String>) {
+    match verdict {
+        Verdict::Exited { code } => (
+            if code == 0 {
+                BgTaskStatus::Completed
+            } else {
+                BgTaskStatus::Failed
+            },
+            Some(code),
+            None,
+        ),
+        Verdict::Signalled { signal } => (
+            BgTaskStatus::Failed,
+            128_i32.checked_add(signal).map(i64::from),
+            Some(format!("remote signal {signal}")),
+        ),
+        Verdict::DeadlineKilled => (
+            BgTaskStatus::TimedOut,
+            Some(124),
+            Some("remote deadline kill".into()),
+        ),
+        Verdict::Cancelled | Verdict::CancelKilled => {
+            (BgTaskStatus::Killed, None, Some("remote cancel".into()))
+        }
+        Verdict::HistoryExpired => (
+            BgTaskStatus::FateUnknown,
+            None,
+            Some("remote history_expired; prior outcome unavailable; command not rerun".into()),
+        ),
+        Verdict::RunLocally { .. } => (BgTaskStatus::Failed, None, error),
+        _ => (
+            BgTaskStatus::FateUnknown,
+            None,
+            error.or_else(|| {
+                Some("remote terminal proof reported outcome unknown; command not rerun".into())
+            }),
+        ),
+    }
 }
 
 impl BgTaskRegistry {
@@ -71,6 +129,12 @@ pub(super) struct ActiveRemote {
     pub(super) stream: Option<exec::RemoteStream>,
 }
 
+enum WorkerEnd {
+    Runner(Result<(), String>),
+    PlacementCancel,
+    AdmissionExpired(Uuid),
+}
+
 pub(super) fn run(
     registry: BgTaskRegistry,
     task: Arc<BgTask>,
@@ -91,18 +155,22 @@ pub(super) fn run(
                     let mut active = ActiveRemote::default();
                     let result = tokio::select! {
                         biased;
-                        result = registry.run_remote_task(task.clone(), initial, timings, &mut active) => Some(result),
-                        () = source_cancel::wait_placement_cancel(&task) => None,
+                        result = registry.run_remote_task(task.clone(), initial, timings, &mut active) => WorkerEnd::Runner(result),
+                        () = source_cancel::wait_placement_cancel(&task) => WorkerEnd::PlacementCancel,
+                        job_id = admission::wait_admission(&task) => WorkerEnd::AdmissionExpired(job_id),
                     };
-                    if let Some(result) = result {
-                        return result;
-                    }
-                    registry.remote_terminal_with_note(
-                        &task,
-                        Verdict::Cancelled,
-                        None,
-                        Some("cancelled before start; runner did not confirm cancellation"),
-                    );
+                    let (finish, note) = match result {
+                        WorkerEnd::Runner(result) => return result,
+                        WorkerEnd::PlacementCancel => (
+                            Verdict::Cancelled.into(),
+                            "cancelled before start; runner did not confirm cancellation",
+                        ),
+                        WorkerEnd::AdmissionExpired(job_id) => {
+                            admission::cancel_expired_admission(active.client.as_ref(), &task, job_id).await;
+                            (RemoteFinish::AdmissionExpired, admission::ADMISSION_EXPIRED_NOTE)
+                        }
+                    };
+                    registry.remote_terminal_with_note(&task, finish, None, Some(note));
                     if let Some(stream) = active.stream.take() {
                         source_cancel::discard_late_terminal(stream, &task).await;
                     }

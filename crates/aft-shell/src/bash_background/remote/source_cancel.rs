@@ -119,7 +119,7 @@ impl BgTaskRegistry {
             let mut state = task.state.lock().map_err(|_| "task lock poisoned")?;
             if !state.metadata.is_terminal() {
                 let deadline = bound_placement_wait
-                    .then(|| placement_now_ms(state.metadata.project_root.as_deref()))
+                    .then(|| runner_wall_now_ms(state.metadata.project_root.as_deref()))
                     .map(|now| now.saturating_add(duration_ms(REMOTE_PLACEMENT_CANCEL_WAIT)));
                 let Some(remote) = state.metadata.remote.as_mut() else {
                     return Ok(None);
@@ -242,10 +242,10 @@ pub(super) fn request_cancel(remote: &mut RemoteTask, paths: &TaskPaths, owed: b
 }
 
 const REMOTE_PLACEMENT_CANCEL_WAIT: Duration = Duration::from_secs(2 * 60);
-const REMOTE_PLACEMENT_CANCEL_ACK_WAIT: Duration = Duration::from_secs(5);
+pub(super) const REMOTE_PLACEMENT_CANCEL_ACK_WAIT: Duration = Duration::from_secs(5);
 const REMOTE_LATE_TERMINAL_DRAIN: Duration = Duration::from_secs(5);
 
-fn unstarted_job(remote: &RemoteTask) -> bool {
+pub(super) fn unstarted_job(remote: &RemoteTask) -> bool {
     remote.job_id.is_some()
         && !remote.accepted
         && remote.started.is_none()
@@ -279,7 +279,7 @@ pub(super) async fn cancel_job(
     result.map(|_| ()).map_err(|error| error.to_string())
 }
 
-fn placement_now_ms(_root: Option<&Path>) -> u64 {
+pub(super) fn runner_wall_now_ms(_root: Option<&Path>) -> u64 {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(clock) = _root.and_then(seams::reattach_clock) {
         return clock.wall_time_ms(clock.now());
@@ -288,7 +288,7 @@ fn placement_now_ms(_root: Option<&Path>) -> u64 {
 }
 
 pub(super) async fn wait_placement_cancel(task: &BgTask) {
-    let (deadline_ms, _root) = loop {
+    let (deadline_ms, root) = loop {
         // Register before checking the saved intent so the first kill cannot
         // slip between reading it and beginning to wait.
         let notified = task.remote_cancel_notify.notified();
@@ -305,19 +305,7 @@ pub(super) async fn wait_placement_cancel(task: &BgTask) {
         }
         notified.await;
     };
-    #[cfg(any(test, feature = "test-support"))]
-    let clock = _root.as_deref().and_then(seams::reattach_clock);
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(clock) = clock {
-        let mut ticks = clock.ticks.subscribe();
-        let _ = ticks
-            .wait_for(|now| clock.wall_time_ms(*now) >= deadline_ms)
-            .await;
-    } else {
-        sleep_until_placement_deadline(deadline_ms).await;
-    }
-    #[cfg(not(any(test, feature = "test-support")))]
-    sleep_until_placement_deadline(deadline_ms).await;
+    wait_runner_deadline(root.as_deref(), deadline_ms, REMOTE_PLACEMENT_CANCEL_WAIT).await;
 
     // Acceptance or terminal proof can arrive while the cancel is pending.
     // That job stays on the normal runner recovery path.
@@ -333,9 +321,17 @@ pub(super) async fn wait_placement_cancel(task: &BgTask) {
     }
 }
 
-async fn sleep_until_placement_deadline(deadline_ms: u64) {
+pub(super) async fn wait_runner_deadline(_root: Option<&Path>, deadline_ms: u64, cap: Duration) {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(clock) = _root.and_then(seams::reattach_clock) {
+        let mut ticks = clock.ticks.subscribe();
+        let _ = ticks
+            .wait_for(|now| clock.wall_time_ms(*now) >= deadline_ms)
+            .await;
+        return;
+    }
     let remaining = deadline_ms.saturating_sub(unix_millis());
-    tokio::time::sleep(Duration::from_millis(remaining).min(REMOTE_PLACEMENT_CANCEL_WAIT)).await;
+    tokio::time::sleep(Duration::from_millis(remaining).min(cap)).await;
 }
 
 pub(super) async fn discard_late_terminal(mut stream: exec::RemoteStream, task: &BgTask) {

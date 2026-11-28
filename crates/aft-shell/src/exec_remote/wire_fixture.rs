@@ -239,6 +239,9 @@ pub enum Script {
     PlacementCancelStalls {
         started: bool,
     },
+    GatedAdmissionBackstop {
+        connect: bool,
+    },
     /// Delay route opening before the client can submit exec.run.
     GatedRoute,
     /// Drop the connection on the first `exec.run`, before any stream record:
@@ -691,6 +694,34 @@ pub(super) async fn daemon_with_route_restart(
                                 }));
                             }
                         }
+                        "exec.run" | "exec.attach" if matches!(script, Script::GatedAdmissionBackstop { .. }) => {
+                            let phase = if matches!(script, Script::GatedAdmissionBackstop { connect: true }) {
+                                ProgressPhase::Connect
+                            } else {
+                                ProgressPhase::PlacementWait
+                            };
+                            let progress = Progress::new(phase, 0, None).unwrap().with_job_id(id());
+                            replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(progress)).unwrap()));
+                            let accepted = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap());
+                            let started = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(0, 123, 1))).unwrap());
+                            let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 0, 0, 0).with_ran(Ran::Remote))).unwrap());
+                            let end = reply(FrameType::StreamEnd, Value::Null);
+                            let writer = writer.clone();
+                            let acceptance = server_acceptance_gate.clone();
+                            let completion = server_completion_gate.clone();
+                            producers.push(tokio::spawn(async move {
+                                acceptance.notified().await;
+                                {
+                                    let mut writer = writer.lock().await;
+                                    let _ = subc_transport::write_frame(&mut *writer, &accepted).await;
+                                    let _ = subc_transport::write_frame(&mut *writer, &started).await;
+                                }
+                                completion.notified().await;
+                                let mut writer = writer.lock().await;
+                                let _ = subc_transport::write_frame(&mut *writer, &terminal).await;
+                                let _ = subc_transport::write_frame(&mut *writer, &end).await;
+                            }));
+                        }
                         "exec.attach" if matches!(script, Script::AttachUntilCancelled) && !cancelled => {},
                         "exec.run" | "exec.attach" => {
                             let attaching = body["method"] == "exec.attach";
@@ -897,7 +928,7 @@ pub(super) async fn daemon_with_route_restart(
                         _ => panic!("unexpected caller operation {body}"),
                     }
                 },
-                FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::AttachUntilCancelled) => {},
+                FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
                 FrameType::Cancel => {cancelled = true; stop.store(true,std::sync::atomic::Ordering::SeqCst);},
                 _ => {},
             }

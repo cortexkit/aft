@@ -1,7 +1,174 @@
 use super::*;
+use crate::bash_background::HardKill;
 
 const CANCEL_WAIT: Duration = Duration::from_secs(120);
 const UNCONFIRMED: &str = "cancelled before start; runner did not confirm cancellation";
+const ADMISSION_EXPIRED: &str =
+    "runner never admitted the job within its queue limit; it did not run";
+// `start` requests a 30-second queue limit. Admission gets five minutes of grace.
+const ADMISSION_WAIT: Duration = Duration::from_secs(30 + 300);
+
+#[tokio::test]
+async fn remote_admission_stall_ends_at_queue_limit_plus_grace() {
+    assert_admission_stall(HardKill::After(Duration::from_secs(30)), ADMISSION_WAIT).await;
+}
+
+#[tokio::test]
+async fn remote_admission_stall_uses_default_allowance_without_queue_limit() {
+    // The default 30m run allowance is more conservative than the runner's 5m minimum queue.
+    assert_admission_stall(HardKill::Default, Duration::from_secs(35 * 60)).await;
+}
+
+async fn assert_admission_stall(hard_kill: HardKill, wait: Duration) {
+    let daemon = gated_admission_runner(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start_with_hard_kill(&registry, dir.path(), daemon.connection.clone(), hard_kill);
+    let task = registry.task(&task_id).unwrap();
+    wait_for_job(&task, false).await;
+    let expected_deadline = source_cancel::runner_wall_now_ms(Some(dir.path())) + duration_ms(wait);
+    let saved = read_task(&task.paths.json).unwrap().remote.unwrap();
+    assert_eq!(saved.admission_deadline_ms, Some(expected_deadline));
+
+    clock.advance(wait - Duration::from_millis(1));
+    assert_no_admission_cancel(&daemon, &task).await;
+    clock.advance(Duration::from_millis(1));
+
+    let done = tokio::time::timeout(Duration::from_secs(3), terminal(&registry, &task_id))
+        .await
+        .expect("the job must finish once its queue limit plus grace has elapsed");
+    assert_eq!(done.info.status, BgTaskStatus::Failed);
+    assert!(done.output_preview.contains(ADMISSION_EXPIRED), "{done:?}");
+    assert!(!done.output_preview.contains("ran remotely"), "{done:?}");
+    assert_eq!(cancel_requests(&daemon).len(), 1);
+    assert_eq!(
+        cancel_requests(&daemon)[0]["params"]["job_id"],
+        id().to_string()
+    );
+
+    // Even a start followed by a successful terminal is too late to replace the local result.
+    daemon.acceptance_gate.notify_one();
+    daemon.completion_gate.notify_one();
+    remote_worker_exited(&task_id).await;
+    let saved = read_task(&task.paths.json).unwrap();
+    assert_eq!(saved.status, BgTaskStatus::Failed);
+    let remote = saved.remote.unwrap();
+    assert!(remote.started.is_none());
+    assert!(remote.terminal.is_none());
+    assert!(!remote.cancel_requested);
+    assert_eq!(cancel_requests(&daemon).len(), 1);
+}
+
+async fn assert_no_admission_cancel(
+    daemon: &crate::exec_remote::wire_fixture::Daemon,
+    task: &BgTask,
+) {
+    assert!(tokio::time::timeout(
+        Duration::from_millis(150),
+        daemon.wait_for_requests("exec.cancel", 1)
+    )
+    .await
+    .is_err());
+    assert!(!task.state.lock().unwrap().metadata.is_terminal());
+}
+
+async fn gated_admission_runner(connect: bool) -> crate::exec_remote::wire_fixture::Daemon {
+    crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::GatedAdmissionBackstop { connect },
+        &["exec-remote/v1", exec::types::PROGRESS_CAPABILITY],
+        1,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn remote_admission_at_the_last_tick_runs_normally() {
+    let daemon = gated_admission_runner(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for_job(&task, false).await;
+    clock.advance(ADMISSION_WAIT - Duration::from_millis(1));
+    daemon.acceptance_gate.notify_one();
+    wait_for_job(&task, true).await;
+    clock.advance(Duration::from_millis(1));
+    assert_no_admission_cancel(&daemon, &task).await;
+    daemon.completion_gate.notify_one();
+    let done = terminal(&registry, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Completed);
+    assert_eq!(done.exit_code, Some(0));
+    assert!(cancel_requests(&daemon).is_empty());
+}
+
+#[tokio::test]
+async fn remote_admission_with_host_connection_evidence_keeps_waiting() {
+    let daemon = gated_admission_runner(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for("host connection progress must be observed", || {
+        let state = task.state.lock().unwrap();
+        state
+            .metadata
+            .remote
+            .as_ref()
+            .unwrap()
+            .host_connect_seen
+            .then_some(())
+    })
+    .await;
+    clock.advance(ADMISSION_WAIT);
+    assert_no_admission_cancel(&daemon, &task).await;
+    daemon.acceptance_gate.notify_one();
+    daemon.completion_gate.notify_one();
+    let done = terminal(&registry, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn remote_admission_restart_uses_the_saved_deadline() {
+    let daemon = gated_admission_runner(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let (original, task_id, paths) = persist_accepted_with_snapshot(
+        dir.path(),
+        daemon.connection.clone(),
+        "printf must-not-run",
+    );
+    // Model the record left by a process that exited while its job was in placement.
+    let mut saved = read_task(&paths.json).unwrap();
+    let remote = saved.remote.as_mut().unwrap();
+    remote.accepted = false;
+    remote.queue_position = None;
+    remote.admission_deadline_ms =
+        Some(source_cancel::runner_wall_now_ms(Some(dir.path())) + duration_ms(ADMISSION_WAIT));
+    write_task(&paths.json, &saved).unwrap();
+    original.dual_write_task(&paths, &saved);
+    drop(original);
+
+    clock.advance(ADMISSION_WAIT - Duration::from_millis(1));
+    let restarted = registry();
+    restarted.replay_session(dir.path(), "session").unwrap();
+    daemon.wait_for_requests("exec.attach", 1).await;
+    let task = restarted.task(&task_id).unwrap();
+    assert_no_admission_cancel(&daemon, &task).await;
+    clock.advance(Duration::from_millis(1));
+    let done = tokio::time::timeout(Duration::from_secs(3), terminal(&restarted, &task_id))
+        .await
+        .expect("restarting AFT must not restart the admission wait");
+    assert_eq!(done.info.status, BgTaskStatus::Failed);
+    assert!(done.output_preview.contains(ADMISSION_EXPIRED), "{done:?}");
+    assert_eq!(cancel_requests(&daemon).len(), 1);
+    assert!(exec_runs(&daemon).is_empty(), "replay must not resubmit");
+    daemon.acceptance_gate.notify_one();
+    daemon.completion_gate.notify_one();
+    remote_worker_exited(&task_id).await;
+}
 
 #[tokio::test]
 async fn remote_cancel_placement_progress_id_cancels_before_acceptance() {
@@ -54,6 +221,43 @@ async fn remote_cancel_placement_progress_id_cancels_before_acceptance() {
     let remote = saved.remote.unwrap();
     assert!(!remote.accepted, "the fake server never released Accepted");
     assert_eq!(remote.terminal.unwrap().ran, Some(Ran::None));
+}
+
+#[tokio::test]
+async fn remote_cancel_restart_with_progress_id_cancels_before_acceptance() {
+    let daemon = daemon(Script::PlacementWait { job_id: true }, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let (original, task_id, paths) = persist_accepted_with_snapshot(
+        dir.path(),
+        daemon.connection.clone(),
+        "printf must-not-run",
+    );
+    let mut saved = read_task(&paths.json).unwrap();
+    let remote = saved.remote.as_mut().unwrap();
+    remote.accepted = false;
+    remote.queue_position = None;
+    remote.cancel_requested = true;
+    write_task(&paths.json, &saved).unwrap();
+    original.dual_write_task(&paths, &saved);
+    drop(original);
+    let restarted = registry();
+    restarted.replay_session(dir.path(), "session").unwrap();
+    let done = terminal(&restarted, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::Killed);
+    assert!(
+        done.output_preview
+            .contains("command never started on ck-motor"),
+        "{done:?}"
+    );
+    let requests = cancel_requests(&daemon);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["params"]["job_id"], id().to_string());
+    assert!(!daemon
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, body)| body["method"] == "exec.run"));
 }
 
 async fn stalled_runner(started: bool) -> crate::exec_remote::wire_fixture::Daemon {
