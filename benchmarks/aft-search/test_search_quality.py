@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ from search_quality import (
 from search_quality_lib import (
     PAGE_INVARIANCE_FAILED_FIELD,
     PAGE_SIZE,
+    SEARCH_PARAMS_PATH,
     REFERENCE_NOT_PAGE_INVARIANT_FIELD,
     SPLIT_ROWS_NOT_APPLICABLE_REASON,
     SEMANTIC_BUILDING_NOT_APPLICABLE_FIELD,
@@ -41,6 +43,7 @@ from search_quality_lib import (
     evaluate_predicate,
     mean_metrics,
     row_metrics,
+    search_params_block,
     total_gate,
     validate_included_row_mechanisms,
     validate_manifest_maintenance_scores,
@@ -49,6 +52,90 @@ from search_quality_lib import (
     validate_scored_population,
     validate_unreachable_split_rows,
 )
+
+
+class SchemaDescriptionChangeTests(unittest.TestCase):
+    before = b'''const SearchParams = Type.Object(
+  {
+    path: Type.Optional(Type.String({ description: "old folder description" })),
+    size: Type.Integer({ default: 10, enum: [5, 10] }),
+    data: Type.String({ default: { description: "default value" } }),
+  },
+);
+'''
+    after = before.replace(b"old folder description", b"new folder description: } default: true")
+
+    @staticmethod
+    def digest(source: bytes) -> str:
+        return hashlib.sha256(search_params_block(source).encode()).hexdigest()
+
+    def setUp(self) -> None:
+        self.manifest, self.reference, self.score = synthetic_documents()
+        self.descriptor = {
+            "slice_class": "engine_unwired", "kind": "harness", "targeted_mechanism": "none",
+            "fixtures": [TOOL_CALL_PARITY_FIXTURE_SOURCE],
+            "schema_description_change": {
+                "before": self.digest(self.before), "after": self.digest(self.after),
+                "reason": "Explain how folder paths select results.",
+            },
+        }
+        self.transition = self.descriptor["schema_description_change"]
+        self.reference["capability"].update(schema_path=SEARCH_PARAMS_PATH, schema_sha256=self.transition["before"])
+        self.score["capability"].update(schema_path=SEARCH_PARAMS_PATH, schema_sha256=self.transition["after"])
+
+    def evaluate(self, after: bytes | None = None):
+        return total_gate(
+            self.reference, self.score, self.manifest, self.descriptor, [SEARCH_PARAMS_PATH],
+            search_params_blobs=(self.before, self.after if after is None else after),
+        )
+
+    def test_description_transition_only_masks_verified_fingerprint(self) -> None:
+        result = self.evaluate()
+        self.assertEqual(result.exit_code, 0, result.reasons)
+        self.assertEqual(self.score["capability"]["schema_sha256"], self.transition["after"])
+
+    def test_rejects_digest_not_in_frozen_reference(self) -> None:
+        self.transition["before"] = "0" * 64
+        result = self.evaluate()
+        self.assertEqual(result.reasons, ("schema_description_change:before_does_not_match_frozen_reference",))
+
+    def test_rejects_stale_shipped_digest(self) -> None:
+        self.transition["after"] = "0" * 64
+        result = self.evaluate()
+        self.assertEqual(result.reasons, ("schema_description_change:after_does_not_match_shipped_schema",))
+
+    def test_rejects_replay_of_a_different_schema(self) -> None:
+        self.score["capability"]["schema_sha256"] = self.transition["before"]
+        result = self.evaluate()
+        self.assertEqual(result.reasons, ("schema_description_change:after_does_not_match_replay_capability",))
+
+    def test_rejects_transition_without_any_schema_change(self) -> None:
+        result = self.evaluate(self.before)
+        self.assertEqual(result.reasons, ("schema_description_change:search_params_unchanged",))
+        self.transition["after"] = self.transition["before"]
+        self.assertEqual(self.evaluate(self.before).reasons, ("schema_description_change:unchanged_digest",))
+
+    def test_rejects_non_description_changes_even_with_matching_digests(self) -> None:
+        for old, new in (
+            (b"path:", b"folder:"),
+            (b"Type.String({ description", b"Type.Boolean({ description"),
+            (b"Type.Optional(Type.String({ description", b"Type.Required(Type.String({ description"),
+            (b"default: 10", b"default: 5"),
+            (b"enum: [5, 10]", b"enum: [1, 10]"),
+            (b'"default value"', b'"different default value"'),
+        ):
+            with self.subTest(old=old):
+                after = self.after.replace(old, new)
+                self.transition["after"] = self.digest(after)
+                self.score["capability"]["schema_sha256"] = self.transition["after"]
+                result = self.evaluate(after)
+                self.assertEqual(result.reasons, ("schema_description_change:non_description_change_in_search_params",))
+
+    def test_every_ranking_row_still_compares(self) -> None:
+        self.score["rows"][0]["ranked_paths"] = ["another.rs", "opened.rs"]
+        result = self.evaluate()
+        self.assertEqual(result.exit_code, 2)
+        self.assertEqual(result.reasons, ("engine_unwired_mismatch:row=real_query.followup-census:1",))
 
 
 class OrderChangesTests(unittest.TestCase):

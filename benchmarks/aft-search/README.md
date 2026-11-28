@@ -528,6 +528,15 @@ from the rows and keeps the exact- and concept-recall families unchanged. Use
 this opt-in for correctness fixes that move results without lowering scores;
 ranking descriptors that target a mechanism still have to improve it.
 
+An `engine_unwired` descriptor may declare `schema_description_change` when
+only the literal description strings in the Pi `SearchParams` block change.
+Set `before` to the frozen reference's `capability.schema_sha256`, `after` to
+the shipped block's SHA-256, and give a one-line `reason`. The gate checks the
+committed blocks on both sides and requires the replay to identify the shipped
+block. It compares the rest of the capability record and every ranking row as
+usual. Moving a setting, changing its type, or editing its default is not a
+description change.
+
 Moving that pair is an audited act, never a repair to make a red gate green.
 Re-record only after the cause of the difference is established, on one binary,
 with `cost-gate.sh --search-quality --mode record-reference`, and say in the

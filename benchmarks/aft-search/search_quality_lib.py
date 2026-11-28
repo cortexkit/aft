@@ -702,10 +702,11 @@ def validate_scored_population(manifest: Mapping[str, Any], score: Mapping[str, 
             raise InputFault(f"invalid_stop_fields:{expected_id}:pages_fetched")
 
 
-def read_tool_schema_blobs(base: str | None, head: str, paths: Sequence[str], *, root: Path) -> tuple[bytes | None, bytes | None] | None:
-    """Read committed blobs from the same merge-base diff used for path names."""
-    if not any(path in paths for path in TOOL_SCHEMA_PATHS):
-        return None
+SEARCH_PARAMS_PATH = "packages/pi-plugin/src/tools/semantic.ts"
+SCHEMA_DESCRIPTION_CHANGE = "schema_description_change"
+
+
+def _read_schema_blobs(base: str | None, head: str, schema_paths: Sequence[str], *, root: Path) -> tuple[bytes | None, bytes | None]:
     if not base:
         return (None, None)
 
@@ -713,7 +714,7 @@ def read_tool_schema_blobs(base: str | None, head: str, paths: Sequence[str], *,
         # Resolve the location on each side independently so a rename compares
         # the two artifacts. If both locations exist, neither is authoritative.
         blob = None
-        for path in TOOL_SCHEMA_PATHS:
+        for path in schema_paths:
             result = subprocess.run(["git", "show", f"{revision}:{path}"], cwd=root, capture_output=True, check=False)
             if result.returncode == 0:
                 if blob is not None:
@@ -728,6 +729,112 @@ def read_tool_schema_blobs(base: str | None, head: str, paths: Sequence[str], *,
         return (read_revision(merge_base.stdout.decode().strip()), read_revision(head))
     except (OSError, UnicodeError):
         return (None, None)
+
+
+def read_tool_schema_blobs(base: str | None, head: str, paths: Sequence[str], *, root: Path) -> tuple[bytes | None, bytes | None] | None:
+    """Read committed blobs from the same merge-base diff used for path names."""
+    if not any(path in paths for path in TOOL_SCHEMA_PATHS):
+        return None
+    return _read_schema_blobs(base, head, TOOL_SCHEMA_PATHS, root=root)
+
+
+def read_search_params_blobs(base: str | None, head: str, descriptor: Mapping[str, Any] | None, *, root: Path) -> tuple[bytes | None, bytes | None] | None:
+    if descriptor is None or SCHEMA_DESCRIPTION_CHANGE not in descriptor:
+        return None
+    return _read_schema_blobs(base, head, (SEARCH_PARAMS_PATH,), root=root)
+
+
+def search_params_block(raw: bytes) -> str:
+    text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    start = text.find("const SearchParams = Type.Object(")
+    end = text.find("\n);", start) if start >= 0 else -1
+    if end < 0:
+        raise InputFault("capability_schema_invalid:SearchParams")
+    return text[start:end]
+
+
+_SCHEMA_TOKEN = re.compile(r'''//[^\n]*|/\*[\s\S]*?\*/|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[A-Za-z_$][\w$]*|\S''')
+_PRIMITIVE_PARAMS = {"String", "Integer", "Number", "Boolean"}
+
+
+def _search_params_without_description_values(block: str) -> tuple[str, ...]:
+    """Split at the static description values of TypeBox parameter options."""
+    tokens = [match for match in _SCHEMA_TOKEN.finditer(block) if not match[0].startswith(("//", "/*"))]
+    nesting: list[tuple[str, str | None]] = []
+    pieces = []
+    start = 0
+    for index, token in enumerate(tokens):
+        text = token[0]
+        if text in ("(", "{", "["):
+            previous = [match[0] for match in tokens[max(0, index - 3):index]]
+            call = previous[2] if text == "(" and previous[:2] == ["Type", "."] else None
+            nesting.append((text, call))
+        elif text in (")", "}", "]"):
+            if not nesting or nesting.pop()[0] != {")": "(", "}": "{", "]": "["}[text]:
+                raise InputFault("schema_description_change:invalid_search_params_nesting")
+        elif text == "description" and nesting[:2] == [("(", "Object"), ("{", None)]:
+            # Only a direct primitive parameter's option object counts, with
+            # or without Type.Optional. A description key nested in a default
+            # object or enum value is data and must compare verbatim.
+            options = nesting[2:]
+            if options[:1] == [("(", "Optional")]:
+                options = options[1:]
+            if len(options) != 2 or options[0][0] != "(" or options[0][1] not in _PRIMITIVE_PARAMS or options[1] != ("{", None):
+                continue
+            if index < 1 or index + 3 >= len(tokens) or tokens[index - 1][0] not in ("{", ","):
+                continue
+            colon, value, end = tokens[index + 1:index + 4]
+            if colon[0] == ":" and value[0][0] in ("'", '"') and len(value[0]) >= 2 and end[0] in (",", "}"):
+                pieces.append(block[start:value.start()])
+                start = value.end()
+    # search_params_block omits the final closing parenthesis.
+    if nesting != [("(", "Object")]:
+        raise InputFault("schema_description_change:invalid_search_params_nesting")
+    pieces.append(block[start:])
+    return tuple(pieces)
+
+
+def validate_schema_description_change(descriptor: Mapping[str, Any]) -> Mapping[str, str] | None:
+    if SCHEMA_DESCRIPTION_CHANGE not in descriptor:
+        return None
+    if descriptor.get("slice_class") != "engine_unwired":
+        raise InputFault("malformed_descriptor:schema_description_change:engine_unwired_only")
+    transition = descriptor[SCHEMA_DESCRIPTION_CHANGE]
+    if not isinstance(transition, Mapping) or set(transition) != {"before", "after", "reason"}:
+        raise InputFault("malformed_descriptor:schema_description_change:expected_before_after_reason")
+    for side in ("before", "after"):
+        if not isinstance(transition[side], str) or not re.fullmatch(r"[0-9a-f]{64}", transition[side]):
+            raise InputFault(f"malformed_descriptor:schema_description_change:{side}_must_be_sha256")
+    reason = transition["reason"]
+    if not isinstance(reason, str) or not reason.strip() or reason.splitlines() != [reason]:
+        raise InputFault("malformed_descriptor:schema_description_change:reason_must_be_one_line")
+    if transition["before"] == transition["after"]:
+        raise InputFault("schema_description_change:unchanged_digest")
+    return transition
+
+
+def check_schema_description_change(descriptor: Mapping[str, Any], reference: Mapping[str, Any], blobs: tuple[bytes | None, bytes | None] | None) -> Mapping[str, str] | None:
+    transition = validate_schema_description_change(descriptor)
+    if transition is None:
+        return None
+    capability = reference.get("capability")
+    if not isinstance(capability, Mapping) or capability.get("schema_sha256") != transition["before"] or capability.get("schema_path") != SEARCH_PARAMS_PATH:
+        raise InputFault("schema_description_change:before_does_not_match_frozen_reference")
+    if blobs is None or blobs[0] is None or blobs[1] is None:
+        raise InputFault("schema_description_change:committed_search_params_unavailable")
+    try:
+        before, after = search_params_block(blobs[0]), search_params_block(blobs[1])
+    except (InputFault, UnicodeError) as error:
+        raise InputFault("schema_description_change:invalid_search_params_block") from error
+    if before == after:
+        raise InputFault("schema_description_change:search_params_unchanged")
+    if hashlib.sha256(before.encode()).hexdigest() != transition["before"]:
+        raise InputFault("schema_description_change:before_does_not_match_base_schema")
+    if hashlib.sha256(after.encode()).hexdigest() != transition["after"]:
+        raise InputFault("schema_description_change:after_does_not_match_shipped_schema")
+    if _search_params_without_description_values(before) != _search_params_without_description_values(after):
+        raise InputFault("schema_description_change:non_description_change_in_search_params")
+    return transition
 
 
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -907,6 +1014,7 @@ def resolve_descriptor(descriptor: Mapping[str, Any] | None, diff_paths: Sequenc
     validate_presentation_rows(descriptor)
     validate_pattern_counts(descriptor)
     validate_order_changes(descriptor, manifest)
+    validate_schema_description_change(descriptor)
     declared = descriptor.get("slice_class")
     if declared == "engine_unwired":
         if derived != "ranking":
@@ -1617,10 +1725,19 @@ def validate_candidate_page_invariance(
             raise InputFault(f"page_invariance_failed:{row.get('episode_id')}:reference_miss_not_reproduced")
 
 
-def total_gate(reference: Mapping[str, Any], score: Mapping[str, Any], manifest: Mapping[str, Any], descriptor: Mapping[str, Any] | None, diff_paths: Sequence[str], read_answer: Callable[[str], str | None] = read_pinned_answer, *, schema_blobs: tuple[bytes | None, bytes | None] | None = None) -> GateResult:
+def total_gate(reference: Mapping[str, Any], score: Mapping[str, Any], manifest: Mapping[str, Any], descriptor: Mapping[str, Any] | None, diff_paths: Sequence[str], read_answer: Callable[[str], str | None] = read_pinned_answer, *, schema_blobs: tuple[bytes | None, bytes | None] | None = None, search_params_blobs: tuple[bytes | None, bytes | None] | None = None) -> GateResult:
     notes: list[str] = []
     try:
         resolved, missing = resolve_descriptor(descriptor, diff_paths, schema_blobs=schema_blobs, notes=notes, manifest=manifest)
+        transition = check_schema_description_change(resolved, reference, search_params_blobs)
+        if transition is not None:
+            capability = score.get("capability")
+            if not isinstance(capability, Mapping) or capability.get("schema_path") != SEARCH_PARAMS_PATH or capability.get("schema_sha256") != transition["after"]:
+                raise InputFault("schema_description_change:after_does_not_match_replay_capability")
+            # Only the fingerprint is exempt; the captured capability probes,
+            # every ranking row, and every other score field still compare.
+            score = {**score, "capability": {**capability, "schema_sha256": transition["before"]}}
+            notes.append(f"schema_description_change:{transition['reason']}")
         not_applicable = semantic_building_rows_not_applicable(score)
         if not_applicable:
             skip_summary = not_applicable
