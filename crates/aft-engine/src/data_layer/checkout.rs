@@ -7380,7 +7380,9 @@ pub fn other() { callee(); }
             checkout.publish_changes().unwrap().expect("published");
             let published = checkout.live.read().unwrap().published.clone().unwrap();
             // Publication wakes the idle reaper, which briefly locks the slot
-            // just to inspect it. A busy slot is not evidence of eviction.
+            // just to inspect it. Force that contention here: the byte probe
+            // returns None, but the census reports Busy and the next round's
+            // refresh still uses the same engine.
             let slot = checkout.engine.lock().unwrap();
             let engine = slot
                 .as_ref()
@@ -7393,6 +7395,9 @@ pub fn other() { callee(); }
                 checkout.engine_census_bytes().is_none(),
                 "round {round}: a locked slot cannot be measured"
             );
+            let memory = checkout.memory(&mut aft_store::heap::Seen::new());
+            assert!(memory.live.is_some(), "round {round}: live state was busy");
+            assert_eq!(memory.engine, EngineMemory::Busy, "round {round}");
         }
         let callers = callers_of(&checkout.view().unwrap(), "src/util.rs", "other");
         assert!(
@@ -7477,15 +7482,6 @@ pub fn other() { callee(); }
             "a small publication inside the measurement interval must not walk again"
         );
         assert_eq!(checkout.engine_starts(), 1);
-    }
-
-    /// Waits up to ten seconds for `holds` to turn false.
-    fn wait_until_not(mut holds: impl FnMut() -> bool) {
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        while holds() {
-            assert!(Instant::now() < deadline, "still holds after ten seconds");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
     }
 
     /// A kept engine goes once its checkout has gone the idle period with no
@@ -8236,22 +8232,27 @@ pub fn other() { callee(); }
         let store = tempfile::tempdir().unwrap();
         demo(root.path());
         let layer = Arc::new(DataLayer::new(8 << 20, 2));
+        layer.set_engine_idle(std::time::Duration::from_millis(50));
+        // Drive the idle scan on the fixture clock instead of polling the
+        // byte probe, which also returns None while the keeper holds the slot.
+        layer.engines.stop();
         let checkout =
             Checkout::bind(Arc::clone(&layer), store.path(), family(), root.path()).unwrap();
         checkout.build().unwrap();
-        edit(
-            &checkout,
-            "src/util.rs",
-            "pub fn callee() {}\npub fn other() { callee(); }\n",
-        );
-        checkout.refresh_callgraph().unwrap().expect("applied");
-        checkout.publish_changes().unwrap().expect("published");
+        engines::EngineKeeper::with_time_for_test(0, || {
+            edit(
+                &checkout,
+                "src/util.rs",
+                "pub fn callee() {}\npub fn other() { callee(); }\n",
+            );
+            checkout.refresh_callgraph().unwrap().expect("applied");
+            checkout.publish_changes().unwrap().expect("published");
+        });
         assert_eq!(checkout.engine_starts(), 1);
         let before = source_work_for_test(root.path()).cold_builds;
-        // Let the engine go the way an idle one goes, then keep the next one.
-        layer.set_engine_idle(std::time::Duration::from_millis(50));
-        wait_until_not(|| checkout.engine_census_bytes().is_some());
-        layer.set_engine_idle(std::time::Duration::from_secs(600));
+        assert!(checkout.engine.lock().unwrap().is_some());
+        assert_eq!(layer.engines.reap_idle_at_for_test(50), None);
+        assert!(checkout.engine.lock().unwrap().is_none());
         edit(
             &checkout,
             "src/lib.rs",
