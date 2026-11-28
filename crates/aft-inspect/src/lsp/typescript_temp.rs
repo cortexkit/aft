@@ -64,7 +64,7 @@ pub(super) fn typescript_server_temp_dir(
     Ok(Some(directory))
 }
 
-pub(crate) fn sweep(storage: &Path) {
+pub fn sweep(storage: &Path) {
     let kept = sweep_at(
         storage,
         SystemTime::now(),

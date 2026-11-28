@@ -10,6 +10,7 @@ pub mod inspect;
 pub mod lsp;
 pub mod lsp_hints;
 
+use aft_base::interrupted_storage;
 use aft_base::{
     bounded_io, cache_freshness, cold_build_limiter, config, developer_tools, effective_path,
     executor, file_kind, inspect_category, io_accounting, jsonc, jsonc_edit, logging, memory,

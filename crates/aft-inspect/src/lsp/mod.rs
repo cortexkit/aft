@@ -31,6 +31,8 @@ pub(crate) mod typescript_diagnostics;
 #[doc(hidden)]
 pub mod typescript_project;
 pub(crate) mod typescript_temp;
+#[doc(hidden)]
+pub use typescript_temp::sweep as sweep_typescript_temps;
 mod writer;
 
 /// LSP subsystem error type.

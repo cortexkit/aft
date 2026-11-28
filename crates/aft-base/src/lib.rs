@@ -93,6 +93,8 @@ pub mod harness;
 pub mod harness_partition_guard;
 pub mod host_tool_names;
 pub mod inspect_category;
+#[doc(hidden)]
+pub mod interrupted_storage;
 pub mod io_accounting;
 pub mod jsonc;
 pub mod jsonc_edit;

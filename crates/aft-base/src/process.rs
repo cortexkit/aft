@@ -1075,6 +1075,15 @@ use crate::process_identity::{probe_process, ProcessLiveness};
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    fn wait_for_termination_file(path: &std::path::Path) {
+        let started = Instant::now();
+        while !path.exists() && started.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(path.exists(), "command did not create {}", path.display());
+    }
+
     #[test]
     fn documented_termination_grace_matches_policy() {
         let comment = include_str!("process.rs")

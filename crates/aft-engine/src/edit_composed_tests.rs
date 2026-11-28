@@ -244,4 +244,46 @@ mod cases {
             assert_eq!(std::fs::read(path).unwrap(), b"external\n");
         });
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsandboxed_formatter_strips_aft_credentials() {
+        const TEST: &str =
+            "edit_composed_tests::cases::unsandboxed_formatter_strips_aft_credentials";
+        const REENTRY: &str = "AFT_TEST_FORMATTER_ENV_REENTRY";
+
+        // Give the formatter's parent real inherited variables without changing
+        // the parallel test runner's environment.
+        if std::env::var(REENTRY).as_deref() != Ok(TEST) {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(REENTRY, TEST)
+                .env("SUBC_TEST_SECRET", "daemon-secret")
+                .env("SUBC_TEST_LABEL", "another-daemon-value")
+                .env("AFT_GH_SHIM_TICKET", "stale-ticket")
+                .env("AFT_FORMATTER_TEST_LABEL", "formatter-label")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "formatter environment test subprocess failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let result = crate::format::run_external_tool(
+            &crate::sandbox_spawn::ToolLaunchPolicy::unconfined_for_test(),
+            "/bin/sh",
+            &[
+                "-c",
+                r#"printf '%s|%s|%s|%s' "${SUBC_TEST_SECRET+set}" "${SUBC_TEST_LABEL+set}" "${AFT_GH_SHIM_TICKET+set}" "$AFT_FORMATTER_TEST_LABEL""#,
+            ],
+            None,
+            5,
+        )
+        .unwrap();
+        assert_eq!(result.stdout, "|||formatter-label");
+    }
 }

@@ -2310,7 +2310,7 @@ impl WriteResult {
         syntax_error_line: Option<usize>,
         formatted: bool,
         format_skipped_reason: Option<String>,
-        lsp_outcome: Option<crate::lsp::manager::PostEditWaitOutcome>,
+        lsp_outcome: Option<std::sync::Arc<dyn ports::PostWriteDiagnostics + Send + Sync>>,
         reformatted_excerpt: Option<ReformattedExcerpt>,
     ) -> Self {
         Self {
