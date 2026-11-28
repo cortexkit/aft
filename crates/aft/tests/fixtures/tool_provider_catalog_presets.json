@@ -10,26 +10,9 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "4e6c1d28325c7b7569d3ec654da304616ca1b84e9c4ee7078ead24a968a00c46",
-      "catalog_digest": "4e6c1d28325c7b7569d3ec654da304616ca1b84e9c4ee7078ead24a968a00c46",
+      "generation": "8d3c9b5e0ef71188b0c16f646723a1645e741efb1df4f9ff537f3210a7c0c347",
+      "catalog_digest": "8d3c9b5e0ef71188b0c16f646723a1645e741efb1df4f9ff537f3210a7c0c347",
       "tools": [
-        {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
         {
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
@@ -286,7 +269,7 @@
           }
         },
         {
-          "name": "apply_patch",
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -297,7 +280,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -427,7 +410,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -1247,7 +1230,6 @@
         "item_digest": "586309e3165dac5a0d795c6f3b94df90bae1274c06970ddc0a206a1f072102f3",
         "preflight_digest": "586309e3165dac5a0d795c6f3b94df90bae1274c06970ddc0a206a1f072102f3",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -1265,10 +1247,10 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -1289,26 +1271,9 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "40eb60bd4a4b770186b237bd6aacdd454ac7d4b09bf32d74d7897ed0f873b9a0",
-      "catalog_digest": "40eb60bd4a4b770186b237bd6aacdd454ac7d4b09bf32d74d7897ed0f873b9a0",
+      "generation": "5d74c7538fba01fcf6724a6dede97d464a85a85b79833c7a5bd56cd698222cfe",
+      "catalog_digest": "5d74c7538fba01fcf6724a6dede97d464a85a85b79833c7a5bd56cd698222cfe",
       "tools": [
-        {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
         {
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
@@ -1639,7 +1604,7 @@
           }
         },
         {
-          "name": "apply_patch",
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -1650,7 +1615,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1780,7 +1745,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -2600,7 +2565,6 @@
         "item_digest": "586309e3165dac5a0d795c6f3b94df90bae1274c06970ddc0a206a1f072102f3",
         "preflight_digest": "586309e3165dac5a0d795c6f3b94df90bae1274c06970ddc0a206a1f072102f3",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -2618,11 +2582,11 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "powershell",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -2643,8 +2607,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
-      "catalog_digest": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
+      "generation": "67a3f27bc40075a0a26ed2c930073ddbf30293ae80f6679d854d8612fe5a9b99",
+      "catalog_digest": "67a3f27bc40075a0a26ed2c930073ddbf30293ae80f6679d854d8612fe5a9b99",
       "tools": [
         {
           "read_only": true,
@@ -2818,7 +2782,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -3103,8 +3067,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
-      "catalog_digest": "1a30ce93c6149306eb50120449305c77bcaceae69e7a81174c3d6d0db206e5e7",
+      "generation": "67a3f27bc40075a0a26ed2c930073ddbf30293ae80f6679d854d8612fe5a9b99",
+      "catalog_digest": "67a3f27bc40075a0a26ed2c930073ddbf30293ae80f6679d854d8612fe5a9b99",
       "tools": [
         {
           "read_only": true,
@@ -3278,7 +3242,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -3564,26 +3528,9 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "cf73182991d5cde2bbc1ce8c5fea6d769e7242d04d321854c122fc0a4a7fecb6",
-      "catalog_digest": "cf73182991d5cde2bbc1ce8c5fea6d769e7242d04d321854c122fc0a4a7fecb6",
+      "generation": "f8eb8674f0f61de96478b47dd2b3d3a781aee4484ffce0a1056f60c4bb168547",
+      "catalog_digest": "f8eb8674f0f61de96478b47dd2b3d3a781aee4484ffce0a1056f60c4bb168547",
       "tools": [
-        {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
         {
           "name": "bash",
           "schema_digest": "b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629",
@@ -3852,7 +3799,7 @@
           }
         },
         {
-          "name": "apply_patch",
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -3863,7 +3810,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3993,7 +3940,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -4813,7 +4760,6 @@
         "item_digest": "586309e3165dac5a0d795c6f3b94df90bae1274c06970ddc0a206a1f072102f3",
         "preflight_digest": "586309e3165dac5a0d795c6f3b94df90bae1274c06970ddc0a206a1f072102f3",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -4831,10 +4777,10 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -4856,26 +4802,9 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "c61406b4bd7cdc76362bde3e70516ae603e23085fde940c97fb73dcbaef4e526",
-      "catalog_digest": "c61406b4bd7cdc76362bde3e70516ae603e23085fde940c97fb73dcbaef4e526",
+      "generation": "66374841874922040b017421ef3be9a80face7907a074014b8d657a38988da9a",
+      "catalog_digest": "66374841874922040b017421ef3be9a80face7907a074014b8d657a38988da9a",
       "tools": [
-        {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
         {
           "name": "bash",
           "schema_digest": "b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629",
@@ -5218,7 +5147,7 @@
           }
         },
         {
-          "name": "apply_patch",
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -5229,7 +5158,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5359,7 +5288,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -6179,7 +6108,6 @@
         "item_digest": "586309e3165dac5a0d795c6f3b94df90bae1274c06970ddc0a206a1f072102f3",
         "preflight_digest": "586309e3165dac5a0d795c6f3b94df90bae1274c06970ddc0a206a1f072102f3",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -6197,11 +6125,11 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "powershell",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -6222,26 +6150,9 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "4d0c2f52b8c782cd9c9e2738b885f9682559acb0835fbfbdd84064ef14597c78",
-      "catalog_digest": "4d0c2f52b8c782cd9c9e2738b885f9682559acb0835fbfbdd84064ef14597c78",
+      "generation": "04eb090e791a9b2afa108ed68b29f51d49b7cc8ca3632fb0975f25c9cc08212d",
+      "catalog_digest": "04eb090e791a9b2afa108ed68b29f51d49b7cc8ca3632fb0975f25c9cc08212d",
       "tools": [
-        {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
         {
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
@@ -6498,7 +6409,7 @@
           }
         },
         {
-          "name": "apply_patch",
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -6509,7 +6420,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6639,7 +6550,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -7394,7 +7305,6 @@
         "item_digest": "dbb7648f1557891c954ebe1b9181a56fbdccb18ed76d7e608029d077ddb1a4fe",
         "preflight_digest": "dbb7648f1557891c954ebe1b9181a56fbdccb18ed76d7e608029d077ddb1a4fe",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -7411,10 +7321,10 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -7435,26 +7345,9 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "515727506903be5684ff1d2efcd329ae159198e940268bdfaa181f594e2ecf0d",
-      "catalog_digest": "515727506903be5684ff1d2efcd329ae159198e940268bdfaa181f594e2ecf0d",
+      "generation": "d8b0c7ec6ecf95a35bfc873efa0bd1f9369888e4177cba4452bf490cf1364692",
+      "catalog_digest": "d8b0c7ec6ecf95a35bfc873efa0bd1f9369888e4177cba4452bf490cf1364692",
       "tools": [
-        {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
         {
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
@@ -7785,7 +7678,7 @@
           }
         },
         {
-          "name": "apply_patch",
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -7796,7 +7689,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7926,7 +7819,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -8681,7 +8574,6 @@
         "item_digest": "dbb7648f1557891c954ebe1b9181a56fbdccb18ed76d7e608029d077ddb1a4fe",
         "preflight_digest": "dbb7648f1557891c954ebe1b9181a56fbdccb18ed76d7e608029d077ddb1a4fe",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -8698,11 +8590,11 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "powershell",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -8729,8 +8621,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "758fc72d4008e64c361d82375671cd0733fa30977a207c8a53486d6e8cadce52",
-      "catalog_digest": "758fc72d4008e64c361d82375671cd0733fa30977a207c8a53486d6e8cadce52",
+      "generation": "1b1e6e024a04618513bc00063b071af46fc7f9d1af61692b7e7cd6d7e1c30132",
+      "catalog_digest": "1b1e6e024a04618513bc00063b071af46fc7f9d1af61692b7e7cd6d7e1c30132",
       "tools": [
         {
           "name": "bash",
@@ -8873,7 +8765,7 @@
           }
         },
         {
-          "name": "apply_patch",
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -8884,7 +8776,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `aft_safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `aft_inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `aft_safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `aft_inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9014,7 +8906,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -9831,7 +9723,6 @@
           "aft_safety",
           "aft_search",
           "aft_zoom",
-          "apply_patch",
           "ast_grep_replace",
           "ast_grep_search",
           "bash",
@@ -9841,6 +9732,7 @@
           "bash_write",
           "glob",
           "grep",
+          "patch",
           "read"
         ]
       },
@@ -9866,8 +9758,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "e29ce7b7a6a1a7b1084f4f3f7b3046e427390d4c1dc07e6b7120aef64bcf5573",
-      "catalog_digest": "e29ce7b7a6a1a7b1084f4f3f7b3046e427390d4c1dc07e6b7120aef64bcf5573",
+      "generation": "735b3e0b75a6358a4d0e1bfcde52a017df4348fe09fde31bb2df6b6cc753598f",
+      "catalog_digest": "735b3e0b75a6358a4d0e1bfcde52a017df4348fe09fde31bb2df6b6cc753598f",
       "tools": [
         {
           "name": "bash",
@@ -10239,7 +10131,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -11095,8 +10987,8 @@
       "hashline": true
     },
     "reply": {
-      "generation": "7c589ed3f3d78a2a96fa532278997c6a44f0afea1fd40e3b26f3f90b1691ffde",
-      "catalog_digest": "7c589ed3f3d78a2a96fa532278997c6a44f0afea1fd40e3b26f3f90b1691ffde",
+      "generation": "bbe3247a0513b8056be9f605d5c6bccdebfd6efbd0a3803a1e48f8c7889a23aa",
+      "catalog_digest": "bbe3247a0513b8056be9f605d5c6bccdebfd6efbd0a3803a1e48f8c7889a23aa",
       "tools": [
         {
           "name": "bash",
@@ -11414,7 +11306,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }

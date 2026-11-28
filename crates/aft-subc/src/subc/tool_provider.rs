@@ -5123,7 +5123,7 @@ mod tests {
 
     const REGENERATE_CATALOG: &str =
         "cargo test -p aft-subc --lib regenerate_tool_provider_catalog --locked -- --ignored";
-    const NOTICE_TEMPLATE_VECTORS: &str = "../../test-vectors/aft-notice-templates-v1.2";
+    const NOTICE_TEMPLATE_VECTORS: &str = "../../test-vectors/aft-notice-templates-v1.3";
 
     fn notice_template_vectors() -> BTreeMap<String, String> {
         use crate::subc::runner_notices::notice_templates::{self as notices, Notice, Target};
@@ -5133,12 +5133,12 @@ mod tests {
         files.insert(
             "README.md".into(),
             concat!(
-                "# AFT notice templates v1.2\n\n",
+                "# AFT notice templates v1.3\n\n",
                 "These opt-in `tool.catalog` replies and example `session.send` requests follow\n",
-                "`aft-notice-templates-v1.1`. The head and worker catalogs have a new bash pin\n",
-                "for completion output tails, which also changes their `generation` and\n",
-                "`catalog_digest`. The reader catalog and `*.sends.json` files are unchanged.\n",
-                "Versions 1 and 1.1 remain as published.\n\n",
+                "`aft-notice-templates-v1.2`. The head and worker catalogs advertise `patch`\n",
+                "instead of `apply_patch` and no longer advertise `status`, which changes their\n",
+                "`generation` and `catalog_digest`. The reader catalog and `*.sends.json` files\n",
+                "are unchanged. Earlier versions remain as published.\n\n",
                 "Regenerate with `cargo test -p aft-subc --lib regenerate_notice_template_vectors -- --ignored`;\n",
                 "`notice_template_vectors_match_samples` compares every byte.\n",
             ).into(),
