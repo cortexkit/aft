@@ -107,6 +107,14 @@ path = "tests/daemon_malloc_small_growth_repro.rs"
 name = "applicability_cost"
 path = "tests/applicability_cost.rs"
 
+# The census harness compiles only under its measurement feature; registering
+# the target makes its language-label guards live when the feature is on,
+# while the corpus investigations inside stay `#[ignore]`d.
+[[test]]
+name = "semantic_chunk_census"
+path = "tests/semantic_chunk_census.rs"
+required-features = ["semantic-chunk-census"]
+
 [lints.rust]
 # The ignored navigation profile is enabled explicitly for manual measurements.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
