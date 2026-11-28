@@ -116,6 +116,9 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
             file.strip_prefix(&tools_dir)
                 .or_else(|_| file.strip_prefix(&engine_dir))
                 .or_else(|_| file.strip_prefix(&subc_dir))
+                .or_else(|_| file.strip_prefix(&index_dir))
+                .or_else(|_| file.strip_prefix(&edit_dir))
+                .or_else(|_| file.strip_prefix(&subc_dir))
                 .or_else(|_| file.strip_prefix(&base_dir))
                 .or_else(|_| file.strip_prefix(&parse_dir))
                 .unwrap_or(&file),

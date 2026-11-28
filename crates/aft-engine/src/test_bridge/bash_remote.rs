@@ -72,108 +72,6 @@ pub fn record_service(root: &Path) -> std::sync::Arc<crate::gh_shim_speech::serv
     crate::gh_shim_speech::service::record_service(root)
 }
 
-pub fn worker_scope(stamp: &subc_protocol::scope::ScopeStamp) -> bool {
-    crate::gh_shim_relay::worker_scope(stamp)
-}
-
-#[cfg(unix)]
-pub fn create_task_temp_dir(task_bundle_dir: &Path) -> Result<PathBuf, String> {
-    sandbox_engine::create_task_temp_dir(task_bundle_dir)
-}
-
-pub fn cleanup_task_temp_dir(path: &Path) -> std::io::Result<()> {
-    sandbox_engine::cleanup_task_temp_dir(path)
-}
-
-pub mod shell_metadata {
-    use crate::bash_background::shell_metadata as metadata;
-
-    pub fn current() -> Option<metadata::ShellCall> {
-        metadata::current()
-    }
-
-    pub fn changed() {
-        metadata::changed();
-    }
-
-    pub fn facts_changed() {
-        metadata::facts_changed();
-    }
-}
-
-pub mod bash_hints {
-    use crate::bash_rewrite::bash_hints as hints;
-
-    pub fn fresh_at(modified: std::time::SystemTime, now: std::time::SystemTime) -> bool {
-        hints::fresh_at(modified, now)
-    }
-
-    pub fn operands(stage: &str, at: usize, windows: bool) -> Vec<String> {
-        hints::operands(stage, at, windows)
-    }
-
-    pub fn statements(command: &str, windows: bool) -> Option<Vec<&str>> {
-        hints::statements(command, windows)
-    }
-
-    pub fn pipeline_stages(command: &str, windows: bool) -> Option<Vec<&str>> {
-        hints::pipeline_stages(command, windows)
-    }
-
-    pub fn token(command: &str, start: usize, windows: bool) -> Option<(String, usize)> {
-        hints::token(command, start, windows)
-    }
-}
-
-pub const QUEUE_CAPACITY: usize = background::runner_notice_scheduler::QUEUE_CAPACITY;
-pub const PREFER_TOOL: &str = crate::bash_rewrite::notices::PREFER_TOOL;
-#[cfg(unix)]
-pub const PROXY_UNAVAILABLE: &str = background::secrets::PROXY_UNAVAILABLE;
-pub const COMMAND_BYTES: usize = background::scoped_tasks::COMMAND_BYTES;
-pub const OWNER_PAUSED_REASON: &str = registry::OWNER_PAUSED_REASON;
-
-#[cfg(unix)]
-pub const CHILD_FAILURE_FD: std::os::fd::RawFd = sandbox_engine::CHILD_FAILURE_FD;
-
-#[cfg(unix)]
-pub fn remote_report(metadata: &persistence::PersistedTask) -> Option<String> {
-    registry::remote::remote_report(metadata)
-}
-
-pub type SharedCallDeadline = crate::bash_changed_files::SharedCallDeadline;
-
-pub fn changed_files_deadline_for_spawn() -> Option<SharedCallDeadline> {
-    background::changed_files_deadline_for_spawn()
-}
-
-pub fn call_key_for_new_task(task_id: &str) -> background::TaskCallKey {
-    background::call_key_for_new_task(task_id)
-}
-
-pub fn enter_bash_startup_step(step: background::BashStartupStep) {
-    background::enter_bash_startup_step(step);
-}
-
-pub fn commit_spawn_receipt_inline() -> Result<(), String> {
-    background::commit_spawn_receipt_inline()
-}
-
-pub fn with_spawn_commit_time_for_test<T>(now: std::time::Instant, run: impl FnOnce() -> T) -> T {
-    background::with_spawn_commit_time_for_test(now, run)
-}
-
-pub fn with_spawn_plan_for_test<T>(plan: sandbox_engine::SpawnPlan, run: impl FnOnce() -> T) -> T {
-    sandbox_engine::with_spawn_plan_for_test(plan, run)
-}
-
-mod sandbox;
-#[cfg(target_os = "linux")]
-pub mod task_scope;
-pub use sandbox::*;
-
-pub use crate::bash_background::buffer::buffer_types::BgBuffer;
-pub use crate::bash_background::persistence::test_faults::{with_task_io_fault, TaskIoFault};
-pub use crate::bash_background::registry::task_types::{BgTask, BgTaskState, TaskRuntime};
 pub mod registry_support {
     pub use crate::bash_background::registry::test_support::*;
 }
@@ -292,69 +190,19 @@ pub fn snapshots_built(registry: &registry::BgTaskRegistry) -> u64 {
 
 #[cfg(unix)]
 pub mod remote_support {
-    pub use crate::bash_background::registry::remote::{fixture::*, seams::*};
-}
-
-#[cfg(target_os = "linux")]
-pub mod git_policy_bench_support {
-    pub use crate::sandbox_spawn::git_policy_bench_support::*;
-}
-
-#[cfg(unix)]
-pub mod git_policy_cache_support {
-    pub use crate::sandbox_spawn::git_policy_cache_fixture::{commit, git_ok, Fixture};
-}
-
-pub mod secrets_support {
-    pub use crate::bash_background::secrets::test_support::*;
+    pub use crate::shell_test_fixtures::remote::*;
 }
 
 mod speech;
 pub use speech::*;
 
-pub fn remote_running(job_id: String) -> background::scoped_tasks::scoped_tasks_types::Remote {
-    background::scoped_tasks::remote_running(job_id)
-}
-
-pub struct StoreWriteTicket(background::store_writes::Ticket);
-
-pub fn store_write_ticket(storage: &Path) -> StoreWriteTicket {
-    StoreWriteTicket(background::store_writes::Ticket::new(storage))
-}
-
-impl StoreWriteTicket {
-    pub fn resolved(self) {
-        self.0.resolved();
-    }
-}
-
-impl BgTask {
-    pub fn test_state(&self) -> &std::sync::Mutex<BgTaskState> {
-        &self.state
-    }
-}
-
-impl registry::BgTaskRegistry {
-    pub fn test_task(&self, task_id: &str) -> Option<std::sync::Arc<BgTask>> {
-        self.task_for_test(task_id)
-    }
-
-    pub fn test_shutdown_flag(&self) -> &std::sync::atomic::AtomicBool {
-        &self.inner.shutdown
-    }
-
-    pub fn test_take_cancelled_call_notices(&self, session_id: &str) -> Vec<String> {
-        self.take_cancelled_call_notices(session_id)
-    }
-}
-
-mod process_ext;
-pub use process_ext::*;
-
-mod scheduler_ext;
-pub use scheduler_ext::*;
-
-pub use registry::remote::remote_types::{DrainingRetryTestExt, KeyedSubmissionTestExt};
-
 mod fixture_paths;
-pub use fixture_paths::*;
+pub use fixture_paths::{bash_background, bash_rewrite};
+use std::path::Path;
+
+pub use aft_shell::test_bridge::*;
+
+#[cfg(unix)]
+mod busy_root_ext;
+#[cfg(unix)]
+pub use busy_root_ext::*;

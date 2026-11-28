@@ -2662,6 +2662,11 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
                 .or_else(|_| path.strip_prefix(&engine_dir))
                 .or_else(|_| path.strip_prefix(&subc_dir))
                 .or_else(|_| path.strip_prefix(&parse_dir))
+                .or_else(|_| path.strip_prefix(&shell_dir))
+                .or_else(|_| path.strip_prefix(&index_dir))
+                .or_else(|_| path.strip_prefix(&edit_dir))
+                .or_else(|_| path.strip_prefix(&subc_dir))
+                .or_else(|_| path.strip_prefix(&parse_dir))
                 .or_else(|_| path.strip_prefix(&base_dir))
                 .unwrap_or(&path),
         );

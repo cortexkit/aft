@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the engine, tools and daemon compiler inputs from a Cargo JSON build."""
+"""Check split-crate compiler inputs from a Cargo JSON build."""
 
 import argparse
 from dataclasses import dataclass
@@ -12,6 +12,7 @@ import sys
 
 CRATES = Path(__file__).resolve().parents[2]
 WORKSPACE = CRATES.parent
+ROOT_IDENTITY_FIXTURE = Path("tests/fixtures/root_identity_upgrade/cases.json")
 
 
 @dataclass(frozen=True)
@@ -26,9 +27,30 @@ class Audit:
         return CRATES / self.name
 
 
-# Match the feature selections in .github/workflows/_unit-suite.yml. The daemon
-# library does not declare wasm-grammars or test-support.
+# Match the feature selections in .github/workflows/_unit-suite.yml. The
+# workspace test build forwards test-support to the lower crates via test-hooks.
+ABOVE_SHELL = ("aft", "aft-engine", "aft-tools", "aft-subc")
+ABOVE_AREAS = (*ABOVE_SHELL, "aft-shell")
+ABOVE_GITHUB = (*ABOVE_AREAS, "aft-index", "aft-inspect")
+ABOVE_INSPECT = (*ABOVE_AREAS, "aft-github")
+ABOVE_INDEX = (*ABOVE_INSPECT, "aft-inspect")
+ABOVE_EDIT = (*ABOVE_INDEX, "aft-index")
+ABOVE_LOWER = (*ABOVE_EDIT, "aft-edit")
 AUDITS = (
+    Audit("aft-base", ABOVE_LOWER,
+          ("test-hooks", "test-support"), ("test-hooks", "test-support")),
+    Audit("aft-db", ABOVE_LOWER,
+          ("test-hooks", "test-support"), ("test-hooks", "test-support")),
+    Audit("aft-edit", ABOVE_EDIT,
+          ("test-hooks", "test-support"), ("test-hooks", "test-support")),
+    Audit("aft-github", ABOVE_GITHUB,
+          ("test-hooks", "test-support"), ("test-hooks", "test-support")),
+    Audit("aft-index", ABOVE_INDEX,
+          ("test-hooks", "test-support", "wasm-grammars"), ("test-hooks", "test-support")),
+    Audit("aft-inspect", ABOVE_INSPECT,
+          ("test-hooks", "test-support", "wasm-grammars"), ("test-hooks", "test-support")),
+    Audit("aft-shell", ABOVE_SHELL,
+          ("test-hooks", "test-support"), ("test-hooks", "test-support")),
     Audit("aft-engine", ("aft", "aft-tools", "aft-subc"),
           ("test-hooks", "wasm-grammars"), ("test-hooks", "test-support")),
     Audit("aft-tools", ("aft", "aft-subc"),
@@ -140,6 +162,10 @@ def main():
     args = parser.parse_args()
     violations = []
     try:
+        upper_fixture = CRATES / "aft" / ROOT_IDENTITY_FIXTURE
+        lower_fixture = CRATES / "aft-db" / ROOT_IDENTITY_FIXTURE
+        if upper_fixture.exists() and upper_fixture.read_bytes() != lower_fixture.read_bytes():
+            violations.append("aft and aft-db root-identity fixtures differ")
         with args.messages.open(encoding="utf-8") as stream:
             units = cargo_units(stream, args.packaged)
         for audit in AUDITS:

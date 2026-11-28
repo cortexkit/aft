@@ -1,9 +1,6 @@
-//! Offline exactness gates. Compiled only with `test-hooks`, never into a
-//! production build. Artifacts retain stored bytes, not a re-resolution of
-//! the source, so a candidate cannot erase a bad recording by recomputing it.
+use aft_index::data_layer::checkout::exactness;
 
-use super::*;
-use std::io::{Read, Seek, SeekFrom, Write};
+use crate::inspect::InspectEntryPoints;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

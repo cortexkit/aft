@@ -869,6 +869,7 @@ class EngineUnwiredGateTests(unittest.TestCase):
     def test_split_preserves_ranking_fence_at_each_moved_owner(self) -> None:
         source = "crates/aft/src/"
         engine = "crates/aft-engine/src/"
+        index = "crates/aft-index/src/"
         tools = "crates/aft-tools/src/"
         semantic = source + "commands/semantic_search/"
         engine_state = engine + "search_state/"
@@ -890,7 +891,7 @@ class EngineUnwiredGateTests(unittest.TestCase):
                 "search_state/mod.rs", "semantic_index.rs", "parser.rs",
             )
         ]
-        moves += [(source + "lib.rs", f"crates/{crate}/src/lib.rs") for crate in ("aft-base", "aft-db", "aft-parse")]
+        moves += [(source + "lib.rs", f"crates/{crate}/src/lib.rs") for crate in ("aft-base", "aft-db", "aft-parse", "aft-shell")]
         moves += [
             (source + "search_b2/" + file, tools + "commands/semantic_search/planner/" + file)
             for file in ("lane_plan.rs", "readiness.rs")
@@ -908,23 +909,47 @@ class EngineUnwiredGateTests(unittest.TestCase):
             )
         ]
         root = Path(__file__).resolve().parents[2]
-        for old, new in moves:
+        indexed = tuple(engine + path for path in (
+            "search_index.rs", "search_index/exact_lane.rs", "search_state/",
+            "search_b2/", "semantic_index.rs",
+        ))
+        for old, owner in moves:
+            if owner.startswith(indexed):
+                self.assertEqual(derive_slice_class([owner]), "ranking", owner)
+                new = index + owner.removeprefix(engine)
+            else:
+                new = owner
             with self.subTest(old=old, new=new):
                 self.assertTrue((root / new).is_file(), "update the fence when its owner moves")
                 self.assertEqual(derive_slice_class([old]), "ranking")
                 self.assertEqual(derive_slice_class([new]), derive_slice_class([old]))
 
-    def test_facade_tools_and_engine_roots_require_and_accept_the_split_descriptor(self) -> None:
+    def test_split_crate_roots_require_and_accept_the_split_descriptor(self) -> None:
         root = Path(__file__).resolve().parents[2]
         descriptor_path = root / "benchmarks/aft-search/slice-descriptors/crate-split-step4.json"
         descriptor = json.loads(descriptor_path.read_text())
         self.assertIn(TOOL_CALL_PARITY_FIXTURE_SOURCE, descriptor["fixtures"])
         for fixture in descriptor["fixtures"]:
+            if fixture == "crates/aft-engine/src/search_state/mod.rs":
+                fixture = "crates/aft-index/src/search_state/mod.rs"
             self.assertTrue((root / fixture).is_file(), fixture)
 
-        for crate in ("aft", "aft-tools", "aft-engine"):
+        for crate in ("aft", "aft-tools", "aft-engine", "aft-index"):
             path = f"crates/{crate}/src/lib.rs"
             with self.subTest(path=path):
+                derived, missing_ranking = resolve_descriptor(None, [path])
+                self.assertEqual(derived["slice_class"], "ranking")
+                self.assertTrue(missing_ranking)
+                resolved, missing_ranking = resolve_descriptor(descriptor, [path])
+                self.assertEqual(resolved["slice_class"], "engine_unwired")
+                self.assertFalse(missing_ranking)
+
+        descriptor = json.loads(descriptor_path.with_name("crate-split-step5.json").read_text())
+        self.assertIn("harness-goldens", descriptor["fixtures"])
+        for crate in ("aft-inspect", "aft-github"):
+            path = f"crates/{crate}/src/lib.rs"
+            with self.subTest(path=path):
+                self.assertTrue((root / path).is_file())
                 derived, missing_ranking = resolve_descriptor(None, [path])
                 self.assertEqual(derived["slice_class"], "ranking")
                 self.assertTrue(missing_ranking)

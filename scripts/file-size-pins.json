@@ -51,8 +51,8 @@
     "lines": 7837,
     "reason": "Split inspect integration tests by diagnostic area pending; AFT crate split lane."
   },
-  "crates/aft-engine/src/inspect/scanners/dead_code.rs": {
-    "lines": 5057,
+  "crates/aft-inspect/src/inspect/scanners/dead_code.rs": {
+    "lines": 5038,
     "reason": "Split dead-code analysis by language pending; AFT crate split lane."
   },
   "crates/aft-engine/src/backup.rs": {
@@ -63,7 +63,7 @@
     "lines": 6071,
     "reason": "Split checkout lifecycle and storage pending; AFT crate split lane."
   },
-  "crates/aft-engine/src/bash_background/remote.rs": {
+  "crates/aft-shell/src/bash_background/remote.rs": {
     "lines": 5982,
     "reason": "Split remote job transport and lifecycle pending; AFT crate split lane."
   },

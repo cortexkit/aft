@@ -11,6 +11,8 @@ const NONCE_NAMES: &[&str] = &[
 ];
 const NONCE_OWNER: &str = "crates/aft-base/src/launch_nonce.rs";
 const CHILD_ENV: &str = "crates/aft-engine/src/agent_child_env.rs";
+const NONCE_OWNER: &str = "crates/aft-base/src/launch_nonce.rs";
+const CHILD_ENV: &str = "crates/aft-shell/src/agent_child_env.rs";
 
 fn test_only(node: Node<'_>, source: &str) -> bool {
     let mut previous = node.prev_named_sibling();

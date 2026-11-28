@@ -3557,6 +3557,40 @@ pub mod tests {
         ));
     }
 
+    #[test]
+    fn split_engine_area_log_targets_preserve_engine_filters() {
+        for (new, old) in [
+            ("aft_edit::edit::apply", "aft_engine::edit::apply"),
+            ("aft_index::search_index", "aft_engine::search_index"),
+            ("aft_db::root_cache", "aft_engine::root_cache"),
+            ("aft_inspect::lsp::transport", "aft_engine::lsp::transport"),
+            ("aft_github::github_read", "aft_engine::github_read"),
+            ("aft_shell::bash_background", "aft_engine::bash_background"),
+            ("aft_db::persisted_format", "aft_engine::persisted_format"),
+            ("aft_db::reader_floor", "aft_engine::reader_floor"),
+            (
+                "aft_db::root_identity::key::tests",
+                "aft_engine::root_identity::key::tests",
+            ),
+        ] {
+            let canonical = canonical_slog_target(new);
+            assert_eq!(canonical, old);
+            let filter = env_logger::Builder::new()
+                .parse_filters(&format!("info,{old}=debug"))
+                .build();
+            for (level, enabled) in [(log::Level::Debug, true), (log::Level::Trace, false)] {
+                let matches = |target| {
+                    log::Log::enabled(
+                        &filter,
+                        &log::Metadata::builder().target(target).level(level).build(),
+                    )
+                };
+                assert_eq!(matches(old), enabled, "{old} at {level}");
+                assert_eq!(matches(&canonical), matches(old), "{new} at {level}");
+            }
+        }
+    }
+
     fn slow_phases() -> ToolCallPhaseDurations {
         ToolCallPhaseDurations {
             cpu: crate::tool_progress::ToolCallPhaseCpu::default(),

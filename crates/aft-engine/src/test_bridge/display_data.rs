@@ -1,7 +1,3 @@
-pub fn with_test_reader<T>(reader: Option<&str>, run: impl FnOnce() -> T) -> T {
-    crate::late_result_bus::with_test_reader(reader, run)
-}
-
 pub mod test_config_file {
     pub use crate::config_live::test_config_file::write;
 }
@@ -247,7 +243,7 @@ pub mod read_fence {
     }
 }
 
-pub use crate::data_layer::runtime::publication_fixture::PublicationFixture;
+pub use crate::index_publication_fixture::PublicationFixture;
 pub use crate::runtime_drain::watcher_fixture::watcher_context_with;
 
 pub mod surfaces {
@@ -547,16 +543,6 @@ pub mod data_layer {
     }
 }
 
-impl crate::data_layer::checkout::RefreshCounts {
-    pub fn new_for_test(refreshes: u64, guard_fallbacks: u64, precheck_fallbacks: u64) -> Self {
-        Self {
-            refreshes,
-            guard_fallbacks,
-            precheck_fallbacks,
-        }
-    }
-}
-
 pub mod config_live {
     use std::sync::{Arc, Condvar, Mutex};
 
@@ -602,3 +588,4 @@ pub mod runtime_drain {
 pub mod database_open {
     pub use crate::database_open::recorded_open::{recorded_opens_for_test, RecordedOpen};
 }
+pub use aft_shell::test_bridge::bus::{late_result_bus, with_test_reader};
