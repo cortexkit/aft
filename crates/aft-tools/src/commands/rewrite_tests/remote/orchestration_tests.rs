@@ -1610,12 +1610,12 @@ for name in ("yes", "stress"):
     assert result.returncode == 1 and not result.stdout, result
     print(result.stderr, end="")'"#;
     let mut runs = Vec::new();
-    for (runon, worker, script) in [
-        ("linux", true, Script::Plain),
-        ("linux", false, Script::Plain),
-        ("windows", true, Script::Windows { code: Some(0), acknowledge: true }),
-    ] {
-        let daemon = daemon(script, "exec-remote/v1").await;
+    for (runon, worker) in [("linux", true), ("linux", false), ("windows", true)] {
+        let daemon = if runon == "windows" {
+            windows_daemon(Some(0), true).await
+        } else {
+            daemon(Script::Plain, "exec-remote/v1").await
+        };
         let response = handle_with_policy(
             &ctx,
             Some(launch(daemon.connection().clone())),
@@ -1625,9 +1625,9 @@ for name in ("yes", "stress"):
             }),
         );
         assert!(response.success, "{response:?}");
-        terminal(ctx.bash_background(), response.data["task_id"].as_str().unwrap()).await;
+        let done = terminal(ctx.bash_background(), response.data["task_id"].as_str().unwrap()).await;
         let captured = exec_runs(&daemon);
-        assert_eq!(captured.len(), 1, "{captured:?}");
+        assert_eq!(captured.len(), 1, "{runon} worker={worker}: {done:?}");
         runs.extend(captured);
     }
     assert_eq!(runs[1]["command"], command);
