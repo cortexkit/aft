@@ -127,6 +127,8 @@ pub mod path_identity;
 pub mod pattern_compile;
 pub mod pending_notices;
 pub mod pending_response;
+#[doc(hidden)]
+pub mod percent_decode;
 pub mod persistence_gate;
 pub mod pinned_dir;
 pub mod pinned_executable;

@@ -509,7 +509,7 @@ fn queries(
     }
     // Preserve every dead-code input row, including initializer groups and
     // protected roots. The timestamp is deliberately outside the comparison.
-    let dead = view.rows_dead_code_snapshot(dead_code)?;
+    let dead = super::super::dead_code::stream::Rows::fixture_snapshot(&view, dead_code)?;
     save(
         &out.join("dead-code-findings.json"),
         &dead_code.findings(&view, &out.join("dead-code-work"))?,

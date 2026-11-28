@@ -16,7 +16,7 @@
 
 /// What a referenced file will be used as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RefKind {
+pub(crate) enum RefKind {
     /// A stylesheet: its own references are collected too.
     Stylesheet,
     /// Any other file (image, script, font, icon, ...). It is not parsed.
@@ -25,14 +25,14 @@ pub enum RefKind {
 
 /// One reference as written in the referring file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Reference {
+pub(crate) struct Reference {
     pub raw: String,
     pub kind: RefKind,
 }
 
 /// Most references taken from one file. A file naming more than this has
 /// the rest counted, not kept; the bundle's file-count limit is far lower.
-pub const MAX_REFERENCES_PER_FILE: usize = 4096;
+pub(crate) const MAX_REFERENCES_PER_FILE: usize = 4096;
 
 /// References found in one file, in document order, and how many more were
 /// found past [`MAX_REFERENCES_PER_FILE`].
@@ -56,7 +56,7 @@ impl Found {
 
 /// What an HTML document references.
 #[derive(Debug, Default)]
-pub struct HtmlScan {
+pub(crate) struct HtmlScan {
     /// References in document order.
     pub references: Vec<Reference>,
     /// References past [`MAX_REFERENCES_PER_FILE`], counted but not kept.
@@ -77,7 +77,7 @@ impl From<Found> for HtmlScan {
 }
 
 /// References in an HTML document.
-pub fn html_references(source: &[u8]) -> HtmlScan {
+pub(crate) fn html_references(source: &[u8]) -> HtmlScan {
     let mut out = Found::default();
     let mut parser = tree_sitter::Parser::new();
     if parser
@@ -194,7 +194,7 @@ fn tag_references(tag: tree_sitter::Node<'_>, source: &[u8], out: &mut Found) {
 /// The URLs in a `srcset` value, following the WHATWG candidate-string
 /// parsing: a URL runs to the next whitespace, trailing commas end it, and
 /// its descriptors run to the next comma outside parentheses.
-pub fn srcset_urls(value: &str) -> Vec<String> {
+pub(crate) fn srcset_urls(value: &str) -> Vec<String> {
     let bytes = value.as_bytes();
     let mut urls = Vec::new();
     let mut i = 0;
@@ -233,7 +233,7 @@ pub fn srcset_urls(value: &str) -> Vec<String> {
 
 /// References in a stylesheet: `@import` targets are stylesheets, every
 /// other `url()` is a plain file. Also returns the count past the cap.
-pub fn css_references(source: &[u8]) -> (Vec<Reference>, usize) {
+pub(crate) fn css_references(source: &[u8]) -> (Vec<Reference>, usize) {
     let mut out = Found::default();
     css_into(source, &mut out);
     (out.list, out.dropped)
@@ -455,8 +455,8 @@ const ENTITY_WINDOW: usize = 11;
 /// Bytes [`decode_entities`] has searched for a `;` on this thread. A test
 /// can cap it, so a decoder that searches too far fails at once instead of
 /// running for minutes.
-#[cfg(any(test, feature = "test-support"))]
-pub mod entity_bytes_examined {
+#[cfg(test)]
+pub(crate) mod entity_bytes_examined {
     use std::cell::Cell;
 
     thread_local! {
@@ -464,7 +464,7 @@ pub mod entity_bytes_examined {
         static CAP: Cell<usize> = const { Cell::new(usize::MAX) };
     }
 
-    pub fn add(bytes: usize) {
+    pub(crate) fn add(bytes: usize) {
         let total = EXAMINED.with(|examined| {
             let total = examined.get().saturating_add(bytes);
             examined.set(total);
@@ -477,12 +477,12 @@ pub mod entity_bytes_examined {
     }
 
     /// Start counting from zero, failing once `cap` bytes are passed.
-    pub fn reset(cap: usize) {
+    pub(crate) fn reset(cap: usize) {
         EXAMINED.with(|examined| examined.set(0));
         CAP.with(|limit| limit.set(cap));
     }
 
-    pub fn get() -> usize {
+    pub(crate) fn get() -> usize {
         EXAMINED.with(Cell::get)
     }
 }
@@ -490,7 +490,7 @@ pub mod entity_bytes_examined {
 /// Decode the HTML character references an attribute value may hold: the
 /// five named ones a URL plausibly carries and numeric references. Anything
 /// else is kept as written.
-pub fn decode_entities(value: &str) -> String {
+pub(crate) fn decode_entities(value: &str) -> String {
     if !value.contains('&') {
         return value.to_string();
     }
@@ -503,7 +503,7 @@ pub fn decode_entities(value: &str) -> String {
         // `;`, so only that window is searched: searching the whole rest of
         // the value for every `&` would be quadratic in its length.
         let window = &rest.as_bytes()[..rest.len().min(ENTITY_WINDOW)];
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         entity_bytes_examined::add(window.len());
         let end = window.iter().position(|byte| *byte == b';');
         let decoded = end.and_then(|end| {

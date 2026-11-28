@@ -168,7 +168,7 @@ impl<'a> Rows<'a> {
         paths
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support", feature = "test-hooks"))]
     pub(crate) fn fixture_snapshot(
         view: &'a CheckoutView,
         entry_points: &dyn EntryPoints,

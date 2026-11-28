@@ -132,11 +132,11 @@ pub fn an_edit_updates_the_call_graph_without_a_rebuild(entry_points: &dyn Entry
     // The dead-code snapshot follows the refreshed graph: `callee` is
     // still called (from src/extra.rs), and the snapshot equals a cold
     // build's.
-    let mut refreshed_snapshot = checkout
-        .view()
-        .unwrap()
-        .rows_dead_code_snapshot(entry_points)
-        .unwrap();
+    let mut refreshed_snapshot = crate::data_layer::dead_code::stream::Rows::fixture_snapshot(
+        &checkout.view().unwrap(),
+        entry_points,
+    )
+    .unwrap();
 
     // The answers equal a cold build of the same files.
     let cold_store = tempfile::tempdir().unwrap();
@@ -224,7 +224,8 @@ pub fn a_built_checkout_answers_text_and_call_graph_queries_and_survives_a_resta
         Some(PathText::Indexed { distinct }) if distinct > 10
     ));
     assert_eq!(view.path_text(b"missing.rs").unwrap(), None);
-    let snapshot = view.rows_dead_code_snapshot(entry_points).unwrap();
+    let snapshot =
+        crate::data_layer::dead_code::stream::Rows::fixture_snapshot(&view, entry_points).unwrap();
     assert_eq!(snapshot.files.len(), 2, "{:?}", snapshot.files);
     assert!(
         snapshot
@@ -355,7 +356,8 @@ fn fold_answers(entry_points: &dyn EntryPoints, view: &CheckoutView, rounds: usi
     for pattern in ["pub fn", "nothing to see", "crate::m2", "added1", "marker"] {
         answers.push(format!("{pattern}: {:?}", candidates_for(view, pattern)));
     }
-    let mut snapshot = view.rows_dead_code_snapshot(entry_points).unwrap();
+    let mut snapshot =
+        crate::data_layer::dead_code::stream::Rows::fixture_snapshot(&view, entry_points).unwrap();
     snapshot.generated_at = None;
     answers.push(format!("{snapshot:?}"));
     answers

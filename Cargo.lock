@@ -308,7 +308,6 @@ dependencies = [
  "aft-base",
  "aft-db",
  "aft-edit",
- "aft-parse",
  "aft-store",
  "apollo-parser",
  "base64 0.22.1",

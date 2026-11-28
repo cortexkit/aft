@@ -44,7 +44,7 @@ pub(super) fn is_approval_path(endpoint: &str) -> bool {
     // Recognize alternate spellings so the operator bypass for unbound
     // repositories cannot forward an approval whose arguments we reject.
     let path = endpoint.split(['?', '#']).next().unwrap_or(endpoint);
-    let Some(decoded) = crate::page_collect::percent_decode(path) else {
+    let Some(decoded) = aft_base::percent_decode::percent_decode(path) else {
         return false;
     };
     let mut segments = Vec::new();

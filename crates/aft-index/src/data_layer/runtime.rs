@@ -562,7 +562,7 @@ struct Work {
     /// How many times fresh-view readers checked for a ready view.
     #[cfg(any(test, feature = "test-support"))]
     fresh_view_checks: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     refresh_hold: Arc<AtomicBool>,
     /// Timer requests survive a refresh already running when they arrive.
     publish_requested: parking_lot::Mutex<Publish>,
@@ -1678,7 +1678,7 @@ impl DataCheckout {
             refreshes_started: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             fresh_view_checks: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             refresh_hold: Arc::new(AtomicBool::new(false)),
             publish_requested: parking_lot::Mutex::new(Publish::WhenMany),
             settle: Arc::new(QuietTimer::new(settle_period, {

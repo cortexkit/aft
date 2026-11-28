@@ -7,7 +7,7 @@ const API_ARGS: &str = "deployment environment writes require an explicit github
 
 fn is_environment_path(arg: &str) -> bool {
     let path = arg.split(['?', '#']).next().unwrap_or(arg);
-    let decoded = crate::page_collect::percent_decode(path).unwrap_or_else(|| path.into());
+    let decoded = aft_base::percent_decode::percent_decode(path).unwrap_or_else(|| path.into());
     let mut segments = Vec::<&str>::new();
     for part in decoded.split(['/', '\\']) {
         match part {
@@ -188,7 +188,7 @@ impl Endpoint {
         if !valid_repository_component(owner) || !valid_repository_component(repo) {
             return None;
         }
-        let name = crate::page_collect::percent_decode(name)?;
+        let name = aft_base::percent_decode::percent_decode(name)?;
         if !valid_environment(&name) {
             return None;
         }
