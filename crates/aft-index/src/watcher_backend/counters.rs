@@ -46,6 +46,34 @@ pub struct WatcherExclusionPlanningSnapshot {
     pub(crate) last_failure: Option<&'static str>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WatcherIntakeCounts {
+    pub(crate) raw_high_churn_skips: u64,
+    pub(crate) canonicalize_full_hits: u64,
+    pub(crate) canonicalize_parent_fallbacks: u64,
+    pub(crate) canonicalize_unresolved: u64,
+    pub(crate) raw_skip_miss_candidates: u64,
+}
+
+impl WatcherIntakeCounts {
+    pub(crate) fn canonicalize_paths(self) -> u64 {
+        self.canonicalize_full_hits
+            + self.canonicalize_parent_fallbacks
+            + self.canonicalize_unresolved
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct WatcherIntakeTotals {
+    pub intake_raw_high_churn_skips_total: u64,
+    pub intake_canonicalize_paths_total: u64,
+    pub intake_canonicalize_full_hits_total: u64,
+    pub intake_canonicalize_parent_fallbacks_total: u64,
+    pub intake_canonicalize_unresolved_total: u64,
+    pub intake_raw_skip_miss_candidates_total: u64,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct WatcherCountersSnapshot {
@@ -63,6 +91,10 @@ pub struct WatcherCountersSnapshot {
     pub raw_events_since_last_rescan: u64,
     pub(crate) invalidating_events_total: u64,
     pub(crate) invalidating_events_since_last_rescan: u64,
+    /// Path occurrences at filter intake, before deduplication. Includes work
+    /// that produced no dispatch or was discarded by an overflow.
+    #[serde(flatten)]
+    pub(crate) intake: WatcherIntakeTotals,
     pub(crate) paths_after_gitignore_total: u64,
     pub(crate) paths_after_gitignore_since_last_rescan: u64,
     pub(crate) paths_dispatched_total: u64,
@@ -140,6 +172,11 @@ pub struct WatcherCounters {
     raw_events_since_last_rescan: AtomicU64,
     invalidating_events_total: AtomicU64,
     invalidating_events_since_last_rescan: AtomicU64,
+    intake_raw_high_churn_skips: AtomicU64,
+    intake_canonicalize_full_hits: AtomicU64,
+    intake_canonicalize_parent_fallbacks: AtomicU64,
+    intake_canonicalize_unresolved: AtomicU64,
+    intake_raw_skip_miss_candidates: AtomicU64,
     paths_after_gitignore_total: AtomicU64,
     paths_after_gitignore_since_last_rescan: AtomicU64,
     paths_dispatched_total: AtomicU64,
@@ -304,6 +341,56 @@ impl WatcherCounters {
         self.raw_events_total.fetch_add(1, Ordering::Relaxed);
         self.raw_events_since_last_rescan
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_intake_batch(&self, counts: WatcherIntakeCounts) {
+        for (total, count) in [
+            (
+                &self.intake_raw_high_churn_skips,
+                counts.raw_high_churn_skips,
+            ),
+            (
+                &self.intake_canonicalize_full_hits,
+                counts.canonicalize_full_hits,
+            ),
+            (
+                &self.intake_canonicalize_parent_fallbacks,
+                counts.canonicalize_parent_fallbacks,
+            ),
+            (
+                &self.intake_canonicalize_unresolved,
+                counts.canonicalize_unresolved,
+            ),
+            (
+                &self.intake_raw_skip_miss_candidates,
+                counts.raw_skip_miss_candidates,
+            ),
+        ] {
+            if count != 0 {
+                total.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn intake_totals(&self) -> WatcherIntakeTotals {
+        let counts = WatcherIntakeCounts {
+            raw_high_churn_skips: self.intake_raw_high_churn_skips.load(Ordering::Relaxed),
+            canonicalize_full_hits: self.intake_canonicalize_full_hits.load(Ordering::Relaxed),
+            canonicalize_parent_fallbacks: self
+                .intake_canonicalize_parent_fallbacks
+                .load(Ordering::Relaxed),
+            canonicalize_unresolved: self.intake_canonicalize_unresolved.load(Ordering::Relaxed),
+            raw_skip_miss_candidates: self.intake_raw_skip_miss_candidates.load(Ordering::Relaxed),
+        };
+        WatcherIntakeTotals {
+            intake_raw_high_churn_skips_total: counts.raw_high_churn_skips,
+            intake_canonicalize_paths_total: counts.canonicalize_paths(),
+            intake_canonicalize_full_hits_total: counts.canonicalize_full_hits,
+            intake_canonicalize_parent_fallbacks_total: counts.canonicalize_parent_fallbacks,
+            intake_canonicalize_unresolved_total: counts.canonicalize_unresolved,
+            intake_raw_skip_miss_candidates_total: counts.raw_skip_miss_candidates,
+        }
     }
 
     #[doc(hidden)]
@@ -605,6 +692,7 @@ impl WatcherCounters {
             invalidating_events_since_last_rescan: self
                 .invalidating_events_since_last_rescan
                 .load(Ordering::Relaxed),
+            intake: self.intake_totals(),
             paths_after_gitignore_total: self.paths_after_gitignore_total.load(Ordering::Relaxed),
             paths_after_gitignore_since_last_rescan: self
                 .paths_after_gitignore_since_last_rescan

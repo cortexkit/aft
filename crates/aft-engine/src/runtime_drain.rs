@@ -1984,10 +1984,19 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
 
                 let oversized_inline_batch = paths.len() > WATCHER_BATCH_INLINE_CAP;
                 if oversized_inline_batch {
+                    // A drain can merge or slice filter batches. Report root
+                    // totals rather than attributing intake work to these paths.
+                    let intake = ctx.watcher_counters().intake_totals();
                     aft::slog_warn!(
-                        "watcher batch of {} paths exceeds inline cap {}; applying bounded incremental refresh",
+                        "watcher batch of {} paths exceeds inline cap {}; applying bounded incremental refresh; intake_raw_high_churn_skips_total={} intake_canonicalize_paths_total={} intake_canonicalize_full_hits_total={} intake_canonicalize_parent_fallbacks_total={} intake_canonicalize_unresolved_total={} intake_raw_skip_miss_candidates_total={}",
                         paths.len(),
-                        WATCHER_BATCH_INLINE_CAP
+                        WATCHER_BATCH_INLINE_CAP,
+                        intake.intake_raw_high_churn_skips_total,
+                        intake.intake_canonicalize_paths_total,
+                        intake.intake_canonicalize_full_hits_total,
+                        intake.intake_canonicalize_parent_fallbacks_total,
+                        intake.intake_canonicalize_unresolved_total,
+                        intake.intake_raw_skip_miss_candidates_total,
                     );
                 }
                 let remaining = paths.len();

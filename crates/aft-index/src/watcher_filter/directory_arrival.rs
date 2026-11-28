@@ -57,8 +57,16 @@ pub(super) fn expand(
     config: &WatcherFilterConfig,
     matcher: &SharedGitignore,
     paths: &[PathBuf],
+    intake: &mut intake::Intake,
 ) -> Result<Vec<PathBuf>, Failure> {
-    expand_with_limits(config, matcher, paths, ENTRY_LIMIT, arrival_deadline())
+    expand_with_limits(
+        config,
+        matcher,
+        paths,
+        intake,
+        ENTRY_LIMIT,
+        arrival_deadline(),
+    )
 }
 
 fn arrival_deadline() -> Option<Instant> {
@@ -78,6 +86,7 @@ fn expand_with_limits(
     config: &WatcherFilterConfig,
     matcher: &SharedGitignore,
     paths: &[PathBuf],
+    intake: &mut intake::Intake,
     limit: usize,
     deadline: Option<Instant>,
 ) -> Result<Vec<PathBuf>, Failure> {
@@ -90,13 +99,10 @@ fn expand_with_limits(
     for path in paths {
         // Use the same root-relative rules as ordinary watcher paths before
         // opening a directory. The boundary also rejects symlinked parents.
-        if path
-            .strip_prefix(&config.project_root)
-            .is_ok_and(watcher_path_is_high_churn_infra)
-        {
+        if intake.skip_high_churn(&config.project_root, path) {
             continue;
         }
-        let path = canonicalize_watcher_path(path.clone());
+        let path = intake.canonicalize(&config.project_root, path.clone());
         if !path.starts_with(&config.project_root)
             || watcher_directory_is_ignored_by_matcher(matcher, &path, &config.project_root)
         {
@@ -219,7 +225,11 @@ mod tests {
         let (_temp, config, matcher) = fixture();
         let path = config.project_root.join("empty");
         fs::create_dir(&path).unwrap();
-        assert!(expand(&config, &matcher, &[path]).unwrap().is_empty());
+        assert!(
+            expand(&config, &matcher, &[path], &mut intake::Intake::default())
+                .unwrap()
+                .is_empty()
+        );
         let counts = config.counters.snapshot();
         assert_eq!(counts.directory_arrivals_total, 1);
         assert_eq!(counts.directory_empty_total, 1);
@@ -237,7 +247,13 @@ mod tests {
         }
         fs::write(config.project_root.join("sibling.rs"), b"sibling").unwrap();
         super::super::EXCLUSION_TEST_OPENS.with(|opens| opens.borrow_mut().clear());
-        let files = expand(&config, &matcher, &[path.clone()]).unwrap();
+        let files = expand(
+            &config,
+            &matcher,
+            &[path.clone()],
+            &mut intake::Intake::default(),
+        )
+        .unwrap();
         assert_eq!(files, vec![path.join("src/file.rs")]);
         // Filtering the returned files is not enough: excluded subtrees must
         // never be opened, or they could consume the whole discovery budget.
@@ -254,7 +270,15 @@ mod tests {
         for i in 0..8 {
             fs::write(path.join(format!("{i}.skip")), b"ignored").unwrap();
         }
-        let error = expand_with_limits(&config, &matcher, &[path], 3, None).unwrap_err();
+        let error = expand_with_limits(
+            &config,
+            &matcher,
+            &[path],
+            &mut intake::Intake::default(),
+            3,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.reason, "entry_limit");
         assert_eq!(error.entries, 3);
         error.report(&config);
@@ -284,7 +308,13 @@ mod tests {
         let (_temp, config, matcher) = fixture();
         let not_directory = config.project_root.join("not-a-directory");
         fs::write(&not_directory, b"replacement file").unwrap();
-        let error = expand(&config, &matcher, &[not_directory]).unwrap_err();
+        let error = expand(
+            &config,
+            &matcher,
+            &[not_directory],
+            &mut intake::Intake::default(),
+        )
+        .unwrap_err();
         assert_eq!(error.reason, "directory_unavailable");
         error.report(&config);
         assert_eq!(config.counters.snapshot().directory_walk_fallbacks_total, 1);
@@ -297,7 +327,13 @@ mod tests {
         fs::create_dir(&vanished).unwrap();
         fs::remove_dir(&vanished).unwrap();
         assert_eq!(
-            expand(&config, &matcher, &[vanished.clone()]).unwrap(),
+            expand(
+                &config,
+                &matcher,
+                &[vanished.clone()],
+                &mut intake::Intake::default()
+            )
+            .unwrap(),
             vec![vanished]
         );
         let counts = config.counters.snapshot();
@@ -314,6 +350,10 @@ mod tests {
         let path = config.project_root.join("incoming");
         fs::create_dir(&path).unwrap();
         std::os::unix::fs::symlink(external.path(), path.join("linked")).unwrap();
-        assert!(expand(&config, &matcher, &[path]).unwrap().is_empty());
+        assert!(
+            expand(&config, &matcher, &[path], &mut intake::Intake::default())
+                .unwrap()
+                .is_empty()
+        );
     }
 }
