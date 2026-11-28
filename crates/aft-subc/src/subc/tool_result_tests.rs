@@ -2392,8 +2392,10 @@ fn tool_result_real_reply_validation_report() {
         covered.len()
     );
     live_cases(Arc::new(ctx), root, &scratch);
+    // The catalog loop exercises two invalid-argument replies per tool. It no
+    // longer includes status, so it produces two fewer replies.
     #[cfg(unix)]
-    assert_eq!(REPLIES.get(), 264, "the real-reply corpus must not shrink");
+    assert_eq!(REPLIES.get(), 262, "the real-reply corpus must not shrink");
     println!(
         "Validated {} opted-in replies and {} legacy replies (byte-identical when deliverable); machine codes: {:?}",
         REPLIES.get(),
