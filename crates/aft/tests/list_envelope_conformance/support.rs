@@ -2619,23 +2619,26 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     let subc_dir = manifest_path("../aft-subc/src");
     let parse_dir = manifest_path("../aft-parse/src");
     let base_dir = manifest_path("../aft-base/src");
+    let shell_dir = manifest.join("../aft-shell/src");
+    let index_dir = manifest.join("../aft-index/src");
+    let edit_dir = manifest.join("../aft-edit/src");
     let mut paths = collect_rs_files(&tools_dir.join("commands"));
-    paths.extend(collect_rs_files(&engine_dir.join("search_state")));
-    paths.extend(collect_rs_files(&engine_dir.join("search_index")));
-    paths.push(engine_dir.join("data_layer/callgraph_store_adapter.rs"));
-    paths.push(engine_dir.join("bash_background/scoped_tasks.rs"));
-    paths.push(engine_dir.join("bash_changed_files.rs"));
+    paths.extend(collect_rs_files(&index_dir.join("search_state")));
+    paths.extend(collect_rs_files(&index_dir.join("search_index")));
+    paths.push(index_dir.join("data_layer/callgraph_store_adapter.rs"));
+    paths.push(shell_dir.join("bash_background/scoped_tasks.rs"));
+    paths.push(shell_dir.join("bash_changed_files.rs"));
     paths.push(tools_dir.join("run_tool_call.rs"));
     paths.push(tools_dir.join("subc_format.rs"));
     paths.push(tools_dir.join("tool_output.rs"));
-    paths.push(engine_dir.join("output_store.rs"));
-    paths.push(engine_dir.join("file_read_exact.rs"));
+    paths.push(shell_dir.join("output_store.rs"));
+    paths.push(edit_dir.join("file_read_exact.rs"));
     paths.push(subc_dir.join("subc/bind_log.rs"));
     paths.push(subc_dir.join("subc/diagnostics_findings.rs"));
     paths.push(engine_dir.join("runtime_drain.rs"));
     paths.push(parse_dir.join("parser/todo_markers.rs"));
     paths.push(parse_dir.join("parser/dead_code_facts.rs"));
-    paths.push(engine_dir.join("bash_permissions/scan.rs"));
+    paths.push(shell_dir.join("bash_permissions/scan.rs"));
     paths.extend(collect_rs_files(&base_dir.join("compress")));
     let primitives = [
         "budget.exhausted()",
@@ -2665,8 +2668,6 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
                 .or_else(|_| path.strip_prefix(&shell_dir))
                 .or_else(|_| path.strip_prefix(&index_dir))
                 .or_else(|_| path.strip_prefix(&edit_dir))
-                .or_else(|_| path.strip_prefix(&subc_dir))
-                .or_else(|_| path.strip_prefix(&parse_dir))
                 .or_else(|_| path.strip_prefix(&base_dir))
                 .unwrap_or(&path),
         );

@@ -1210,7 +1210,7 @@ fn task_scope_replay_keeps_live_identity_without_user_manager() {
                     .kill()
                     .unwrap();
                 until(|| owned_child.try_wait().unwrap().is_some());
-                until(|| crate::root_cache::process_start_time_ms(pid).is_none());
+                until(|| aft_db::root_cache::process_start_time_ms(pid).is_none());
             }
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.args(["--exact", "bash_background::registry::task_scope_tests::task_scope_replay_keeps_live_identity_without_user_manager", "--nocapture", "--include-ignored"]).env(ROOT, root.path());
