@@ -1077,6 +1077,9 @@ use crate::process_identity::{probe_process, ProcessLiveness};
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
+    use super::*;
+
+    #[cfg(target_os = "linux")]
     fn wait_for_termination_file(path: &std::path::Path) {
         let started = Instant::now();
         while !path.exists() && started.elapsed() < Duration::from_secs(10) {
@@ -1096,8 +1099,6 @@ mod tests {
             super::TERMINATE_GRACE.as_secs()
         )));
     }
-
-    use super::*;
 
     #[test]
     fn is_process_alive_returns_true_for_self() {

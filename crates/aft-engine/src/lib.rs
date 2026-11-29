@@ -311,7 +311,7 @@ pub use aft_base::worker_jail_canary;
 pub use aft_shell::windows_shell;
 #[cfg(test)]
 mod gate_hermeticity_tests;
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use aft_base::test_allocations;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "base_tests/test_env.rs"]
