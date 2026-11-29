@@ -3083,7 +3083,11 @@ impl aft_store::heap::HeapBytes for ViewSurfaceQuery {
             | Self::Node(a, b)
             | Self::Callable(a, b)
             | Self::Alias(a, b)
+            | Self::RustScopeGlobs(a, b)
             | Self::Export(a, b) => a.heap_bytes(seen) + b.heap_bytes(seen),
+            Self::RustScopeName(a, scope, b) => {
+                a.heap_bytes(seen) + scope.heap_bytes(seen) + b.heap_bytes(seen)
+            }
             Self::Inline(a, names, b) => {
                 a.heap_bytes(seen) + names.heap_bytes(seen) + b.heap_bytes(seen)
             }

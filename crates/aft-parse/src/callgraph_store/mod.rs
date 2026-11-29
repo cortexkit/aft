@@ -1878,6 +1878,7 @@ fn extend_rust_imports_from_tree(source: &str, root: Node<'_>, data: &mut FileCa
         if kind == "use_declaration" {
             uses.push(node);
         }
+        true
     });
     extend_rust_imports_from_uses(source, uses.into_iter(), data);
 }
@@ -5259,6 +5260,7 @@ impl DbFileIndex {
             declared_module_targets: HashMap::new(),
             macro_use_module_targets: BTreeSet::new(),
             reexports: Vec::new(),
+            rust_scopes: None,
         }
     }
 }
