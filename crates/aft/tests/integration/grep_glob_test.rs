@@ -1123,12 +1123,51 @@ fn grep_tool_call_searches_existing_roots_when_another_is_missing() {
     assert_eq!(response["total_matches"], 1, "{response}");
     assert_eq!(response["complete"], false, "{response}");
     let text = response["text"].as_str().expect("rendered grep response");
-    assert!(text.contains("src/hit.ts:1"), "{text}");
+    assert!(text.replace('\\', "/").contains("src/hit.ts:1"), "{text}");
     assert!(
         text.lines()
             .any(|line| line == "Skipped 1 path not found: missing-dir"),
         "{text}"
     );
+
+    let direct = send(
+        &mut aft,
+        json!({
+            "id": "direct-array",
+            "command": "grep",
+            "pattern": "needle",
+            "path": ["missing-first", "src", "missing-last"],
+        }),
+    );
+    assert_eq!(direct["success"], true, "{direct}");
+    assert_eq!(direct["total_matches"], 1, "{direct}");
+    assert_eq!(direct["complete"], false, "{direct}");
+    assert!(
+        direct["text"]
+            .as_str()
+            .expect("rendered grep response")
+            .lines()
+            .any(|line| line == "Skipped 2 paths not found: missing-first, missing-last"),
+        "{direct}"
+    );
+
+    for path in [
+        json!("missing-dir"),
+        json!(["missing-dir"]),
+        json!(["missing-dir", "also-missing"]),
+    ] {
+        let refused = send(
+            &mut aft,
+            json!({
+                "id": "missing-only",
+                "command": "tool_call",
+                "name": "grep",
+                "arguments": {"pattern": "needle", "path": path},
+            }),
+        );
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(refused["code"], "path_not_found", "{refused}");
+    }
     assert!(aft.shutdown().success());
 }
 

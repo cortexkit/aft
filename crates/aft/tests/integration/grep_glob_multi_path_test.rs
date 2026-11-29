@@ -321,6 +321,23 @@ fn grep_multi_path_rejects_outside_fragment_when_restricted() {
     assert_eq!(response["success"], false, "grep should fail: {response:?}");
     assert_eq!(response["code"], "path_outside_root");
 
+    for external in [outside.path().to_path_buf(), outside.path().join("missing")] {
+        let response = send(
+            &mut aft,
+            json!({
+                "id": "grep-restricted-outside-array-root",
+                "command": "tool_call",
+                "name": "grep",
+                "arguments": {
+                    "pattern": "needle",
+                    "path": [project.path().join("a"), project.path().join("missing"), external],
+                },
+            }),
+        );
+        assert_eq!(response["success"], false, "{response}");
+        assert_eq!(response["code"], "path_outside_root", "{response}");
+    }
+
     let status = aft.shutdown();
     assert!(status.success());
 }

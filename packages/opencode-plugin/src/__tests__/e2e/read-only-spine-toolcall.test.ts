@@ -125,16 +125,19 @@ export function runReadOnlySpineToolcallSuite(
       expect(resultText(output)).toContain("Found 1 match in 1 file");
     });
 
-    test("grep reports a missing root instead of returning a partial search", async () => {
+    test("grep returns partial matches and reports the missing root once", async () => {
       const h = await harness();
       const tools = searchTools(createPluginContext(h));
 
-      await expect(
-        tools.grep.execute(
-          { pattern: "tool_call_grep_marker", path: "src missing-dir" },
-          createToolContext(h),
-        ),
-      ).rejects.toThrow("missing-dir");
+      const output = await tools.grep.execute(
+        { pattern: "tool_call_grep_marker", path: "src missing-dir" },
+        createToolContext(h),
+      );
+      expect(resultText(output)).toContain("tool_call_grep_marker");
+      expect(resultText(output).split("\n").filter((line) => line.includes("Skipped"))).toEqual([
+        "Skipped 1 path not found: missing-dir",
+      ]);
+      expect(typeof output === "object" && output.metadata?.complete).toBe(false);
     });
 
     test("aft_search returns server-rendered literal search text through tool_call", async () => {

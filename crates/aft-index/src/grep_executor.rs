@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -710,9 +711,36 @@ pub fn resolve_grep_scope(
         session_id,
         policy,
         &|session, root| ctx.explicit_task_artifacts(session, root),
+        None,
     )
 }
 
+/// Resolve a grep request, keeping track of absent roots in an explicit array.
+/// Other consumers of grep (such as semantic search) use strict resolution.
+#[doc(hidden)]
+pub fn resolve_partial_grep_scope(
+    ctx: &impl IndexHost,
+    paths: Option<&serde_json::Value>,
+    max_results: usize,
+    req_id: &str,
+    session_id: &str,
+    policy: &dyn ReadPolicy,
+) -> Result<(GrepScope, Vec<PathBuf>), Response> {
+    let mut missing_roots = Vec::new();
+    let scope = resolve_grep_scope_for_root(
+        project_root(ctx),
+        paths,
+        max_results,
+        req_id,
+        session_id,
+        policy,
+        &|session, root| ctx.explicit_task_artifacts(session, root),
+        Some(&mut missing_roots),
+    )?;
+    Ok((scope, missing_roots))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_grep_scope_for_root(
     project_root: PathBuf,
     paths: Option<&serde_json::Value>,
@@ -721,17 +749,21 @@ fn resolve_grep_scope_for_root(
     session_id: &str,
     policy: &dyn ReadPolicy,
     explicit_task_artifacts: &dyn Fn(&str, &Path) -> Option<Vec<PathBuf>>,
+    missing_roots: Option<&mut Vec<PathBuf>>,
 ) -> Result<GrepScope, Response> {
-    let search_roots = resolve_roots(paths, &project_root, req_id, session_id, policy)?;
+    let search_roots = resolve_roots(
+        paths,
+        &project_root,
+        req_id,
+        session_id,
+        policy,
+        missing_roots,
+    )?;
 
     let mut explicit_single_file = false;
     for root in &search_roots {
         let Ok(metadata) = crate::bounded_io::metadata(root) else {
-            return Err(Response::error(
-                req_id,
-                "path_not_found",
-                format!("grep: search path does not exist: {}", root.display()),
-            ));
+            return Err(missing_root_response(req_id, root));
         };
         explicit_single_file = search_roots.len() == 1
             && paths.is_some_and(|paths| !paths.is_null())
@@ -1080,6 +1112,7 @@ fn resolve_roots(
     req_id: &str,
     session_id: &str,
     policy: &dyn ReadPolicy,
+    missing_roots: Option<&mut Vec<PathBuf>>,
 ) -> Result<Vec<PathBuf>, Response> {
     let Some(paths) = paths else {
         return Ok(vec![resolve_search_scope(project_root, None).root]);
@@ -1099,6 +1132,8 @@ fn resolve_roots(
         };
     }
     if let Some(items) = paths.as_array() {
+        let mut missing_roots = missing_roots.filter(|_| items.len() > 1);
+        let mut first_missing = None;
         let mut roots = Vec::with_capacity(items.len());
         for item in items {
             let Some(path) = item.as_str() else {
@@ -1108,9 +1143,44 @@ fn resolve_roots(
                     "grep: path array entries must be strings",
                 ));
             };
-            let validated = policy.validate_read_path(req_id, session_id, Path::new(path))?;
+            let validated = match policy.validate_read_path(req_id, session_id, Path::new(path)) {
+                Ok(validated) => validated,
+                Err(response) => {
+                    let Some(missing) = missing_roots
+                        .as_mut()
+                        .filter(|_| response.data["code"] == "path_not_found")
+                    else {
+                        return Err(response);
+                    };
+                    // The policy found no target. Do not probe that path again:
+                    // it might appear after the policy refused it.
+                    missing.push(crate::path_identity::lexical_normalize(
+                        &project_root.join(path),
+                    ));
+                    first_missing.get_or_insert(response);
+                    continue;
+                }
+            };
             let raw = validated.to_string_lossy();
-            roots.push(resolve_search_scope(project_root, Some(raw.as_ref())).root);
+            let root = resolve_search_scope(project_root, Some(raw.as_ref())).root;
+            if let Some(missing) = missing_roots.as_mut() {
+                if crate::bounded_io::metadata(&root).is_err_and(|error| {
+                    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                }) {
+                    // Confinement must still refuse a forbidden root, even if
+                    // another root exists and this one is absent.
+                    crate::data_layer::read_fence::check_walk_root(req_id, &root)?;
+                    first_missing.get_or_insert_with(|| missing_root_response(req_id, &root));
+                    missing.push(root);
+                    continue;
+                }
+            }
+            roots.push(root);
+        }
+        if roots.is_empty() {
+            if let Some(response) = first_missing {
+                return Err(response);
+            }
         }
         let roots = dedupe_nested_paths(roots);
         if roots.is_empty() {
@@ -1125,6 +1195,14 @@ fn resolve_roots(
             "grep: path must be a string, array of strings, or null",
         ))
     }
+}
+
+fn missing_root_response(req_id: &str, root: &Path) -> Response {
+    Response::error(
+        req_id,
+        "path_not_found",
+        format!("grep: search path does not exist: {}", root.display()),
+    )
 }
 
 fn explicit_file_matches(filter_root: &Path, file: &Path, filters: &PathFilters) -> bool {
@@ -4339,6 +4417,7 @@ mod tests {
             "test",
             &PathsWithin(project.path()),
             &|_, _| None,
+            None,
         )
         .expect("scope");
 
