@@ -60,6 +60,7 @@ pub fn spawn(
 pub fn spawn_with_secrets(
     request_id: &str,
     session_id: &str,
+    worker_session: bool,
     command: &str,
     shell: BashShell,
     shell_path: PathBuf,
@@ -82,6 +83,7 @@ pub fn spawn_with_secrets(
     aft_shell::bash_background::spawn_with_secrets(
         request_id,
         session_id,
+        worker_session,
         command,
         shell,
         shell_path,
