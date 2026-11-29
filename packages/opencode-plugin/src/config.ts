@@ -1389,8 +1389,9 @@ function parseConfigPartially(rawConfig: Record<string, unknown>): AftConfig | n
       const retried = AftConfigSchema.safeParse({ formatter: attempted });
       if (dropped.length > 0 && retried.success) {
         if (Object.keys(attempted).length > 0) {
-          partialConfig.formatter = (retried.data as { formatter: Record<string, string> })
-            .formatter;
+          partialConfig.formatter = (
+            retried.data as { formatter: Record<string, string> }
+          ).formatter;
         }
         invalidSections.push(
           `formatter: dropped ${dropped.map((l) => `formatter.${l}`).join(", ")} — ${sectionResult.error.issues
@@ -1473,7 +1474,9 @@ function parseConfigPartially(rawConfig: Record<string, unknown>): AftConfig | n
         partialConfig.harnesses = keptBlocks;
       }
       if (recovered.length > 0) {
-        warn(`Recovered harness blocks after dropping refused formatter pairs: ${recovered.join(", ")}`);
+        warn(
+          `Recovered harness blocks after dropping refused formatter pairs: ${recovered.join(", ")}`,
+        );
       }
       if (droppedBlocks.length > 0) {
         // Nothing was recovered from the section: keep the whole-section

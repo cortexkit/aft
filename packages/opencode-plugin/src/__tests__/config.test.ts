@@ -2472,10 +2472,7 @@ test("harness block keeps its rest when a formatter pair is refused", () => {
 
 test("non-object formatter value keeps the section-drop notice", () => {
   const fixture = createConfigFixture();
-  writeFileSync(
-    fixture.userConfigPath,
-    JSON.stringify({ formatter: 42, checker: { go: "go" } }),
-  );
+  writeFileSync(fixture.userConfigPath, JSON.stringify({ formatter: 42, checker: { go: "go" } }));
   const loaded = runConfigLoader(fixture.projectDirectory, {
     HOME: join(fixture.root, "home"),
     XDG_CONFIG_HOME: fixture.xdgConfigHome,
