@@ -241,6 +241,7 @@ fn assert_detached_at_limit(
     label: &str,
     response: &Value,
     elapsed: Duration,
+    main_session: bool,
 ) {
     assert_eq!(response["success"], true, "{label}: {response:?}");
     assert_eq!(response["status"], "running", "{label}: {response:?}");
@@ -258,7 +259,18 @@ fn assert_detached_at_limit(
     assert!(text.contains("it was not killed"), "{label}: {text:?}");
     assert!(text.contains("It has run for"), "{label}: {text:?}");
     assert!(text.contains("bash_kill"), "{label}: {text:?}");
-    assert!(!text.contains("completion reminder"), "{label}: {text:?}");
+    if main_session {
+        assert!(
+            text.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
+            "{label}: {text:?}"
+        );
+    } else {
+        assert!(
+            text.contains("It won't wake you when it finishes."),
+            "{label}: {text:?}"
+        );
+        assert!(!text.contains("completion reminder"), "{label}: {text:?}");
+    }
     assert!(
         text.contains("AFT kills this task at ")
             && text.contains("when it has run 30 minutes (its default background limit)")
@@ -301,7 +313,7 @@ fn worker_wait_detaches_at_the_worker_wait_limit_and_keeps_running() {
         }),
         true,
     );
-    assert_detached_at_limit(&mut aft, "wait:true", &response, elapsed);
+    assert_detached_at_limit(&mut aft, "wait:true", &response, elapsed, false);
     assert!(aft.shutdown().success());
 }
 
@@ -325,7 +337,7 @@ fn worker_blocking_foreground_detaches_at_the_worker_wait_limit() {
         }),
         true,
     );
-    assert_detached_at_limit(&mut aft, "block_to_completion", &response, elapsed);
+    assert_detached_at_limit(&mut aft, "block_to_completion", &response, elapsed, false);
     assert!(aft.shutdown().success());
 }
 
@@ -464,7 +476,7 @@ fn head_wait_detaches_at_the_configured_wait_limit_and_keeps_running() {
         }),
         false,
     );
-    assert_detached_at_limit(&mut aft, "head wait:true", &response, elapsed);
+    assert_detached_at_limit(&mut aft, "head wait:true", &response, elapsed, true);
     assert!(aft.shutdown().success());
 }
 
@@ -485,7 +497,13 @@ fn head_blocking_foreground_detaches_at_the_configured_wait_limit() {
         }),
         false,
     );
-    assert_detached_at_limit(&mut aft, "head block_to_completion", &response, elapsed);
+    assert_detached_at_limit(
+        &mut aft,
+        "head block_to_completion",
+        &response,
+        elapsed,
+        true,
+    );
     assert!(aft.shutdown().success());
 }
 
