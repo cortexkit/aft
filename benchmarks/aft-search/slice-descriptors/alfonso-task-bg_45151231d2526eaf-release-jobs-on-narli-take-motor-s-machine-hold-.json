@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Narli Windows release jobs acquire and release the MOTOR machine hold around their existing work. No search code changes."
+}

@@ -157,9 +157,10 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(job["name"], name)
                 self.assertEqual(job["runs-on"], ["self-hosted", "narli"])
                 steps = job["steps"]
-                self.assertEqual(steps[1]["uses"], "actions/setup-python@v6")
-                self.assertEqual(steps[2]["uses"], "./.github/actions/native-ci-state")
-                self.assertEqual(steps[2]["with"]["rust-target"], target)
+                self.assertEqual(steps[1]["run"], "./scripts/ci/narli-hold.ps1 -Phase acquire")
+                self.assertEqual(steps[2]["uses"], "actions/setup-python@v6")
+                self.assertEqual(steps[3]["uses"], "./.github/actions/native-ci-state")
+                self.assertEqual(steps[3]["with"]["rust-target"], target)
                 for step in steps:
                     action = step.get("uses", "")
                     if action.startswith(("dtolnay/rust-toolchain@", "mozilla-actions/sccache-action@", "Swatinem/rust-cache@")):
@@ -170,8 +171,10 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                         self.assertEqual(step["env"]["CARGO_TARGET_DIR"], "${{ env.AFT_CI_TARGET_DIR }}")
                 self.assertNotIn("RUSTC_WRAPPER", job.get("env", {}))
                 self.assertNotIn("SCCACHE_GHA_ENABLED", job.get("env", {}))
-                self.assertEqual(steps[-1], {"uses": "./.github/actions/native-ci-state", "if": "always()",
+                self.assertEqual(steps[-2], {"uses": "./.github/actions/native-ci-state", "if": "always()",
                                              "with": {"phase": "cleanup"}})
+                self.assertEqual(steps[-1]["run"], "./scripts/ci/narli-hold.ps1 -Phase release")
+                self.assertEqual(steps[-1]["if"], "always()")
                 if job_id.startswith("build-"):
                     build = next(i for i, step in enumerate(steps) if step.get("name") == "Build")
                     self.assertIn(f"--legacy-msvc-profile-dir {target}/release", steps[build]["run"])
@@ -191,7 +194,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("Hostx64/arm64/cl.exe", arm)
         self.assertIn("lib/arm64/vcruntime.lib", arm)
         e2e = jobs["e2e-win32-x64"]
-        self.assertEqual(e2e["steps"][2]["with"]["rust-version"], "${{ needs.build-win32-x64.outputs.rust_version }}")
+        self.assertEqual(e2e["steps"][3]["with"]["rust-version"], "${{ needs.build-win32-x64.outputs.rust_version }}")
         run = next(step for step in e2e["steps"] if step.get("name") == "Run shipped E2E suite")
         self.assertIn("Remove-Item Env:CARGO_TARGET_DIR, Env:CARGO_BUILD_TARGET_DIR", run["run"])
 
@@ -510,7 +513,13 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         }
         for platform, minutes in peaks.items():
             with self.subTest(platform=platform):
-                self.assertGreaterEqual(int(self.jobs[f"build-{platform}"]["timeout-minutes"]), 2 * minutes)
+                job = self.jobs[f"build-{platform}"]
+                minimum = 2 * minutes
+                if job["runs-on"] == ["self-hosted", "narli"]:
+                    # Waiting for other teams' builds eats into our job's budget.
+                    # The 3-hour machine hold caps the worst-case ARM64 headroom.
+                    minimum = min(minimum + 60, 179)
+                self.assertGreaterEqual(int(job["timeout-minutes"]), minimum)
 
     def test_scheduled_internal_transfers_have_short_retention(self):
         uploads = []
