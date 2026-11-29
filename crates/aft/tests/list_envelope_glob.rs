@@ -468,14 +468,16 @@ fn end_to_end_glob_keeps_all_82_names_in_one_directory() {
 
 #[test]
 fn end_to_end_glob_budget_cut_suggests_path_and_pattern() {
+    const FILE_COUNT: u64 = 90;
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut dir = tmp.path().to_path_buf();
-    for _ in 0..11 {
-        dir.push("a".repeat(210));
-    }
-    fs::create_dir_all(&dir).unwrap();
-    for i in 1..=20 {
-        fs::write(dir.join(format!("file_{i:02}.txt")), "data").unwrap();
+    // One file per directory pushes flat and grouped output over 40 KiB without
+    // deep paths. Each repeated character takes three UTF-8 bytes but one UTF-16 unit.
+    let dir_suffix = "界".repeat(78);
+    let file_name = format!("{}.txt", "文".repeat(78));
+    for i in 1..=FILE_COUNT {
+        let dir = tmp.path().join(format!("d{i:02}_{dir_suffix}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(&file_name), "data").unwrap();
     }
 
     let resp = handle_glob(
@@ -483,15 +485,21 @@ fn end_to_end_glob_budget_cut_suggests_path_and_pattern() {
         &test_context(tmp.path()),
     );
     assert!(resp.success);
-    assert_eq!(resp.data["files"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        resp.data["files"].as_array().unwrap().len() as u64,
+        FILE_COUNT
+    );
     let envelope = &resp.data["files_list_envelope"];
     let shown = envelope["shown"].as_u64().expect("cut by the body budget");
-    assert!((1..20).contains(&shown));
-    assert_eq!(envelope["total"], json!({ "kind": "exact", "value": 20 }));
+    assert!((1..FILE_COUNT).contains(&shown));
+    assert_eq!(
+        envelope["total"],
+        json!({ "kind": "exact", "value": FILE_COUNT })
+    );
     assert_eq!(envelope["narrow"], json!(["path", "pattern"]));
     let rendered = format_response_with_context("glob", &resp, &FormatContext::default());
     assert!(rendered.ends_with(&format!(
-        "shown {shown} of 20 files (cap) · narrow: path, pattern"
+        "shown {shown} of {FILE_COUNT} files (cap) · narrow: path, pattern"
     )));
 }
 
@@ -499,11 +507,16 @@ fn end_to_end_glob_budget_cut_suggests_path_and_pattern() {
 fn end_to_end_glob_keeps_all_directory_groups() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
+    let now = std::time::SystemTime::now();
     for d in 1..=7 {
         let dir = root.join(format!("d{d}"));
         fs::create_dir_all(&dir).unwrap();
         for f in 1..=3 {
-            fs::write(dir.join(format!("file_{f}.txt")), "data").unwrap();
+            // Glob sorts newest first; write times alone may tie or differ by filesystem.
+            fs::File::create(dir.join(format!("file_{f}.txt")))
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(f))
+                .unwrap();
         }
     }
 
@@ -514,9 +527,12 @@ fn end_to_end_glob_keeps_all_directory_groups() {
     assert!(resp.data.get("files_list_envelope").is_none());
     let rendered = format_response_with_context("glob", &resp, &FormatContext::default());
     for d in 1..=7 {
-        assert!(rendered.contains(&format!(
-            "d{d}/ (3 files)\n  file_1.txt, file_2.txt, file_3.txt"
-        )));
+        assert!(
+            rendered.contains(&format!(
+                "d{d}/ (3 files)\n  file_1.txt, file_2.txt, file_3.txt"
+            )),
+            "missing expected group d{d} in:\n{rendered}"
+        );
     }
 }
 
