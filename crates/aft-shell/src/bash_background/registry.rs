@@ -5453,6 +5453,7 @@ impl BgTaskRegistry {
             persisted_hard_kill_ms: AtomicU64::new(timeout_ms.unwrap_or(0)),
             last_reminder_at: Mutex::new(None),
             terminal_at: Mutex::new(None),
+            terminal_published: AtomicBool::new(false),
             terminal_image_cleaned: AtomicBool::new(false),
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
@@ -5962,6 +5963,7 @@ impl BgTaskRegistry {
             persisted_hard_kill_ms: AtomicU64::new(timeout_ms.unwrap_or(0)),
             last_reminder_at: Mutex::new(None),
             terminal_at: Mutex::new(None),
+            terminal_published: AtomicBool::new(false),
             terminal_image_cleaned: AtomicBool::new(false),
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
@@ -6351,6 +6353,7 @@ impl BgTaskRegistry {
             persisted_hard_kill_ms: AtomicU64::new(timeout_ms.unwrap_or(0)),
             last_reminder_at: Mutex::new(None),
             terminal_at: Mutex::new(None),
+            terminal_published: AtomicBool::new(false),
             terminal_image_cleaned: AtomicBool::new(false),
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
@@ -13082,6 +13085,7 @@ impl BgTaskRegistry {
             persisted_hard_kill_ms: AtomicU64::new(persisted_hard_kill_ms),
             last_reminder_at: Mutex::new(suppress_replayed_running_reminder.then(Instant::now)),
             terminal_at: Mutex::new(metadata.finished_at.map(started_instant_from_unix_millis)),
+            terminal_published: AtomicBool::new(metadata.is_terminal()),
             terminal_image_cleaned: AtomicBool::new(false),
             terminal_notification_routed: Mutex::new(terminal_already_delivered),
             notice_registry: Mutex::new(None),
@@ -16747,16 +16751,6 @@ impl BgTask {
     fn finish_local_capture_command(&self) {
         if let Some(command) = self.local_capture_command.get() {
             command.finish();
-        }
-    }
-
-    fn mark_terminal_now(&self) {
-        #[cfg(unix)]
-        self.finish_local_capture_command();
-        if let Ok(mut terminal_at) = self.terminal_at.lock() {
-            if terminal_at.is_none() {
-                *terminal_at = Some(Instant::now());
-            }
         }
     }
 }
@@ -26488,16 +26482,9 @@ mod tests {
         });
         let metadata = task.lock_state().unwrap().metadata.clone();
         registry.enqueue_completion_if_needed(&metadata, Some(&task.paths), true);
-        registry.emit_bash_long_running(BashLongRunningFrame::new(
-            &task_id,
-            "session",
-            "printf ready",
-            100,
-        ));
         let notices = frames.lock().unwrap();
         assert!(notices.iter().any(|frame| matches!(frame, PushFrame::BashCompleted(frame) if frame.launching_identity.as_ref() == Some(&identity))));
         assert!(notices.iter().any(|frame| matches!(frame, PushFrame::BashPatternMatch(frame) if frame.launching_identity.as_ref() == Some(&identity))));
-        assert!(notices.iter().any(|frame| matches!(frame, PushFrame::BashLongRunning(frame) if frame.launching_identity.as_ref() == Some(&identity))));
         drop(notices);
         assert!(registry
             .pending_pattern_matches_for_session("session")
@@ -26601,6 +26588,11 @@ mod tests {
             state.metadata.cancelled_call_unannounced = true;
             write_task(&task.paths.json, &state.metadata).unwrap();
         }
+        registry.emit_bash_long_running(
+            &task,
+            BashLongRunningFrame::new(&task_id, "session", "printf ready", 100),
+        );
+        assert!(frames.lock().unwrap().iter().any(|frame| matches!(frame, PushFrame::BashLongRunning(frame) if frame.launching_identity.as_ref() == Some(&identity))));
         registry.index_cancelled_call_here("session", &task_id);
         assert!(registry.take_cancelled_call_notices("session").is_empty());
         with_task_caller(other.clone(), || {

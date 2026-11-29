@@ -377,16 +377,19 @@ impl BgTaskRegistry {
             .map(|state| state.metadata.command.clone())
             .unwrap_or_default();
         *last_reminder_at = Some(now);
-        self.emit_bash_long_running(BashLongRunningFrame::new(
-            task.task_id.clone(),
-            task.session_id.clone(),
-            command,
-            task.started.elapsed().as_millis() as u64,
-        ));
+        self.emit_bash_long_running(
+            task,
+            BashLongRunningFrame::new(
+                task.task_id.clone(),
+                task.session_id.clone(),
+                command,
+                task.started.elapsed().as_millis() as u64,
+            ),
+        );
     }
 
-    pub(super) fn emit_bash_long_running(&self, mut frame: BashLongRunningFrame) {
-        frame.launching_identity = self.task_launching_identity(&frame.session_id, &frame.task_id);
+    pub(super) fn emit_bash_long_running(&self, task: &BgTask, mut frame: BashLongRunningFrame) {
+        frame.launching_identity = task.launching_identity.clone();
         if !self.originating_session_has_live_route(&frame.session_id) {
             return;
         }
@@ -405,8 +408,17 @@ impl BgTaskRegistry {
                     hook();
                 }
             });
-            sender(PushFrame::BashLongRunning(frame));
+            // The task can finish while this pass prepares the reminder.
+            if task.is_running() {
+                sender(PushFrame::BashLongRunning(frame));
+            }
         }
+    }
+
+    /// Check an already-queued reminder without reading task state or artifacts.
+    pub fn task_has_published_terminal(&self, task_id: &str) -> bool {
+        self.task(task_id)
+            .is_some_and(|task| task.terminal_published.load(Ordering::Acquire))
     }
 }
 

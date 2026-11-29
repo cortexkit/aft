@@ -2379,7 +2379,16 @@ pub(super) fn process_lossy_push_frame(
     root: ProjectRootId,
     frame: PushFrame,
 ) {
-    if should_drop_lossy_push(completed_tasks, &frame) {
+    // An inline result can finish a task without a completion Push reaching
+    // this connection. Check the registry before sending a queued reminder.
+    if should_drop_lossy_push(completed_tasks, &frame)
+        || long_running_task_id(&frame).is_some_and(|task_id| {
+            metrics
+                .completion_delivery
+                .registry(&root)
+                .is_some_and(|registry| registry.task_has_published_terminal(task_id))
+        })
+    {
         if let Some(task_id) = long_running_task_id(&frame) {
             log::debug!(
                 "subc attach: dropping stale BashLongRunning Push for completed task {task_id}"

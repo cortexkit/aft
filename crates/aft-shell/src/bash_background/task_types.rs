@@ -37,6 +37,9 @@ pub struct BgTask {
     pub(super) persisted_hard_kill_ms: AtomicU64,
     pub(crate) last_reminder_at: Mutex<Option<Instant>>,
     pub(crate) terminal_at: Mutex<Option<Instant>>,
+    /// Mirrors the terminal transition for push dispatch, which cannot take
+    /// the task-state lock. Retention still uses the timestamp above.
+    pub(super) terminal_published: AtomicBool,
     /// Terminal launcher images cannot be created again. Once removal or an
     /// absent image is confirmed, later cleanup passes need no task/IO probes.
     pub(super) terminal_image_cleaned: AtomicBool,
@@ -94,6 +97,17 @@ pub struct BgTask {
     /// released; see [`DbWriteOrder`]. Shared by every `BgTask` for the same
     /// session and task id in the process.
     pub(super) db_write_order: Arc<DbWriteOrder>,
+}
+
+impl BgTask {
+    pub(super) fn mark_terminal_now(&self) {
+        #[cfg(unix)]
+        self.finish_local_capture_command();
+        if let Ok(mut terminal_at) = self.terminal_at.lock() {
+            terminal_at.get_or_insert_with(Instant::now);
+        }
+        self.terminal_published.store(true, Ordering::Release);
+    }
 }
 
 pub enum TaskRuntime {
