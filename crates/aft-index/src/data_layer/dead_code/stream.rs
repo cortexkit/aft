@@ -154,7 +154,7 @@ impl<'a> Rows<'a> {
         Ok(exported_symbols(&rows, &mut self.paths.lock()))
     }
 
-    #[cfg(any(feature = "test-hooks", test))]
+    #[cfg(any(test, feature = "test-support", feature = "test-hooks"))]
     pub fn go_paths(&self) -> Vec<&str> {
         let mut paths = self
             .packages
