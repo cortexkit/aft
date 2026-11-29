@@ -1567,6 +1567,8 @@ describe("source-of-truth derivation", () => {
         narrow: ["paths", "globs", "pattern"],
       });
     expect(surfaces.filter((surface) => surface.requires == null)).toHaveLength(18);
+    expect(surfaces.find((surface) => surface.id === "glob..payload.files")?.narrow)
+      .toEqual(["path", "pattern"]);
     for (const owner of ["search", "grep"]) {
       expect(surfaces.find((surface) => surface.id === `${owner}..payload.skipped_files`))
         .toMatchObject({ owner, unit: "files", reasons: ["cap"], narrow: ["path"] });
@@ -1619,6 +1621,20 @@ describe("source-of-truth derivation", () => {
     expect(() => validateT6(matrix, scenarios, surfaces)).toThrow(
       "expected trailer disagrees with the registry",
     );
+  });
+
+  test("a list surface with a missing narrow constant fails validation", async () => {
+    const repo = await root();
+    const source = join(repo, "crates/aft-base/src");
+    await mkdir(join(source, "list_surfaces"), { recursive: true });
+    await writeFile(join(source, "list_surfaces/glob.rs"), '// pub const MISSING: &[&str] = &["path"];');
+    await writeFile(join(source, "list_surfaces.rs"), `
+pub mod glob;
+pub static LIST_SURFACES: &[SurfaceEntry] = &[
+    SurfaceEntry { requires: None, command: "glob", mode: "", list_id: "payload.files",
+        unit: Unit::Files, narrow: glob::MISSING, reasons: &[] },
+];`);
+    await expect(deriveListSurfaces(repo)).rejects.toThrow("LIST_SURFACES render contract is incomplete");
   });
 
   test("mutating tools derive from product permission metadata in both directions", async () => {

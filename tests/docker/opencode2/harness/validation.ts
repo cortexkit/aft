@@ -1,5 +1,5 @@
 import { access, readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import {
   assertV1HostEditFamilyGate,
@@ -637,6 +637,30 @@ async function surfaceRequirement(repoRoot: string, body: string): Promise<strin
   return JSON.parse(value) as string;
 }
 
+async function surfaceNarrow(registryPath: string, body: string): Promise<string[] | undefined> {
+  let narrowBody = body.match(/narrow:\s*&\[([^\]]*)\]/)?.[1];
+  if (narrowBody === undefined) {
+    // Some registry entries share their narrowing arguments with the renderer
+    // through a constant in a list_surfaces submodule.
+    const reference = body.match(/narrow:\s*([A-Za-z_]\w*)::([A-Za-z_]\w*)\s*,/);
+    if (!reference) return undefined;
+    const [, owner, name] = reference;
+    const module = join(dirname(registryPath), "list_surfaces", owner);
+    const path = await firstExisting([`${module}.rs`, join(module, "mod.rs")]);
+    if (!path) return undefined;
+    const source = await readFile(path, "utf8");
+    const declaration = new RegExp(
+      `^\\s*(?:pub\\s+)?const\\s+${name}\\s*:\\s*&\\[\\s*&str\\s*\\]\\s*=\\s*&\\[([^\\]]*)\\]\\s*;`,
+      "m",
+    );
+    narrowBody = source.match(declaration)?.[1];
+  }
+  if (narrowBody === undefined || !/^\s*(?:"[^"\\]*"\s*(?:,\s*"[^"\\]*"\s*)*,?\s*)?$/.test(narrowBody)) {
+    return undefined;
+  }
+  return [...narrowBody.matchAll(/"([^"]*)"/g)].map((match) => match[1]);
+}
+
 export async function deriveListSurfaces(repoRoot: string): Promise<ListSurface[]> {
   const path = join(repoRoot, "crates", LIST_SURFACE_CRATE, "src", "list_surfaces.rs");
   const source = await readFile(path, "utf8");
@@ -660,14 +684,13 @@ export async function deriveListSurfaces(repoRoot: string): Promise<ListSurface[
       );
     }
     const unit = body.match(/unit:\s*Unit::([A-Za-z]+)/)?.[1]?.toLowerCase();
-    const narrowBody = body.match(/narrow:\s*&\[(?<narrow>[^\]]*)\]/)?.groups?.narrow;
+    const narrow = await surfaceNarrow(path, body);
     const reasons = [...body.matchAll(/reason:\s*Reason::(Cap|Depth|Budget|Walk|Kind)/g)].map((match) =>
       match[1].toLowerCase(),
     );
-    if (unit === undefined || narrowBody === undefined) {
+    if (unit === undefined || narrow === undefined) {
       fail("matrix_invalid", "LIST_SURFACES render contract is incomplete", { entry: body.slice(0, 200) });
     }
-    const narrow = [...narrowBody.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
     return {
       id: `${command}.${mode}.${listId}`,
       command,
