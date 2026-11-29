@@ -103,6 +103,7 @@ pub fn typescript_objects_from_data(
     let mut parse = ParseBlob {
         entry_point_symbols: Vec::new(),
         dispatch: DispatchFacts::default(),
+        rust_scopes: None,
         extractor_version: String::new(),
         language: if lang == LangId::Tsx {
             "tsx"
@@ -1354,6 +1355,21 @@ pub fn extract_with<'tree>(
     }
     facts.methods.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     facts.methods.dedup();
+    if lang == LangId::Rust {
+        let generated = super::super::rust_literal_macros::declarations(source, root);
+        parse.rust_scopes = super::super::rust_scope::extract(source, root, &generated);
+        for mut item in generated {
+            item.symbol.ordinal = spans
+                .get(&(item.invocation.start_byte(), item.invocation.end_byte()))
+                .copied()
+                .unwrap_or_default();
+            if item.symbol.exported {
+                parse.exported_symbols.push(item.symbol.scoped_name.clone());
+            }
+            parse.symbols.push(item.symbol);
+            facts.types.push(item.ty);
+        }
+    }
     Ok(facts)
 }
 

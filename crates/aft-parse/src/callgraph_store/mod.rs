@@ -21,6 +21,8 @@ pub mod method_call_facts;
 #[cfg(target_os = "macos")]
 mod readiness_watch_macos;
 pub mod resolution_facts;
+mod rust_literal_macros;
+pub mod rust_scope;
 use facts::{byte_path, EntryKind, FactPaths, ProjectFacts};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::Mutex;
@@ -725,6 +727,7 @@ pub struct DbFileIndex {
     pub reexports: Vec<ReexportIndex>,
     #[cfg(not(any(test, feature = "test-support")))]
     reexports: Vec<ReexportIndex>,
+    pub rust_scopes: Option<Arc<rust_scope::Scopes>>,
 }
 
 #[derive(Debug, Clone)]
@@ -755,6 +758,7 @@ aft_store::heap_bytes_of_fields!(DbFileIndex {
     declared_module_targets,
     macro_use_module_targets,
     reexports,
+    rust_scopes,
 });
 aft_store::heap_bytes_of_fields!(ReexportIndex {
     target_file,
@@ -998,6 +1002,8 @@ pub trait ResolverIndex {
         rust_module_aliases_of(data)
     }
     fn reexports_for(&self, file: &str) -> Vec<ReexportIndex>;
+    fn rust_scope_name(&self, file: &str, scope: &str, name: &str) -> Option<rust_scope::Name>;
+    fn rust_scope_globs(&self, file: &str, scope: &str) -> Option<Vec<rust_scope::Import>>;
     fn node_for_symbol(&self, file: &str, symbol: &str) -> Option<String>;
     fn node_is_callable(&self, file: &str, node_id: &str) -> bool;
     fn export_alias(&self, file: &str, symbol: &str) -> Option<String>;
@@ -1107,6 +1113,17 @@ impl ResolverIndex for ProjectIndex<'_> {
 
     fn reexports_for(&self, file: &str) -> Vec<ReexportIndex> {
         self.reexports_for(file)
+    }
+
+    fn rust_scope_name(&self, file: &str, scope: &str, name: &str) -> Option<rust_scope::Name> {
+        self.file_index(file)?
+            .rust_scopes
+            .as_ref()?
+            .name(scope, name)
+    }
+
+    fn rust_scope_globs(&self, file: &str, scope: &str) -> Option<Vec<rust_scope::Import>> {
+        self.file_index(file)?.rust_scopes.as_ref()?.globs(scope)
     }
 
     fn node_for_symbol(&self, file: &str, symbol: &str) -> Option<String> {
@@ -1856,23 +1873,13 @@ fn rust_path_attribute(attribute: &str) -> Option<&str> {
 }
 
 fn extend_rust_imports_from_tree(source: &str, root: Node<'_>, data: &mut FileCallData) {
-    let mut seen = HashSet::new();
-    let mut nested_imports = Vec::new();
-    collect_rust_use_imports(source, root, &mut seen, &mut nested_imports);
-    if nested_imports.is_empty() {
-        return;
-    }
-
-    // Replace use declarations with their leaf bindings once, at extraction.
-    // Other import forms retain their original representation.
-    data.import_block
-        .imports
-        .retain(|import| !seen.contains(&(import.byte_range.start, import.byte_range.end)));
-    data.import_block.imports.extend(nested_imports);
-    data.import_block
-        .imports
-        .sort_by_key(|import| import.byte_range.start);
-    data.import_block.byte_range = import_byte_range_from_imports(&data.import_block.imports);
+    let mut uses = Vec::new();
+    Direct.walk(root, |node, kind| {
+        if kind == "use_declaration" {
+            uses.push(node);
+        }
+    });
+    extend_rust_imports_from_uses(source, uses.into_iter(), data);
 }
 
 /// Like [`extend_rust_imports_from_tree`], given the tree's
@@ -1898,28 +1905,6 @@ fn extend_rust_imports_from_uses<'tree>(
         .imports
         .sort_by_key(|import| import.byte_range.start);
     data.import_block.byte_range = import_byte_range_from_imports(&data.import_block.imports);
-}
-
-fn collect_rust_use_imports(
-    source: &str,
-    node: Node<'_>,
-    seen: &mut HashSet<(usize, usize)>,
-    imports: &mut Vec<ImportStatement>,
-) {
-    if node.kind() == "use_declaration" {
-        collect_rust_use_import(source, node, seen, imports);
-    }
-
-    let mut cursor = node.walk();
-    if !cursor.goto_first_child() {
-        return;
-    }
-    loop {
-        collect_rust_use_imports(source, cursor.node(), seen, imports);
-        if !cursor.goto_next_sibling() {
-            break;
-        }
-    }
 }
 
 /// The imports one `use` declaration binds: one per leaf of its use tree.
@@ -4579,6 +4564,7 @@ impl DbFileIndex {
             declared_module_targets,
             macro_use_module_targets,
             reexports,
+            rust_scopes: None,
         }
     }
 }

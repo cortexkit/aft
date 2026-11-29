@@ -62,7 +62,8 @@ use crate::parser::LangId;
 /// 25 adds Rust constants, statics, and type aliases to the outline table.
 /// The TypeScript extractor marks only exported declarations and records each
 /// exported destructuring binding as a symbol. 26 adds Rust `macro_rules!`
-/// definitions to the outline table.
+/// definitions to the outline table and stores Rust module scope and
+/// invocation-site literal macro declarations for the call graph.
 pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v14-resolver-precision+record-26";
 
 /// The language of a resolver configuration file the call graph reads raw,
@@ -620,6 +621,9 @@ pub fn record_from_blob(blob: &CallgraphBlob) -> ContentRecord {
                         .static_facts
                         .as_deref()
                         .map(|facts| facts.encode()),
+                    rust_scopes: parse.rust_scopes.as_deref().map(|scopes| {
+                        serde_json::to_vec(scopes).expect("Rust scope facts serialize")
+                    }),
                 }),
             },
             todos: None,
@@ -722,6 +726,15 @@ pub fn blob_from_record(record: &ContentRecord) -> Result<CallgraphBlob, Manifes
             default_export_symbol: surface.default_export_symbol.clone(),
             exported_symbols: surface.exported_symbols.clone(),
             callable_symbols: surface.callable_symbols.clone(),
+            rust_scopes: body
+                .rust_scopes
+                .as_deref()
+                .map(|bytes| {
+                    serde_json::from_slice(bytes)
+                        .map(Arc::new)
+                        .map_err(|err| ManifestJoinError::InvalidBlob(err.to_string()))
+                })
+                .transpose()?,
             imports: body
                 .imports
                 .iter()

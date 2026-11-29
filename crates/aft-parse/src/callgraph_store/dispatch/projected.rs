@@ -642,6 +642,7 @@ fn declarations_of(
         callable_symbols: Vec::new(),
         imports: Vec::new(),
         python_bindings: Vec::new(),
+        rust_scopes: None,
         refs: Vec::new(),
     }
 }
