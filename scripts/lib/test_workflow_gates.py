@@ -33,6 +33,9 @@ WORKFLOW_TEXT = (
 GATE_TEXT = (Path(__file__).resolve().parents[2] / "scripts/rust-test-gate.sh").read_text()
 PROOF_TEXT = (Path(__file__).resolve().parents[2] / "scripts/rust-test-inventory-proof.py").read_text()
 WINDOWS_UNIT_RUNNER = "${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}"
+WINDOWS_UNIT_RUST_TARGET = "${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}"
+NATIVE_STATE_SETUP = {"uses": "./.github/actions/native-ci-state"}
+WINDOWS_UNIT_NATIVE_STATE_SETUP = {**NATIVE_STATE_SETUP, "with": {"rust-target": WINDOWS_UNIT_RUST_TARGET}}
 SKIP_ON_ARM64 = "!inputs.windows_arm64_only && "
 
 
@@ -596,7 +599,7 @@ class LightPREventGateTests(unittest.TestCase):
                     self.assertEqual(steps[0], {"uses": "actions/checkout@v5"})
                     work = steps[1:]
                     self.assertEqual(work[0]["uses"], "actions/setup-python@v6")
-                    self.assertEqual(work[1], {"uses": "./.github/actions/native-ci-state"})
+                    self.assertEqual(work[1], WINDOWS_UNIT_NATIVE_STATE_SETUP if platform == "windows" else NATIVE_STATE_SETUP)
                     self.assertEqual(work[2]["uses"], "oven-sh/setup-bun@v2")
                     self.assertEqual(work[3]["uses"], "actions/setup-node@v5")
                     self.assertEqual(work[4], step)
@@ -1340,6 +1343,10 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
 
+    def test_watcher_has_extra_time_only_on_arm64(self) -> None:
+        self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"],
+                         "${{ inputs.windows_arm64_only && 30 || 20 }}")
+
     def test_arm64_caller_does_not_require_or_mask_arm64_results(self) -> None:
         advisory = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/windows-arm64.yml"))
         self.assertEqual(set(advisory["on"]), {"push", "workflow_dispatch"})
@@ -1374,11 +1381,13 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
         setup = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/windows-unit-rust/action.yml"))
         rust = setup["runs"]["steps"][0]["with"]
         self.assertEqual(rust["toolchain"], "${{ runner.arch == 'ARM64' && '1.99.1-aarch64-pc-windows-msvc' || 'stable' }}")
-        self.assertEqual(rust["targets"], "${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}")
+        self.assertEqual(rust["targets"], WINDOWS_UNIT_RUST_TARGET)
         for name in self.LANES:
             with self.subTest(job=name):
                 job = self.suite["jobs"][name]
                 steps = job["steps"]
+                native_state = next(step for step in steps if step.get("uses") == NATIVE_STATE_SETUP["uses"])
+                self.assertEqual(native_state, WINDOWS_UNIT_NATIVE_STATE_SETUP)
                 bun = next(step for step in steps if step.get("uses") == "oven-sh/setup-bun@v2")
                 self.assertEqual(bun["with"]["bun-version-file"], ".bun-version")
                 self.assertEqual(bun["with"]["no-cache"], "true")
@@ -2214,7 +2223,8 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
                 steps = job["steps"]
                 python = {"uses": "actions/setup-python@v6", "with": {"python-version": "3.14"}}
                 self.assertEqual(steps[1], python)
-                self.assertEqual(steps[2], {"uses": "./.github/actions/native-ci-state"})
+                expected = WINDOWS_UNIT_NATIVE_STATE_SETUP if job["runs-on"] == WINDOWS_UNIT_RUNNER else NATIVE_STATE_SETUP
+                self.assertEqual(steps[2], expected)
                 self.assertFalse(any(
                     step.get("with", {}).get("phase") == "cleanup"
                     for step in steps if step.get("uses") == "./.github/actions/native-ci-state"
@@ -2671,18 +2681,20 @@ while [[ "$1" != --output ]]; do shift; done
         self.assertEqual(self.state.leaked_processes(windows, [Path("c:/users/runner/aft-ci")], 3), {10, 11})
 
     def test_windows_git_path_matches_hosted_order_without_changing_shell(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "custom Git install"
-            expected = [root / part for part in ("bin", "cmd", "ucrt64/bin", "usr/bin")]
-            for path in expected:
-                path.mkdir(parents=True, exist_ok=True)
-            (root / "cmd/git.exe").touch()
-            path_file = Path(tmp) / "github-path"
-            exec_path = root / "ucrt64/libexec/git-core"
-            self.assertEqual(self.state.windows_git_path_entries(exec_path), expected)
-            self.state.publish_windows_git_path(exec_path, path_file)
-            self.assertEqual(path_file.read_text().splitlines(), [path.as_posix() for path in reversed(expected)])
-            self.assertEqual(self.state.windows_git_path_entries(root / "mingw64/libexec/git-core"), expected)
+        for layout in ("ucrt64", "clangarm64"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "custom Git install"
+                expected = [root / part for part in ("bin", "cmd", f"{layout}/bin", "usr/bin")]
+                for path in expected:
+                    path.mkdir(parents=True, exist_ok=True)
+                (root / "cmd/git.exe").touch()
+                path_file = Path(tmp) / "github-path"
+                exec_path = root / layout / "libexec/git-core"
+                self.assertEqual(self.state.windows_git_path_entries(exec_path), expected)
+                self.state.publish_windows_git_path(exec_path, path_file)
+                self.assertEqual(path_file.read_text().splitlines(), [path.as_posix() for path in reversed(expected)])
+                if layout == "ucrt64":
+                    self.assertEqual(self.state.windows_git_path_entries(root / "mingw64/libexec/git-core"), expected)
 
     def test_windows_git_path_rejects_missing_hosted_coreutils_directories(self) -> None:
         for missing in ("bin", "cmd", "ucrt64/bin", "usr/bin"):
@@ -3391,7 +3403,10 @@ def retry_job_budgets() -> list[tuple[str, str, float, float]]:
                 continue
             caps = sum(step_cap_minutes(step) for step in steps[: retries[-1]])
             # GitHub's default job timeout is 360 minutes.
-            timeout = float(job.get("timeout-minutes", 360))
+            raw_timeout = job.get("timeout-minutes", "360")
+            arm64_switch = re.fullmatch(r"\$\{\{ inputs\.windows_arm64_only && (\d+) \|\| (\d+) \}\}", raw_timeout)
+            # The tighter budget must leave enough time for retries on either runner.
+            timeout = min(map(float, arm64_switch.groups())) if arm64_switch else float(raw_timeout)
             budgets.append((relative, job_id, timeout, caps))
     return budgets
 
