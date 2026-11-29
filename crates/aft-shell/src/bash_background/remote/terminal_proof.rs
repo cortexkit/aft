@@ -112,7 +112,7 @@ pub(super) async fn follow(
         return;
     };
     let retries = async {
-        let mut client = active.client.take();
+        let mut cancel_client = active.client.as_ref();
         let mut delay = OWED_CANCEL_FIRST_BACKOFF;
         for _ in 0..OWED_CANCEL_ATTEMPTS {
             tokio::time::sleep(delay).await;
@@ -125,14 +125,14 @@ pub(super) async fn follow(
             if !matches!(
                 tokio::time::timeout(
                     source_cancel::REMOTE_PLACEMENT_CANCEL_ACK_WAIT,
-                    cancel_once(client.as_ref(), task, job),
+                    cancel_once(cancel_client, task, job),
                 )
                 .await,
                 Ok(Some(()))
             ) {
-                // The original connection may still be down. Try a new route
-                // rather than spending every retry on the stale one.
-                client = None;
+                // Try a fresh route for cancellation without dropping the
+                // client that owns the original result subscription.
+                cancel_client = None;
             }
             delay = delay.saturating_mul(2);
         }

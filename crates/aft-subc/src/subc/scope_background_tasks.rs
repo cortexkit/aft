@@ -1129,11 +1129,11 @@ mod tests {
         let task = fixture::start_scoped_runon_retry(
             &registry,
             dir.path(),
-            daemon.connection.clone(),
+            daemon.connection().clone(),
             &scope,
         );
         fixture::wait_for("the runner must accept the scoped task", || {
-            let snapshot = registry.status(&task, "session", None, None, 0).ok()?;
+            let snapshot = registry.status(&task, "session", None, None, 0)?;
             snapshot.remote_job_id
         })
         .await;
@@ -1185,7 +1185,7 @@ mod tests {
             kill.await.unwrap().unwrap().info.status,
             BgTaskStatus::FateUnknown
         );
-        daemon.completion_gate.notify_one();
+        daemon.completion_gate().notify_one();
         fixture::remote_worker_exited(&task).await;
     }
 
