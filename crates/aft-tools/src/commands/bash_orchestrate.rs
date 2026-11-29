@@ -1946,6 +1946,22 @@ mod tests {
         assert_eq!(format_wait_limit(1_500), "1.5s");
     }
 
+    /// A main session is woken by a completion reminder, so its wait-limit
+    /// reply must promise one instead of saying the task won't wake it.
+    #[test]
+    fn main_session_wait_limit_reply_promises_completion_reminder() {
+        let text =
+            format_worker_wait_limit_message("bash-main", 120_000, 120_100, Some(""), false);
+        assert!(
+            !text.contains("won't wake you"),
+            "main-session reply must not say the task won't wake it: {text}"
+        );
+        assert!(
+            text.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
+            "main-session reply must promise the reminder: {text}"
+        );
+    }
+
     #[test]
     fn kill_deadline_message_uses_command_start_and_names_its_source() {
         let started_at_ms = 1_700_000_000_000;
