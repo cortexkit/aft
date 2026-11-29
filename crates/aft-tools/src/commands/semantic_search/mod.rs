@@ -12073,6 +12073,37 @@ mod tests {
     }
 
     #[test]
+    fn scoped_path_lookup_finds_new_files_when_the_watcher_is_unavailable() {
+        let (_project, root, ctx) = path_lookup_fixture();
+        let text = crate::commands::data_search::DataText::ready(&ctx)
+            .expect("the checkout's text plane serves");
+        let folder = crate::path_identity::normalize_path(&root.join("src/a"));
+        let _scope = folder_scope::enter(Some(folder.clone()));
+        let filename = "after_publication.rs";
+        let lookup = |live| {
+            with_watcher_live_for_test(live, || {
+                path_lookup_paths(&ctx, Some(&text), &root, &[filename], &|_| true)
+                    .into_iter()
+                    .map(|path| crate::path_identity::normalize_path(&path))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        let inside = folder.join(filename);
+        std::fs::write(&inside, "pub fn new_inside() {}\n").unwrap();
+        std::fs::write(
+            root.join("src/b").join(filename),
+            "pub fn new_outside() {}\n",
+        )
+        .unwrap();
+        assert!(
+            lookup(true).is_empty(),
+            "the published view predates the writes"
+        );
+        assert_eq!(lookup(false), [inside]);
+    }
+
+    #[test]
     fn classify_embed_query_error_names_timeout_budget_and_knob() {
         // A query-embedding timeout carries the budget that fired. The
         // classified detail must name the mechanism, the budget value, and the

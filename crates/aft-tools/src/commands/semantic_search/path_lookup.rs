@@ -22,7 +22,6 @@ pub(super) fn path_lookup_paths(
         .iter()
         .map(|token| token.replace('\\', "/"))
         .collect::<Vec<_>>();
-    let folder = folder_scope::folder();
     let in_folder = folder_scope::predicate();
     let matches = |path: &Path| {
         if !in_folder(path) {
@@ -38,7 +37,7 @@ pub(super) fn path_lookup_paths(
             file_name == Some(normalized.as_str()) || relative.ends_with(normalized.as_str())
         }) && candidate_filter(path)
     };
-    if let Some(text) = data_text.filter(|_| folder.is_some() || watcher_keeps_view_current(ctx)) {
+    if let Some(text) = data_text.filter(|_| watcher_keeps_view_current(ctx)) {
         // Only relative paths ending with a token can match, so the view can
         // skip other entries before building their absolute paths.
         let ends_with_token = |relative: &[u8]| {
