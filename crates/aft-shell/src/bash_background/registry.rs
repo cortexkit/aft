@@ -83,6 +83,7 @@ use crate::db::bash_watches::BashPatternWatchRow;
 mod composition;
 mod recovered_output;
 mod saved_delivery;
+mod terminal_preview;
 use saved_delivery::list_delivery_gaps;
 mod live_delivery;
 mod live_process_count;
@@ -2647,39 +2648,6 @@ impl BgTaskRegistry {
             Some(compressor) => compressor(command, output, exit_code),
             None => CompressionResult::new(output),
         }
-    }
-
-    fn ensure_terminal_output_cache(&self, task: &Arc<BgTask>) -> Option<TerminalOutputCache> {
-        // A failed/panicked fill leaves the cache empty and must be retryable.
-        let _render = task
-            .terminal_render
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let (metadata, buffer) = {
-            let state = task.lock_state().ok()?;
-            if !state.metadata.status.is_terminal() || state.metadata.mode == BgMode::Pty {
-                return None;
-            }
-            if let Some(cache) = state.terminal_output_cache.clone() {
-                return Some(cache);
-            }
-            (state.metadata.clone(), state.buffer.clone())
-        };
-
-        let mut cap_buffer = buffer.clone();
-        let disk_truncation = cap_buffer.enforce_terminal_cap();
-        let cache =
-            self.render_terminal_output(&metadata, &cap_buffer, disk_truncation, Some(&task.paths));
-        let mut state = task.lock_state().ok()?;
-        if !state.metadata.status.is_terminal() || state.metadata.mode == BgMode::Pty {
-            return None;
-        }
-        if let Some(existing) = state.terminal_output_cache.clone() {
-            return Some(existing);
-        }
-        state.terminal_output_cache_bytes = terminal_output_cache_estimated_bytes(&cache);
-        state.terminal_output_cache = Some(cache.clone());
-        Some(cache)
     }
 
     fn render_terminal_output(
@@ -5344,6 +5312,7 @@ impl BgTaskRegistry {
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
                 terminal_output_cache: None,
+                terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
                 pending_terminal_override: None,
             }),
@@ -5854,6 +5823,7 @@ impl BgTaskRegistry {
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pty),
                 terminal_output_cache: None,
+                terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
                 pending_terminal_override: None,
             }),
@@ -6244,6 +6214,7 @@ impl BgTaskRegistry {
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
                 terminal_output_cache: None,
+                terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
                 pending_terminal_override: None,
             }),
@@ -12986,6 +12957,7 @@ impl BgTaskRegistry {
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, mode.clone()),
                 terminal_output_cache: None,
+                terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
                 pending_terminal_override: None,
             }),

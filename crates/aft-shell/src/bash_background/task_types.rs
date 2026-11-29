@@ -172,6 +172,7 @@ pub struct BgTaskState {
     pub(crate) kill_in_flight: bool,
     pub(crate) buffer: BgBuffer,
     pub(super) terminal_output_cache: Option<TerminalOutputCache>,
+    pub(super) terminal_output_revision: u64,
     // The terminal render is immutable until invalidated. Keep its payload
     // total outside the render so the estimate's existing size formula stays
     // unchanged and health does not scan retained recovery lines every tick.

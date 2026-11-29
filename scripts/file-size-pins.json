@@ -1,6 +1,6 @@
 {
   "crates/aft-shell/src/bash_background/registry.rs": {
-    "lines": 17082,
+    "lines": 17054,
     "reason": "Split registry lifecycle and persistence by area pending; AFT crate split lane."
   },
   "crates/aft-shell/src/bash_background/remote_tests.rs": {
@@ -64,7 +64,7 @@
     "reason": "Split checkout lifecycle and storage pending; AFT crate split lane."
   },
   "crates/aft-shell/src/bash_background/remote.rs": {
-    "lines": 5838,
+    "lines": 5799,
     "reason": "Split remote job transport and lifecycle pending; AFT crate split lane."
   },
   "crates/aft-inspect/src/inspect/manager.rs": {

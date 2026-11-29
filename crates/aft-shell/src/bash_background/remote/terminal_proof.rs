@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn awaiting_proof(metadata: &PersistedTask) -> bool {
+pub(in crate::bash_background::registry) fn awaiting_proof(metadata: &PersistedTask) -> bool {
     metadata.status == BgTaskStatus::FateUnknown
         && matches!(
             metadata.status_reason.as_deref(),
@@ -10,6 +10,16 @@ pub(super) fn awaiting_proof(metadata: &PersistedTask) -> bool {
                     | source_cancel::PLACEMENT_CANCEL_UNCONFIRMED_NOTE
             )
         )
+}
+
+pub(in crate::bash_background::registry) fn needs_terminal_recovery(
+    metadata: &PersistedTask,
+) -> bool {
+    metadata.is_terminal()
+        && metadata
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.cancel_pending || awaiting_proof(metadata))
 }
 
 pub(super) fn has_terminal_proof(record: &TerminalRecord) -> bool {

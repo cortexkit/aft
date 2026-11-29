@@ -3,6 +3,9 @@
 #[path = "remote/admission.rs"]
 mod admission;
 #[cfg(unix)]
+#[path = "remote/output_progress.rs"]
+mod output_progress;
+#[cfg(unix)]
 #[path = "remote_scope_fallback.rs"]
 mod scope_fallback;
 #[cfg(unix)]
@@ -33,18 +36,14 @@ use serde::{Deserialize, Serialize};
 pub(super) use source_cancel::unknown_remote_cancel_job;
 
 #[cfg(unix)]
-pub(super) fn needs_terminal_recovery(metadata: &PersistedTask) -> bool {
-    metadata.is_terminal()
-        && metadata
-            .remote
-            .as_ref()
-            .is_some_and(|remote| remote.cancel_pending || terminal_proof::awaiting_proof(metadata))
-}
-#[cfg(unix)]
 use std::ffi::OsStr;
 #[cfg(unix)]
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+#[cfg(unix)]
+pub(super) use terminal_proof::{
+    awaiting_proof as awaiting_terminal_proof, needs_terminal_recovery,
+};
 #[cfg(unix)]
 pub(crate) use worker::remote_report;
 #[cfg(unix)]
@@ -1627,45 +1626,6 @@ impl TaskSink {
             self.output_progress = OutputProgress::of(state.metadata.remote.as_ref().unwrap());
             self.last_progress_persist = self.progress_now();
             self.task.publish_runon_launch_state(&state);
-        }
-        result
-    }
-
-    fn progress(&mut self, seq: u64, stream: Option<OutputStream>, len: u64) -> io::Result<()> {
-        let previous = self.output_progress;
-        match stream {
-            Some(OutputStream::Stdout) => self.output_progress.stdout_len = len,
-            Some(OutputStream::Stderr) => self.output_progress.stderr_len = len,
-            None => self.output_progress.unknown_len = len,
-            Some(_) => unreachable!("unknown streams use unknown_output"),
-        }
-        self.output_progress.last_seq = Some(seq);
-        let became_running = {
-            let mut state = self
-                .task
-                .state
-                .lock()
-                .map_err(|_| io::Error::other("task lock poisoned"))?;
-            let remote = state.metadata.remote.as_mut().unwrap();
-            let was_running = remote.started.is_some() || remote.output_received;
-            if was_running {
-                remote.output_received |= stream.is_some();
-            }
-            !was_running && stream.is_some()
-        };
-        let result = if became_running {
-            // Older runners omit Started. Their first output is still a
-            // running transition, saved durably at once like Started is.
-            self.commit(|remote| remote.output_received = true)
-        } else if self.progress_elapsed() < PROGRESS_CHECKPOINT_INTERVAL {
-            return Ok(());
-        } else {
-            self.checkpoint_progress()
-        };
-        if result.is_err() {
-            // The stream consumer has not advanced past this record and will
-            // deliver it again, so its bytes are written again at the same offset.
-            self.output_progress = previous;
         }
         result
     }
@@ -4735,6 +4695,7 @@ impl BgTaskRegistry {
             let was_delivered = state.metadata.completion_delivered;
             state.metadata.mark_terminal(status, code, reason.clone());
             if late_proof {
+                state.invalidate_terminal_preview();
                 state.metadata.completion_delivered = was_delivered;
             }
             // Remote execution has no local shell wrapper to write markers.
