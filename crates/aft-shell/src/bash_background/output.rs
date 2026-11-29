@@ -1301,6 +1301,49 @@ mod tests {
     }
 
     #[test]
+    fn cargo_prologue_keeps_rune_region_warnings_in_final_preview() {
+        use crate::compress::{compress_with_registry_exit_code, toml_filter::FilterRegistry};
+
+        // The redacted capture keeps the original warning sizes and order. The
+        // compiler warnings need to be folded before the byte cap: each region
+        // line is too wide for the cap's context tail on its own.
+        let stdout = include_str!("../../fixtures/bash/rune-cargo-prologue/stdout.txt");
+        let stderr = include_str!("../../fixtures/bash/rune-cargo-prologue/stderr.txt");
+        let input = format!("{stdout}{stderr}");
+        let final_lines = [stdout, stderr].map(|stream| {
+            stream
+                .lines()
+                .rfind(|line| !line.trim().is_empty())
+                .unwrap()
+                .to_string()
+        });
+        let raw = cap_final_output_preserving(&input, None, &final_lines, true);
+        assert!(raw.truncated);
+        let compressed = compress_with_registry_exit_code(
+            "set -eo pipefail\nRUNE_ALLOW_NO_GPU=1 cargo test -p rune --example shared_row_ids --features rune/test-gpu-noop -- --nocapture",
+            &input,
+            Some(101),
+            &FilterRegistry::default(),
+        );
+        let preview = cap_final_output_preserving(&compressed.text, None, &final_lines, true);
+        for region in ["left", "right"] {
+            let prefix = format!(r#"rune: region "{region}" "#);
+            let line = stderr
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap();
+            assert!(
+                !raw.text.lines().any(|visible| visible == line),
+                "uncut {region} warning in the raw preview"
+            );
+            assert!(
+                preview.text.lines().any(|visible| visible == line),
+                "lost the complete {region} region warning"
+            );
+        }
+    }
+
+    #[test]
     fn cargo_verdict_names_outgrow_soft_cap_but_panic_locations_are_bounded() {
         let mut input = String::new();
         for index in 0..300 {
