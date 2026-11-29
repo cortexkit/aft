@@ -4689,6 +4689,9 @@ fn registry_manifest_lock_fixture_equalities_and_independent_declaration() {
     );
 }
 
+#[path = "fixtures/tool_provider_catalog_platform.rs"]
+mod catalog_platform;
+
 async fn catalog_reply(route: &Route, request: Value) -> Value {
     let exchange = route
         .request(json!({"name":"tool.catalog","arguments":request}))
@@ -4721,6 +4724,27 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     .unwrap();
     let fixtures: Value =
         serde_json::from_str(include_str!("fixtures/tool_provider_catalog.json")).unwrap();
+    let platform = catalog_platform::CatalogPlatform::native();
+    let check_reply = |fixture: &str, reply: &Value| {
+        let available = reply["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "powershell");
+        let name = format!("{fixture}{}", if available { "_pwsh" } else { "_no_pwsh" });
+        let linux = &fixtures
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name)
+            .unwrap()["reply"];
+        let expected = platform.expected(&name, linux);
+        assert!(
+            serde_json::to_vec(reply).unwrap() == serde_json::to_vec(&expected).unwrap(),
+            "{}/{name} full bytes differ",
+            std::env::consts::OS
+        );
+    };
     let request = json!({"system_text":{"preset":"broca","params":{"worker":false}}});
     let mut routes = vec![];
     for (root, harness, fixture) in [
@@ -4731,22 +4755,7 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     ] {
         let route = bind_route(&process, root, harness, fixture).await.unwrap();
         let reply = catalog_reply(&route, request.clone()).await;
-        let available = reply["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == "powershell");
-        let name = format!("{fixture}{}", if available { "_pwsh" } else { "_no_pwsh" });
-        let expected = fixtures
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == name)
-            .unwrap();
-        assert!(
-            serde_json::to_vec(&reply).unwrap() == serde_json::to_vec(&expected["reply"]).unwrap(),
-            "{name} full bytes differ"
-        );
+        check_reply(fixture, &reply);
         routes.push((route, reply));
     }
     std::fs::write(
@@ -4763,19 +4772,7 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     ] {
         let route = bind_route(&process, &p1, harness, fixture).await.unwrap();
         let reply = catalog_reply(&route, request.clone()).await;
-        let available = reply["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == "powershell");
-        let name = format!("{fixture}{}", if available { "_pwsh" } else { "_no_pwsh" });
-        let expected = fixtures
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == name)
-            .unwrap();
-        assert_eq!(reply, expected["reply"]);
+        check_reply(fixture, &reply);
     }
     for (route, reply) in &routes {
         assert_eq!(&catalog_reply(route, request.clone()).await, reply);
@@ -4794,18 +4791,7 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
         .await
         .unwrap();
     let reply = catalog_reply(&route, request).await;
-    let available = reply["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|tool| tool["name"] == "powershell");
-    let expected = fixtures
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["name"] == format!("p1_runner{}", if available { "_pwsh" } else { "_no_pwsh" }))
-        .unwrap();
-    assert_eq!(reply, expected["reply"]);
+    check_reply("p1_runner", &reply);
     assert!(
         bind_route(&restarted, &p1, "not-a-harness", "unsupported-harness")
             .await

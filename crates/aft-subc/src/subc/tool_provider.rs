@@ -5206,7 +5206,9 @@ mod tests {
     }
 
     const REGENERATE_CATALOG: &str =
-        "cargo test -p aft-subc --lib regenerate_tool_provider_catalog --locked -- --ignored";
+        "cargo test -p aft-subc --lib --locked -- subc::tool_provider::tests::regenerate_tool_provider_catalog --exact --ignored";
+    const REGENERATE_PLATFORM_CATALOG: &str =
+        "cargo test -p aft-subc --lib --locked -- subc::tool_provider::tests::regenerate_tool_provider_catalog_platform --exact --ignored";
     const NOTICE_TEMPLATE_VECTORS: &str = "../../test-vectors/aft-notice-templates-v1.3";
 
     fn notice_template_vectors() -> BTreeMap<String, String> {
@@ -5387,17 +5389,7 @@ mod tests {
             let mut fixtures: Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             for fixture in fixtures.as_array_mut().unwrap() {
-                let disabled: Vec<String> =
-                    serde_json::from_value(fixture["disabled_tools"].clone()).unwrap();
-                fixture["reply"] = catalog_for_session_with(
-                    fixture["request"].clone(),
-                    &disabled,
-                    fixture["powershell_available"].as_bool().unwrap(),
-                    remote_runs(fixture),
-                    crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-                    head_settings(fixture),
-                )
-                .unwrap();
+                fixture["reply"] = render_catalog_fixture(fixture);
             }
             std::fs::write(
                 path,
@@ -5409,6 +5401,91 @@ mod tests {
             Path::new(crate::test_support::manifest_dir())
                 .join("../aft/tests/fixtures/tool_provider_bash_false_catalog.json"),
             serde_json::to_vec(&bash_false_catalog(BASH_FALSE_CONFIG)).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn render_catalog_fixture(fixture: &Value) -> Value {
+        let disabled: Vec<String> =
+            serde_json::from_value(fixture["disabled_tools"].clone()).unwrap();
+        catalog_for_session_with(
+            fixture["request"].clone(),
+            &disabled,
+            fixture["powershell_available"].as_bool().unwrap(),
+            remote_runs(fixture),
+            crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+            head_settings(fixture),
+        )
+        .unwrap()
+    }
+
+    mod catalog_platform {
+        include!("../../../aft/tests/fixtures/tool_provider_catalog_platform.rs");
+    }
+
+    const BASH_FALSE_FIXTURE: &[u8] =
+        include_bytes!("../../../aft/tests/fixtures/tool_provider_bash_false_catalog.json");
+
+    #[test]
+    #[ignore = "explicit fixture regeneration, not a verification gate"]
+    fn regenerate_tool_provider_catalog_platform() {
+        let host = std::env::consts::OS;
+        let os = match host {
+            "linux" => "windows",
+            "macos" | "windows" => host,
+            _ => panic!("no catalog goldens for {host}"),
+        };
+        let _legacy_catalog = versions::legacy_catalog();
+        let mut overrides = serde_json::Map::new();
+        let mut record = |name: &str, preset, linux: &Value, mut actual: Value| {
+            if host == "linux" {
+                assert_eq!(actual, *linux, "regenerate the Linux golden {name}");
+                // Windows renders the same guidance as Linux. Reproduce its
+                // catalog by omitting Bash's federation marker.
+                catalog_platform::omit_bash_remote(&mut actual);
+                let digest = catalog_content_digest(actual.clone(), preset);
+                actual["generation"] = json!(digest);
+                actual["catalog_digest"] = json!(digest);
+            }
+            let mut entry = json!({"digest": actual["catalog_digest"]});
+            if linux.get("system_text") != actual.get("system_text") {
+                entry["system_text"] = actual["system_text"].clone();
+            }
+            let expected = catalog_platform::apply_overrides(linux.clone(), &entry);
+            assert!(
+                serde_json::to_vec(&actual).unwrap() == serde_json::to_vec(&expected).unwrap(),
+                "{os}/{name}: {}",
+                catalog_golden_difference(&expected, &actual, "reply")
+            );
+            assert!(overrides.insert(name.into(), entry).is_none());
+        };
+        for (_, raw) in CATALOG_FIXTURES {
+            let fixtures: Value = serde_json::from_str(raw).unwrap();
+            for fixture in fixtures.as_array().unwrap() {
+                record(
+                    fixture["name"].as_str().unwrap(),
+                    CatalogPreset::parse("preset", fixture["request"]["preset"].as_str()).unwrap(),
+                    &fixture["reply"],
+                    render_catalog_fixture(fixture),
+                );
+            }
+        }
+        record(
+            "legacy_bash_false",
+            CatalogPreset::Head,
+            &serde_json::from_slice(BASH_FALSE_FIXTURE).unwrap(),
+            bash_false_catalog(BASH_FALSE_CONFIG),
+        );
+        let path = std::env::var_os("AFT_CATALOG_PLATFORM_OUTPUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(crate::test_support::manifest_dir()).join(format!(
+                    "../aft/tests/fixtures/tool_provider_catalog_{os}.json"
+                ))
+            });
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&overrides).unwrap()),
         )
         .unwrap();
     }
@@ -5442,6 +5519,7 @@ mod tests {
     #[test]
     fn full_catalog_goldens_and_digest_only_have_exact_identity() {
         let _legacy_catalog = versions::legacy_catalog();
+        let platform = catalog_platform::CatalogPlatform::native();
         let mut presets_seen = BTreeSet::new();
         for (_, raw) in CATALOG_FIXTURES {
             let fixtures: Value = serde_json::from_str(raw).unwrap();
@@ -5452,7 +5530,7 @@ mod tests {
                         .unwrap_or("head")
                         .to_string(),
                 );
-                check_catalog_golden(fixture);
+                check_catalog_golden(fixture, &platform);
             }
         }
         let every: BTreeSet<String> = CatalogPreset::ALL
@@ -5496,8 +5574,14 @@ mod tests {
         // In hashline edit mode the description names shell reads that mint
         // line tags only when Bash rewriting is enabled. Pin that wording and
         // the background tool list in the same catalog.
-        let expected =
-            include_bytes!("../../../aft/tests/fixtures/tool_provider_bash_false_catalog.json");
+        let platform = catalog_platform::CatalogPlatform::native();
+        let linux = serde_json::from_slice(BASH_FALSE_FIXTURE).unwrap();
+        let expected = platform.expected("legacy_bash_false", &linux);
+        let expected_bytes = if cfg!(target_os = "linux") {
+            BASH_FALSE_FIXTURE.to_vec()
+        } else {
+            serde_json::to_vec(&expected).unwrap()
+        };
         let rewritten = crate::config_fix::migrate_user_config_text(BASH_FALSE_CONFIG).unwrap();
         assert!(rewritten.changed);
         for (source, doc) in [
@@ -5507,13 +5591,9 @@ mod tests {
             let reply = bash_false_catalog(doc);
             let actual = serde_json::to_vec(&reply).unwrap();
             assert!(
-                actual.as_slice() == expected,
+                actual == expected_bytes,
                 "{source}: catalog bytes differ: {}",
-                catalog_golden_difference(
-                    &serde_json::from_slice(expected).unwrap(),
-                    &reply,
-                    "reply"
-                )
+                catalog_golden_difference(&expected, &reply, "reply")
             );
         }
     }
@@ -5538,8 +5618,8 @@ mod tests {
         }
     }
 
-    // Catalog fixtures are recorded on Linux, the only host serving remote
-    // shells. Check the native omission before comparing with the Linux bytes.
+    // The published notice samples use the Linux catalog. Check the native
+    // omission before reconstructing those bytes on other platforms.
     fn catalog_with_linux_shell_mark(mut reply: Value, preset: CatalogPreset) -> Value {
         if !cfg!(target_os = "linux") {
             if let Some(bash) = reply["tools"]
@@ -5549,7 +5629,11 @@ mod tests {
                 .find(|tool| tool["name"] == "bash")
             {
                 assert!(bash.get("remote").is_none());
-                bash["remote"] = json!(true);
+                let fields = bash.as_object_mut().unwrap();
+                // CatalogTool serializes `remote` before the other members.
+                *fields = std::iter::once(("remote".into(), json!(true)))
+                    .chain(std::mem::take(fields))
+                    .collect();
                 let digest = catalog_content_digest(reply.clone(), preset);
                 reply["generation"] = json!(digest);
                 reply["catalog_digest"] = json!(digest);
@@ -5558,7 +5642,7 @@ mod tests {
         reply
     }
 
-    fn check_catalog_golden(fixture: &Value) {
+    fn check_catalog_golden(fixture: &Value, platform: &catalog_platform::CatalogPlatform) {
         let disabled: Vec<String> =
             serde_json::from_value(fixture["disabled_tools"].clone()).unwrap();
         let available = fixture["powershell_available"].as_bool().unwrap();
@@ -5574,16 +5658,9 @@ mod tests {
             )
         };
         let request = fixture["request"].clone();
-        let mut actual = catalog(request.clone(), &disabled, available).unwrap();
-        let pristine = actual.clone();
-        // The worker Commands paragraph names the macOS setuid limit only
-        // when AFT itself runs on macOS. The committed fixtures hold the
-        // platform-neutral text, so expect the sentence exactly on a macOS
-        // worker that serves bash. Its digests cover the text and follow it;
-        // align them with the fixture for the byte comparison below. Their
-        // correctness stays pinned by the self-consistency checks on the
-        // unaligned values and by worker_preset_adds_bash_watch, which
-        // checks item_digest against the rendered text.
+        let actual = catalog(request.clone(), &disabled, available).unwrap();
+        // The Commands paragraph names the macOS setuid limit only for
+        // workers serving Bash on macOS.
         let generation = actual["generation"].clone();
         let catalog_digest = actual["catalog_digest"].clone();
         if let Some(text) = actual
@@ -5591,7 +5668,6 @@ mod tests {
             .and_then(|item| item.get("text"))
             .and_then(Value::as_str)
         {
-            let text = text.to_string();
             let serves_bash = actual["tools"]
                 .as_array()
                 .unwrap()
@@ -5605,17 +5681,6 @@ mod tests {
                 "{}",
                 fixture["name"]
             );
-            if text.contains(super::guidance::MACOS_PS_NOTE) {
-                actual["system_text"]["text"] = Value::String(
-                    text.replace(&format!(" {}", super::guidance::MACOS_PS_NOTE), ""),
-                );
-                actual["system_text"]["item_digest"] =
-                    fixture["reply"]["system_text"]["item_digest"].clone();
-                actual["system_text"]["preflight_digest"] =
-                    fixture["reply"]["system_text"]["preflight_digest"].clone();
-                actual["generation"] = fixture["reply"]["generation"].clone();
-                actual["catalog_digest"] = fixture["reply"]["catalog_digest"].clone();
-            }
         }
         // `runon` is in bash's schema exactly when the session may run remotely.
         let bash_has_runon = actual["tools"]
@@ -5635,14 +5700,17 @@ mod tests {
             "{}",
             fixture["name"]
         );
-        let preset = CatalogPreset::parse("preset", request["preset"].as_str()).unwrap();
-        let actual = catalog_with_linux_shell_mark(actual, preset);
+        let expected = platform.expected(fixture["name"].as_str().unwrap(), &fixture["reply"]);
         assert!(
-            serde_json::to_vec(&actual).unwrap() == serde_json::to_vec(&fixture["reply"]).unwrap(),
+            serde_json::to_vec(&actual).unwrap() == serde_json::to_vec(&expected).unwrap(),
             "full catalog bytes differ for {}: {}; regenerate with: {}",
             fixture["name"],
-            catalog_golden_difference(&fixture["reply"], &actual, "reply"),
-            REGENERATE_CATALOG
+            catalog_golden_difference(&expected, &actual, "reply"),
+            if cfg!(target_os = "linux") {
+                REGENERATE_CATALOG
+            } else {
+                REGENERATE_PLATFORM_CATALOG
+            }
         );
         assert_eq!(generation, catalog_digest);
         let mut digest_request = request;
@@ -5653,7 +5721,7 @@ mod tests {
         );
         assert_eq!(
             catalog(fixture["request"].clone(), &disabled, available).unwrap(),
-            pristine
+            actual
         );
     }
 
