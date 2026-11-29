@@ -1,0 +1,213 @@
+warning: unreachable expression
+   --> sample/src/lib.rs:108:9
+    |
+106 |             return metrics;
+    |             -------------- any code following this expression is unreachable
+107 |         }
+108 |         Self::compute_from_font_instance(font, font_size, variations)
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unreachable expression
+    |
+    = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `parley_engine` (lib) generated 1 warning
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> sample/src/lib.rs:152:21
+    |
+152 |     pub fn segments(&self) -> PathSegmentsIter {
+    |                     ^^^^^     ^^^^^^^^^^^^^^^^ the same lifetime is hidden here
+    |                     |
+    |                     the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+    = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+    |
+152 |     pub fn segments(&self) -> PathSegmentsIter<'_> {
+    |                                               ++++
+
+warning: missing documentation for a method
+   --> sample/src/lib.rs:208:5
+    |
+208 |     pub fn conic_to(&mut self, x1: f32, y1: f32, x: f32, y: f32, weight: f32) {
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+note: the lint level is defined here
+   --> sample/src/lib.rs:16:9
+    |
+ 16 | #![warn(missing_docs)]
+    |         ^^^^^^^^^^^^
+
+warning: type does not implement `Debug`; consider adding `#[derive(Debug)]` or a manual implementation
+   --> sample/src/lib.rs:867:1
+    |
+867 | / pub struct AutoConicToQuads {
+868 | |     pub points: [Point; 64],
+869 | |     pub len: u8, // the number of quads
+870 | | }
+    | |_^
+    |
+note: the lint level is defined here
+   --> sample/src/lib.rs:18:9
+    |
+ 18 | #![warn(missing_debug_implementations)]
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> sample/src/lib.rs:449:17
+    |
+449 |     fn builders(&mut self) -> SwappableBuilders {
+    |                 ^^^^^^^^^     ^^^^^^^^^^^^^^^^^ the same lifetime is hidden here
+    |                 |
+    |                 the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+449 |     fn builders(&mut self) -> SwappableBuilders<'_> {
+    |                                                ++++
+
+warning: `rune-tiny-skia-path` (lib) generated 4 warnings (run `cargo fix --lib -p rune-tiny-skia-path` to apply 2 suggestions)
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> sample/src/lib.rs:142:18
+    |
+142 |     pub fn parts(&self) -> std::iter::Enumerate<std::slice::Iter<Part>> {
+    |                  ^^^^^                          ^^^^^^^^^^^^^^^^^^^^^^ the same lifetime is hidden here
+    |                  |
+    |                  the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+    = note: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+help: use `'_` for type paths
+    |
+142 |     pub fn parts(&self) -> std::iter::Enumerate<std::slice::Iter<'_, Part>> {
+    |                                                                  +++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> sample/src/lib.rs:102:35
+    |
+102 |     pub(crate) fn headerbar_paint(&self) -> Paint {
+    |                                   ^^^^^     ^^^^^ the same lifetime is hidden here
+    |                                   |
+    |                                   the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+102 |     pub(crate) fn headerbar_paint(&self) -> Paint<'_> {
+    |                                                  ++++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> sample/src/lib.rs:110:37
+    |
+110 |     pub(crate) fn button_idle_paint(&self) -> Paint {
+    |                                     ^^^^^     ^^^^^ the same lifetime is hidden here
+    |                                     |
+    |                                     the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+110 |     pub(crate) fn button_idle_paint(&self) -> Paint<'_> {
+    |                                                    ++++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> sample/src/lib.rs:118:38
+    |
+118 |     pub(crate) fn button_hover_paint(&self) -> Paint {
+    |                                      ^^^^^     ^^^^^ the same lifetime is hidden here
+    |                                      |
+    |                                      the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+118 |     pub(crate) fn button_hover_paint(&self) -> Paint<'_> {
+    |                                                     ++++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> sample/src/lib.rs:126:37
+    |
+126 |     pub(crate) fn button_icon_paint(&self) -> Paint {
+    |                                     ^^^^^     ^^^^^ the same lifetime is hidden here
+    |                                     |
+    |                                     the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+126 |     pub(crate) fn button_icon_paint(&self) -> Paint<'_> {
+    |                                                    ++++
+
+warning: hiding a lifetime that's elided elsewhere is confusing
+   --> sample/src/lib.rs:133:32
+    |
+133 |     pub(crate) fn border_paint(&self) -> Paint {
+    |                                ^^^^^     ^^^^^ the same lifetime is hidden here
+    |                                |
+    |                                the lifetime is elided here
+    |
+    = help: the same lifetime is referred to in inconsistent ways, making the signature confusing
+help: use `'_` for type paths
+    |
+133 |     pub(crate) fn border_paint(&self) -> Paint<'_> {
+    |                                               ++++
+
+warning: `sctk-adwaita` (lib) generated 6 warnings (run `cargo fix --lib -p sctk-adwaita` to apply 6 suggestions)
+warning: unnecessary `unsafe` block
+   --> sample/src/lib.rs:421:35
+    |
+417 |         unsafe {
+    |         ------ because it's nested under this `unsafe` block
+...
+421 |                     let cmd_buf = unsafe { hal_enc.raw_handle() };
+    |                                   ^^^^^^ unnecessary `unsafe` block
+    |
+    = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+warning: unnecessary `unsafe` block
+   --> sample/src/lib.rs:426:21
+    |
+417 |         unsafe {
+    |         ------ because it's nested under this `unsafe` block
+...
+426 |                     unsafe {
+    |                     ^^^^^^ unnecessary `unsafe` block
+
+warning: `rune-media` (lib) generated 2 warnings
+warning: value assigned to `want_write` is never read
+   --> sample/src/lib.rs:114:30
+    |
+114 |         let mut want_write = false;
+    |                              ^^^^^ this value is reassigned later and never used
+...
+124 |                 Ok(()) => want_write = false,
+    |                           ------------------ `want_write` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: variant `Unavailable` is never constructed
+  --> sample/src/lib.rs:61:5
+   |
+57 | pub(crate) enum Availability {
+   |                 ------------ variant in this enum
+...
+61 |     Unavailable,
+   |     ^^^^^^^^^^^
+   |
+   = note: `Availability` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `rune` (lib) generated 2 warnings
+   Compiling rune v0.0.1 (<workspace>/rune)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.63s
+     Running unittests examples/sample/main.rs (<target>/debug/examples/sample)
+rune: `memo("left:0", ..)` at examples/sample/main.rs:58:37 replaced its root's key "0" with "left:0": look it up by "left:0", or key the memo with the id you want. (debug builds only; RUNE_PERF_WARN=0 silences)
+rune: memo id "0" at examples/sample/main.rs:58:37 was already used in this build, so this call built uncached: give each memo in the same scope a distinct id. (debug builds only; RUNE_PERF_WARN=0 silences)
+shared ids: rebuilt 0 left rows and 25 right rows
+rune: region "left" was reused, but building it again gives something else at element 0: reused "/left group CompactStyle { vals: [0, 1065353216, 0, 0, 0, 0, 0, 0, 0, 0], gap_w_bf16: 0, gap_h_bf16: 0, flex_grow_bf16: 16256, flex_shrink_bf16: 16256, len_tags: 2726, box_flags: 1, mode_flags: 136, align_items_u8: 0, align_self_u8: 255, justify_content_u8: 0, align_content_u8: 0, extra: None } Visual { fill: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, radius: 0.0, opacity: 1.0, box_paint: VisualBox { border: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, hover: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, press: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, corners: [0.0, 0.0, 0.0, 0.0], border_width: 0.0 }, cold: VisualCold { surface: None, surface_place: SurfacePlace { anchor: [Center, Center], unscaled: false }, border_bottom: None, border_sides: None, border_layout: false, border_dash: None, border_dash_phase: 0.0, shadows: [], blur_motion: None, clip: None, clip_radius: None, clip_corners: None, cutouts: [], icon: None, icon_inked: false, icon_one_color: false, gradient: None, radial: None, outline: None, shape: None, shape_builder: None, grid: None, pixels: None, pixels_fit: None, pixels_wrap: None, pixels_tint: None, web_image: None, image_filter: Linear, image_menu: None, effect: None, backdrop_blur: 0.0, hover_motion: None, hover_motion_default: false, hover_within: None, press_motion: None, group_opacity: None, group_color: None, hover_alone: false, hover_share: None, hover_pointer_only: false, group_focus: None, group_motion: None, icon_turn: 0.0, cache_key: None, offset_motion: None, scale_motion: None, origin: None, rotate_motion: None, child_exit: None, enter_delay: 0.0, motion_intent: MotionIntent(0), instant_motion: false, clip_to_content: false, flight_crop: false, flight_in_place: false, hold_landing: false, row_face: None, press_color: None, hover_fill: None, press_fill: None, hover_border: None, press_border: None, paint_contain: None, motion_snaps: false, hairline: false, offset: [0.0, 0.0], paint_alpha: 1.0, layer_opacity: 1.0, blur: 0.0, rotate: 0.0, mark: 0, mirror_rtl: false, paint_order: 0 } } None", built "/# group CompactStyle { vals: [0, 1065353216, 0, 0, 0, 0, 0, 0, 0, 0], gap_w_bf16: 0, gap_h_bf16: 0, flex_grow_bf16: 16256, flex_shrink_bf16: 16256, len_tags: 2726, box_flags: 1, mode_flags: 136, align_items_u8: 0, align_self_u8: 255, justify_content_u8: 0, align_content_u8: 0, extra: None } Visual { fill: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, radius: 0.0, opacity: 1.0, box_paint: VisualBox { border: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, hover: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, press: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, corners: [0.0, 0.0, 0.0, 0.0], border_width: 0.0 }, cold: VisualCold { surface: None, surface_place: SurfacePlace { anchor: [Center, Center], unscaled: false }, border_bottom: None, border_sides: None, border_layout: false, border_dash: None, border_dash_phase: 0.0, shadows: [], blur_motion: None, clip: None, clip_radius: None, clip_corners: None, cutouts: [], icon: None, icon_inked: false, icon_one_color: false, gradient: None, radial: None, outline: None, shape: None, shape_builder: None, grid: None, pixels: None, pixels_fit: None, pixels_wrap: None, pixels_tint: None, web_image: None, image_filter: Linear, image_menu: None, effect: None, backdrop_blur: 0.0, hover_motion: None, hover_motion_default: false, hover_within: None, press_motion: None, group_opacity: None, group_color: None, hover_alone: false, hover_share: None, hover_pointer_only: false, group_focus: None, group_motion: None, icon_turn: 0.0, cache_key: None, offset_motion: None, scale_motion: None, origin: None, rotate_motion: None, child_exit: None, enter_delay: 0.0, motion_intent: MotionIntent(0), instant_motion: false, clip_to_content: false, flight_crop: false, flight_in_place: false, hold_landing: false, row_face: None, press_color: None, hover_fill: None, press_fill: None, hover_border: None, press_border: None, paint_contain: None, motion_snaps: false, hairline: false, offset: [0.0, 0.0], paint_alpha: 1.0, layer_opacity: 1.0, blur: 0.0, rotate: 0.0, mark: 0, mirror_rtl: false, paint_order: 0 } } None". It reads state that isn't Tracked.
+rune: region "right" was reused, but building it again gives something else at element 0: reused "/right group CompactStyle { vals: [0, 1065353216, 0, 0, 0, 0, 0, 0, 0, 0], gap_w_bf16: 0, gap_h_bf16: 0, flex_grow_bf16: 16256, flex_shrink_bf16: 16256, len_tags: 2726, box_flags: 1, mode_flags: 136, align_items_u8: 0, align_self_u8: 255, justify_content_u8: 0, align_content_u8: 0, extra: None } Visual { fill: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, radius: 0.0, opacity: 1.0, box_paint: VisualBox { border: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, hover: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, press: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, corners: [0.0, 0.0, 0.0, 0.0], border_width: 0.0 }, cold: VisualCold { surface: None, surface_place: SurfacePlace { anchor: [Center, Center], unscaled: false }, border_bottom: None, border_sides: None, border_layout: false, border_dash: None, border_dash_phase: 0.0, shadows: [], blur_motion: None, clip: None, clip_radius: None, clip_corners: None, cutouts: [], icon: None, icon_inked: false, icon_one_color: false, gradient: None, radial: None, outline: None, shape: None, shape_builder: None, grid: None, pixels: None, pixels_fit: None, pixels_wrap: None, pixels_tint: None, web_image: None, image_filter: Linear, image_menu: None, effect: None, backdrop_blur: 0.0, hover_motion: None, hover_motion_default: false, hover_within: None, press_motion: None, group_opacity: None, group_color: None, hover_alone: false, hover_share: None, hover_pointer_only: false, group_focus: None, group_motion: None, icon_turn: 0.0, cache_key: None, offset_motion: None, scale_motion: None, origin: None, rotate_motion: None, child_exit: None, enter_delay: 0.0, motion_intent: MotionIntent(0), instant_motion: false, clip_to_content: false, flight_crop: false, flight_in_place: false, hold_landing: false, row_face: None, press_color: None, hover_fill: None, press_fill: None, hover_border: None, press_border: None, paint_contain: None, motion_snaps: false, hairline: false, offset: [0.0, 0.0], paint_alpha: 1.0, layer_opacity: 1.0, blur: 0.0, rotate: 0.0, mark: 0, mirror_rtl: false, paint_order: 0 } } None", built "/# group CompactStyle { vals: [0, 1065353216, 0, 0, 0, 0, 0, 0, 0, 0], gap_w_bf16: 0, gap_h_bf16: 0, flex_grow_bf16: 16256, flex_shrink_bf16: 16256, len_tags: 2726, box_flags: 1, mode_flags: 136, align_items_u8: 0, align_self_u8: 255, justify_content_u8: 0, align_content_u8: 0, extra: None } Visual { fill: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, radius: 0.0, opacity: 1.0, box_paint: VisualBox { border: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, hover: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, press: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, corners: [0.0, 0.0, 0.0, 0.0], border_width: 0.0 }, cold: VisualCold { surface: None, surface_place: SurfacePlace { anchor: [Center, Center], unscaled: false }, border_bottom: None, border_sides: None, border_layout: false, border_dash: None, border_dash_phase: 0.0, shadows: [], blur_motion: None, clip: None, clip_radius: None, clip_corners: None, cutouts: [], icon: None, icon_inked: false, icon_one_color: false, gradient: None, radial: None, outline: None, shape: None, shape_builder: None, grid: None, pixels: None, pixels_fit: None, pixels_wrap: None, pixels_tint: None, web_image: None, image_filter: Linear, image_menu: None, effect: None, backdrop_blur: 0.0, hover_motion: None, hover_motion_default: false, hover_within: None, press_motion: None, group_opacity: None, group_color: None, hover_alone: false, hover_share: None, hover_pointer_only: false, group_focus: None, group_motion: None, icon_turn: 0.0, cache_key: None, offset_motion: None, scale_motion: None, origin: None, rotate_motion: None, child_exit: None, enter_delay: 0.0, motion_intent: MotionIntent(0), instant_motion: false, clip_to_content: false, flight_crop: false, flight_in_place: false, hold_landing: false, row_face: None, press_color: None, hover_fill: None, press_fill: None, hover_border: None, press_border: None, paint_contain: None, motion_snaps: false, hairline: false, offset: [0.0, 0.0], paint_alpha: 1.0, layer_opacity: 1.0, blur: 0.0, rotate: 0.0, mark: 0, mirror_rtl: false, paint_order: 0 } } None". It reads state that isn't Tracked.
+
+thread 'tests::prefixed_memo_ids_cache_both_lists_without_renaming_mounted_rows' (1) panicked at examples/sample/tests.rs:90:5:
+assertion failed: rune::memo::region_warnings().is_empty()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error: test failed, to rerun pass `-p rune --example shared_row_ids`

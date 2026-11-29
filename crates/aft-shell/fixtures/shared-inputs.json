@@ -1,4 +1,6 @@
 {
+  "crates/aft-shell/fixtures/bash/rune-cargo-prologue/stderr.txt": "crates/aft/tests/fixtures/bash/rune-cargo-prologue/stderr.txt",
+  "crates/aft-shell/fixtures/bash/rune-cargo-prologue/stdout.txt": "crates/aft/tests/fixtures/bash/rune-cargo-prologue/stdout.txt",
   "crates/aft-shell/fixtures/bash/synapse-cargo-test/command.sh": "crates/aft/tests/fixtures/bash/synapse-cargo-test/command.sh",
   "crates/aft-shell/fixtures/bash/synapse-cargo-test/exit": "crates/aft/tests/fixtures/bash/synapse-cargo-test/exit",
   "crates/aft-shell/fixtures/bash/synapse-cargo-test/stderr": "crates/aft/tests/fixtures/bash/synapse-cargo-test/stderr",
