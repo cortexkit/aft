@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Keep landing CI fast and publication bound to shipped-profile E2E artifacts."""
 
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
 import json
@@ -12,6 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 import textwrap
+import time
 import tomllib
 import unittest
 from unittest import mock
@@ -73,6 +75,121 @@ def write_rehearsal_crate(path, pin=f"={REHEARSAL_VERSION}"):
         member = tarfile.TarInfo(f"{path.stem}/Cargo.toml")
         member.size = len(contents)
         archive.addfile(member, io.BytesIO(contents))
+
+
+class NarliHoldScriptTests(unittest.TestCase):
+    def setUp(self):
+        pwsh = shutil.which("pwsh")
+        if pwsh is None:
+            self.skipTest("pwsh is not installed; the narli hold tests need PowerShell")
+        self.pwsh = pwsh
+        self.env = dict(os.environ, GITHUB_RUN_ID="1234", GITHUB_JOB="build-win32-x64", NO_COLOR="1")
+        self.owner = "aft-release-1234-build-win32-x64"
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.hold_path = root / "hold.json"
+        self.grant_path = root / "granted.json"
+
+    def command(self, phase, wait_seconds):
+        return [
+            self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(ROOT / "scripts/ci/narli-hold.ps1"),
+            "-Phase", phase, "-HoldPath", str(self.hold_path), "-GrantPath", str(self.grant_path),
+            "-WaitSeconds", str(wait_seconds),
+        ]
+
+    def run_script(self, phase):
+        result = subprocess.run(
+            self.command(phase, 1), env=self.env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, timeout=15,
+        )
+        return result.returncode, result.stdout
+
+    def acquire_with_grant(self, padding=""):
+        # Allow a full 15-second poll interval after publishing the grant.
+        with subprocess.Popen(
+            self.command("acquire", 20), env=self.env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True,
+        ) as process:
+            try:
+                deadline = time.monotonic() + 10
+                while not self.hold_path.exists():
+                    if process.poll() is not None:
+                        output, _ = process.communicate()
+                        self.fail(f"Hold script exited without publishing hold.json:\n{output}")
+                    if time.monotonic() >= deadline:
+                        self.fail("Hold script did not publish hold.json within 10 seconds")
+                    time.sleep(0.02)
+                hold = json.loads(self.hold_path.read_text(encoding="utf-8"))
+                observed_at = datetime.now(timezone.utc)
+                staged = self.grant_path.with_suffix(".tmp")
+                staged.write_text(padding + json.dumps(hold), encoding="utf-8")
+                staged.replace(self.grant_path)
+                output, _ = process.communicate(timeout=25)
+                return hold, observed_at, process.returncode, output
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
+
+    def record(self, owner):
+        expiry = datetime.now(timezone.utc) + timedelta(hours=2)
+        return json.dumps({"owner": owner, "expires_at": expiry.isoformat(timespec="seconds").replace("+00:00", "Z")})
+
+    def assert_grant_timeout(self, code, output):
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("Timed out waiting for MOTOR grant", output)
+        self.assertIn(str(self.grant_path), output)
+        self.assertIn(str(self.hold_path), output)
+        self.assertNotIn("MOTOR hold granted", output)
+
+    def test_accepts_matching_grant_and_publishes_three_hour_utc_hold(self):
+        started_at = datetime.now(timezone.utc)
+        hold, observed_at, code, output = self.acquire_with_grant()
+        self.assertEqual(code, 0, output)
+        self.assertRegex(output, rf"MOTOR hold granted for {self.owner} after \d+ seconds\.")
+        self.assertEqual(set(hold), {"owner", "expires_at"})
+        self.assertEqual(hold["owner"], self.owner)
+        self.assertTrue(hold["expires_at"].endswith("Z"))
+        expiry = datetime.fromisoformat(hold["expires_at"])
+        self.assertGreaterEqual(expiry, started_at + timedelta(hours=3, seconds=-1))
+        self.assertLessEqual(expiry, observed_at + timedelta(hours=3))
+
+    def test_ignores_grant_with_same_owner_and_stale_expiry(self):
+        self.grant_path.write_text(self.record(self.owner), encoding="utf-8")
+        self.assert_grant_timeout(*self.run_script("acquire"))
+
+    def test_ignores_malformed_grant(self):
+        self.grant_path.write_text('{"owner":', encoding="utf-8")
+        self.assert_grant_timeout(*self.run_script("acquire"))
+
+    def test_ignores_oversized_grant_even_if_owner_and_expiry_match(self):
+        _, _, code, output = self.acquire_with_grant(padding=" " * 4097)
+        self.assert_grant_timeout(code, output)
+
+    def test_acquire_does_not_overwrite_an_existing_hold(self):
+        contents = self.record("another-job").encode()
+        self.hold_path.write_bytes(contents)
+        code, output = self.run_script("acquire")
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual(self.hold_path.read_bytes(), contents)
+        self.assertNotIn("Waiting up to", output)
+
+    def test_release_deletes_our_hold(self):
+        self.hold_path.write_text(self.record(self.owner), encoding="utf-8")
+        code, output = self.run_script("release")
+        self.assertEqual(code, 0, output)
+        self.assertFalse(self.hold_path.exists())
+
+    def test_release_leaves_another_owners_hold_alone(self):
+        contents = self.record("another-job").encode()
+        self.hold_path.write_bytes(contents)
+        code, output = self.run_script("release")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(self.hold_path.read_bytes(), contents)
+
+    def test_timeout_without_a_grant_names_both_paths(self):
+        self.assert_grant_timeout(*self.run_script("acquire"))
 
 
 class NativeReleaseWorkflowTests(unittest.TestCase):
@@ -157,9 +274,10 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(job["name"], name)
                 self.assertEqual(job["runs-on"], ["self-hosted", "narli"])
                 steps = job["steps"]
-                self.assertEqual(steps[1]["uses"], "actions/setup-python@v6")
-                self.assertEqual(steps[2]["uses"], "./.github/actions/native-ci-state")
-                self.assertEqual(steps[2]["with"]["rust-target"], target)
+                self.assertEqual(steps[1]["run"], "./scripts/ci/narli-hold.ps1 -Phase acquire")
+                self.assertEqual(steps[2]["uses"], "actions/setup-python@v6")
+                self.assertEqual(steps[3]["uses"], "./.github/actions/native-ci-state")
+                self.assertEqual(steps[3]["with"]["rust-target"], target)
                 for step in steps:
                     action = step.get("uses", "")
                     if action.startswith(("dtolnay/rust-toolchain@", "mozilla-actions/sccache-action@", "Swatinem/rust-cache@")):
@@ -170,8 +288,10 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                         self.assertEqual(step["env"]["CARGO_TARGET_DIR"], "${{ env.AFT_CI_TARGET_DIR }}")
                 self.assertNotIn("RUSTC_WRAPPER", job.get("env", {}))
                 self.assertNotIn("SCCACHE_GHA_ENABLED", job.get("env", {}))
-                self.assertEqual(steps[-1], {"uses": "./.github/actions/native-ci-state", "if": "always()",
+                self.assertEqual(steps[-2], {"uses": "./.github/actions/native-ci-state", "if": "always()",
                                              "with": {"phase": "cleanup"}})
+                self.assertEqual(steps[-1]["run"], "./scripts/ci/narli-hold.ps1 -Phase release")
+                self.assertEqual(steps[-1]["if"], "always()")
                 if job_id.startswith("build-"):
                     build = next(i for i, step in enumerate(steps) if step.get("name") == "Build")
                     self.assertIn(f"--legacy-msvc-profile-dir {target}/release", steps[build]["run"])
@@ -191,7 +311,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("Hostx64/arm64/cl.exe", arm)
         self.assertIn("lib/arm64/vcruntime.lib", arm)
         e2e = jobs["e2e-win32-x64"]
-        self.assertEqual(e2e["steps"][2]["with"]["rust-version"], "${{ needs.build-win32-x64.outputs.rust_version }}")
+        self.assertEqual(e2e["steps"][3]["with"]["rust-version"], "${{ needs.build-win32-x64.outputs.rust_version }}")
         run = next(step for step in e2e["steps"] if step.get("name") == "Run shipped E2E suite")
         self.assertIn("Remove-Item Env:CARGO_TARGET_DIR, Env:CARGO_BUILD_TARGET_DIR", run["run"])
 
@@ -510,7 +630,13 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         }
         for platform, minutes in peaks.items():
             with self.subTest(platform=platform):
-                self.assertGreaterEqual(int(self.jobs[f"build-{platform}"]["timeout-minutes"]), 2 * minutes)
+                job = self.jobs[f"build-{platform}"]
+                minimum = 2 * minutes
+                if job["runs-on"] == ["self-hosted", "narli"]:
+                    # Waiting for other teams' builds eats into our job's budget.
+                    # The 3-hour machine hold caps the worst-case ARM64 headroom.
+                    minimum = min(minimum + 60, 179)
+                self.assertGreaterEqual(int(job["timeout-minutes"]), minimum)
 
     def test_scheduled_internal_transfers_have_short_retention(self):
         uploads = []

@@ -193,6 +193,29 @@ class ReleaseNarliWindowTests(unittest.TestCase):
         for name in ("build-js-packages", "build-darwin-arm64", "build-darwin-x64", "build-linux-arm64", "build-linux-x64"):
             self.assertNotIn("narli-window", self.jobs[name].get("needs", []), name)
 
+    def test_all_narli_jobs_acquire_after_checkout_and_release_after_cleanup(self) -> None:
+        narli = {name: job for name, job in self.jobs.items() if job.get("runs-on") == ["self-hosted", "narli"]}
+        self.assertTrue(narli)
+        for name, job in narli.items():
+            with self.subTest(job=name):
+                steps = job["steps"]
+                self.assertEqual(steps[0], {"uses": "actions/checkout@v5"})
+                self.assertEqual(steps[1], {
+                    "name": "Acquire MOTOR hold on narli",
+                    "shell": "pwsh",
+                    "run": "./scripts/ci/narli-hold.ps1 -Phase acquire",
+                })
+                self.assertEqual(steps[-1], {
+                    "name": "Release MOTOR hold on narli",
+                    "if": "always()",
+                    "shell": "pwsh",
+                    "run": "./scripts/ci/narli-hold.ps1 -Phase release",
+                })
+                # A whole job must outlast the grant wait without outliving its lease.
+                timeout = int(job["timeout-minutes"])
+                self.assertGreater(timeout, 60)
+                self.assertLess(timeout, 180)
+
 
 class ReleaseDebugArtifactWorkflowTests(unittest.TestCase):
     def setUp(self):

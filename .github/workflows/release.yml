@@ -434,12 +434,16 @@ jobs:
     # outside checkout. Rust is administrator-managed and read-only to jobs;
     # ARM64 std and MSVC v143 ARM64 tools must be provisioned before a run.
     runs-on: [self-hosted, narli]
-    # v0.62.0/v0.63.3/v0.63.4: 100.5/84.8/50.2 min; twice the peak + margin.
-    timeout-minutes: 210
+    # 60 min to drain other teams' builds + 119 min for ARM64, below the 3-hour machine hold.
+    timeout-minutes: 179
     env:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
+
+      - name: Acquire MOTOR hold on narli
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase acquire
 
       - uses: actions/setup-python@v6
         if: runner.environment == 'github-hosted'
@@ -578,14 +582,19 @@ jobs:
         with:
           phase: cleanup
 
+      - name: Release MOTOR hold on narli
+        if: always()
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase release
+
   build-win32-x64:
     name: Build Windows x64
     needs: narli-window
     if: needs.narli-window.outputs.allowed == 'true'
     # Same administrator-managed Windows host as the ARM64 build.
     runs-on: [self-hosted, narli]
-    # v0.62.0/v0.63.3/v0.63.4: 34.8/48.1/48.7 min; twice the peak + margin.
-    timeout-minutes: 100
+    # 60 min to drain other teams' builds + 100 min for x64, below the 3-hour machine hold.
+    timeout-minutes: 160
     outputs:
       rust_version: ${{ steps.bundle.outputs.rust_version }}
     permissions:
@@ -595,6 +604,10 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
+
+      - name: Acquire MOTOR hold on narli
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase acquire
 
       - uses: actions/setup-python@v6
         if: runner.environment == 'github-hosted'
@@ -697,6 +710,11 @@ jobs:
         if: always()
         with:
           phase: cleanup
+
+      - name: Release MOTOR hold on narli
+        if: always()
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase release
 
 
   # E2E consumers never compile or mutate release binaries. They verify the
@@ -803,12 +821,17 @@ jobs:
     if: needs.narli-window.outputs.allowed == 'true'
     # Same administrator-managed Windows host as the ARM64 build.
     runs-on: [self-hosted, narli]
-    # v0.62.0/v0.63.3/v0.63.4: 4.8/4.6/4.6 min; twice the peak + margin.
-    timeout-minutes: 10
+    # 60 min to drain other teams' builds + 10 min for E2E, below the 3-hour machine hold.
+    timeout-minutes: 70
     env:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
+
+      - name: Acquire MOTOR hold on narli
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase acquire
+
       - uses: actions/setup-python@v6
         if: runner.environment == 'github-hosted'
         with:
@@ -886,6 +909,11 @@ jobs:
         if: always()
         with:
           phase: cleanup
+
+      - name: Release MOTOR hold on narli
+        if: always()
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase release
 
   e2e-linux-x64:
     name: Shipped E2E (Linux x64 Docker)
