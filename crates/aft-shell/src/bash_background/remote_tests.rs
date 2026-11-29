@@ -5785,6 +5785,7 @@ async fn runon_draining_restart_resubmits_and_accepts() {
     .await;
     let dir = tempfile::tempdir().unwrap();
     let mut clock = PausedDrainingClock::new(dir.path());
+    let admission_clock = PausedReattachClock::new(dir.path());
     clock.set_retry_jitter_ms(1000);
     stopped_draining_roots()
         .lock()
@@ -5795,6 +5796,12 @@ async fn runon_draining_restart_resubmits_and_accepts() {
     clock.expect_event(DrainingClockEvent::Stopped).await;
     let first = clock.now();
     let saved = read_task(&original.task(&task).unwrap().paths.json).unwrap();
+    let old_deadline = saved
+        .remote
+        .as_ref()
+        .unwrap()
+        .admission_deadline_ms
+        .unwrap();
     assert_eq!(
         saved.remote.unwrap().retry.unwrap().next_retry_at_ms,
         Some(first + 6000)
@@ -5811,12 +5818,17 @@ async fn runon_draining_restart_resubmits_and_accepts() {
         1,
         "persisted jitter must survive restart"
     );
+    let now = source_cancel::runner_wall_now_ms(Some(dir.path()));
+    admission_clock.advance(Duration::from_millis(old_deadline - now + 1));
     clock.advance(1);
     let done = terminal(&restarted, &task).await;
     assert_eq!(done.exit_code, Some(0), "{done:?}");
     let requests = exec_runs(&daemon);
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
+    let saved = read_task(&restarted.task(&task).unwrap().paths.json).unwrap();
+    let deadline = saved.remote.unwrap().admission_deadline_ms.unwrap();
+    assert!(deadline > source_cancel::runner_wall_now_ms(Some(dir.path())));
 }
 
 #[test]

@@ -27,7 +27,8 @@ impl BgTaskRegistry {
         if remote.admission_deadline_ms.is_some() {
             return;
         }
-        // A reattach or a retry must not give the task another admission window.
+        // Reconnecting to the same job keeps its original window. Fresh
+        // dispatches clear the previous deadline with the previous job ID.
         remote.admission_deadline_ms = Some(now.saturating_add(duration_ms(
             queue_wait.saturating_add(REMOTE_REATTACH_GRACE),
         )));
@@ -55,10 +56,10 @@ pub(super) async fn wait_admission(task: &BgTask) -> Uuid {
         // updates before inspecting the record so that change cannot be lost.
         let updated = task.remote_cancel_notify.notified();
         let saved = task.state.lock().ok().and_then(|state| {
-            let (_, deadline) = candidate(&state.metadata)?;
-            Some((deadline, state.metadata.project_root.clone()))
+            let (job, deadline) = candidate(&state.metadata)?;
+            Some((job, deadline, state.metadata.project_root.clone()))
         });
-        let Some((deadline, root)) = saved else {
+        let Some((job, deadline, root)) = saved else {
             updated.await;
             continue;
         };
@@ -67,8 +68,8 @@ pub(super) async fn wait_admission(task: &BgTask) -> Uuid {
             _ = updated => continue,
             () = wait_runner_deadline(root.as_deref(), deadline, Duration::MAX) => {},
         }
-        if let Some((job_id, _)) = task.state.lock().ok().and_then(|s| candidate(&s.metadata)) {
-            return job_id;
+        if task.state.lock().ok().and_then(|s| candidate(&s.metadata)) == Some((job, deadline)) {
+            return job;
         }
     }
 }

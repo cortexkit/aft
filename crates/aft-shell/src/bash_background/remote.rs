@@ -3155,6 +3155,7 @@ impl BgTaskRegistry {
                 r.terminal = None;
                 if fresh {
                     r.job_id = None;
+                    r.admission_deadline_ms = None;
                     r.last_seq = None;
                     r.accepted = false;
                     r.started = None;
@@ -4194,6 +4195,7 @@ impl BgTaskRegistry {
             // is ambiguous and must recover by attach, never another exec.run.
             remote.terminal = None;
             remote.job_id = None;
+            remote.admission_deadline_ms = None;
             remote.host_connect_seen = false;
             remote.last_seq = None;
             let retry = remote
@@ -4349,6 +4351,7 @@ impl BgTaskRegistry {
             // attach, never by another exec.run.
             remote.terminal = None;
             remote.job_id = None;
+            remote.admission_deadline_ms = None;
             remote.host_connect_seen = false;
             remote.last_seq = None;
             if let Some(saved) = remote.retry.as_mut() {

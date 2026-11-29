@@ -145,8 +145,9 @@ async fn remote_admission_restart_uses_the_saved_deadline() {
     let remote = saved.remote.as_mut().unwrap();
     remote.accepted = false;
     remote.queue_position = None;
-    remote.admission_deadline_ms =
-        Some(source_cancel::runner_wall_now_ms(Some(dir.path())) + duration_ms(ADMISSION_WAIT));
+    let deadline =
+        source_cancel::runner_wall_now_ms(Some(dir.path())) + duration_ms(ADMISSION_WAIT);
+    remote.admission_deadline_ms = Some(deadline);
     write_task(&paths.json, &saved).unwrap();
     original.dual_write_task(&paths, &saved);
     drop(original);
@@ -156,6 +157,8 @@ async fn remote_admission_restart_uses_the_saved_deadline() {
     restarted.replay_session(dir.path(), "session").unwrap();
     daemon.wait_for_requests("exec.attach", 1).await;
     let task = restarted.task(&task_id).unwrap();
+    let replayed = read_task(&paths.json).unwrap().remote.unwrap();
+    assert_eq!(replayed.admission_deadline_ms, Some(deadline));
     assert_no_admission_cancel(&daemon, &task).await;
     clock.advance(Duration::from_millis(1));
     let done = tokio::time::timeout(Duration::from_secs(3), terminal(&restarted, &task_id))
