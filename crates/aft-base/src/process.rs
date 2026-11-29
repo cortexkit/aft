@@ -204,7 +204,7 @@ pub mod test_hooks {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn walk_enumerated() {
+    pub(crate) fn walk_enumerated() {
         let pause = WALK_PAUSE.with(|slot| slot.borrow_mut().take());
         if let Some(pause) = pause {
             pause();

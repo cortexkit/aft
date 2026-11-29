@@ -329,18 +329,32 @@ fn deadline(timeout: Duration) -> io::Result<AsyncFd<OwnedFd>> {
     AsyncFd::new(fd)
 }
 
+/// Whether no live process is left in `session`.
+///
+/// A walk of `/proc` lists the process ids first and reads each process
+/// afterwards, so it is not one snapshot. A process in the session can fork a
+/// child after the ids were listed and exit before its own entry is read: the
+/// walk then sees only an exited process while the child runs. A clean walk
+/// is therefore not proof on its own, and the session counts as clean only
+/// when two consecutive walks find no live process in it. No signal 0 probe
+/// can stand in for the second walk: sent to the session's number, it reaches
+/// only the leader's process group, not the rest of the session.
 fn session_is_clean(session: i32) -> io::Result<bool> {
-    for entry in std::fs::read_dir("/proc")? {
-        let entry = entry?;
-        if !entry
-            .file_name()
-            .as_encoded_bytes()
-            .iter()
-            .all(u8::is_ascii_digit)
-        {
+    Ok(session_walk_is_clean(session)? && session_walk_is_clean(session)?)
+}
+
+/// One walk of `/proc` for [`session_is_clean`].
+fn session_walk_is_clean(session: i32) -> io::Result<bool> {
+    let names = std::fs::read_dir("/proc")?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    #[cfg(test)]
+    crate::bash_background::process::test_hooks::walk_enumerated();
+    for name in names {
+        if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
             continue;
         }
-        let stat = match std::fs::read(entry.path().join("stat")) {
+        let stat = match std::fs::read(std::path::Path::new("/proc").join(name).join("stat")) {
             Ok(stat) => stat,
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
@@ -406,5 +420,88 @@ impl Captured {
         } else {
             format!("{text}\n[{} more output bytes omitted]", self.omitted)
         }
+    }
+}
+
+#[cfg(test)]
+mod session_walk_tests {
+    use super::session_is_clean;
+    use crate::bash_background::process::{has_exited, test_hooks::with_walk_pause};
+    use std::io::{BufRead, Write};
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    /// A walk of `/proc` lists the process ids before it reads them. Here the
+    /// session's leader forks a child after the ids were listed and exits
+    /// before its own entry is read, so the walk sees only an exited leader.
+    /// The child still runs in the session, so the session is not clean.
+    #[test]
+    fn a_child_forked_during_the_walk_keeps_the_session_running() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "echo ready; read go; sleep 30 & echo $!; exit 0"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        // SAFETY: setsid is async-signal-safe and touches no Rust state.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut leader = command.spawn().unwrap();
+        let session = leader.id() as i32;
+        let mut go = leader.stdin.take().unwrap();
+        let mut output = std::io::BufReader::new(leader.stdout.take().unwrap());
+        let mut ready = String::new();
+        output.read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n", "the leader did not start");
+
+        // While the walk is paused between listing and reading, let the
+        // leader fork its child and exit; wait for the exit without reaping
+        // it, so the leader reads as a zombie and its number stays taken.
+        let forked = Arc::new(AtomicU32::new(0));
+        let pause = {
+            let forked = forked.clone();
+            let leader_pid = leader.id();
+            move || {
+                go.write_all(b"go\n").unwrap();
+                let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+                let waited = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        leader_pid,
+                        info.as_mut_ptr(),
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                assert_eq!(waited, 0, "waiting for the leader to exit failed");
+                let mut child = String::new();
+                output.read_line(&mut child).unwrap();
+                let child = child.trim().parse::<u32>().expect("the forked child's pid");
+                forked.store(child, Ordering::SeqCst);
+            }
+        };
+        let clean = with_walk_pause(pause, || session_is_clean(session));
+        let child = forked.load(Ordering::SeqCst);
+        let child_running =
+            child != 0 && unsafe { libc::getsid(child as i32) } == session && !has_exited(child);
+        // The child shares the leader's process group, so this stops it.
+        unsafe { libc::kill(-session, libc::SIGKILL) };
+        let _ = leader.wait();
+
+        assert_ne!(child, 0, "the walk never paused");
+        assert!(
+            child_running,
+            "the forked child should still run in the session"
+        );
+        assert!(
+            !clean.unwrap(),
+            "a session with a running process was taken as clean"
+        );
     }
 }
