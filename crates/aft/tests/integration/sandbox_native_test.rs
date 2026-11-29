@@ -1350,3 +1350,139 @@ fn native_sandbox_pty_denies_outside_write_and_renders_screen() {
 
     assert!(aft.shutdown().success());
 }
+
+/// A gated PTY launch (here gated by a memory cap) started through the native
+/// sandbox launcher still receives its start-gate token, starts on it, and
+/// keeps both the token and its terminal echo out of every output surface. On
+/// Linux the launcher's own warning line comes before the echo and must stay.
+#[test]
+fn native_sandbox_gated_pty_starts_on_its_token_and_hides_it() {
+    skip_if_landlock_absent!();
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("project");
+    let storage = fixture.path().join("artifacts");
+    let home = fixture.path().join("home");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let mut aft = AftProcess::spawn_with_env(&[("HOME", OsStr::new(&home))]);
+    let configured = aft.send(
+        &json!({
+            "id": "configure-native-gated-pty",
+            "command": "configure",
+            "harness": "opencode",
+            "project_root": &project,
+            "storage_dir": &storage,
+            "bash_permissions": true,
+            "config": user_config(json!({
+                "bash": { "background": true, "rewrite": true, "memory_limit_mib": 512 },
+                "sandbox": { "profile": { "worker": "strict", "head": "strict" } }
+            })),
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        configured["success"], true,
+        "configure failed: {configured:?}"
+    );
+
+    let launch = aft.send(
+        &json!({
+            "id": "native-gated-pty",
+            "method": "bash",
+            "session_id": "native-sandbox-session",
+            "params": {
+                "command": "printf 'gate-variable:%s\\n' \"${AFT_PTY_LAUNCH_GATE-unset}\"",
+                "pty": true,
+                "permissions_requested": true,
+                "compressed": false,
+            },
+        })
+        .to_string(),
+    );
+    assert_eq!(launch["success"], true, "PTY launch failed: {launch:?}");
+    let task_id = launch["task_id"].as_str().expect("PTY task id");
+    let raw = wait_for_terminal(&mut aft, task_id, None);
+    let screen = status(&mut aft, task_id, Some("screen"));
+    assert_eq!(
+        raw["status"], "completed",
+        "gated PTY did not start: {raw:?}"
+    );
+    assert_eq!(raw["exit_code"], 0, "gated PTY did not start: {raw:?}");
+    let rendered = format!("{raw}\n{screen}");
+    assert!(
+        rendered.contains("Memory cap:"),
+        "the launch was not memory-capped, so not gated: {raw:?}"
+    );
+    let output = raw["output"].as_str().unwrap_or_default();
+    assert!(
+        output.contains("gate-variable:unset"),
+        "the command did not run, or inherited the gate token: {raw:?}"
+    );
+    // The token is 32 lowercase hex characters; no output surface may show it.
+    let is_token = |word: &str| {
+        word.len() == 32
+            && word
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    for surface in [
+        output,
+        screen["pty_screen"].as_str().unwrap_or_default(),
+        screen["output"].as_str().unwrap_or_default(),
+    ] {
+        assert!(
+            !surface
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(is_token),
+            "the gate token reached the output: {surface:?}"
+        );
+    }
+    let log = storage_pty_logs(&storage);
+    assert!(
+        !log.is_empty(),
+        "no PTY capture file found under {storage:?}"
+    );
+    for (path, bytes) in &log {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(
+            !text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(is_token),
+            "the gate token reached the capture file {path:?}: {text:?}"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    assert!(
+        output.contains("sandbox-launch: "),
+        "the launcher's warning line before the echo was dropped: {raw:?}"
+    );
+
+    assert!(aft.shutdown().success());
+}
+
+/// Every PTY capture file (`pty`, or `<task>.pty` in the flat layout) under
+/// the storage directory.
+fn storage_pty_logs(storage: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut pending = vec![storage.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().is_some_and(|name| name == "pty")
+                || path.extension().is_some_and(|extension| extension == "pty")
+            {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    found.push((path, bytes));
+                }
+            }
+        }
+    }
+    found
+}

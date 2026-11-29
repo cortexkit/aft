@@ -61,16 +61,35 @@ pub(crate) fn release_line(token: &str) -> Vec<u8> {
 /// Removes the terminal's echo of the release line from the start of a gated
 /// PTY's output.
 ///
-/// Only the first line is considered. Bytes are held back, at most the token
-/// length plus two, while they could still be the echo; the line is dropped
-/// only if it is exactly the token followed by `\r\n` or `\n`. Anything else
-/// releases every held byte unchanged and in order, and later output (even a
-/// later copy of the token) always passes through.
+/// Output can come before the echo: the sandbox launcher, for one, reports
+/// unenforceable rules on the terminal before it execs the gate. The command
+/// itself cannot start before the gate has read the token, so every line ahead
+/// of the echo is wrapper output. The filter therefore checks each line start
+/// and drops the first line that is exactly the token followed by `\r\n` or
+/// `\n`, then disarms; earlier lines pass through unchanged and in order. At a
+/// line start it holds back at most the token length plus two bytes while they
+/// could still be the echo.
+///
+/// Wrapper output is short, so the filter gives up after
+/// [`MAX_LINES_BEFORE_ECHO`] lines or [`MAX_BYTES_BEFORE_ECHO`] bytes without
+/// the echo. The bound keeps the per-byte scan off long-running output when
+/// the echo never comes; past it everything passes through.
 pub(crate) struct ReleaseEchoFilter {
-    /// The token while the first line is undecided; `None` once decided.
+    /// The token while the filter is armed; `None` once disarmed.
     token: Option<Vec<u8>>,
+    /// Bytes at the start of the current line that could still be the echo.
     held: Vec<u8>,
+    at_line_start: bool,
+    lines_passed: usize,
+    bytes_passed: usize,
 }
+
+/// Lines of output allowed ahead of the release echo before the filter stops
+/// looking for it.
+pub(crate) const MAX_LINES_BEFORE_ECHO: usize = 8;
+/// Bytes of output allowed ahead of the release echo before the filter stops
+/// looking for it.
+pub(crate) const MAX_BYTES_BEFORE_ECHO: usize = 4096;
 
 enum Decision {
     Holding,
@@ -83,39 +102,66 @@ impl ReleaseEchoFilter {
         Self {
             token: Some(token.as_bytes().to_vec()),
             held: Vec::with_capacity(token.len() + 2),
+            at_line_start: true,
+            lines_passed: 0,
+            bytes_passed: 0,
         }
     }
 
-    /// Feeds one read of PTY output and returns the bytes to capture. While the
-    /// first line is undecided this can be empty.
+    /// Feeds one read of PTY output and returns the bytes to capture. While a
+    /// line start is undecided this can be empty.
     pub(crate) fn filter<'a>(&mut self, chunk: &'a [u8]) -> Cow<'a, [u8]> {
         if self.token.is_none() {
             return Cow::Borrowed(chunk);
         }
+        let mut output = Vec::new();
         for (index, &byte) in chunk.iter().enumerate() {
-            self.held.push(byte);
-            match self.decide() {
-                Decision::Holding => {}
-                Decision::Echo => {
-                    self.token = None;
-                    self.held.clear();
-                    return Cow::Borrowed(&chunk[index + 1..]);
+            if self.at_line_start {
+                self.held.push(byte);
+                match self.decide() {
+                    Decision::Holding => continue,
+                    Decision::Echo => {
+                        self.disarm();
+                        output.extend_from_slice(&chunk[index + 1..]);
+                        return Cow::Owned(output);
+                    }
+                    Decision::Output => {
+                        let held = std::mem::take(&mut self.held);
+                        self.pass(&held, &mut output);
+                    }
                 }
-                Decision::Output => {
-                    self.token = None;
-                    let mut output = std::mem::take(&mut self.held);
-                    output.extend_from_slice(&chunk[index + 1..]);
-                    return Cow::Owned(output);
-                }
+            } else {
+                self.pass(&[byte], &mut output);
+            }
+            if self.lines_passed >= MAX_LINES_BEFORE_ECHO
+                || self.bytes_passed >= MAX_BYTES_BEFORE_ECHO
+            {
+                self.disarm();
+                output.extend_from_slice(&chunk[index + 1..]);
+                return Cow::Owned(output);
             }
         }
-        Cow::Owned(Vec::new())
+        Cow::Owned(output)
     }
 
     /// Output ended: returns whatever is still held back.
     pub(crate) fn finish(&mut self) -> Vec<u8> {
         self.token = None;
         std::mem::take(&mut self.held)
+    }
+
+    fn disarm(&mut self) {
+        self.token = None;
+        self.held.clear();
+    }
+
+    /// Passes bytes that are not the echo and tracks where lines end. A
+    /// newline can only be the last byte: held bytes stop at the first one.
+    fn pass(&mut self, bytes: &[u8], output: &mut Vec<u8>) {
+        output.extend_from_slice(bytes);
+        self.bytes_passed += bytes.len();
+        self.lines_passed += bytes.iter().filter(|&&byte| byte == b'\n').count();
+        self.at_line_start = bytes.last() == Some(&b'\n');
     }
 
     fn decide(&self) -> Decision {
@@ -172,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn first_line_that_is_not_the_token_passes_through_unchanged() {
+    fn lines_that_are_not_the_token_pass_through_unchanged() {
         for output in [
             "\r\nafter blank line".to_string(),
             "plain output\r\n".to_string(),
@@ -191,14 +237,39 @@ mod tests {
     }
 
     #[test]
-    fn token_later_in_output_is_not_dropped() {
-        let output = format!("first\r\n{TOKEN}\r\nlast");
-        assert_eq!(run(&[output.as_bytes()]), output.as_bytes());
+    fn launcher_lines_before_the_echo_pass_and_the_echo_is_dropped() {
+        let warning = "sandbox-launch: unenforced=[socket_deny] nested_write_deny_paths=[]\r\n";
+        let output = format!("{warning}{TOKEN}\r\nout");
+        let bytes = output.as_bytes();
+        let expected = format!("{warning}out");
+        for split in 0..=bytes.len() {
+            let (head, tail) = bytes.split_at(split);
+            assert_eq!(run(&[head, tail]), expected.as_bytes(), "split at {split}");
+        }
+        let single: Vec<&[u8]> = bytes.chunks(1).collect();
+        assert_eq!(run(&single), expected.as_bytes());
+        // The token inside a line, rather than as a whole line, is not the echo.
+        let inline = format!("note {TOKEN}\r\n");
+        assert_eq!(run(&[inline.as_bytes()]), inline.as_bytes());
+    }
+
+    #[test]
+    fn token_after_the_echo_or_past_the_bound_passes_through() {
         let echoed_then_again = format!("{TOKEN}\r\n{TOKEN}\r\n");
         assert_eq!(
             run(&[echoed_then_again.as_bytes()]),
             format!("{TOKEN}\r\n").as_bytes()
         );
+
+        let lines = "line\r\n".repeat(MAX_LINES_BEFORE_ECHO - 1);
+        let within = format!("{lines}{TOKEN}\r\n");
+        assert_eq!(run(&[within.as_bytes()]), lines.as_bytes());
+        let past = format!("{lines}line\r\n{TOKEN}\r\n");
+        assert_eq!(run(&[past.as_bytes()]), past.as_bytes());
+
+        let long = format!("{}\r\n{TOKEN}\r\n", "x".repeat(MAX_BYTES_BEFORE_ECHO));
+        let chunks: Vec<&[u8]> = long.as_bytes().chunks(100).collect();
+        assert_eq!(run(&chunks), long.as_bytes());
     }
 
     #[test]
