@@ -1093,6 +1093,46 @@ fn case_insensitive_unicode_regex_agrees_between_indexed_and_fallback_grep() {
 }
 
 #[test]
+fn grep_tool_call_searches_existing_roots_when_another_is_missing() {
+    let project = setup_project(&[("src/hit.ts", "needle\n")]);
+    let mut aft = AftProcess::spawn();
+    let configured = send(
+        &mut aft,
+        json!({
+            "id": "configure",
+            "command": "configure",
+            "harness": "runner",
+            "project_root": project.path(),
+        }),
+    );
+    assert_eq!(configured["success"], true, "{configured}");
+
+    let response = send(
+        &mut aft,
+        json!({
+            "id": "new-wire",
+            "command": "tool_call",
+            "name": "grep",
+            "arguments": {
+                "pattern": "needle",
+                "path": [project.path().join("src"), project.path().join("missing-dir")],
+            },
+        }),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["total_matches"], 1, "{response}");
+    assert_eq!(response["complete"], false, "{response}");
+    let text = response["text"].as_str().expect("rendered grep response");
+    assert!(text.contains("src/hit.ts:1"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line == "Skipped 1 path not found: missing-dir"),
+        "{text}"
+    );
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn tool_call_grep_case_is_honored_in_index_and_walk() {
     let project = setup_project(&[("src/cases.txt", "CaseNeedle\nCASENEEDLE\n")]);
     let request = |case_sensitive: Option<Value>| {
