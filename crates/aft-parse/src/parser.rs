@@ -9563,6 +9563,19 @@ mod tests {
     }
 
     #[test]
+    fn nix_signature_folds_whitespace_inside_interpolation_bodies() {
+        // The interpolation body is code, not string content: its runs of
+        // whitespace fold even though it sits inside a quoted default.
+        let symbols = nix_symbols("{ f = { x ? \"${ f  a  b }\" }: x; }");
+        let f = symbols.iter().find(|symbol| symbol.name == "f").unwrap();
+        assert_eq!(
+            f.signature.as_deref(),
+            Some("f = { x ? \"${ f a b }\" }:"),
+            "the interpolation body must fold as code"
+        );
+    }
+
+    #[test]
     fn nix_flake_outline_nests_outputs_one_level() {
         let source = "{\n  outputs = inputs@{ self, nixpkgs }: {\n    devShells.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.mkShell { };\n  };\n}\n";
         let symbols = nix_symbols(source);
