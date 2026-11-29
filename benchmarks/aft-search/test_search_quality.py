@@ -944,7 +944,7 @@ class EngineUnwiredGateTests(unittest.TestCase):
                 self.assertEqual(resolved["slice_class"], "engine_unwired")
                 self.assertFalse(missing_ranking)
 
-        descriptor = json.loads(descriptor_path.with_name("crate-split-step5.json").read_text())
+        descriptor = json.loads(descriptor_path.with_name("train-crate-split-step5.json").read_text())
         self.assertIn("harness-goldens", descriptor["fixtures"])
         for crate in ("aft-inspect", "aft-github"):
             path = f"crates/{crate}/src/lib.rs"
