@@ -126,6 +126,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends lld
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
+      # GitHub's Intel macOS runner has 4 cores and 14 GB. Four parallel rustc
+      # processes building these test binaries can exhaust its memory, and the
+      # runner then drops off mid-build ("lost communication with the server").
+      # Two jobs keep the peak under the limit at the cost of build time.
+      - name: Limit parallel compiles on Intel macOS
+        if: matrix.os == 'macos-26-intel'
+        run: echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+
       - name: Loader state and compile tests
         run: |
           args=(--locked --features wasm-grammars,test-hooks -p agent-file-tools -p aft-engine -p aft-base -p aft-db -p aft-edit -p aft-index -p aft-tools --lib -- grammar_)
