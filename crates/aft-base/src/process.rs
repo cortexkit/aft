@@ -191,7 +191,7 @@ pub mod test_hooks {
     /// it reads any of them. A test uses it to change the group exactly
     /// between the two steps.
     #[cfg(target_os = "linux")]
-    pub(crate) fn with_walk_pause<T>(pause: impl FnOnce() + 'static, run: impl FnOnce() -> T) -> T {
+    pub fn with_walk_pause<T>(pause: impl FnOnce() + 'static, run: impl FnOnce() -> T) -> T {
         struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -204,7 +204,7 @@ pub mod test_hooks {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn walk_enumerated() {
+    pub fn walk_enumerated() {
         let pause = WALK_PAUSE.with(|slot| slot.borrow_mut().take());
         if let Some(pause) = pause {
             pause();
