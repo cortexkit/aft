@@ -1122,8 +1122,12 @@ fn grep_tool_call_searches_existing_roots_when_another_is_missing() {
     assert_eq!(response["success"], true, "{response}");
     assert_eq!(response["total_matches"], 1, "{response}");
     assert_eq!(response["complete"], false, "{response}");
+    assert_eq!(
+        response["matches"][0]["file"],
+        canonical_path_string(&project.path().join("src/hit.ts"))
+    );
+    assert_eq!(response["matches"][0]["line"], 1);
     let text = response["text"].as_str().expect("rendered grep response");
-    assert!(text.replace('\\', "/").contains("src/hit.ts:1"), "{text}");
     assert!(
         text.lines()
             .any(|line| line == "Skipped 1 path not found: missing-dir"),
@@ -1150,6 +1154,18 @@ fn grep_tool_call_searches_existing_roots_when_another_is_missing() {
             .any(|line| line == "Skipped 2 paths not found: missing-first, missing-last"),
         "{direct}"
     );
+
+    let raw_string = send(
+        &mut aft,
+        json!({
+            "id": "direct-string",
+            "command": "grep",
+            "pattern": "needle",
+            "path": "src missing-dir",
+        }),
+    );
+    assert_eq!(raw_string["success"], false, "{raw_string}");
+    assert_eq!(raw_string["code"], "path_not_found", "{raw_string}");
 
     for path in [
         json!("missing-dir"),
