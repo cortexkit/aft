@@ -138,19 +138,34 @@ impl AstGrepLang {
             // parse. Match the member inside an attrset context instead: the
             // selector scopes the pattern to that member's own kind, which
             // keeps sibling bindings intact on replace.
-            return Pattern::try_new(pattern, self.clone()).or_else(|_| {
-                // Comments carry no match semantics; strip them (outside
-                // string contents) before building the attrset context, so
-                // `$A = true; # note` matches like `$A = true;`.
-                let stripped = nix_pattern_without_comments(pattern);
-                let context = format!("{{ {stripped} }}");
-                match nix_wrapper_selector(&context) {
-                    Some(selector) => Pattern::contextual(&context, selector, self.clone()),
-                    // Several members would each match on their own, silently
-                    // widening or narrowing what the user asked for.
-                    None => Err(PatternError::Parse(pattern.to_string())),
-                }
-            });
+            // Fail closed on error recovery: ast-grep-core 0.41.1 checks
+            // neither `Pattern::try_new` nor `Pattern::contextual` for parse
+            // errors (pattern.rs builds from whatever tree-sitter recovery
+            // produced), so a `$` run the converter leaves verbatim in code
+            // would compile into the recovered subtree — `$name = true;`
+            // silently matched the literal `name = true;`. A pattern is
+            // accepted only when the text ast-grep parses is error-free.
+            return Pattern::try_new(pattern, self.clone())
+                .and_then(|compiled| {
+                    if nix_pattern_parses_cleanly(&nix_pre_process_pattern(pattern)) {
+                        Ok(compiled)
+                    } else {
+                        Err(PatternError::Parse(pattern.to_string()))
+                    }
+                })
+                .or_else(|_| {
+                    // Comments carry no match semantics; strip them (outside
+                    // string contents) before building the attrset context, so
+                    // `$A = true; # note` matches like `$A = true;`.
+                    let stripped = nix_pattern_without_comments(pattern);
+                    let context = format!("{{ {stripped} }}");
+                    match nix_wrapper_selector(&context) {
+                        Some(selector) => Pattern::contextual(&context, selector, self.clone()),
+                        // Several members would each match on their own, silently
+                        // widening or narrowing what the user asked for.
+                        None => Err(PatternError::Parse(pattern.to_string())),
+                    }
+                });
         }
 
         if matches!(self, Self::Pascal) {
@@ -324,58 +339,21 @@ fn nix_pattern_without_comments(pattern: &str) -> String {
     }
     out
 }
-/// Replace ast-grep metavariables with an ordinary identifier so the grammar
-/// can parse the pattern without its metavariable sentinels. String-aware,
-/// like `nix_pre_process_pattern`: a `$` in string or comment bytes is
-/// literal content — the indented-string escape `''$HOME` is the sharp case,
-/// where rewriting the `$` turns the escape pair into a closing delimiter
-/// and the string frame collapses — so only code-position `$` runs (from
-/// `nix_lex_code_states`) are stand-in candidates.
-fn nix_pattern_without_meta_variables(pattern: &str) -> String {
-    let bytes = pattern.as_bytes();
-    let states = crate::ast_grep_hints::nix_lex_code_states(bytes);
-    let mut plain = String::with_capacity(pattern.len());
-    let mut chars = pattern.char_indices().peekable();
-    while let Some((offset, character)) = chars.next() {
-        if character != '$' || !states[offset] {
-            plain.push(character);
-            continue;
-        }
-        let mut run = 1;
-        while chars.peek().is_some_and(|&(_, next)| next == '$') {
-            chars.next().expect("peeked");
-            run += 1;
-        }
-        if chars.peek().is_some_and(|&(_, next)| next == '{') {
-            // `$` is never a metavariable when `{` follows: the lexer treats
-            // `$$` as a literal-dollar pair and the last `$` opens a `${ … }`
-            // interpolation, which is exactly what `f = "$$${expr}";` needs.
-            // Collapsing the run here deleted the interpolation opener.
-            for _ in 0..run {
-                plain.push('$');
-            }
-            continue;
-        }
-        let mut has_name = false;
-        while chars
-            .peek()
-            .is_some_and(|&(_, next)| next.is_alphanumeric() || next == '_')
-        {
-            // `'` is deliberately excluded: it can both continue a Nix
-            // identifier and close an indented-string delimiter (`''`), and
-            // greediness here ate the closing delimiter of `''echo $out''`,
-            // rejecting a valid pattern. Metavariable names never contain
-            // `'`, so stopping early keeps string bodies intact.
-            chars.next().expect("peeked");
-            has_name = true;
-        }
-        if run == 1 && !has_name {
-            plain.push('$');
-        } else {
-            plain.push_str("_aft_meta");
-        }
+/// Whether `source` parses as error-free Nix. Used to fail closed: a pattern
+/// whose processed text only "parses" through tree-sitter's error recovery
+/// describes the recovered bytes, not what the user wrote, and would match
+/// code no reading of the pattern intends.
+fn nix_pattern_parses_cleanly(source: &str) -> bool {
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_nix::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
     }
-    plain
+    parser
+        .parse(source, None)
+        .is_some_and(|tree| !tree.root_node().has_error())
 }
 
 /// Rewrite `$`-dialect metavariables into Nix's `_` expando only where the
@@ -429,12 +407,19 @@ fn nix_pre_process_pattern(query: &str) -> String {
 /// Node-kind names here couple to the tree-sitter-nix version, as in the
 /// parser.rs Nix block head.
 fn nix_wrapper_selector(source: &str) -> Option<&'static str> {
-    let plain = nix_pattern_without_meta_variables(source);
+    // Gate on the exact text ast-grep will build the pattern from:
+    // `Pattern::contextual` runs `pre_process_pattern` on this same context,
+    // so checking the processed text here means the selector counts members
+    // in the identical, error-free tree the pattern comes from. A stand-in
+    // more permissive than the real converter is what let `$name = true;`
+    // through earlier: the gate saw a clean stand-in while the real doc was
+    // an error-recovery soup that `contextual` accepted blindly.
+    let processed = nix_pre_process_pattern(source);
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_nix::LANGUAGE.into())
         .ok()?;
-    let tree = parser.parse(&plain, None)?;
+    let tree = parser.parse(&processed, None)?;
     let root = tree.root_node();
     if root.has_error() {
         return None;
@@ -1039,8 +1024,9 @@ mod tests {
             .map(|n| n.text().to_string())
             .collect();
         assert_eq!(matched, vec![r##"script = "$$${a}";"##]);
-        // The stand-in is still a plain literal: a target with the stand-in's
-        // replacement text must not be matched by the escaped-dollar pattern.
+        // The wrapper gate's metavariable replacement text must never leak
+        // into matching: a target spelled like the old stand-in must not be
+        // matched by the escaped-dollar pattern.
         let grep = lang.ast_grep(r##"{ script = "_aft_meta{a}"; }"##);
         let wrong: Vec<String> = grep
             .root()
@@ -1094,6 +1080,57 @@ mod tests {
             vec![r"script = ''echo ''$HOME # note'';"],
             "the metavariable binds the name, the escaped dollar stays literal"
         );
+    }
+
+    #[test]
+    fn nix_unusable_dollar_runs_fail_closed_instead_of_resilencing() {
+        // Review round: ast-grep 0.41.1 checks no pattern path for parse
+        // errors (`try_new`/`contextual` build from whatever recovery
+        // produced, pattern.rs). A `$` run the real converter leaves
+        // verbatim in code (`$name`, `$cafe` — lower-case, so not a
+        // metavariable; `$$` before `;`) therefore reached the wrapper gate
+        // only through the stand-in's collapse: the pattern compiled and
+        // matched the *recovered* bytes — `$name = true;` silently matched
+        // the literal name `name = true;`. Such patterns must be rejected.
+        use ast_grep_core::tree_sitter::LanguageExt;
+        let lang = AstGrepLang::Nix;
+        for pattern in ["$name = true;", "$cafe = 1;", "f = $$;"] {
+            let compiled = lang.compile_pattern(pattern);
+            assert!(
+                compiled.is_err(),
+                "{pattern} must not compile: {compiled:?}"
+            );
+        }
+        // Well-formed metavariables are untouched.
+        let pattern = lang
+            .compile_pattern("$A = true;")
+            .expect("upper-case metavariable compiles");
+        let grep = lang.ast_grep("{ a = true; b = false; }");
+        let matched: Vec<String> = grep
+            .root()
+            .find_all(&pattern)
+            .map(|n| n.text().to_string())
+            .collect();
+        assert_eq!(matched, vec!["a = true;"]);
+    }
+
+    #[test]
+    fn nix_ellipsis_run_before_brace_still_compiles_and_matches() {
+        // The `{`-guard on `$` runs must not swallow a bare `$$$` ellipsis
+        // that sits flush against an attrset (no nixfmt space): the real
+        // converter turns `$$$` into the `___` expando whatever follows it.
+        use ast_grep_core::tree_sitter::LanguageExt;
+        let lang = AstGrepLang::Nix;
+        let pattern = lang
+            .compile_pattern("x = f $$$ {};")
+            .expect("ellipsis before a brace compiles");
+        let grep = lang.ast_grep("{ x = f y {}; other = 1; }");
+        let matched: Vec<String> = grep
+            .root()
+            .find_all(&pattern)
+            .map(|n| n.text().to_string())
+            .collect();
+        assert_eq!(matched, vec!["x = f y {};"]);
     }
 
     #[test]
