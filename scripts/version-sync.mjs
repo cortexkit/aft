@@ -283,13 +283,43 @@ results.push(updateCargoToml(subcPath, version, dryRun));
 results.push(updateCargoPathDep(basePath, "aft-store", version, dryRun));
 results.push(updateCargoPathDep(basePath, "secret-rules", version, dryRun));
 results.push(updateCargoPathDep(dbPath, "aft-base", version, dryRun));
-results.push(updateCargoPathDep(dbPath, "aft-store", version, dryRun));
 results.push(updateCargoPathDep(parsePath, "aft-base", version, dryRun));
 results.push(updateCargoPathDep(parsePath, "aft-store", version, dryRun));
+for (const dep of ["aft-base", "aft-db", "aft-parse", "aft-store"]) {
+  results.push(updateCargoPathDep(editPath, dep, version, dryRun));
+}
+for (const dep of ["aft-base", "aft-db", "aft-edit", "aft-parse", "aft-store", "secret-rules"]) {
+  results.push(updateCargoPathDep(indexPath, dep, version, dryRun));
+}
+for (const dep of ["aft-base", "aft-db", "aft-edit", "aft-index", "aft-parse", "aft-store"]) {
+  results.push(updateCargoPathDep(inspectPath, dep, version, dryRun));
+}
+for (const dep of ["aft-base", "aft-db", "aft-edit", "aft-store"]) {
+  results.push(updateCargoPathDep(githubPath, dep, version, dryRun));
+}
 for (const dep of [
   "aft-base",
   "aft-db",
+  "aft-edit",
+  "aft-github",
+  "aft-index",
+  "aft-inspect",
   "aft-parse",
+  "aft-store",
+  "aft-tokenizer",
+  "secret-rules",
+]) {
+  results.push(updateCargoPathDep(shellPath, dep, version, dryRun));
+}
+for (const dep of [
+  "aft-base",
+  "aft-db",
+  "aft-edit",
+  "aft-github",
+  "aft-index",
+  "aft-inspect",
+  "aft-parse",
+  "aft-shell",
   "aft-store",
   "aft-tokenizer",
   "secret-rules",
