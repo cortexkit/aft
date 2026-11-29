@@ -731,7 +731,7 @@ pub fn blob_from_record(record: &ContentRecord) -> Result<CallgraphBlob, Manifes
                 .as_deref()
                 .map(|bytes| {
                     serde_json::from_slice(bytes)
-                        .map(Arc::new)
+                        .map(std::sync::Arc::new)
                         .map_err(|err| ManifestJoinError::InvalidBlob(err.to_string()))
                 })
                 .transpose()?,
