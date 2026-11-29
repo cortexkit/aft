@@ -142,7 +142,6 @@ export const V2_SCHEMA_PROJECTION_EXCLUSIONS = {
   // companions (bash_status, bash_kill, bash_write) are in the module catalog.
   projection_only: ["bash_watch"],
   schema_only: ["powershell"],
-  host_catalog_only: ["status"],
 } as const;
 
 function canonicalToolName(name: string): string {
@@ -440,7 +439,6 @@ export function deriveSchemaProjection(
   const projection = new Set(Object.keys(schemas).map(canonicalToolName));
   for (const tool of V2_SCHEMA_PROJECTION_EXCLUSIONS.projection_only) projection.add(tool);
   for (const tool of V2_SCHEMA_PROJECTION_EXCLUSIONS.schema_only) projection.delete(tool);
-  for (const tool of V2_SCHEMA_PROJECTION_EXCLUSIONS.host_catalog_only) projection.delete(tool);
   if (platform === "win32") projection.add("powershell");
   return [...projection].sort();
 }
@@ -472,18 +470,9 @@ function inventoryFromProjection(
   assertExactExclusions(
     "schema-only tools",
     difference(schemaInventory, projection),
-    [
-      ...V2_SCHEMA_PROJECTION_EXCLUSIONS.schema_only,
-      ...V2_SCHEMA_PROJECTION_EXCLUSIONS.host_catalog_only,
-    ],
+    V2_SCHEMA_PROJECTION_EXCLUSIONS.schema_only,
   );
-  return [
-    ...new Set([
-      ...projection,
-      ...V2_SCHEMA_PROJECTION_EXCLUSIONS.schema_only,
-      ...V2_SCHEMA_PROJECTION_EXCLUSIONS.host_catalog_only,
-    ]),
-  ].sort();
+  return [...new Set([...projection, ...V2_SCHEMA_PROJECTION_EXCLUSIONS.schema_only])].sort();
 }
 
 export function validateInventory(
@@ -530,22 +519,7 @@ function validateScenarioRows(
     const key = `${scenario.tool}/${scenario.trajectory}`;
     byParent.set(key, [...(byParent.get(key) ?? []), scenario]);
   }
-  const statusUnavailableReason = "n/a:host-catalog-transcript-no-model-callable-status-tool";
-  const hostCatalogOnly = new Set<string>(V2_SCHEMA_PROJECTION_EXCLUSIONS.host_catalog_only);
   for (const row of matrix.rows) {
-    if (hostCatalogOnly.has(row.tool)) {
-      for (const trajectory of TRAJECTORIES) {
-        const classification = row.trajectories[trajectory];
-        if (
-          trajectory === "T6"
-            ? classification !== "n/a:no-list-surface"
-            : classification !== statusUnavailableReason
-        ) {
-          fail("matrix_invalid", `${row.tool}/${trajectory} must name the host catalog transcript`);
-        }
-      }
-      continue;
-    }
     if (observationOnly && !coveredTools.has(row.tool)) continue;
     for (const trajectory of TRAJECTORIES) {
       const key = `${row.tool}/${trajectory}`;
@@ -563,9 +537,6 @@ function validateScenarioRows(
     }
   }
   for (const scenario of scenarios) {
-    if (hostCatalogOnly.has(scenario.tool)) {
-      fail("matrix_invalid", `model-uncallable host catalog row has scripted scenario: ${scenario.id}`);
-    }
     const row = matrix.rows.find((candidate) => candidate.tool === scenario.tool);
     if (!row) fail("matrix_invalid", `scenario names tool outside matrix: ${scenario.id}`);
     if (row.trajectories[scenario.trajectory].startsWith("n/a:")) {
@@ -626,7 +597,6 @@ async function validateT5Inventory(
   for (const tool of declared)
     if (!derived.has(tool)) fail("matrix_invalid", `${tool}/T5 lacks background parameter`);
   for (const row of matrix.rows) {
-    if (V2_SCHEMA_PROJECTION_EXCLUSIONS.host_catalog_only.includes(row.tool as "status")) continue;
     if (row.tool === "powershell" && matrix.platform === "linux") continue;
     const classification = row.trajectories.T5;
     if (derived.has(row.tool) && classification === "n/a:no-background-capability") {
@@ -1064,7 +1034,9 @@ export async function deriveMutatingTools(repoRoot: string): Promise<Set<string>
       );
       const executionPrefix = source.slice(Math.max(0, functionStart), match.index);
       if (/askEditPermission\s*\(|permission:\s*["']edit["']/.test(executionPrefix)) {
-        derived.add(canonicalToolName(match[1]));
+        // The hoisted tool still dispatches apply_patch internally; the V2
+        // host offers patch. Translate only here, not in the inventory check.
+        derived.add(match[1] === "apply_patch" ? "patch" : canonicalToolName(match[1]));
       }
     }
   }

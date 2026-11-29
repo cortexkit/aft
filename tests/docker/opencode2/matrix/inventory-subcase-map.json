@@ -14,8 +14,8 @@
       "subcase_prefix": "write"
     },
     "apply_patch": {
-      "tool": "apply_patch",
-      "subcase_prefix": "apply_patch"
+      "tool": "patch",
+      "subcase_prefix": "patch"
     },
     "aft_delete": {
       "tool": "delete",
