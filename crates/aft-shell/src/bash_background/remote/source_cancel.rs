@@ -314,8 +314,9 @@ pub(super) fn request_cancel(remote: &mut RemoteTask, paths: &TaskPaths, owed: b
 
 const REMOTE_PLACEMENT_CANCEL_WAIT: Duration = Duration::from_secs(2 * 60);
 pub(super) const KILL_UNCONFIRMED_NOTE: &str = "killed; the runner did not confirm cancellation within 2 minutes, so the job may still run on the build server; don't rerun it unless you have checked";
+pub(super) const PLACEMENT_CANCEL_UNCONFIRMED_NOTE: &str =
+    "cancelled before start; runner did not confirm cancellation";
 pub(super) const REMOTE_PLACEMENT_CANCEL_ACK_WAIT: Duration = Duration::from_secs(5);
-const REMOTE_LATE_TERMINAL_DRAIN: Duration = Duration::from_secs(5);
 
 pub(super) fn unstarted_job(remote: &RemoteTask) -> bool {
     remote.job_id.is_some()
@@ -364,6 +365,15 @@ pub(super) fn runner_wall_now_ms(_root: Option<&Path>) -> u64 {
 pub(super) enum KillDeadline {
     Unstarted,
     Unconfirmed,
+}
+
+impl KillDeadline {
+    pub(super) fn unconfirmed_note(self) -> &'static str {
+        match self {
+            Self::Unstarted => PLACEMENT_CANCEL_UNCONFIRMED_NOTE,
+            Self::Unconfirmed => KILL_UNCONFIRMED_NOTE,
+        }
+    }
 }
 
 pub(super) async fn wait_kill_deadline(task: &BgTask) -> KillDeadline {
@@ -415,32 +425,6 @@ pub(super) async fn wait_runner_deadline(_root: Option<&Path>, deadline_ms: u64,
     }
     let remaining = deadline_ms.saturating_sub(unix_millis());
     tokio::time::sleep(Duration::from_millis(remaining).min(cap)).await;
-}
-
-pub(super) async fn discard_late_terminal(mut stream: exec::RemoteStream, task: &BgTask) {
-    // Briefly read any remaining runner records without updating the saved
-    // result or opening another attach request after local completion.
-    let mut probe = CancelProbe::default();
-    let _ = tokio::time::timeout(REMOTE_LATE_TERMINAL_DRAIN, async {
-        loop {
-            let progress = stream.next(&mut probe).await;
-            if let Some(terminal) = probe.terminal.as_ref() {
-                crate::slog_info!(
-                    "runon: discarded late runner terminal task_id={} job_id={}",
-                    task.task_id,
-                    terminal.job_id,
-                );
-                break;
-            }
-            if !matches!(
-                progress,
-                Ok(StreamProgress::AdmissionProgress | StreamProgress::Record)
-            ) {
-                break;
-            }
-        }
-    })
-    .await;
 }
 
 /// Collect runner terminal proof without writing task artifacts.

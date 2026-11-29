@@ -110,7 +110,7 @@ pub(super) enum RemoteFinish {
     Runner(Verdict),
     AdmissionExpired,
     AdmissionUnconfirmed,
-    KillUnconfirmed,
+    KillUnconfirmed(source_cancel::KillDeadline),
 }
 
 impl RemoteFinish {
@@ -126,10 +126,10 @@ impl RemoteFinish {
                 None,
                 Some(admission::ADMISSION_UNCONFIRMED_NOTE.into()),
             ),
-            Self::KillUnconfirmed => (
+            Self::KillUnconfirmed(deadline) => (
                 BgTaskStatus::FateUnknown,
                 None,
-                Some(source_cancel::KILL_UNCONFIRMED_NOTE.into()),
+                Some(deadline.unconfirmed_note().into()),
             ),
         }
     }
@@ -242,22 +242,11 @@ pub(super) fn run(
                     };
                     match result {
                         WorkerEnd::Runner(result) => return result,
-                        WorkerEnd::KillDeadline(source_cancel::KillDeadline::Unstarted) => {
-                            registry.remote_terminal_with_note(
-                                &task,
-                                Verdict::Cancelled,
-                                None,
-                                Some("cancelled before start; runner did not confirm cancellation"),
-                            );
-                            if let Some(stream) = active.stream.take() {
-                                source_cancel::discard_late_terminal(stream, &task).await;
-                            }
-                        }
-                        WorkerEnd::KillDeadline(source_cancel::KillDeadline::Unconfirmed) => {
+                        WorkerEnd::KillDeadline(deadline) => {
                             if let Some(sink) = active.sink.as_mut() {
                                 let _ = sink.checkpoint_progress();
                             }
-                            registry.remote_terminal_with_note(&task, RemoteFinish::KillUnconfirmed, None, None);
+                            registry.remote_terminal_with_note(&task, RemoteFinish::KillUnconfirmed(deadline), None, None);
                             terminal_proof::follow(&registry, &task, &mut active).await;
                         }
                         WorkerEnd::AdmissionExpired(job_id) => {

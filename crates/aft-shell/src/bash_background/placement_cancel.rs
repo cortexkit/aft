@@ -366,16 +366,11 @@ async fn wait_for_job(task: &BgTask, started: bool) {
 }
 
 #[tokio::test]
-async fn remote_cancel_placement_stall_finishes_locally() {
+async fn remote_cancel_placement_stall_finishes_locally_then_records_late_exit_once() {
     let daemon = stalled_runner(false).await;
     let dir = tempfile::tempdir().unwrap();
     let clock = PausedReattachClock::new(dir.path());
     let registry = registry();
-    let logs = Arc::new(Mutex::new(Vec::new()));
-    remote_launch_log_captures()
-        .lock()
-        .unwrap()
-        .insert(canonicalized_path(dir.path()), logs.clone());
     let task_id = start(&registry, dir.path(), daemon.connection.clone());
     let task = registry.task(&task_id).unwrap();
     wait_for_job(&task, false).await;
@@ -399,13 +394,19 @@ async fn remote_cancel_placement_stall_finishes_locally() {
     let done = tokio::time::timeout(Duration::from_secs(3), terminal(&registry, &task_id))
         .await
         .expect("an unconfirmed placement cancellation must finish after the bounded wait");
-    assert_eq!(done.info.status, BgTaskStatus::Killed);
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
     assert!(done.output_preview.contains(UNCONFIRMED), "{done:?}");
     assert!(!done.output_preview.contains("ran remotely"), "{done:?}");
     assert_eq!(
         kill.await.unwrap().unwrap().info.status,
-        BgTaskStatus::Killed
+        BgTaskStatus::FateUnknown
     );
+    let saved = read_task(&task.paths.json).unwrap();
+    let remote = saved.remote.unwrap();
+    assert!(!remote.accepted);
+    assert!(remote.cancel_pending);
+    assert!(owed_cancel_marker(&task.paths).unwrap().is_file());
+    daemon.wait_for_requests("exec.cancel", 2).await;
     let completions = wait_for("local cancellation must be delivered", || {
         let completions = registry.drain_completions_for_session(Some("session"));
         (!completions.is_empty()).then_some(completions)
@@ -420,21 +421,25 @@ async fn remote_cancel_placement_stall_finishes_locally() {
 
     daemon.completion_gate.notify_one();
     remote_worker_exited(&task_id).await;
-    let logs = logs.lock().unwrap();
-    assert!(
-        logs.iter().any(|line| line.contains(&format!(
-            "discarded late runner terminal task_id={task_id} job_id={}",
-            id()
-        ))),
-        "{logs:?}"
-    );
     assert!(registry
         .drain_completions_for_session(Some("session"))
         .is_empty());
     let saved = read_task(&task.paths.json).unwrap();
-    assert_eq!(saved.status, BgTaskStatus::Killed);
+    assert_eq!(saved.status, BgTaskStatus::Completed);
+    assert_eq!(saved.exit_code, Some(0));
     assert!(saved.completion_delivered);
-    assert!(saved.remote.unwrap().terminal.is_none());
+    let remote = saved.remote.unwrap();
+    assert_eq!(
+        exec::grade(&remote.terminal.unwrap()),
+        Verdict::Exited { code: 0 }
+    );
+    assert!(!remote.cancel_pending);
+    assert!(!owed_cancel_marker(&task.paths).unwrap().exists());
+    let snapshot = registry
+        .status(&task_id, "session", None, None, 1024)
+        .unwrap();
+    assert_eq!(snapshot.info.status, BgTaskStatus::Completed);
+    assert_eq!(snapshot.exit_code, Some(0));
 }
 
 #[tokio::test]
@@ -639,7 +644,7 @@ async fn remote_cancel_placement_stall_keeps_original_deadline_across_restart() 
     let done = tokio::time::timeout(Duration::from_secs(3), terminal(&restarted, &task_id))
         .await
         .expect("restarting AFT must not restart the cancellation wait");
-    assert_eq!(done.info.status, BgTaskStatus::Killed);
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
     assert!(done.output_preview.contains(UNCONFIRMED), "{done:?}");
     assert_eq!(exec_runs(&daemon).len(), 1);
 
@@ -652,8 +657,8 @@ async fn remote_cancel_placement_stall_keeps_original_deadline_across_restart() 
     let recovered = registry();
     recovered.replay_session(dir.path(), "session").unwrap();
     let done = terminal(&recovered, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Killed);
-    assert!(done.output_preview.contains(UNCONFIRMED), "{done:?}");
+    assert_eq!(done.info.status, BgTaskStatus::Completed);
+    assert_eq!(done.exit_code, Some(0));
     assert_eq!(
         remote_workers(&task_id).0,
         2,

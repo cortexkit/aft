@@ -4,7 +4,11 @@ pub(super) fn awaiting_proof(metadata: &PersistedTask) -> bool {
     metadata.status == BgTaskStatus::FateUnknown
         && matches!(
             metadata.status_reason.as_deref(),
-            Some(admission::ADMISSION_UNCONFIRMED_NOTE | source_cancel::KILL_UNCONFIRMED_NOTE)
+            Some(
+                admission::ADMISSION_UNCONFIRMED_NOTE
+                    | source_cancel::KILL_UNCONFIRMED_NOTE
+                    | source_cancel::PLACEMENT_CANCEL_UNCONFIRMED_NOTE
+            )
         )
 }
 

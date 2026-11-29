@@ -4635,7 +4635,7 @@ impl BgTaskRegistry {
         let finish = finish.into();
         let refused = matches!(&finish, RemoteFinish::Runner(Verdict::RunLocally { .. }));
         let unknown = matches!(&finish, RemoteFinish::Runner(Verdict::OutcomeUnknown));
-        let kill_unconfirmed = matches!(&finish, RemoteFinish::KillUnconfirmed);
+        let kill_unconfirmed = matches!(&finish, RemoteFinish::KillUnconfirmed(_));
         let cancel_owed = kill_unconfirmed || matches!(&finish, RemoteFinish::AdmissionUnconfirmed);
         let (status, code, mut reason) = finish.outcome(error);
         let (session_id, job_id, status_label, late_proof) = {

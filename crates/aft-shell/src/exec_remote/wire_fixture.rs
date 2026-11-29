@@ -705,9 +705,9 @@ pub(super) async fn daemon_with_route_restart(
                                 let (outcome, ran) = if matches!(script, Script::PlacementCancelStalls { started: true }) {
                                     replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap()));
                                     replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(0, 123, 1))).unwrap()));
-                                    (Outcome::OutcomeUnknown, Ran::Remote)
-                                } else {
-                                    (Outcome::Cancelled, Ran::None)
+                                     (Outcome::OutcomeUnknown, Ran::Remote)
+                                 } else {
+                                     (Outcome::Exit { code: 0 }, Ran::Remote)
                                 };
                                 let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), outcome, 0, 0, 0).with_ran(ran))).unwrap());
                                 let end = reply(FrameType::StreamEnd, Value::Null);
