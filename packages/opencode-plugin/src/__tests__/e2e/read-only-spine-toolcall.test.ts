@@ -134,9 +134,11 @@ export function runReadOnlySpineToolcallSuite(
         createToolContext(h),
       );
       expect(resultText(output)).toContain("tool_call_grep_marker");
-      expect(resultText(output).split("\n").filter((line) => line.includes("Skipped"))).toEqual([
-        "Skipped 1 path not found: missing-dir",
-      ]);
+      expect(
+        resultText(output)
+          .split("\n")
+          .filter((line) => line.includes("Skipped")),
+      ).toEqual(["Skipped 1 path not found: missing-dir"]);
       expect(typeof output === "object" && output.metadata?.complete).toBe(false);
     });
 
