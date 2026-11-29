@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cargo --version
-for selection in aft-engine:20 aft-tools:1; do
+for selection in aft-engine:21 aft-tools:1; do
   package=${selection%:*}
   expected=${selection#*:}
   inventory="$RUNNER_TEMP/task-scope-$package-inventory.txt"
@@ -36,4 +36,4 @@ if not summary.startswith(wanted):
     raise SystemExit(f'{package}: expected {expected} passed and zero skipped; got {summary or "no summary"}')
 PY
 done
-echo 'Systemd task-scope gate passed: 21 tests ran, zero skipped'
+echo 'Systemd task-scope gate passed: 22 tests ran, zero skipped'
