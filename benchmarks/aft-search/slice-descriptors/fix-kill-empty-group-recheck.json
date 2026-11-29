@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Process-group kill only: an empty group walk is confirmed by a second walk before the group counts as gone, locally and for remote shells. No search code, ranking input or reference changes."
+}
