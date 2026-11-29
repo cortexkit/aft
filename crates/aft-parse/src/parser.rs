@@ -9775,6 +9775,28 @@ mod tests {
     }
 
     #[test]
+    fn nix_identifier_starting_with_in_is_still_a_member() {
+        use crate::ast_grep_hints::detect_compile_error_hint;
+        use crate::ast_grep_lang::AstGrepLang;
+        let lang = AstGrepLang::Nix;
+        // `-` and `'` continue a Nix identifier, so `in-x`/`in'x` are binding
+        // names, not the `let … in` terminator. Their second member must still
+        // earn the multi-binding hint.
+        for pattern in ["$A = true; in-x = 1;", "$A = true; in'x = 1;"] {
+            assert!(
+                lang.compile_pattern(pattern).is_err(),
+                "{pattern} is two members"
+            );
+            let hint = detect_compile_error_hint(pattern, &lang)
+                .expect("a member named in-x / in'x still earns the hint");
+            assert!(
+                hint.contains("nix pattern must contain one binding or one inherit clause"),
+                "hint missing the exact wording: {hint}"
+            );
+        }
+    }
+
+    #[test]
     fn nix_wrapper_semicolons_do_not_claim_a_multi_binding_pattern() {
         use crate::ast_grep_hints::detect_pattern_hint;
         use crate::ast_grep_lang::AstGrepLang;

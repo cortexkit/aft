@@ -879,8 +879,7 @@ fn nix_pattern_has_multiple_bindings(src: &str) -> bool {
                     // `in` that terminates the let is not a sibling binding.
                     if c == b'i'
                         && bytes.get(j + 1) == Some(&b'n')
-                        && !matches!(bytes.get(j + 2),
-                            Some(w) if w.is_ascii_alphanumeric() || *w == b'_')
+                        && !matches!(bytes.get(j + 2), Some(&w) if nix_is_ident_cont(w))
                     {
                         i = j + 2;
                         continue;

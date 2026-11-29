@@ -1612,6 +1612,7 @@ mod tests {
         // Formal default position: a non-body child of the function header,
         // which the signature walk traverses for comment splicing.
         let src = format!("{{ root = {{ x ? {nest} }}: x; }}\n");
+        assert_nix_fixture_parses_clean(&src);
         let (names, todo_at_core, root_signature) = std::thread::Builder::new()
             .name("deep-comments-deep_values.nix".to_string())
             .stack_size(2 << 20)
