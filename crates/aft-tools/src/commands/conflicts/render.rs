@@ -142,13 +142,6 @@ impl RegionSection {
             .map(|line| line.text.len())
             .sum()
     }
-
-    fn show_preview(&mut self) {
-        self.shown = true;
-        for line in &mut self.lines {
-            line.shown = line.preview;
-        }
-    }
 }
 
 fn clip_heading(text: &str) -> String {
@@ -168,27 +161,35 @@ fn reserve(bytes_left: &mut usize, bytes: usize) -> bool {
 }
 
 fn select_conflict_lines(files: &mut [FileSection], mut bytes_left: usize) {
-    // Give every file a chance to show its first region before adding later regions.
+    // Name every file we can before spending any bytes on its source lines.
     for file in &mut *files {
-        let bytes =
-            file.heading_bytes() + file.regions.first().map_or(0, RegionSection::preview_bytes);
-        if reserve(&mut bytes_left, bytes) {
-            file.shown = true;
-            if let Some(region) = file.regions.first_mut() {
-                region.show_preview();
-            }
-        }
+        file.shown = reserve(&mut bytes_left, file.heading_bytes());
     }
-    for file in &mut *files {
-        if file.shown {
-            for region in file.regions.iter_mut().skip(1) {
-                if reserve(&mut bytes_left, region.preview_bytes() + 1) {
-                    region.show_preview();
-                }
+    // Short previews use only what they need and return the rest of their share.
+    let mut previews: Vec<_> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file.shown && !file.regions.is_empty())
+        .map(|(index, file)| {
+            let bytes: usize = file.regions.iter().map(RegionSection::preview_bytes).sum();
+            (bytes, index)
+        })
+        .collect();
+    previews.sort_unstable();
+    let count = previews.len();
+    for (served, (_, index)) in previews.into_iter().enumerate() {
+        let share = bytes_left / (count - served);
+        let mut spare = share;
+        let mut previous_region_shown = false;
+        for region in &mut files[index].regions {
+            for line in region.lines.iter_mut().filter(|line| line.preview) {
+                let separator = usize::from(previous_region_shown && !region.shown);
+                line.shown = reserve(&mut spare, line.text.len() + separator);
+                region.shown |= line.shown;
             }
-        } else if reserve(&mut bytes_left, file.heading_bytes()) {
-            file.shown = true;
+            previous_region_shown |= region.shown;
         }
+        bytes_left -= share - spare;
     }
 
     // Split spare bytes among files, letting short files return their unused share.
@@ -201,7 +202,7 @@ fn select_conflict_lines(files: &mut [FileSection], mut bytes_left: usize) {
                 .iter()
                 .filter(|region| region.shown)
                 .flat_map(|region| &region.lines)
-                .filter(|line| !line.shown)
+                .filter(|line| !line.shown && !line.preview)
                 .map(|line| line.text.len())
                 .sum();
             (bytes > 0).then_some((bytes, index))
@@ -217,7 +218,11 @@ fn select_conflict_lines(files: &mut [FileSection], mut bytes_left: usize) {
             .iter_mut()
             .filter(|region| region.shown)
         {
-            for line in region.lines.iter_mut().filter(|line| !line.shown) {
+            for line in region
+                .lines
+                .iter_mut()
+                .filter(|line| !line.shown && !line.preview)
+            {
                 line.shown = reserve(&mut spare, line.text.len());
             }
         }
@@ -255,4 +260,33 @@ pub(super) fn render_conflicts(
         output.push_str(&trailer);
     }
     (output, envelope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tight_budget_keeps_every_heading_and_shares_preview_space() {
+        let long = "x".repeat(MAX_RENDER_LINE_LENGTH);
+        let conflict = format!(
+            "<<<<<<< HEAD\n{long}\n||||||| base\n{long}\n=======\n{long}\n>>>>>>> branch\n"
+        );
+        let regions = super::super::find_conflict_regions(&conflict);
+        let mut files: Vec<_> = (0..4)
+            .map(|i| FileSection::from_regions(&format!("file-{i}.txt"), &conflict, &regions, 0))
+            .collect();
+        // There is enough for one full preview, but not enough for it and the other headings.
+        let first = &files[0];
+        let budget = first.heading_bytes() + first.regions[0].preview_bytes();
+        select_conflict_lines(&mut files, budget);
+        let mut output = String::new();
+        for (i, file) in files.iter().enumerate() {
+            let start = output.len();
+            let (shown, _) = file.write(&mut output, false);
+            assert!(output[start..].contains(&format!("── file-{i}.txt [1 conflict] ──\n")));
+            assert!(shown > 0, "missing preview for file-{i}.txt");
+        }
+        assert!(output.len() <= budget);
+    }
 }
