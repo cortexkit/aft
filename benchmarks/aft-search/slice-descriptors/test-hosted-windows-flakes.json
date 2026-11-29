@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Test code only: three aft-subc tests that failed on slow hosted Windows runners prove their properties by step order instead of wall-clock limits. No search code, ranking input or reference changes."
+}
