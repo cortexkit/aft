@@ -863,6 +863,94 @@ mod default_kill_tests {
     async fn worker_deferred_wait_preserves_explicit_hard_kill() {
         assert_eq!(deferred_wait_limit(true, Some(45_000)).await, 45_000);
     }
+
+    /// The pre-built cap handoff the deadline path answers with carries
+    /// the caller's role into the wait-limit text.
+    #[test]
+    fn blocking_cap_handoff_is_worded_per_role() {
+        let (_dir, ctx, task) = crate::tools_test_support::wait_fixture(None);
+        for worker_session in [true, false] {
+            let response = blocking_cap_handoff_response(
+                ctx.bash_background(),
+                task.task_id(),
+                task.session_id(),
+                "cap-handoff",
+                1_800_000,
+                worker_session,
+                worker_session,
+            );
+            assert!(response.success, "{response:?}");
+            assert_eq!(
+                response.data["task_id"].as_str(),
+                Some(task.task_id()),
+                "cap handoff keeps the task id: {response:?}"
+            );
+            assert_eq!(response.data["status"], "running");
+            let output = response.data["output"]
+                .as_str()
+                .expect("cap handoff has output");
+            if worker_session {
+                assert!(
+                    output.contains("It won't wake you when it finishes"),
+                    "worker cap handoff keeps the no-wake wording: {output}"
+                );
+                assert!(!output.contains("completion reminder"), "{output}");
+            } else {
+                assert!(
+                    !output.contains("won't wake you"),
+                    "main-session cap handoff must not say the task won't wake it: {output}"
+                );
+                assert!(
+                    output.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
+                    "main-session cap handoff must promise the reminder: {output}"
+                );
+            }
+        }
+    }
+
+    /// The startup-deadline cap handoff carries the caller's role into the
+    /// wait-limit text.
+    #[test]
+    fn startup_deadline_cap_handoff_is_worded_per_role() {
+        let executor = Executor::new();
+        let (_dir, root) = super::super::test_support::test_root("bash-startup-cap-role");
+        for worker_session in [true, false] {
+            let response = startup_deadline_response(
+                "deadline-cap",
+                &crate::bash_background::StartupOutcome::Task("bash-deadline-cap".into()),
+                200,
+                Some(1_800_000),
+                false,
+                worker_session,
+                worker_session,
+                &executor,
+                &root,
+                &JobCancellation::new(),
+                true,
+                crate::bash_background::BashStartupStep::Admission,
+            );
+            assert!(response.success, "{response:?}");
+            let output = response.data["output"]
+                .as_str()
+                .expect("cap handoff has output");
+            if worker_session {
+                assert!(
+                    output.contains("It won't wake you when it finishes"),
+                    "worker cap handoff keeps the no-wake wording: {output}"
+                );
+                assert!(!output.contains("completion reminder"), "{output}");
+            } else {
+                assert!(
+                    !output.contains("won't wake you"),
+                    "main-session cap handoff must not say the task won't wake it: {output}"
+                );
+                assert!(
+                    output.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
+                    "main-session cap handoff must promise the reminder: {output}"
+                );
+            }
+        }
+    }
 }
 
 /// Settles a held call off the executor and the module loop's thread, because
@@ -3025,21 +3113,17 @@ pub(super) fn submit_deferred_bash(
                     // the same blocking-wait guidance while task state is still
                     // available, rather than reading it on the deadline path.
                     let blocking_handoff_response = worker_cap_ms.map(|cap| {
-                        let kill_note = crate::commands::bash_orchestrate::kill_deadline_note(
-                            ctx.bash_background(), &task_id, &session_for_spawn, worker_session,
-                        );
-                        Response::success(&request_id_for_spawn, json!({
-                            "output": format!(
-                                "{}\nKill deadline recorded at launch (worker waits may extend the default):{kill_note}",
-                                crate::commands::bash_orchestrate::format_worker_wait_limit_message(
-                                    &task_id, cap, cap, None,
-                                    format_context_for_spawn.bash_watch_available.unwrap_or(worker_session),
-                                ),
-                            ),
-                            "duration_ms": cap,
-                            "task_id": task_id,
-                            "status": "running",
-                        }))
+                        blocking_cap_handoff_response(
+                            ctx.bash_background(),
+                            &task_id,
+                            &session_for_spawn,
+                            &request_id_for_spawn,
+                            cap,
+                            worker_session,
+                            format_context_for_spawn
+                                .bash_watch_available
+                                .unwrap_or(worker_session),
+                        )
                     });
                     if let Some(tx) = spawn_control_tx.take() {
                         let _ = tx.send(BashSpawnControl::Foreground {
@@ -3757,6 +3841,41 @@ mod suspend_deadline_tests {
     }
 }
 
+/// The reply a subc foreground wait hands back when the blocking cap fires
+/// first: the command keeps running in the background under its task id. It is
+/// built up front so the deadline path needs no task lock; the wait-limit
+/// text is built without reading output so the reply says the output was not
+/// read instead of claiming there is none. Worded per role like the other
+/// hand-offs: a delegated worker (`worker_session`) is told the task won't
+/// wake it, a primary session is promised the automatic completion reminder.
+fn blocking_cap_handoff_response(
+    registry: &crate::bash_background::BgTaskRegistry,
+    task_id: &str,
+    session_id: &str,
+    request_id: &str,
+    cap: u64,
+    worker_session: bool,
+    bash_watch_available: bool,
+) -> Response {
+    let kill_note = crate::commands::bash_orchestrate::kill_deadline_note(
+        registry,
+        task_id,
+        session_id,
+        worker_session,
+    );
+    Response::success(request_id, json!({
+        "output": format!(
+            "{}\nKill deadline recorded at launch (worker waits may extend the default):{kill_note}",
+            crate::commands::bash_orchestrate::format_worker_wait_limit_message(
+                task_id, cap, cap, None, worker_session, bash_watch_available,
+            ),
+        ),
+        "duration_ms": cap,
+        "task_id": task_id,
+        "status": "running",
+    }))
+}
+
 fn deadline_handoff_response(
     request_id: &str,
     task_id: &str,
@@ -3804,7 +3923,7 @@ fn startup_deadline_response(
             let cap = blocking_cap_ms.unwrap();
             Response::success(request_id, json!({
                 "output": crate::commands::bash_orchestrate::format_worker_wait_limit_message(
-                    task_id, cap, cap, None, bash_watch_available,
+                    task_id, cap, cap, None, worker_session, bash_watch_available,
                 ),
                 "duration_ms": cap,
                 "task_id": task_id,

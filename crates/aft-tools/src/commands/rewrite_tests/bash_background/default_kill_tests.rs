@@ -167,6 +167,15 @@ fn head_capped_wait_promotion_preserves_default_hard_kill() {
             .map(|deadline| deadline.limit_ms),
         Some(1_800_000)
     );
+    let output = response.data["output"].as_str().expect("cap handoff has output");
+    assert!(
+        !output.contains("won't wake you"),
+        "main-session cap handoff must not say the task won't wake it: {output}"
+    );
+    assert!(
+        output.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
+        "main-session cap handoff must promise the reminder: {output}"
+    );
 }
 
 #[test]
@@ -190,5 +199,14 @@ fn worker_capped_wait_promotion_renews_default_hard_kill() {
             .unwrap()
             .limit_ms
             >= 1_801_900
+    );
+    let output = response.data["output"].as_str().expect("cap handoff has output");
+    assert!(
+        output.contains("It won't wake you when it finishes"),
+        "worker cap handoff keeps the no-wake wording: {output}"
+    );
+    assert!(
+        !output.contains("completion reminder"),
+        "worker cap handoff must not promise a reminder: {output}"
     );
 }
