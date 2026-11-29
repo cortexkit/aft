@@ -966,13 +966,31 @@ fn nix_binding_equals(bytes: &[u8], i: usize) -> bool {
     ) && bytes.get(i + 1) != Some(&b'=')
 }
 
-/// A whole Nix keyword at `i`, not a suffix of a longer identifier or an
-/// attrpath segment (`lib.inherit`).
+/// A whole Nix keyword at `i`: it must start a token, not sit inside an
+/// identifier, attrpath, path, or URI (`lib.inherit`, `foo-inherit`,
+/// `./assert`, `x:assert`, `?let`). Comment text is skipped before this is
+/// consulted, so a block comment ending immediately before the keyword still
+/// counts as a boundary.
 fn nix_keyword(bytes: &[u8], i: usize, word: &[u8]) -> bool {
-    bytes[i..].starts_with(word)
-        && !i
-            .checked_sub(1)
-            .is_some_and(|p| nix_is_ident_cont(bytes[p]) || matches!(bytes[p], b'.' | b'/'))
+    let boundary_before = i == 0
+        || matches!(
+            bytes[i - 1],
+            b' ' | b'\t'
+                | b'\n'
+                | b'\r'
+                | b';'
+                | b'('
+                | b'['
+                | b'{'
+                | b'}'
+                | b']'
+                | b')'
+                | b','
+                | b'='
+        )
+        || (i >= 2 && &bytes[i - 2..i] == b"*/");
+    boundary_before
+        && bytes[i..].starts_with(word)
         && !bytes
             .get(i + word.len())
             .is_some_and(|c| nix_is_ident_cont(*c))
