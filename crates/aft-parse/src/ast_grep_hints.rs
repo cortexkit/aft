@@ -270,9 +270,12 @@ pub(crate) struct NixApostropheGuard {
     /// Memo key check: a path decision consults `states`, so a cached verdict
     /// is only reusable while the table behind the run has not been (re)built
     /// — callers that construct a fresh table overwrite any earlier one.
-    /// Keyed on pointer AND length: a pointer alone would also accept a
-    /// recycled allocation holding a different, equal-length table, and that
-    /// swap must be a miss.
+    /// Keyed on pointer AND length, which catches table reallocation. It
+    /// cannot distinguish two DIFFERENT tables that recycle the same
+    /// allocation at the same length; that case is held out by the call-site
+    /// invariant, verified for every construction: one guard is always paired
+    /// with the one table derived from its own `bytes`. The key is only ever
+    /// compared, never dereferenced.
     memo_states: (*const bool, usize),
 }
 
@@ -1777,20 +1780,18 @@ mod approved_audit11 {
                     for pad in start..i {
                         classified[pad] = false;
                     }
-                } else if bytes[i] == b'#' {
-                    classified[i] = false;
-                    i += 1;
-                    while i < bytes.len() && bytes[i] != b'\n' {
-                        classified[i] = false;
-                        i += 1;
-                    }
-                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    let mut j = i;
-                    nix_skip_block_comment(bytes, &mut j);
-                    for pad in i..j {
+                } else if bytes[i] == b'#' || (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*'))
+                {
+                    // Comment inside an interpolation body: classify through
+                    // the STEPPER's own comment branches — reimplementing the
+                    // skip here is the seam a differential test must not
+                    // route around, or a span change in the stepper (e.g.
+                    // swallowing the newline) stays invisible to this lock.
+                    let start = i;
+                    i += nix_string_step(bytes, i, &mut stack, &states, &mut guard);
+                    for pad in start..i {
                         classified[pad] = false;
                     }
-                    i = j;
                 } else if bytes[i] == b'"'
                     || (bytes[i] == b'\''
                         && bytes.get(i + 1) == Some(&b'\'')
