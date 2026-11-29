@@ -249,11 +249,14 @@ async fn command_watch_polls_for_later_output_and_task_exit() {
                 std::io::Write::write_all(&mut output, b"later\n").unwrap();
             }
         });
+        // Use the full watch window: a match or exit returns as soon as it is
+        // seen, and a 1 s window could be spent by admission on a slow runner
+        // before the first scan.
         let body = query(
             &f,
             "bash_watch",
             "call",
-            json!({"pattern":"later","timeoutMs":1000}),
+            json!({"pattern":"later","timeoutMs":20_000}),
         )
         .await;
         update.join().unwrap();
@@ -261,7 +264,7 @@ async fn command_watch_polls_for_later_output_and_task_exit() {
             body["structuredContent"],
             json!({
                 "running":!exits,"exitCode":if exits { json!(7) } else { Value::Null },
-                "waited":{"reason":if exits { "exit" } else { "match" },"limit_ms":1000}
+                "waited":{"reason":if exits { "exit" } else { "match" },"limit_ms":20_000}
             }),
             "{body}"
         );
