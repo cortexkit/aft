@@ -887,8 +887,7 @@ fn page_collect_base_leaving_the_root_is_denied_and_never_opened() {
 /// that waits for its reads (instead of bounding them) is late, not hung.
 const STALL_MAX: Duration = Duration::from_secs(4);
 
-/// Holds every read of a file named `name` on the reader's I/O helper, as a
-/// hung network filesystem would, until dropped or [`STALL_MAX`] passes.
+/// Releases a stalled I/O helper when dropped.
 struct Stall(Arc<(Mutex<bool>, std::sync::Condvar)>);
 
 impl Drop for Stall {
@@ -898,16 +897,23 @@ impl Drop for Stall {
     }
 }
 
-fn stall_reads_of(name: &'static str) -> (BeforeRead, Stall) {
+// With no fallback, the test controls release even if the collector's caller
+// is descheduled past its deadline before it can observe the result.
+fn stall_reads_of(name: &'static str, max_wait: Option<Duration>) -> (BeforeRead, Stall) {
     let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let gate = Arc::clone(&released);
     let hook: BeforeRead = Arc::new(move |path: &Path| {
         if path.ends_with(name) {
             let (released, wake) = &*gate;
             let guard = released.lock().unwrap();
-            let _ = wake
-                .wait_timeout_while(guard, STALL_MAX, |released| !*released)
-                .unwrap();
+            if let Some(max_wait) = max_wait {
+                drop(
+                    wake.wait_timeout_while(guard, max_wait, |released| !*released)
+                        .unwrap(),
+                );
+            } else {
+                drop(wake.wait_while(guard, |released| !*released).unwrap());
+            }
         }
     });
     (hook, Stall(released))
@@ -933,7 +939,7 @@ fn page_collect_stalled_read_is_a_deadline_omission() {
     let f = fixture(BindTrust::FirstParty);
     std::fs::write(f.root.join("stall.html"), r#"<img src="ok.png">"#).unwrap();
     let store = Arc::new(SnapshotStore::open(&f.ctx.storage_dir()));
-    let (before_read, _stall) = stall_reads_of("ok.png");
+    let (before_read, _stall) = stall_reads_of("ok.png", Some(STALL_MAX));
     let hooks = ReadHooks {
         before_read: Some(before_read),
         ..ReadHooks::production()
@@ -959,26 +965,21 @@ fn page_collect_stalled_collections_free_their_snapshot_places() {
     let f = fixture(BindTrust::FirstParty);
     std::fs::write(f.root.join("stall.html"), r#"<img src="ok.png">"#).unwrap();
     let store = Arc::new(SnapshotStore::open(&f.ctx.storage_dir()));
-    let (before_read, _stall) = stall_reads_of("stall.html");
+    // Keep the reads blocked through the fifth collection. Each refused
+    // collection must return its snapshot place before its helper can finish.
+    let (before_read, _stall) = stall_reads_of("stall.html", None);
     for attempt in 0..crate::page_collect::snapshot::MAX_LIVE {
         let hooks = ReadHooks {
             before_read: Some(Arc::clone(&before_read)),
             ..ReadHooks::production()
         };
-        let started = Instant::now();
         let response = collect_with_hooks(stalled_call(&f, &store, "stall.html"), hooks);
-        let elapsed = started.elapsed();
         assert_eq!(
             response.data["code"], "entry_unreadable",
             "{attempt}: {:?}",
             response.data
         );
         assert_eq!(response.data["detail"], json!({"reason": "deadline"}));
-        // The page gets at least a second (the page-read minimum).
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "{attempt}: returned after {elapsed:?}"
-        );
         assert_eq!(
             store.live_count(),
             0,

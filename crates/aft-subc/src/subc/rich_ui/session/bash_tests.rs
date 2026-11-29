@@ -84,14 +84,14 @@ pub(super) async fn query(f: &Fixture, id: &str, key: &str, extra: Value) -> Val
 // The shared route-test exchange has a three-second watchdog. Carrier watches
 // intentionally wait longer, so use the same outer route with a twenty-second one.
 async fn exchange_watch(f: &Fixture, args: Value) -> Frame {
-    exchange_watch_received_at(f, args, Instant::now(), Duration::from_secs(20)).await
+    exchange_watch_received_at(f, args, Instant::now(), Some(Duration::from_secs(20))).await
 }
 
 async fn exchange_watch_received_at(
     f: &Fixture,
     args: Value,
     received_at: Instant,
-    reply_window: Duration,
+    reply_window: Option<Duration>,
 ) -> Frame {
     let executor = Arc::new(Executor::new());
     assert!(executor.register_actor(f.carrier.root.clone(), f.ctx.clone()));
@@ -144,10 +144,13 @@ async fn exchange_watch_received_at(
     )
     .await
     .unwrap();
-    let mut reply = tokio::time::timeout(reply_window, replies.recv())
-        .await
-        .expect("carrier watch must preserve its receipt-time reply budget")
-        .unwrap();
+    let mut reply = match reply_window {
+        Some(window) => tokio::time::timeout(window, replies.recv())
+            .await
+            .expect("carrier watch did not reply within the watchdog"),
+        None => replies.recv().await,
+    }
+    .expect("carrier watch closed without replying");
     reply.project_tool_result().unwrap();
     reply.frame
 }
@@ -160,25 +163,15 @@ async fn command_watch_late_admission_keeps_the_original_receipt_deadline() {
     let f = Fixture::new("worker");
     let requester = principal(&f.policy).unwrap();
     seed(&f, TASK, &f.policy.session, requester, "call", true, false);
-    // Simulate time already spent in the frame/database queue. An admission-time
-    // budget would wait twenty more seconds and fail the short reply watchdog.
-    let received_at = Instant::now() - Duration::from_millis(19_900);
-    let reply = exchange_watch_received_at(
-        &f,
-        json!({"rich_ui_op":"bash_watch@1","task":"call","pattern":"absent"}),
-        received_at,
-        Duration::from_secs(2),
-    )
-    .await;
+    // The queue consumed the entire receipt-time budget. A fresh budget at
+    // admission would scan the saved stdout and find "one\n" instead of
+    // reporting a timeout. Neither outcome needs a separate reply timer.
+    let received_at = Instant::now() - Duration::from_secs(21);
+    let args = json!({"rich_ui_op":"bash_watch@1","task":"call","pattern":"one\n"});
+    let operation = super::super::super::admission::prepare("bash_watch", &args).unwrap();
+    let reply = exchange_watch_received_at(&f, args, received_at, None).await;
     assert_eq!(reply.header.ty, FrameType::Response);
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
-    let operation = super::super::super::admission::prepare(
-        "bash_watch",
-        &json!({
-            "rich_ui_op":"bash_watch@1","task":"call","pattern":"absent"
-        }),
-    )
-    .unwrap();
     super::super::super::carrier::validate_body(Some(&operation.entry), &body).unwrap();
     assert_eq!(
         body["structuredContent"],
