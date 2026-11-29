@@ -12,7 +12,8 @@
 #   2. any review/review-comment is NEWER than the head commit (a finding the
 #      author has not pushed over yet),
 #   3. the head was pushed very recently (author likely mid-iteration),
-#   4. CI on the head is red/pending (merge rides gh's own check gate).
+#   4. CI on the head is red/pending (GitHub required checks for the queue,
+#      all workflow runs for a legacy merge).
 # and, after a merge-queue submission, refuses (with auto-merge disarmed) when
 # GitHub does not list the PR in the queue within a bounded wait: gh can report
 # a submission as accepted while no queue entry is ever created.
@@ -58,6 +59,13 @@ refuse() {
 hard_refuse() {
   echo "merge-pr: REFUSED - $1" >&2
   exit 1
+}
+
+require_legacy_ci() {
+  local pages
+  pages=$("$OPERATOR_GH" api "repos/$OWNER_REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" \
+    --paginate --slurp) || hard_refuse "could not list all workflow runs for PR #$PR at $HEAD_SHA"
+  python3 "$SCRIPT_DIR/lib/legacy-ci-gate.py" "$HEAD_SHA" <<< "$pages" || exit 1
 }
 
 # $1 says when the disarm happens, for the log lines; it defaults to the
@@ -459,6 +467,8 @@ run_admission_gates() {
         hard_refuse "required checks still running on PR #$PR and auto-merge is off; rerun once they pass: ${REQUIRED_PENDING[*]}"
       fi
     fi
+  else
+    require_legacy_ci
   fi
 }
 
