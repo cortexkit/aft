@@ -6,7 +6,11 @@ description = "Shell execution and background tasks for Agent Foundational Toolk
 license = "MIT"
 repository = "https://github.com/cortexkit/aft"
 rust-version.workspace = true
-exclude = ["tests/", "examples/", "src/**/*_tests.rs", "src/**/tests.rs", "src/**/tests/"]
+exclude = [
+    "tests/", "examples/", "src/**/*_tests.rs", "src/**/tests.rs", "src/**/tests/",
+    # aft-engine's shell_composed_tests calls the read preflight driver via test-support.
+    "!src/bash_rewrite/rules/preflight_tests.rs",
+]
 autotests = false
 
 [lints.rust]

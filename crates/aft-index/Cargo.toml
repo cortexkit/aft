@@ -6,7 +6,13 @@ description = "Search indexes and filesystem watchers for Agent Foundational Too
 license = "MIT"
 repository = "https://github.com/cortexkit/aft"
 rust-version.workspace = true
-exclude = ["tests/", "examples/", "src/**/*_tests.rs", "src/**/tests.rs", "src/**/tests/"]
+exclude = [
+    "tests/", "examples/", "src/**/*_tests.rs", "src/**/tests.rs", "src/**/tests/",
+    # aft-engine's index_checkout_composed_tests calls these drivers via test-support.
+    "!src/data_layer/dead_code/stream/tests.rs",
+    # aft-engine's index_runtime_composed_tests calls these drivers via test-support.
+    "!src/watcher_backend/activity_tests.rs",
+]
 autotests = false
 
 [lints.rust]

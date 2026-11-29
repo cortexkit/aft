@@ -234,7 +234,6 @@ dependencies = [
  "reqwest",
  "ring",
  "rusqlite",
- "rustc-demangle",
  "rustc-hash 2.1.2",
  "rustls",
  "rustls-platform-verifier",
