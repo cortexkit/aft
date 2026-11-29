@@ -153,75 +153,121 @@ fn nix_function_signature(source: &str, node: Node) -> Option<String> {
     }
     header.push_str(source.get(cursor_byte..end)?);
     // The outline renders a signature instead of the name, as it does for
-    // `fn foo(…)`, so the header keeps the binding name and stays one line even
-    // when the formals span several.
-    let signature =
-        collapse_commas_outside_strings(&header.split_whitespace().collect::<Vec<_>>().join(" "));
-    // Display-only collapse of wrapped-formal commas, quote-aware so a
-    // literal " ," inside a formal default's string stays content.
-    // `${…}` interpolation is not tracked, so a " ," inside interpolated
-    // code collapses like the surrounding header text does.
+    // `fn foo(…)`, so the header keeps the binding name on one line even when
+    // the formals span several. String contents are data, not formatting:
+    // their spacing and line breaks are copied verbatim.
+    let signature = normalize_signature_header(&header);
     Some(format!("{signature}:"))
 }
 
-/// Collapse `" ,"` to `","` outside `"…"` strings (honoring backslash
-/// escapes) and `''…''` indented strings. Only ASCII bytes are matched,
-/// which never occur inside a multi-byte UTF-8 sequence, so slicing the
-/// source at those positions is always on a char boundary. Nix identifiers
-/// may contain apostrophes, so a `''` run preceded by an identifier
-/// character is part of a name (`a''b`), not an indented-string open.
+/// Render a function header for display: collapse runs of whitespace outside
+/// `"…"` and `''…''` strings to one space, drop the space before a comma
+/// there, and copy string contents verbatim. Honors backslash escapes in
+/// `"…"` and the `'''` / `''$` / `''\x` escapes in indented strings. Nix
+/// identifiers may contain apostrophes, so a `''` run preceded by an
+/// identifier character is part of a name (`a''b`), not an indented-string
+/// open. `${…}` interpolation is not tracked, so whitespace and commas inside
+/// interpolated code fold like the surrounding header text.
 /// `ast_grep_hints.rs`'s `NixApostropheGuard` tracks the same lexical fact
 /// for the hint scanner — edit the two together, noting this fold is the
 /// simpler machine: name continuation here is only `[A-Za-z0-9_']`, so a
 /// `''` after a `-` (e.g. a hyphenated name `a-''b`) opens a string here
 /// even though the guard's dash run-history rule keeps it identifier-live.
-fn collapse_commas_outside_strings(header: &str) -> String {
+fn normalize_signature_header(header: &str) -> String {
     let bytes = header.as_bytes();
     let mut out = String::with_capacity(header.len());
     // 0 = code, 1 = inside "...", 2 = inside ''...''.
     let mut state = 0u8;
-    let (mut i, mut segment) = (0usize, 0usize);
+    let mut pending_space = false;
+    let mut i = 0;
     while i < bytes.len() {
-        match (state, bytes[i]) {
-            (0, b'"') => state = 1,
-            (0, b'\'')
-                if bytes.get(i + 1) == Some(&b'\'')
+        let ch = header[i..].chars().next().expect("i is a char boundary");
+        match state {
+            0 => {
+                if ch.is_whitespace() {
+                    pending_space = true;
+                    i += ch.len_utf8();
+                    continue;
+                }
+                if ch == ',' {
+                    pending_space = false;
+                    out.push(',');
+                    i += 1;
+                    continue;
+                }
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                pending_space = false;
+                if ch == '"' {
+                    state = 1;
+                } else if ch == '\''
+                    && bytes.get(i + 1) == Some(&b'\'')
                     && !matches!(
                         i.checked_sub(1).map_or(b' ', |p| bytes[p]),
                         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'\''
-                    ) =>
-            {
-                state = 2;
-                i += 1;
+                    )
+                {
+                    state = 2;
+                    out.push_str("''");
+                    i += 2;
+                    continue;
+                }
+                out.push(ch);
+                i += ch.len_utf8();
             }
-            (0, b',') if i > segment && bytes[i - 1] == b' ' => {
-                out.push_str(&header[segment..i - 1]);
-                out.push(',');
-                i += 1;
-                segment = i;
-                continue;
-            }
-            (1, b'\\') if i + 1 < bytes.len() => i += 1,
-            (1, b'"') => state = 0,
-            (2, b'\'') if bytes.get(i + 1) == Some(&b'\'') => {
-                // `'''`, `''$`, and `''\x` escape one character and leave the
-                // indented string open (scanner.c scan_indented_string_fragment,
-                // mirrored by nix_string_step).
-                match bytes.get(i + 2) {
-                    Some(&b'\'') | Some(&b'$') => i += 2,
-                    Some(&b'\\') if i + 3 < bytes.len() => i += 3,
-                    Some(&b'\\') => i += 2,
-                    _ => {
-                        state = 0;
-                        i += 1;
+            1 => {
+                if ch == '\\' {
+                    out.push('\\');
+                    i += 1;
+                    if i < bytes.len() {
+                        let escaped = header[i..].chars().next().expect("i is a char boundary");
+                        out.push(escaped);
+                        i += escaped.len_utf8();
                     }
+                    continue;
+                }
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '"' {
+                    state = 0;
                 }
             }
-            _ => {}
+            _ => {
+                if ch == '\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    // `'''`, `''$`, and `''\x` escape one character and leave
+                    // the indented string open (scanner.c
+                    // scan_indented_string_fragment, mirrored by
+                    // nix_string_step); anything else closes it.
+                    match bytes.get(i + 2) {
+                        Some(&b'\'') | Some(&b'$') => {
+                            out.push_str(&header[i..i + 3]);
+                            i += 3;
+                        }
+                        Some(&b'\\') if i + 3 < bytes.len() => {
+                            out.push_str(&header[i..i + 3]);
+                            i += 3;
+                            let escaped = header[i..].chars().next().expect("i is a char boundary");
+                            out.push(escaped);
+                            i += escaped.len_utf8();
+                        }
+                        Some(&b'\\') => {
+                            out.push_str(&header[i..]);
+                            i = bytes.len();
+                        }
+                        _ => {
+                            out.push_str("''");
+                            i += 2;
+                            state = 0;
+                        }
+                    }
+                    continue;
+                }
+                out.push(ch);
+                i += ch.len_utf8();
+            }
         }
-        i += 1;
     }
-    out.push_str(&header[segment..]);
     out
 }
 

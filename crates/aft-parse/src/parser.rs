@@ -9530,6 +9530,20 @@ mod tests {
     }
 
     #[test]
+    fn nix_signature_preserves_whitespace_inside_string_defaults() {
+        // The header fold may collapse code whitespace, but a string default's
+        // contents are data: doubled spaces and literal newlines must survive.
+        let symbols =
+            nix_symbols("{\n  f = { x ? \"a  b\"\n  , y ? \"line1\nline2\"\n  }: { };\n}\n");
+        let f = symbols.iter().find(|symbol| symbol.name == "f").unwrap();
+        assert_eq!(
+            f.signature.as_deref(),
+            Some("f = { x ? \"a  b\", y ? \"line1\nline2\" }:"),
+            "string content must keep its spacing"
+        );
+    }
+
+    #[test]
     fn nix_flake_outline_nests_outputs_one_level() {
         let source = "{\n  outputs = inputs@{ self, nixpkgs }: {\n    devShells.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.mkShell { };\n  };\n}\n";
         let symbols = nix_symbols(source);
