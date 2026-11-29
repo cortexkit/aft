@@ -3,14 +3,16 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use subc_client_rs::config::{ConfigGetReply, ConfigStatus, ConfigView, CONFIG_GATE_CAPABILITY};
 use subc_protocol::manifest::ProviderRole;
-use subc_protocol::session::{ModuleControlRequestFromModule, ModuleControlResponseToModule};
+use subc_protocol::session::{
+    ModuleControlRequest, ModuleControlRequestFromModule, ModuleControlResponseToModule,
+};
 use subc_protocol::{Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, PROTOCOL_VERSION};
 use subc_transport::authenticate_server;
 use tokio::net::TcpStream;
 
 use super::{
-    control_flags, read_any_frame_timeout, send_frame, FakeDaemonInput, FakeDaemonSession,
-    FAKE_DAEMON_VERSION,
+    control_flags, expect_health_check_report, read_any_frame_timeout, send_control_request,
+    send_frame, FakeDaemonInput, FakeDaemonSession, FAKE_DAEMON_VERSION,
 };
 
 pub(super) async fn open_healthy_fake_daemon_session(input: FakeDaemonInput) -> FakeDaemonSession {
@@ -46,9 +48,29 @@ pub(super) async fn open_healthy_fake_daemon_session(input: FakeDaemonInput) -> 
     assert_eq!(body["op"], "catalog.update");
     assert_eq!(body["ready"], false);
     ack_catalog_update(stream, catalog.header.corr).await;
-    let (corr, _) = read_ready_catalog_update(&mut session.stream).await;
-    ack_catalog_update(&mut session.stream, corr).await;
+    let (corr, _) = read_ready_catalog_update(stream).await;
+    ack_catalog_update(stream, corr).await;
+    wait_for_settings_ready(stream).await;
     session
+}
+
+async fn wait_for_settings_ready(stream: &mut TcpStream) {
+    // The catalog ACK wakes the readiness task. Until that task opens the
+    // settings gate, a route bind can still be refused as module_warming.
+    // Only the normal health handler reports root_count; its status need not be Ok.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for corr in 100_000.. {
+            send_control_request(stream, corr, ModuleControlRequest::HealthCheck {}).await;
+            let report = expect_health_check_report(stream, corr).await;
+            let metrics = report.metrics.expect("settings readiness probe metrics");
+            if metrics.get("root_count").is_some() {
+                return;
+            }
+            assert_eq!(metrics["settings"]["ready"], false, "{metrics}");
+        }
+    })
+    .await
+    .expect("settings gate opens after the ready catalog ACK");
 }
 
 async fn reply_to_settings(stream: &mut TcpStream, op: &str, reply: Value) {
