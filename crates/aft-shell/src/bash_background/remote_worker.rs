@@ -110,6 +110,29 @@ pub(super) enum RemoteFinish {
     Runner(Verdict),
     AdmissionExpired,
     AdmissionUnconfirmed,
+    KillUnconfirmed,
+}
+
+impl RemoteFinish {
+    pub(super) fn outcome(
+        self,
+        error: Option<String>,
+    ) -> (BgTaskStatus, Option<i64>, Option<String>) {
+        match self {
+            Self::Runner(verdict) => terminal_outcome(verdict, error),
+            Self::AdmissionExpired => (BgTaskStatus::Failed, None, None),
+            Self::AdmissionUnconfirmed => (
+                BgTaskStatus::FateUnknown,
+                None,
+                Some(admission::ADMISSION_UNCONFIRMED_NOTE.into()),
+            ),
+            Self::KillUnconfirmed => (
+                BgTaskStatus::FateUnknown,
+                None,
+                Some(source_cancel::KILL_UNCONFIRMED_NOTE.into()),
+            ),
+        }
+    }
 }
 
 impl From<Verdict> for RemoteFinish {
@@ -174,17 +197,18 @@ impl BgTaskRegistry {
     }
 }
 
-/// Keep the subscription available after the local wait finishes, so the
-/// worker can still account for the runner's terminal result.
+/// Keep the subscription and its output cursor when the local wait finishes,
+/// so the worker can still account for the runner's terminal result.
 #[derive(Default)]
 pub(super) struct ActiveRemote {
     pub(super) client: Option<ExecRemoteClient>,
     pub(super) stream: Option<exec::RemoteStream>,
+    pub(super) sink: Option<TaskSink>,
 }
 
 enum WorkerEnd {
     Runner(Result<(), String>),
-    PlacementCancel,
+    KillDeadline(source_cancel::KillDeadline),
     AdmissionExpired(Uuid),
 }
 
@@ -206,35 +230,39 @@ pub(super) fn run(
             .and_then(|rt| {
                 rt.block_on(async {
                     let mut active = ActiveRemote::default();
-                    let admission_job = task.state.lock().ok().and_then(|state| {
-                        admission::awaiting_proof(&state.metadata)
-                            .then(|| state.metadata.remote.as_ref()?.job_id)
-                            .flatten()
-                    });
-                    if let Some(job) = admission_job {
-                        admission::follow(&registry, &task, &mut active, job).await;
+                    if task.state.lock().is_ok_and(|state| terminal_proof::awaiting_proof(&state.metadata)) {
+                        terminal_proof::follow(&registry, &task, &mut active).await;
                         return Ok(());
                     }
                     let result = tokio::select! {
                         biased;
                         result = registry.run_remote_task(task.clone(), initial, timings, &mut active) => WorkerEnd::Runner(result),
-                        () = source_cancel::wait_placement_cancel(&task) => WorkerEnd::PlacementCancel,
+                        deadline = source_cancel::wait_kill_deadline(&task) => WorkerEnd::KillDeadline(deadline),
                         job_id = admission::wait_admission(&task) => WorkerEnd::AdmissionExpired(job_id),
                     };
-                    let (finish, note) = match result {
+                    match result {
                         WorkerEnd::Runner(result) => return result,
-                        WorkerEnd::PlacementCancel => (
-                            Verdict::Cancelled,
-                            "cancelled before start; runner did not confirm cancellation",
-                        ),
+                        WorkerEnd::KillDeadline(source_cancel::KillDeadline::Unstarted) => {
+                            registry.remote_terminal_with_note(
+                                &task,
+                                Verdict::Cancelled,
+                                None,
+                                Some("cancelled before start; runner did not confirm cancellation"),
+                            );
+                            if let Some(stream) = active.stream.take() {
+                                source_cancel::discard_late_terminal(stream, &task).await;
+                            }
+                        }
+                        WorkerEnd::KillDeadline(source_cancel::KillDeadline::Unconfirmed) => {
+                            if let Some(sink) = active.sink.as_mut() {
+                                let _ = sink.checkpoint_progress();
+                            }
+                            registry.remote_terminal_with_note(&task, RemoteFinish::KillUnconfirmed, None, None);
+                            terminal_proof::follow(&registry, &task, &mut active).await;
+                        }
                         WorkerEnd::AdmissionExpired(job_id) => {
                             admission::expire(&registry, &task, &mut active, job_id).await;
-                            return Ok(());
                         }
-                    };
-                    registry.remote_terminal_with_note(&task, finish, None, Some(note));
-                    if let Some(stream) = active.stream.take() {
-                        source_cancel::discard_late_terminal(stream, &task).await;
                     }
                     Ok(())
                 })

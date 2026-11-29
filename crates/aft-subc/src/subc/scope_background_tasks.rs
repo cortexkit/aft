@@ -1134,11 +1134,11 @@ mod tests {
         );
         fixture::wait_for("the runner must accept the scoped task", || {
             let snapshot = registry.status(&task, "session", None, None, 0).ok()?;
-            (snapshot.info.status == BgTaskStatus::Running).then_some(())
+            snapshot.remote_job_id
         })
         .await;
-        // Omit the live registry to exercise the SQL fallback used before a
-        // project has been loaded.
+        // Without a live registry or session directories, only a matching
+        // unfinished database row can produce `registry_not_loaded`.
         let observe = || {
             answer(
                 json!({"scope": selected}),

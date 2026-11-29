@@ -1284,7 +1284,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
         admission_deadline_ms: None,
-        cancel_placement_deadline_ms: None,
+        kill_deadline_ms: None,
         host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,

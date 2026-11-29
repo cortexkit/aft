@@ -454,7 +454,7 @@ async fn remote_cancel_placement_stall_uses_runner_result_before_deadline_if_sta
         .unwrap()
         .remote
         .unwrap()
-        .cancel_placement_deadline_ms
+        .kill_deadline_ms
         .is_some());
     clock.advance(CANCEL_WAIT - Duration::from_millis(1));
     assert!(!task.state.lock().unwrap().metadata.is_terminal());
@@ -531,6 +531,11 @@ async fn remote_cancel_accepted_stall_ends_locally_then_records_late_exit_once()
     assert!(saved.completion_delivered);
     assert!(!saved.remote.unwrap().cancel_pending);
     assert!(!owed_cancel_marker(&task.paths).unwrap().exists());
+    let snapshot = registry
+        .status(&task_id, "session", None, None, 1024)
+        .unwrap();
+    assert_eq!(snapshot.info.status, BgTaskStatus::Failed);
+    assert_eq!(snapshot.exit_code, Some(7));
     assert!(registry
         .drain_completions_for_session(Some("session"))
         .is_empty());

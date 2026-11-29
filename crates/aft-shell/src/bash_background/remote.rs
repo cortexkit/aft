@@ -6,6 +6,9 @@ mod admission;
 #[path = "remote_scope_fallback.rs"]
 mod scope_fallback;
 #[cfg(unix)]
+#[path = "remote/terminal_proof.rs"]
+mod terminal_proof;
+#[cfg(unix)]
 #[path = "remote_worker.rs"]
 mod worker;
 #[cfg(unix)]
@@ -35,7 +38,7 @@ pub(super) fn needs_terminal_recovery(metadata: &PersistedTask) -> bool {
         && metadata
             .remote
             .as_ref()
-            .is_some_and(|remote| remote.cancel_pending || admission::awaiting_proof(metadata))
+            .is_some_and(|remote| remote.cancel_pending || terminal_proof::awaiting_proof(metadata))
 }
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -945,20 +948,20 @@ pub struct RemoteTask {
     /// Admission limit plus recovery grace, counted from the first submission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) admission_deadline_ms: Option<u64>,
-    /// Wall-clock deadline set by `bash_kill` while the runner job is unstarted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) cancel_placement_deadline_ms: Option<u64>,
+    /// Wall-clock deadline for the runner to confirm a `bash_kill`.
+    #[serde(
+        default,
+        rename = "cancel_placement_deadline_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(super) kill_deadline_ms: Option<u64>,
     /// The runner reported connecting to a build host before acceptance.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) host_connect_seen: bool,
-    /// A cancellation the runner still has to be sent (or to answer): set,
-    /// with `cancel_requested`, before an owner pause marks the task
-    /// finished, and cleared once the runner acknowledges the cancel or
-    /// reports a terminal for the job, or no job remains that it could reach.
-    /// A task saved finished with this still set gets a worker on replay. If
-    /// a runner job id is saved, that worker sends the cancel, so a restart
-    /// cannot drop it; without one there is nothing it can reach, and the
-    /// worker records the cancellation as failed and clears this.
+    /// Runner cancellation still owed after a local end. This bit and its
+    /// index survive restart so a worker can retry with the saved job ID.
+    /// An owner pause needs a cancel receipt; a task awaiting proof needs a
+    /// real terminal result, or no remaining job the worker can reach.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancel_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2167,10 +2170,10 @@ impl OutputSink for TaskSink {
             })
             .flatten();
         let task = Arc::clone(&self.task);
-        let awaiting_admission_proof = task
+        let awaiting_proof = task
             .state
             .lock()
-            .is_ok_and(|state| admission::awaiting_proof(&state.metadata));
+            .is_ok_and(|state| terminal_proof::awaiting_proof(&state.metadata));
         self.commit(|r| {
             runon_capture::store_warning(&task, r);
             let resubmit_refusal = r.submission.as_ref().is_some_and(|s| s.resuming)
@@ -2187,8 +2190,8 @@ impl OutputSink for TaskSink {
             }
             r.job_id = Some(record.job_id);
             r.terminal = Some(record.clone());
-            let cancel_settled = if awaiting_admission_proof {
-                admission::has_terminal_proof(record)
+            let cancel_settled = if awaiting_proof {
+                terminal_proof::has_terminal_proof(record)
             } else {
                 r.submission.is_none()
                     || !matches!(verdict, Verdict::OutcomeUnknown | Verdict::HistoryExpired)
@@ -2823,7 +2826,7 @@ impl BgTaskRegistry {
             output_limit_dropped_bytes: 0,
             cancel_requested: false,
             admission_deadline_ms: None,
-            cancel_placement_deadline_ms: None,
+            kill_deadline_ms: None,
             host_connect_seen: false,
             cancel_pending: false,
             owner_pause_cancel: None,
@@ -3257,7 +3260,7 @@ impl BgTaskRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let owes_cancel = task.state.lock().is_ok_and(|state| {
                 state.metadata.is_terminal()
-                    && !admission::awaiting_proof(&state.metadata)
+                    && !terminal_proof::awaiting_proof(&state.metadata)
                     && state
                         .metadata
                         .remote
@@ -3345,7 +3348,9 @@ impl BgTaskRegistry {
             .clone()
             .unwrap_or_else(|| PathBuf::from("/"));
         timings.enter("worker_setup");
-        let mut sink = TaskSink::new(self, task.clone()).map_err(|e| e.to_string())?;
+        let sink = active
+            .sink
+            .insert(TaskSink::new(self, task.clone()).map_err(|e| e.to_string())?);
         let mut recovery = ReattachBudget::new(
             &root,
             &task
@@ -3605,7 +3610,7 @@ impl BgTaskRegistry {
                 )
             });
             match self
-                .recover_submission(client, &mut sink, &root, fresh)
+                .recover_submission(client, sink, &root, fresh)
                 .await?
             {
                 Some(stream) => stream,
@@ -3720,7 +3725,7 @@ impl BgTaskRegistry {
                     }
                 }
                 Err(error) => self
-                    .recover_submission(client, &mut sink, &root, false)
+                    .recover_submission(client, sink, &root, false)
                     .await?
                     .ok_or_else(|| format!("remote outcome unknown; not resubmitted: {error}"))?,
             }
@@ -3798,7 +3803,7 @@ impl BgTaskRegistry {
             sink.sent_at = stream.sent_at();
             let first_attach_record = stream.is_attach() && !stream.received_frame();
             let result = tokio::select! {
-                result=stream.next(&mut sink)=>result,
+                result=stream.next(sink)=>result,
                 _=tokio::time::sleep(Duration::from_millis(50))=>{
                     continue;
                 }
@@ -3878,9 +3883,8 @@ impl BgTaskRegistry {
                         .and_then(|r| r.submission.clone());
                     if let Some(submission) = submission {
                         if reason == RefusalReason::SubmissionNeverAccepted {
-                            if let Some(next) = self
-                                .recover_submission(client, &mut sink, &root, true)
-                                .await?
+                            if let Some(next) =
+                                self.recover_submission(client, sink, &root, true).await?
                             {
                                 *stream = next;
                                 continue;
@@ -4000,9 +4004,8 @@ impl BgTaskRegistry {
                     // An attach already queried the existing job; an unknown
                     // terminal from it is not a reason to submit the command again.
                     if verdict == Verdict::OutcomeUnknown && !stream.is_attach() {
-                        if let Some(next) = self
-                            .recover_submission(client, &mut sink, &root, false)
-                            .await?
+                        if let Some(next) =
+                            self.recover_submission(client, sink, &root, false).await?
                         {
                             *stream = next;
                             continue;
@@ -4050,9 +4053,8 @@ impl BgTaskRegistry {
                                 })))
                     {
                         keyed_recovery_error.get_or_insert_with(|| error.to_string());
-                        if let Some(next) = self
-                            .recover_submission(client, &mut sink, &root, false)
-                            .await?
+                        if let Some(next) =
+                            self.recover_submission(client, sink, &root, false).await?
                         {
                             *stream = next;
                             continue;
@@ -4633,42 +4635,32 @@ impl BgTaskRegistry {
         let finish = finish.into();
         let refused = matches!(&finish, RemoteFinish::Runner(Verdict::RunLocally { .. }));
         let unknown = matches!(&finish, RemoteFinish::Runner(Verdict::OutcomeUnknown));
-        let admission_unconfirmed = matches!(&finish, RemoteFinish::AdmissionUnconfirmed);
-        let (status, code, mut reason) = match finish {
-            RemoteFinish::Runner(verdict) => terminal_outcome(verdict, error),
-            RemoteFinish::AdmissionExpired => (BgTaskStatus::Failed, None, None),
-            RemoteFinish::AdmissionUnconfirmed => (
-                BgTaskStatus::FateUnknown,
-                None,
-                Some(admission::ADMISSION_UNCONFIRMED_NOTE.into()),
-            ),
-        };
+        let kill_unconfirmed = matches!(&finish, RemoteFinish::KillUnconfirmed);
+        let cancel_owed = kill_unconfirmed || matches!(&finish, RemoteFinish::AdmissionUnconfirmed);
+        let (status, code, mut reason) = finish.outcome(error);
         let (session_id, job_id, status_label, late_proof) = {
             let mut db = DeferredDbWrites::new(self, task);
             let Ok(mut state) = task.state.lock() else {
                 return;
             };
-            let late_proof = admission::awaiting_proof(&state.metadata)
-                && state.metadata.remote.as_ref().is_some_and(|remote| {
-                    remote
-                        .terminal
-                        .as_ref()
-                        .is_some_and(admission::has_terminal_proof)
-                });
+            let late_proof = terminal_proof::awaiting_proof(&state.metadata)
+                && terminal_proof::saved_proof(&state.metadata).is_some();
             if state.metadata.is_terminal() && !late_proof {
                 return;
             }
             if let Some(remote) = state.metadata.remote.as_mut() {
                 runon_capture::store_warning(task, remote);
-                if admission_unconfirmed {
+                if cancel_owed {
                     remote.cancel_requested = true;
                     remote.cancel_pending = true;
                     write_owed_cancel_marker(&task.paths);
                 }
             }
-            reason = remote_oom_kill(&state.metadata)
-                .map(|oom| oom.message())
-                .or(reason);
+            if !kill_unconfirmed {
+                reason = remote_oom_kill(&state.metadata)
+                    .map(|oom| oom.message())
+                    .or(reason);
+            }
             let remote_note = execution_note.map(str::to_owned).unwrap_or_else(|| {
                 state
                     .metadata
@@ -4736,7 +4728,9 @@ impl BgTaskRegistry {
             {
                 reason = state.metadata.status_reason.clone();
             }
-            reason = source_cancel::with_output_limit_reason(&state.metadata, &status, reason);
+            if !kill_unconfirmed {
+                reason = source_cancel::with_output_limit_reason(&state.metadata, &status, reason);
+            }
             let status_label = format!("{status:?}");
             let was_delivered = state.metadata.completion_delivered;
             state.metadata.mark_terminal(status, code, reason.clone());
@@ -5365,8 +5359,8 @@ async fn send_owed_cancel(session_dir: &Path, task_id: &str) -> OwedCancelSend {
             )
         }
         Some(job_id) => match cancel_with_backoff(&metadata, remote, task_id, job_id).await {
-            // A receipt by itself does not settle an expired admission.
-            Ok(()) if admission::awaiting_proof(&metadata) => return OwedCancelSend::Kept,
+            // A receipt by itself does not prove the job stopped.
+            Ok(()) if terminal_proof::awaiting_proof(&metadata) => return OwedCancelSend::Kept,
             Ok(()) => (true, "sent".to_string()),
             Err(error) => (false, format!("failed: {error}")),
         },

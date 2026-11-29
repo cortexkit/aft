@@ -111,14 +111,14 @@ impl BgTaskRegistry {
         owed: bool,
         saves: &mut KillStateSave,
         reply_kill: bool,
-        bound_placement_wait: bool,
+        bound_kill_wait: bool,
     ) -> Result<Option<bool>, String> {
         let mut reply_reserved = false;
         {
             let mut db = DeferredDbWrites::new(self, task);
             let mut state = task.state.lock().map_err(|_| "task lock poisoned")?;
             if !state.metadata.is_terminal() {
-                let deadline = bound_placement_wait
+                let deadline = bound_kill_wait
                     .then(|| runner_wall_now_ms(state.metadata.project_root.as_deref()))
                     .map(|now| now.saturating_add(duration_ms(REMOTE_PLACEMENT_CANCEL_WAIT)));
                 let Some(remote) = state.metadata.remote.as_mut() else {
@@ -126,8 +126,8 @@ impl BgTaskRegistry {
                 };
                 let first = !remote.cancel_requested;
                 request_cancel(remote, &task.paths, owed);
-                if let Some(deadline) = deadline.filter(|_| unstarted_job(remote)) {
-                    remote.cancel_placement_deadline_ms.get_or_insert(deadline);
+                if let Some(deadline) = deadline {
+                    remote.kill_deadline_ms.get_or_insert(deadline);
                 }
                 if first && reply_kill {
                     reply_reserved = self.reserve_awaited_kill_reply(task, &mut state);
@@ -161,10 +161,8 @@ impl BgTaskRegistry {
             .metadata
             .clone();
         if let Some(job_id) = unknown_remote_cancel_job(&metadata) {
-            // AFT already marked this task's fate unknown and no longer follows
-            // the build-server job, but the job may still be running. Probe
-            // cancellation separately, without replacing the saved unknown
-            // outcome with an acknowledgement.
+            // The job may still be running after AFT marked its fate unknown.
+            // Probe without replacing the saved outcome with a cancel receipt.
             let bound = remote_kill_settle_bound().min(ReattachBudget::until_job_end(&metadata).0);
             let result = std::thread::scope(|scope| {
                 scope
@@ -315,6 +313,7 @@ pub(super) fn request_cancel(remote: &mut RemoteTask, paths: &TaskPaths, owed: b
 }
 
 const REMOTE_PLACEMENT_CANCEL_WAIT: Duration = Duration::from_secs(2 * 60);
+pub(super) const KILL_UNCONFIRMED_NOTE: &str = "killed; the runner did not confirm cancellation within 2 minutes, so the job may still run on the build server; don't rerun it unless you have checked";
 pub(super) const REMOTE_PLACEMENT_CANCEL_ACK_WAIT: Duration = Duration::from_secs(5);
 const REMOTE_LATE_TERMINAL_DRAIN: Duration = Duration::from_secs(5);
 
@@ -336,9 +335,11 @@ pub(super) async fn cancel_job(
     job_id: Uuid,
 ) -> Result<(), String> {
     let placement = task.state.lock().is_ok_and(|state| {
-        state.metadata.remote.as_ref().is_some_and(|remote| {
-            remote.cancel_placement_deadline_ms.is_some() && unstarted_job(remote)
-        })
+        state
+            .metadata
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.kill_deadline_ms.is_some() && unstarted_job(remote))
     });
     let cancel = client.cancel_job(job_id);
     // Leave time to attach for terminal proof even when the cancel RPC stalls.
@@ -360,17 +361,18 @@ pub(super) fn runner_wall_now_ms(_root: Option<&Path>) -> u64 {
     unix_millis()
 }
 
-pub(super) async fn wait_placement_cancel(task: &BgTask) {
+pub(super) enum KillDeadline {
+    Unstarted,
+    Unconfirmed,
+}
+
+pub(super) async fn wait_kill_deadline(task: &BgTask) -> KillDeadline {
     let (deadline_ms, root) = loop {
         // Register before checking the saved intent so the first kill cannot
         // slip between reading it and beginning to wait.
         let notified = task.remote_cancel_notify.notified();
         let saved = task.state.lock().ok().and_then(|state| {
-            let deadline = state
-                .metadata
-                .remote
-                .as_ref()?
-                .cancel_placement_deadline_ms?;
+            let deadline = state.metadata.remote.as_ref()?.kill_deadline_ms?;
             Some((deadline, state.metadata.project_root.clone()))
         });
         if let Some(saved) = saved {
@@ -380,17 +382,25 @@ pub(super) async fn wait_placement_cancel(task: &BgTask) {
     };
     wait_runner_deadline(root.as_deref(), deadline_ms, REMOTE_PLACEMENT_CANCEL_WAIT).await;
 
-    // Acceptance or terminal proof can arrive while the cancel is pending.
-    // That job stays on the normal runner recovery path.
-    if !task.state.lock().is_ok_and(|state| {
-        !state.metadata.is_terminal()
-            && state
-                .metadata
-                .remote
-                .as_ref()
-                .is_some_and(|remote| remote.cancel_requested && unstarted_job(remote))
-    }) {
-        std::future::pending::<()>().await;
+    // Classify the job using the latest evidence: it may have been accepted
+    // while cancellation was pending, or already reported a terminal result.
+    let outcome = task.state.lock().ok().and_then(|state| {
+        let remote = state.metadata.remote.as_ref()?;
+        if state.metadata.is_terminal()
+            || !remote.cancel_requested
+            || terminal_proof::saved_proof(&state.metadata).is_some()
+        {
+            return None;
+        }
+        Some(if unstarted_job(remote) {
+            KillDeadline::Unstarted
+        } else {
+            KillDeadline::Unconfirmed
+        })
+    });
+    match outcome {
+        Some(outcome) => outcome,
+        None => std::future::pending().await,
     }
 }
 
