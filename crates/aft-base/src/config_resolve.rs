@@ -2386,12 +2386,14 @@ fn formatter_map_schema(generator: &mut schemars::SchemaGenerator) -> schemars::
     // pattern entry carries the full value schema plus the pair refusal;
     // additionalProperties (kept) still checks the sole unmatched key, `nix`.
     // [\s\S] (not `.`) so keys containing line breaks — which the loaders
-    // refuse as unknown languages — are flagged too, and `$` stays the
-    // string end (no `m` flag) so a plain `nix` never matches.
+    // refuse as unknown languages — are flagged too. The end-of-input check
+    // is `(?![\s\S])`, not `$`, so engines that let `$` match before a final
+    // line terminator still flag `nix\n`, while `nix` itself stays outside
+    // the pattern.
     schema.insert(
         "patternProperties".to_string(),
         serde_json::json!({
-            "^(?!nix$)[\\s\\S]*$": { "allOf": [value_schema, { "not": { "const": "nixfmt" } }] }
+            "^(?!nix(?![\\s\\S]))[\\s\\S]*$": { "allOf": [value_schema, { "not": { "const": "nixfmt" } }] }
         }),
     );
     schema

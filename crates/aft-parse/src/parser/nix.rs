@@ -149,6 +149,9 @@ fn nix_function_signature(source: &str, node: Node) -> Option<String> {
             continue;
         }
         header.push_str(source.get(cursor_byte..comment_start)?);
+        // A comment separates tokens in the source; keep that separation so
+        // removing a block comment cannot fuse the identifiers around it.
+        header.push(' ');
         cursor_byte = comment_end;
     }
     header.push_str(source.get(cursor_byte..end)?);

@@ -9607,6 +9607,19 @@ mod tests {
     }
 
     #[test]
+    fn nix_signature_separates_identifiers_across_a_removed_block_comment() {
+        // Dropping a block comment must not fuse the tokens on either side:
+        // `lib/* c */assertMsg` is an application, not one identifier.
+        let symbols = nix_symbols("{ f = { x ? lib/* c */assertMsg \"m\" y }: x; }");
+        let f = symbols.iter().find(|symbol| symbol.name == "f").unwrap();
+        assert_eq!(
+            f.signature.as_deref(),
+            Some("f = { x ? lib assertMsg \"m\" y }:"),
+            "a removed block comment must leave a token separator"
+        );
+    }
+
+    #[test]
     fn nix_signature_excludes_comments_and_shadowed_names_keep_entry_children() {
         let commented = "{\n  foo = { lib }: # docs\n    { a = 1; };\n}\n";
         let symbols = nix_symbols(commented);
@@ -9744,7 +9757,7 @@ mod tests {
             "a `;` inside an indented string (past a double-quote-dollar escape) is not a separator"
         );
         assert!(
-            detect_compile_error_hint("$A = ''x'';''; $B = 2;", &lang).is_some(),
+            detect_compile_error_hint("$A = ''x''; '';''; $B = 2;", &lang).is_some(),
             "the real separator after the closed indented string still earns the hint"
         );
         assert!(
@@ -9840,6 +9853,30 @@ mod tests {
                 "hint missing the exact wording: {hint}"
             );
         }
+    }
+
+    #[test]
+    fn nix_malformed_with_value_does_not_claim_a_second_binding() {
+        use crate::ast_grep_hints::detect_compile_error_hint;
+        use crate::ast_grep_lang::AstGrepLang;
+        let lang = AstGrepLang::Nix;
+        // A single binding whose value is a `with`/`assert` expression is
+        // malformed without its trailing `;`, but it is still one member; the
+        // hint must not send the caller to split a single binding.
+        for pattern in ["$A = with lib; id", "$A = assert lib.isFoo; lib.name"] {
+            assert!(
+                lang.compile_pattern(pattern).is_err(),
+                "{pattern} is malformed"
+            );
+            assert!(
+                detect_compile_error_hint(pattern, &lang).is_none(),
+                "{pattern} is one member and must not earn the multi-binding hint"
+            );
+        }
+        // A real second binding still earns the hint.
+        let hint = detect_compile_error_hint("$A = with lib; id; $B = 2;", &lang)
+            .expect("a second binding still earns the hint");
+        assert!(hint.contains("one binding or one inherit"), "{hint}");
     }
 
     #[test]

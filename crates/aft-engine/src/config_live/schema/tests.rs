@@ -42,7 +42,9 @@ fn formatter_schema_pattern_flags_every_non_nix_key() {
     );
     for pattern in patterns {
         // JSON Schema patterns are ECMA-262: `regex` has no look-around, so
-        // evaluate with a lookahead-capable engine.
+        // evaluate with a lookahead-capable engine. The pattern spells
+        // end-of-input as `(?![\s\S])` so engines that let `$` match before a
+        // final newline still agree that `nix\n` is flagged.
         let re = fancy_regex::Regex::new(&pattern).expect("valid ECMA-style pattern");
         for flagged in ["rust", "rust\n", "x\u{2028}y", "nix ", "nix\n"] {
             assert!(

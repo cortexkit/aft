@@ -884,11 +884,46 @@ fn nix_pattern_has_multiple_bindings(src: &str) -> bool {
                         i = j + 2;
                         continue;
                     }
-                    if c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c == b'"' || c == b'\''
+                    if (c.is_ascii_alphabetic()
+                        || c == b'_'
+                        || c == b'$'
+                        || c == b'"'
+                        || c == b'\'')
+                        && nix_member_is_binding(bytes, &states, j)
                     {
                         return true;
                     }
                 }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a later top-level member at or after `from` is a binding
+/// (`path = …`) or an `inherit` clause, rather than every remaining member
+/// being some other expression. A `;` followed only by a plain expression
+/// (for example the `id` in a malformed `$A = with lib; id`) must not claim
+/// the multi-binding hint; a string member followed by a binding still does.
+fn nix_member_is_binding(bytes: &[u8], states: &[bool], from: usize) -> bool {
+    let mut depth = 0i32;
+    let mut i = from;
+    while i < bytes.len() {
+        if states.get(i) != Some(&true) {
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => depth = (depth - 1).max(0),
+            b'=' if depth == 0 => return true,
+            b'i' if depth == 0
+                && bytes[i..].starts_with(b"inherit")
+                && !bytes.get(i + 7).is_some_and(|c| nix_is_ident_cont(*c)) =>
+            {
+                return true;
             }
             _ => {}
         }

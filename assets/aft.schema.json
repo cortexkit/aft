@@ -134,7 +134,7 @@
         ]
       },
       "patternProperties": {
-        "^(?!nix$)[\\s\\S]*$": {
+        "^(?!nix(?![\\s\\S]))[\\s\\S]*$": {
           "allOf": [
             {
               "type": "string",
@@ -1043,7 +1043,7 @@
               ]
             },
             "patternProperties": {
-              "^(?!nix$)[\\s\\S]*$": {
+              "^(?!nix(?![\\s\\S]))[\\s\\S]*$": {
                 "allOf": [
                   {
                     "type": "string",
