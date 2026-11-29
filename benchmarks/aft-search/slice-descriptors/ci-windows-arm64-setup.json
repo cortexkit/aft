@@ -5,5 +5,5 @@
   "fixtures": [
     "harness-goldens"
   ],
-  "note": "CI only: the Windows arm64 lanes find Git's clangarm64 tools and pass the aarch64 Rust target to CI setup. No search code, ranking input or reference changes."
+  "note": "CI and test code only: the Windows arm64 lanes find Git's clangarm64 tools and pass the aarch64 Rust target to CI setup, and grammar audit tests import disk_floor directly so arm64 has no unused import. No search code, ranking input or reference changes."
 }
