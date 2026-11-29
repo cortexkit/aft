@@ -18,7 +18,7 @@ import tomllib
 import unittest
 from unittest import mock
 
-from release_retry import VERSION_FILES
+from release_retry import VERSION_FILE_NAMES
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -576,7 +576,8 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
             subprocess.run(sync, check=True, capture_output=True, text=True)
             changed = {path.relative_to(fixture).as_posix() for path, original in zip(manifests, before)
                        if path.read_bytes() != original}
-            self.assertEqual(changed - VERSION_FILES, set(), "retry guard rejects version-sync changes")
+            rejected = {path for path in changed if Path(path).name not in VERSION_FILE_NAMES}
+            self.assertEqual(rejected, set(), "retry guard rejects version-sync changes")
             for crate in crates:
                 manifest = tomllib.loads((fixture / "crates" / crate / "Cargo.toml").read_text())
                 self.assertEqual(manifest["package"]["version"], version, crate)
