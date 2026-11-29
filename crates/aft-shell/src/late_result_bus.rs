@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use aft_base::private_storage::sqlite_integer::{bind_u64, bind_usize, read_u64};
 use cortexkit_bus_client::{BusClient, BusClientOptions};
 
 use cortexkit_role_tool_provider::{
@@ -536,7 +537,7 @@ fn scan(conn: &Connection, after: Cursor, capacity: usize) -> rusqlite::Result<B
     // The existing (state, settled_at) index also orders equal timestamps by
     // rowid. LIMIT bounds rows before collecting, not after a whole-ledger walk.
     let mut stmt = conn.prepare(LIVE_SCAN_SQL)?;
-    let mut rows = stmt.query(params![after.settled_at, after.rowid, limit])?;
+    let mut rows = stmt.query(params![after.settled_at, after.rowid, bind_usize(limit)?])?;
     let mut batch = Batch {
         position: Position::Live(after),
         high_water: after,
@@ -581,7 +582,7 @@ fn replay(
     // non-terminal call_ledger_updates keep dedup rows with a NULL entry.
     // through_seq and acked are checked too, so retained ack markers never wake.
     let current = if seq == 0 {
-        conn.query_row("SELECT custodian,through_seq FROM call_ledger_ack WHERE custodian>?1 AND custodian>='reserved:' AND custodian<'reserved;' ORDER BY custodian LIMIT 1", [reader], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))).optional()?
+        conn.query_row("SELECT custodian,through_seq FROM call_ledger_ack WHERE custodian>?1 AND custodian>='reserved:' AND custodian<'reserved;' ORDER BY custodian LIMIT 1", [reader], |row| Ok((row.get::<_, String>(0)?, read_u64(row, 1)?))).optional()?
     } else {
         Some((reader.to_owned(), seq))
     };
@@ -594,15 +595,15 @@ fn replay(
     let mut stmt = conn.prepare("SELECT rowid,settled_at,seq,custodian,carrier,call_key,event_id,outcome FROM call_ledger WHERE custodian=?1 AND seq>?2 AND first_reply_held=1 AND late_entry IS NOT NULL AND acked=0 AND (settled_at,rowid)<=(?3,?4) ORDER BY seq LIMIT ?5")?;
     let mut rows = stmt.query(params![
         reader,
-        seq,
+        bind_u64(seq)?,
         boundary.settled_at,
         boundary.rowid,
-        limit
+        bind_usize(limit)?
     ])?;
     let mut last = seq;
     while let Some(row) = rows.next()? {
         batch.visited += 1;
-        last = row.get(2)?;
+        last = read_u64(row, 2)?;
         if let Some(notice) = notice(row)? {
             batch.notices.push(notice);
         }

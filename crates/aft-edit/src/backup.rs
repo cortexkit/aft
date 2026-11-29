@@ -8016,7 +8016,12 @@ mod tests {
     static MIRROR_SQL_TRACE: LazyLock<Mutex<Vec<String>>> =
         LazyLock::new(|| Mutex::new(Vec::new()));
 
-    fn capture_mirror_sql(sql: &str) {
+    fn capture_mirror_sql(event: rusqlite::trace::TraceEvent<'_>) {
+        let rusqlite::trace::TraceEvent::Stmt(stmt, sql) = event else {
+            return;
+        };
+        let expanded = stmt.expanded_sql();
+        let sql = expanded.as_deref().unwrap_or(sql);
         MIRROR_SQL_TRACE.lock().unwrap().push(sql.to_string());
     }
 
@@ -8380,12 +8385,26 @@ mod tests {
         }
 
         MIRROR_SQL_TRACE.lock().unwrap().clear();
-        shared.lock().unwrap().trace(Some(capture_mirror_sql));
+        shared
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(capture_mirror_sql),
+            )
+            .unwrap();
         fs::write(&file, "version-4").unwrap();
         store
             .snapshot(DB_MIRROR_SESSION, &file, "measured append")
             .unwrap();
-        shared.lock().unwrap().trace(None);
+        shared
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
 
         let traced = MIRROR_SQL_TRACE.lock().unwrap().clone();
         let dml = traced

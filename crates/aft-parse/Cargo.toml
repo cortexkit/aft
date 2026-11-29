@@ -65,7 +65,7 @@ getrandom = { version = "0.3", optional = true }
 globset = "0.4"
 rustc-hash = "2"
 notify = "8"
-rusqlite = { version = "0.32", features = ["bundled", "backup", "trace", "functions"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
 libc = "0.2"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }

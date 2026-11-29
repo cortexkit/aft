@@ -37,11 +37,12 @@ blake3 = "1"
 bytes = "1"
 cortexkit-bus-client = "=0.1.15"
 cortexkit-bus-naming = "=0.4.6"
-cortexkit-exec-remote-types = "=0.2.23"
+cortexkit-exec-remote-types = "=0.2.24"
+cortexkit-worktree-include = "=0.1.0"
 cortexkit-role-agent-orchestrator = "=0.2.0"
 cortexkit-role-llm-runner = "=0.8.53"
 cortexkit-role-tool-display = "=0.1.15"
-cortexkit-role-tool-provider = "=0.15.21"
+cortexkit-role-tool-provider = "=0.15.23"
 crossbeam-channel = "0.5"
 filetime = { version = "0.2.29", optional = true }
 getrandom = "0.3"
@@ -57,7 +58,7 @@ portable-pty = "0.9"
 rcgen = "0.13"
 regex = "1"
 ring = "0.17"
-rusqlite = { version = "0.32", features = ["bundled", "backup", "trace", "functions"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -99,7 +100,7 @@ futures-util = "0.3"
 aft-base = { path = "../aft-base", version = "0.68.1", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.68.1", features = ["test-support"] }
 aft-github = { path = "../aft-github", version = "0.68.1", features = ["test-support"] }
-cortexkit-role-tool-provider = { version = "=0.15.21", features = ["test-vectors"] }
+cortexkit-role-tool-provider = { version = "=0.15.23", features = ["test-vectors"] }
 cortexkit-test-support = "=0.1.14"
 filetime = "0.2"
 ignore = "0.4"

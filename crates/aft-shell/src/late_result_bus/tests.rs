@@ -613,7 +613,7 @@ async fn late_result_bus_hint_visits_only_new_rows_after_fifty_thousand_settleme
     .unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM call_ledger", [], |row| row
-            .get::<_, usize>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         50_000
     );
@@ -830,7 +830,9 @@ fn late_result_bus_live_scan_uses_existing_retention_index() {
     let plan: Vec<String> = conn
         .prepare(&format!("EXPLAIN QUERY PLAN {LIVE_SCAN_SQL}"))
         .unwrap()
-        .query_map(params![10_000, 1, SCAN_BATCH], |row| row.get(3))
+        .query_map(params![10_000, 1, bind_usize(SCAN_BATCH).unwrap()], |row| {
+            row.get(3)
+        })
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();

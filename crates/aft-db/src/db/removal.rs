@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aft_base::private_storage::sqlite_integer::read_u64;
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -81,10 +82,10 @@ pub fn removal_health_from_connection(
             [since_millis],
             |row| {
                 Ok((
-                    row.get::<_, u64>(0)?,
-                    row.get::<_, u64>(1)?,
-                    row.get::<_, u64>(2)?,
-                    row.get::<_, u64>(3)?,
+                    read_u64(row, 0)?,
+                    read_u64(row, 1)?,
+                    read_u64(row, 2)?,
+                    read_u64(row, 3)?,
                 ))
             },
         )?;

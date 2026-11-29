@@ -8,6 +8,7 @@ use std::sync::{
     Mutex, OnceLock,
 };
 
+use aft_base::private_storage::sqlite_integer::{bind_u64, read_u64};
 use serde::{Deserialize, Serialize};
 
 use crate::process_io::Bytes;
@@ -211,6 +212,7 @@ fn fold_minute_with_sample(
     // `database is locked` at once, without waiting. A busy result here leaves
     // every pending counter untouched for the next fold.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let sql_minute_ts = bind_u64(minute_ts)?;
     for (entry, logical, physical) in &folded {
         tx.execute(
             "INSERT INTO write_ledger_minutes
@@ -220,11 +222,11 @@ fn fold_minute_with_sample(
                logical_bytes = logical_bytes + excluded.logical_bytes,
                physical_bytes = physical_bytes + excluded.physical_bytes",
             rusqlite::params![
-                minute_ts,
+                sql_minute_ts,
                 entry.domain.as_str(),
                 entry.root_id,
-                logical,
-                physical
+                bind_u64(*logical)?,
+                bind_u64(*physical)?
             ],
         )?;
     }
@@ -242,13 +244,13 @@ fn fold_minute_with_sample(
                  + excluded.estimated_physical_bytes,
                estimate_available = MAX(estimate_available, excluded.estimate_available)",
             rusqlite::params![
-                minute_ts,
+                sql_minute_ts,
                 entry.root_id,
                 entry.seam,
                 entry.reason,
                 entry.estimate_basis,
-                observations,
-                estimated_physical_bytes,
+                bind_u64(*observations)?,
+                bind_u64(*estimated_physical_bytes)?,
                 u8::from(entry.estimate_basis.is_some()),
             ],
         )?;
@@ -261,14 +263,18 @@ fn fold_minute_with_sample(
              ON CONFLICT(minute_ts) DO UPDATE SET
                logical_bytes = logical_bytes + excluded.logical_bytes,
                physical_bytes = physical_bytes + excluded.physical_bytes",
-            rusqlite::params![minute_ts, delta.logical, delta.written],
+            rusqlite::params![
+                sql_minute_ts,
+                bind_u64(delta.logical)?,
+                bind_u64(delta.written)?
+            ],
         )?;
     }
     tx.execute(
         "INSERT OR IGNORE INTO write_ledger_meta(singleton, started_ms) VALUES (1, ?1)",
-        [registry().started_ms],
+        [bind_u64(registry().started_ms)?],
     )?;
-    let cutoff = sampled_at_ms.saturating_sub(RETENTION_MS);
+    let cutoff = bind_u64(sampled_at_ms.saturating_sub(RETENTION_MS))?;
     tx.execute(
         "DELETE FROM write_ledger_minutes WHERE minute_ts < ?1",
         [cutoff],
@@ -325,7 +331,8 @@ fn census_with_sample(
     until_ms: u64,
     process_sample: Option<Bytes>,
 ) -> rusqlite::Result<Census> {
-    let minute_since = since_ms / MINUTE_MS * MINUTE_MS;
+    let minute_since = bind_u64(since_ms / MINUTE_MS * MINUTE_MS)?;
+    let sql_until_ms = bind_u64(until_ms)?;
     let mut totals = BTreeMap::<(Domain, String), (u64, u64, BTreeSet<String>)>::new();
     {
         let mut statement = conn.prepare(
@@ -335,14 +342,15 @@ fn census_with_sample(
                AND (?3 IS NULL OR root_id = ?3)
              GROUP BY domain, root_id",
         )?;
-        let rows = statement.query_map(rusqlite::params![minute_since, until_ms, root], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
-                row.get::<_, u64>(3)?,
-            ))
-        })?;
+        let rows =
+            statement.query_map(rusqlite::params![minute_since, sql_until_ms, root], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    read_u64(row, 2)?,
+                    read_u64(row, 3)?,
+                ))
+            })?;
         for row in rows {
             let (domain, root_id, logical, physical) = row?;
             if let Some(domain) = Domain::parse(&domain) {
@@ -405,17 +413,20 @@ fn census_with_sample(
                AND (?3 IS NULL OR root_id = ?3)
              GROUP BY root_id, seam",
         )?;
-        let rows = statement.query_map(rusqlite::params![minute_since, until_ms, root], |row| {
-            let estimate_available = row.get::<_, u8>(6)? != 0;
-            Ok(UnmeasurableSeam {
-                root_id: row.get(0)?,
-                seam: row.get(1)?,
-                reason: row.get(2)?,
-                estimate_basis: row.get(3)?,
-                observations: row.get(4)?,
-                estimated_physical_bytes: estimate_available.then(|| row.get(5)).transpose()?,
-            })
-        })?;
+        let rows =
+            statement.query_map(rusqlite::params![minute_since, sql_until_ms, root], |row| {
+                let estimate_available = row.get::<_, u8>(6)? != 0;
+                Ok(UnmeasurableSeam {
+                    root_id: row.get(0)?,
+                    seam: row.get(1)?,
+                    reason: row.get(2)?,
+                    estimate_basis: row.get(3)?,
+                    observations: read_u64(row, 4)?,
+                    estimated_physical_bytes: estimate_available
+                        .then(|| read_u64(row, 5))
+                        .transpose()?,
+                })
+            })?;
         for row in rows {
             let row = row?;
             unmeasurable_by_seam.insert((row.root_id.clone(), row.seam.clone()), row);
@@ -459,8 +470,8 @@ fn census_with_sample(
     let persisted_process = conn.query_row(
         "SELECT COALESCE(SUM(logical_bytes), 0), COALESCE(SUM(physical_bytes), 0)
          FROM write_ledger_process_minutes WHERE minute_ts >= ?1 AND minute_ts <= ?2",
-        rusqlite::params![minute_since, until_ms],
-        |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+        rusqlite::params![minute_since, sql_until_ms],
+        |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
     )?;
     let baseline = registry()
         .process_baseline
@@ -490,7 +501,7 @@ fn census_with_sample(
         .query_row(
             "SELECT started_ms FROM write_ledger_meta WHERE singleton = 1",
             [],
-            |row| row.get::<_, u64>(0),
+            |row| read_u64(row, 0),
         )
         .unwrap_or(registry().started_ms);
     let available_since_ms = durable_start.min(baseline.sampled_at_ms);
@@ -637,14 +648,14 @@ pub mod tests {
         )
         .unwrap();
 
-        let active_rows: u64 = conn
+        let active_rows: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM write_ledger_minutes WHERE root_id = ?1",
                 [&active],
                 |row| row.get(0),
             )
             .unwrap();
-        let idle_rows: u64 = conn
+        let idle_rows: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM write_ledger_minutes WHERE root_id = ?1",
                 [&idle],
@@ -656,7 +667,7 @@ pub mod tests {
 
         conn.execute(
             "INSERT INTO write_ledger_minutes VALUES (?1, 'logs', '/expired', 1, 1)",
-            [start],
+            [bind_u64(start).unwrap()],
         )
         .unwrap();
         let retention_tick = start + RETENTION_MS + MINUTE_MS;
@@ -670,7 +681,7 @@ pub mod tests {
             }),
         )
         .unwrap();
-        let expired: u64 = conn
+        let expired: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM write_ledger_minutes WHERE root_id = '/expired'",
                 [],
@@ -708,7 +719,7 @@ pub mod tests {
                 "SELECT SUM(logical_bytes), SUM(physical_bytes)
                  FROM write_ledger_minutes WHERE root_id = ?1",
                 [&root],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((read_u64(row, 0)?, read_u64(row, 1)?)),
             )
             .unwrap();
         assert_eq!(folded, (13, 8));
@@ -730,7 +741,7 @@ pub mod tests {
         let started = std::time::Instant::now();
         fold_minute_with_sample(&mut conn, sampled_at_ms, process).unwrap();
         let elapsed = started.elapsed();
-        let rows: u64 = conn
+        let rows: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM write_ledger_minutes WHERE root_id LIKE ?1",
                 [format!("{prefix}/%")],

@@ -1440,7 +1440,7 @@ mod tests {
                 .unwrap()
                 .execute(
                     "INSERT INTO checkpoint_probe VALUES (zeroblob(?1))",
-                    [PAYLOAD],
+                    [aft_base::private_storage::sqlite_integer::bind_usize(PAYLOAD).unwrap()],
                 )
                 .unwrap();
             durations.push(started.elapsed().as_secs_f64() * 1000.0);
@@ -1459,7 +1459,9 @@ mod tests {
         let page_size: usize = pool
             .lock()
             .unwrap()
-            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .pragma_query_value(None, "page_size", |row| {
+                aft_base::private_storage::sqlite_integer::read_usize(row, 0)
+            })
             .unwrap();
         assert!(N * PAYLOAD / page_size > 1000);
         let request_checkpoints =

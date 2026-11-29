@@ -1660,7 +1660,7 @@ pub mod tests {
                 .query_row(
                     "SELECT count(*) FROM call_ledger WHERE call_key='preserved'",
                     [],
-                    |r| r.get::<_, u64>(0)
+                    |r| r.get::<_, i64>(0)
                 )
                 .unwrap(),
             1

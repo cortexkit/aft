@@ -233,7 +233,7 @@ fn startup_recovery_snapshot_benchmark() {
         db.lock()
             .unwrap()
             .query_row("SELECT count(*) FROM macos_permission_cards", [], |row| row
-                .get::<_, usize>(0))
+                .get::<_, i64>(0))
             .unwrap(),
         0,
         "snapshot must not contain published cards"

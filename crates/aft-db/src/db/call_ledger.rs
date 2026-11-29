@@ -36,6 +36,9 @@ pub(crate) fn project_held_result(
 }
 }
 
+#[cfg(test)]
+use aft_base::private_storage::sqlite_integer::read_usize;
+use aft_base::private_storage::sqlite_integer::{bind_u64, bind_usize, read_u64};
 use cortexkit_role_tool_provider::late_results::{check_since, Cursor};
 use cortexkit_role_tool_provider::withdraw::{CompletedResult, StartedOutcome, WithdrawAnswer};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -107,7 +110,7 @@ pub fn record_running_update(
     }
     let scope = row.scope.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let custodian = row.custodian.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let ordinal: u64 = tx.query_row("SELECT COALESCE(MAX(ordinal),0)+1 FROM call_ledger_updates WHERE carrier=?1 AND call_key=?2", params![key.carrier,key.call_key], |row| row.get(0))?;
+    let ordinal = tx.query_row("SELECT COALESCE(MAX(ordinal),0)+1 FROM call_ledger_updates WHERE carrier=?1 AND call_key=?2", params![key.carrier,key.call_key], |row| read_u64(row, 0))?;
     let event_id = cortexkit_role_tool_provider::catalog::composition_digest(&json!([
         key.carrier,
         key.call_key,
@@ -133,7 +136,7 @@ pub fn record_running_update(
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     tx.execute("INSERT INTO call_ledger_ack(custodian,last_seq) VALUES (?1,1) ON CONFLICT(custodian) DO UPDATE SET last_seq=last_seq+1", [&custodian])?;
     let seq = head_seq(&tx, &custodian)?;
-    tx.execute("INSERT INTO call_ledger_updates(carrier,call_key,approval_key,ordinal,custodian,seq,event_id,settled_at,entry) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![key.carrier,key.call_key,approval_key,ordinal,custodian,seq,entry.event_id,now,serde_json::to_string(&entry).expect("held entry is JSON")])?;
+    tx.execute("INSERT INTO call_ledger_updates(carrier,call_key,approval_key,ordinal,custodian,seq,event_id,settled_at,entry) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![key.carrier,key.call_key,approval_key,bind_u64(ordinal)?,custodian,bind_u64(seq)?,entry.event_id,now,serde_json::to_string(&entry).expect("held entry is JSON")])?;
     enforce_retention_bounds(&tx, &custodian)?;
     tx.commit()?;
     Ok(true)
@@ -349,7 +352,7 @@ fn get_impl(conn: &Connection, key: &Key, include_source: bool) -> rusqlite::Res
                     Ok::<_, rusqlite::Error>(ScopeIdentity {
                         owner,
                         scope_ref: r.get(3)?,
-                        scope_epoch: r.get(4)?,
+                        scope_epoch: read_u64(r, 4)?,
                     })
                 })
                 .transpose()?,
@@ -366,7 +369,13 @@ fn get_impl(conn: &Connection, key: &Key, include_source: bool) -> rusqlite::Res
             outcome: r.get(9)?,
             event_id: r.get(10)?,
             settled_at: r.get(11)?,
-            seq: r.get(12)?,
+            seq: r
+                .get::<_, Option<i64>>(12)?
+                .map(|seq| {
+                    u64::try_from(seq)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(12, seq))
+                })
+                .transpose()?,
             late_entry: r.get(13)?,
             custodian: r.get(14)?,
             tool_result_source: if include_source { r.get(15)? } else { None },
@@ -445,7 +454,7 @@ pub fn admit_with_event_id(
     let event_id = new_event_id();
     tx.execute("INSERT INTO call_ledger (carrier,call_key,digest,state,owner,scope_ref,scope_epoch,custodian,event_id)
         VALUES (?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?5 IS NULL THEN NULL ELSE ?1 END,?8)",
-        params![key.carrier,key.call_key,digest,state.as_str(),scope.map(|s| &s.owner),scope.map(|s| &s.scope_ref),scope.map(|s| s.scope_epoch),event_id])?;
+        params![key.carrier,key.call_key,digest,state.as_str(),scope.map(|s| &s.owner),scope.map(|s| &s.scope_ref),scope.map(|s| bind_u64(s.scope_epoch)).transpose()?,event_id])?;
     tx.commit()?;
     crash_point(state);
     aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
@@ -731,7 +740,7 @@ pub fn unsettled_scopes(
             Ok(ScopeIdentity {
                 owner: row.get(0)?,
                 scope_ref: row.get(1)?,
-                scope_epoch: row.get(2)?,
+                scope_epoch: read_u64(row, 2)?,
             })
         })?
         .collect();
@@ -759,7 +768,7 @@ pub(crate) fn end_scope_in(
     let keys = {
         let mut statement = tx.prepare("SELECT carrier,call_key FROM call_ledger WHERE owner=?1 AND scope_ref=?2 AND scope_epoch=?3 AND carrier NOT GLOB 'remote#*' AND state IN ('Prepared','Authorized')")?;
         let rows = statement.query_map(
-            params![scope.owner, scope.scope_ref, scope.scope_epoch],
+            params![scope.owner, scope.scope_ref, bind_u64(scope.scope_epoch)?],
             |row| {
                 Ok(Key {
                     carrier: row.get(0)?,
@@ -838,7 +847,7 @@ fn settle_row(
         seq = Some(tx.query_row(
             "SELECT last_seq FROM call_ledger_ack WHERE custodian=?1",
             [custodian],
-            |r| r.get::<_, u64>(0),
+            |r| read_u64(r, 0),
         )?);
         let mut value = json!({"kind":if reason.is_some() {"not_started"} else {"result"},"owner":scope.owner,"ref":scope.scope_ref,"scope_epoch":scope.scope_epoch,"custodian":custodian,"call_key":key.call_key,"event_id":row.event_id,"settled_at":now,"reduced":outcome == "unknown"});
         if let Some(reason) = reason {
@@ -854,7 +863,7 @@ fn settle_row(
     // Replacing the interim frame must not change whether the first reply was
     // held. Only the original hold write records that fact.
     tx.execute("UPDATE call_ledger SET state='Settled',frame_type=?3,frame_body=?4,outcome=?5,settled_at=?6,seq=?7,late_entry=?8,withdraw_answer=COALESCE(withdraw_answer,?10),tool_result_source=?11 WHERE carrier=?1 AND call_key=?2 AND state=?9",
-        params![key.carrier,key.call_key,frame.type_name(),frame.body,outcome,now,seq,entry,row.state.as_str(),never_ran_answer,tool_result_source])?;
+        params![key.carrier,key.call_key,frame.type_name(),frame.body,outcome,now,seq.map(bind_u64).transpose()?,entry,row.state.as_str(),never_ran_answer,tool_result_source])?;
     if let Some(custodian) = &row.custodian {
         enforce_retention_bounds(tx, custodian)?;
     }
@@ -922,7 +931,7 @@ pub fn sweep(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let mut stmt = tx.prepare("SELECT carrier,call_key,custodian FROM call_ledger WHERE state='Settled' AND settled_at<=?1 AND (owner IS NULL OR json_extract(late_entry,'$.kind')!='expired') ORDER BY settled_at,carrier,call_key LIMIT ?2")?;
     let keys = stmt
-        .query_map(params![now - RETENTION_MS, SWEEP_BATCH], |r| {
+        .query_map(params![now - RETENTION_MS, bind_usize(SWEEP_BATCH)?], |r| {
             Ok((
                 Key {
                     carrier: r.get(0)?,
@@ -979,6 +988,7 @@ pub fn drop_entry(conn: &Connection, key: &Key) -> rusqlite::Result<bool> {
 }
 pub fn ack(conn: &Connection, custodian: &str, through: u64) -> rusqlite::Result<usize> {
     let tx = conn.unchecked_transaction()?;
+    let through = bind_u64(through)?;
     tx.execute(
         "UPDATE call_ledger_ack SET through_seq=MAX(through_seq,?2) WHERE custodian=?1",
         params![custodian, through],
@@ -1046,7 +1056,7 @@ fn drop_expired_entries_over_bound(conn: &Connection, custodian: &str) -> rusqli
              AND CASE WHEN frame_type='Error' THEN json_extract(late_entry,'$.kind')='expired' END
              ORDER BY seq DESC LIMIT -1 OFFSET ?2
          )",
-        params![custodian, EXPIRED_ENTRIES_MAX],
+        params![custodian, bind_usize(EXPIRED_ENTRIES_MAX)?],
     )?;
     Ok(())
 }
@@ -1317,7 +1327,7 @@ fn head_seq(conn: &Connection, custodian: &str) -> rusqlite::Result<u64> {
         .query_row(
             "SELECT last_seq FROM call_ledger_ack WHERE custodian=?1",
             [custodian],
-            |r| r.get::<_, u64>(0),
+            |r| read_u64(r, 0),
         )
         .optional()?
         .unwrap_or(0))
@@ -1384,14 +1394,19 @@ pub fn late_results_for_consumer(
         )?;
         let rows = stmt
             .query_map(
-                params![custodian, since_seq, cap as i64 + 1, held_updates],
+                params![
+                    custodian,
+                    bind_u64(since_seq)?,
+                    bind_usize(cap)? + 1,
+                    held_updates
+                ],
                 |r| {
                     Ok((
                         Key {
                             carrier: r.get(0)?,
                             call_key: r.get(1)?,
                         },
-                        r.get::<_, u64>(2)?,
+                        read_u64(r, 2)?,
                         r.get::<_, bool>(3)?,
                     ))
                 },
@@ -1414,7 +1429,7 @@ pub fn late_results_for_consumer(
     let mut converted = false;
     for (key, seq, update) in rows.into_iter().take(cap) {
         if update {
-            let (raw, effective_at): (String, i64) = tx.query_row("SELECT entry,settled_at FROM call_ledger_updates WHERE carrier=?1 AND call_key=?2 AND seq=?3", params![key.carrier,key.call_key,seq], |row| Ok((row.get(0)?,row.get(1)?)))?;
+            let (raw, effective_at): (String, i64) = tx.query_row("SELECT entry,settled_at FROM call_ledger_updates WHERE carrier=?1 AND call_key=?2 AND seq=?3", params![key.carrier,key.call_key,bind_u64(seq)?], |row| Ok((row.get(0)?,row.get(1)?)))?;
             let update: cortexkit_role_tool_provider::late_results::LateEntry =
                 serde_json::from_str(&raw)
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -1426,7 +1441,7 @@ pub fn late_results_for_consumer(
                 .expect("held entry is JSON")
                 .len();
             if effective_at.saturating_add(RETENTION_MS) <= now || overhead + len > max_body {
-                tx.execute("UPDATE call_ledger_updates SET entry=NULL WHERE carrier=?1 AND call_key=?2 AND seq=?3", params![key.carrier,key.call_key,seq])?;
+                tx.execute("UPDATE call_ledger_updates SET entry=NULL WHERE carrier=?1 AND call_key=?2 AND seq=?3", params![key.carrier,key.call_key,bind_u64(seq)?])?;
                 last = seq;
                 continue;
             }
@@ -2028,7 +2043,7 @@ pub mod tests {
                 "{table} changed during migration"
             );
         }
-        let indexes: usize = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_call_ledger_retention','idx_call_ledger_custodian','idx_call_ledger_task','idx_call_ledger_updates_cursor')", [], |row| row.get(0)).unwrap();
+        let indexes: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_call_ledger_retention','idx_call_ledger_custodian','idx_call_ledger_task','idx_call_ledger_updates_cursor')", [], |row| row.get(0)).unwrap();
         assert_eq!(indexes, 4);
         let key = Key {
             carrier: "broca".into(),
@@ -2345,7 +2360,7 @@ pub mod tests {
         conn.query_row(
             "SELECT count(*) FROM call_ledger WHERE custodian='expiry-carrier' AND json_extract(late_entry, '$.kind')='expired'",
             [],
-            |row| row.get(0),
+            |row| read_usize(row, 0),
         ).unwrap()
     }
 
@@ -2632,7 +2647,7 @@ pub mod tests {
             conn.query_row(
                 "SELECT COUNT(*) FROM call_ledger WHERE seq IS NOT NULL",
                 [],
-                |r| r.get::<_, usize>(0)
+                |r| r.get::<_, i64>(0)
             )
             .unwrap(),
             3
@@ -2770,7 +2785,7 @@ pub mod tests {
         assert_eq!(sweep(&conn, 100 + RETENTION_MS).unwrap(), 64);
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM call_ledger", [], |r| r
-                .get::<_, usize>(0))
+                .get::<_, i64>(0))
                 .unwrap(),
             66
         );
@@ -3661,7 +3676,7 @@ pub mod tests {
                     .query_row(
                         "SELECT count(*) FROM call_ledger WHERE custodian='owner'",
                         [],
-                        |row| row.get(0),
+                        |row| read_usize(row, 0),
                     )
                     .unwrap();
                 assert_eq!(
@@ -3788,7 +3803,7 @@ pub mod tests {
                 )
                 .unwrap();
             let rows = stmt
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_map([], |row| Ok((row.get(0)?, read_usize(row, 1)?)))
                 .unwrap();
             rows.collect::<rusqlite::Result<_>>().unwrap()
         };

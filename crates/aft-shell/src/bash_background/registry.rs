@@ -6819,7 +6819,7 @@ impl BgTaskRegistry {
                     rusqlite::TransactionBehavior::Immediate,
                 )
                 .map_err(|error| error.to_string())?;
-                let (watches, views): (u64, u64) = tx
+                let (watches, views): (i64, i64) = tx
                     .query_row(
                         "SELECT
                             (SELECT count(*) FROM bash_pattern_watches

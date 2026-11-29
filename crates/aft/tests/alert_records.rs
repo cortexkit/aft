@@ -272,7 +272,7 @@ fn opencode_rows_are_per_identity_durable_and_join_their_own_episode() {
             .query_row(
                 "SELECT COUNT(*) FROM alert_disappearance_records",
                 [],
-                |row| row.get::<_, u64>(0),
+                |row| row.get::<_, i64>(0),
             )
             .expect("count pre-finalization rows"),
         0,
@@ -376,8 +376,8 @@ fn opencode_rows_are_per_identity_durable_and_join_their_own_episode() {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, u64>(5)?,
-                    row.get::<_, u64>(6)?,
+                    aft_base::private_storage::sqlite_integer::read_u64(row, 5)?,
+                    aft_base::private_storage::sqlite_integer::read_u64(row, 6)?,
                 ))
             },
         )
@@ -430,7 +430,7 @@ fn opencode_rows_are_per_identity_durable_and_join_their_own_episode() {
     assert_eq!(
         reopened
             .query_row("SELECT COUNT(*) FROM alert_rendered_records", [], |row| {
-                row.get::<_, u64>(0)
+                row.get::<_, i64>(0)
             })
             .expect("count durable rendered rows"),
         4
@@ -440,7 +440,7 @@ fn opencode_rows_are_per_identity_durable_and_join_their_own_episode() {
             .query_row(
                 "SELECT COUNT(*) FROM alert_disappearance_records",
                 [],
-                |row| { row.get::<_, u64>(0) }
+                |row| { row.get::<_, i64>(0) }
             )
             .expect("count durable disappearance rows"),
         4
@@ -498,7 +498,7 @@ fn pending_disappearance_is_not_completed_when_session_ends() {
             .query_row(
                 "SELECT COUNT(*) FROM alert_disappearance_records",
                 [],
-                |row| row.get::<_, u64>(0),
+                |row| row.get::<_, i64>(0),
             )
             .expect("count disappearance rows"),
         0,

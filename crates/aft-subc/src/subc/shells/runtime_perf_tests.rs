@@ -80,7 +80,13 @@ fn append(paths: &TaskPaths) {
 fn shells_watch_collection_fixture() {
     let (_dir, executor, app, active) = fixture();
     let db = app.db().unwrap();
-    db.lock().unwrap().trace(Some(trace_facts_sql));
+    db.lock()
+        .unwrap()
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_facts_sql),
+        )
+        .unwrap();
     for legacy in [true, false] {
         let collect = if legacy {
             super::legacy::collect_legacy
@@ -113,7 +119,13 @@ fn shells_watch_collection_fixture() {
         }
         println!("{}: 40 roots / 300 retained / 5 output producers / 40 revisions: CPU {:.3} ms/revision, wall {:.3} ms/revision, artifact opens {:.1}/revision, persistence file/directory opens {:.1}/revision, SQL statements {:.1}/revision", if legacy { "legacy" } else { "cached" }, cpu as f64 / 40e6, wall.as_secs_f64() * 25.0, opens as f64 / 40.0, file_opens as f64 / 40.0, queries as f64 / 40.0);
     }
-    db.lock().unwrap().trace(None);
+    db.lock()
+        .unwrap()
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

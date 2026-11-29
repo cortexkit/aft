@@ -14,7 +14,12 @@ thread_local! {
     static SQL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-fn trace_sql(sql: &str) {
+fn trace_sql(event: rusqlite::trace::TraceEvent<'_>) {
+    let rusqlite::trace::TraceEvent::Stmt(stmt, sql) = event else {
+        return;
+    };
+    let expanded = stmt.expanded_sql();
+    let sql = expanded.as_deref().unwrap_or(sql);
     SQL.with(|statements| statements.borrow_mut().push(sql.to_string()));
 }
 
@@ -129,7 +134,11 @@ impl Fixture {
             .unwrap();
         }
         db.execute_batch("COMMIT").unwrap();
-        db.trace(Some(trace_sql));
+        db.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_sql),
+        )
+        .unwrap();
         ctx.set_db(Arc::new(std::sync::Mutex::new(db)));
         let checkout = DataCheckout::open_planes(
             &root,

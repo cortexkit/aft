@@ -55,7 +55,7 @@ async fn audit_scope_end_ledger_failure_must_still_prevent_late_approval() {
             conn.query_row(
                 "SELECT ended FROM access_scopes WHERE scope_ref=?1",
                 [&run.scope.as_ref().unwrap().scope_ref],
-                |r| r.get::<_, u64>(0)
+                |r| r.get::<_, i64>(0)
             )
             .unwrap(),
             1

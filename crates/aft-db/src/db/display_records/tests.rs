@@ -60,7 +60,9 @@ fn display_read_store_sweep_bounds_each_page_and_retry_preserves_first_bytes() {
     );
     assert_eq!(sweep(&conn, 86_400_001).unwrap(), SWEEP_LIMIT);
     let remaining: usize = conn
-        .query_row("SELECT count(*) FROM display_records", [], |row| row.get(0))
+        .query_row("SELECT count(*) FROM display_records", [], |row| {
+            read_usize(row, 0)
+        })
         .unwrap();
     assert_eq!(remaining, MAX_RECORDS - SWEEP_LIMIT);
 }
@@ -95,7 +97,9 @@ fn display_read_cache_writable_open_sweeps_only_one_expired_page() {
     drop(conn);
     let reopened = crate::db::open(&path).unwrap();
     let remaining: usize = reopened
-        .query_row("SELECT count(*) FROM display_records", [], |row| row.get(0))
+        .query_row("SELECT count(*) FROM display_records", [], |row| {
+            read_usize(row, 0)
+        })
         .unwrap();
     assert_eq!(remaining, MAX_RECORDS - SWEEP_LIMIT);
 }

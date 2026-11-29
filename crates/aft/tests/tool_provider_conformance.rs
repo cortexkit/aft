@@ -1559,7 +1559,7 @@ async fn s1_keyed_replay_headers_bytes_expiry_and_keyless_legacy_exclusion() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM call_ledger", [], |r| r
-            .get::<_, usize>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         1
     );
@@ -1741,7 +1741,7 @@ async fn s1_database_unavailable_refuses_keyed_read_and_shell_but_not_keyless_re
     let conn = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM call_ledger", [], |r| r
-            .get::<_, usize>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         0
     );
@@ -2161,7 +2161,7 @@ async fn s1_prepared_and_running_repeats_attach_without_second_question_or_execu
         conn.query_row(
             "SELECT COUNT(*) FROM call_ledger WHERE late_entry IS NOT NULL",
             [],
-            |r| r.get::<_, usize>(0)
+            |r| r.get::<_, i64>(0)
         )
         .unwrap(),
         1
@@ -2354,7 +2354,7 @@ async fn crash_before_dispatch(point: &str, shell: &str) {
         conn.query_row(
             "SELECT COUNT(*) FROM call_ledger WHERE seq IS NOT NULL",
             [],
-            |r| r.get::<_, usize>(0)
+            |r| r.get::<_, i64>(0)
         )
         .unwrap(),
         1
@@ -2627,7 +2627,7 @@ async fn restart_recovers_shell_once(hold_running_record: bool) {
         conn.query_row(
             "SELECT COUNT(*) FROM call_ledger WHERE late_entry IS NOT NULL",
             [],
-            |r| r.get::<_, usize>(0)
+            |r| r.get::<_, i64>(0)
         )
         .unwrap(),
         2

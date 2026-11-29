@@ -1451,7 +1451,7 @@ async fn explicit_cancel_kills_while_keyless_and_legacy_create_no_ledger_rows() 
     let conn = rusqlite::Connection::open(database(&root).unwrap()).unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM call_ledger", [], |row| row
-            .get::<_, usize>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         0
     );

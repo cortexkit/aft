@@ -1708,9 +1708,10 @@ async fn display_read_protected_capacity_retries_past_eight_deferrals_then_annou
     assert_eq!(published.load(std::sync::atomic::Ordering::Relaxed), 0);
     let conn = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM display_records", [], |row| row
-            .get::<_, usize>(0))
-            .unwrap(),
+        conn.query_row("SELECT count(*) FROM display_records", [], |row| {
+            aft_base::private_storage::sqlite_integer::read_usize(row, 0)
+        })
+        .unwrap(),
         crate::db::display_records::test_support::MAX_RECORDS
     );
     assert!(crate::db::display_records::read(&conn, &id, now)

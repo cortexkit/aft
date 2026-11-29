@@ -119,7 +119,7 @@ fn sessions(
                         cursor.2,
                         cursor.3,
                         cursor.4,
-                        RECOVERY_CHUNK
+                        aft_base::private_storage::sqlite_integer::bind_usize(RECOVERY_CHUNK)?
                     ],
                     |row| {
                         Ok((
@@ -927,7 +927,15 @@ pub(crate) mod tests {
                 .prepare(&format!("EXPLAIN QUERY PLAN {RUNNER_PAGE}"))
                 .unwrap()
                 .query_map(
-                    rusqlite::params!["", "", i64::MIN, "", i64::MIN, RECOVERY_CHUNK],
+                    rusqlite::params![
+                        "",
+                        "",
+                        i64::MIN,
+                        "",
+                        i64::MIN,
+                        aft_base::private_storage::sqlite_integer::bind_usize(RECOVERY_CHUNK)
+                            .unwrap()
+                    ],
                     |row| row.get::<_, String>(3),
                 )
                 .unwrap()
