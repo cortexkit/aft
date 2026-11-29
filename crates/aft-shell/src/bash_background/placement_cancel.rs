@@ -4,6 +4,7 @@ use crate::exec_remote::wire_fixture::AdmissionCancel;
 
 const CANCEL_WAIT: Duration = Duration::from_secs(120);
 const UNCONFIRMED: &str = "cancelled before start; runner did not confirm cancellation";
+const KILL_UNCONFIRMED: &str = "killed; the runner did not confirm cancellation within 2 minutes, so the job may still run on the build server; don't rerun it unless you have checked";
 const ADMISSION_EXPIRED: &str =
     "runner never admitted the job within its queue limit; it did not run";
 // `start` requests a 30-second queue limit. Admission gets five minutes of grace.
@@ -437,7 +438,7 @@ async fn remote_cancel_placement_stall_finishes_locally() {
 }
 
 #[tokio::test]
-async fn remote_cancel_placement_stall_keeps_recovery_if_start_is_observed() {
+async fn remote_cancel_placement_stall_uses_runner_result_before_deadline_if_start_is_observed() {
     let daemon = stalled_runner(true).await;
     let dir = tempfile::tempdir().unwrap();
     let clock = PausedReattachClock::new(dir.path());
@@ -455,17 +456,151 @@ async fn remote_cancel_placement_stall_keeps_recovery_if_start_is_observed() {
         .unwrap()
         .cancel_placement_deadline_ms
         .is_some());
-    clock.advance(CANCEL_WAIT);
+    clock.advance(CANCEL_WAIT - Duration::from_millis(1));
     assert!(!task.state.lock().unwrap().metadata.is_terminal());
 
     daemon.completion_gate.notify_one();
     let done = terminal(&registry, &task_id).await;
     assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
     assert!(!done.output_preview.contains(UNCONFIRMED), "{done:?}");
+    assert!(!done.output_preview.contains(KILL_UNCONFIRMED), "{done:?}");
     assert_eq!(
         kill.await.unwrap().unwrap().info.status,
         BgTaskStatus::FateUnknown
     );
+}
+
+async fn wait_for_accepted_queue(task: &BgTask) {
+    wait_for(
+        "the runner must accept the task without starting it",
+        || {
+            let state = task.state.lock().unwrap();
+            let remote = state.metadata.remote.as_ref().unwrap();
+            (remote.accepted && remote.started.is_none()).then_some(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn remote_cancel_accepted_stall_ends_locally_then_records_late_exit_once() {
+    let daemon = daemon(Script::AcceptedCancelStalls, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for_accepted_queue(&task).await;
+
+    let (pending, _) = timed_kill(&registry, &task_id, Some(Duration::from_millis(250))).await;
+    assert!(pending.unwrap_err().contains("remote cancellation pending"));
+    daemon.wait_for_requests("exec.attach", 1).await;
+    clock.advance(CANCEL_WAIT - Duration::from_millis(1));
+    assert!(!task.state.lock().unwrap().metadata.is_terminal());
+    clock.advance(Duration::from_millis(1));
+
+    let done = tokio::time::timeout(Duration::from_millis(900), terminal(&registry, &task_id))
+        .await
+        .expect("an accepted runner job must stop counting as running at the kill deadline");
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
+    assert_eq!(done.info.status_reason.as_deref(), Some(KILL_UNCONFIRMED));
+    let saved = read_task(&task.paths.json).unwrap();
+    assert!(saved.finished_at.is_some());
+    assert!(saved.remote.unwrap().cancel_pending);
+    assert!(owed_cancel_marker(&task.paths).unwrap().is_file());
+    daemon.wait_for_requests("exec.cancel", 2).await;
+
+    let completions = wait_for("the local outcome must be reported once", || {
+        let completions = registry.drain_completions_for_session(Some("session"));
+        (!completions.is_empty()).then_some(completions)
+    })
+    .await;
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].task_id, task_id);
+    assert!(completions[0].output_preview.contains(KILL_UNCONFIRMED));
+    assert_eq!(
+        registry.ack_completions_for_session(Some("session"), std::slice::from_ref(&task_id)),
+        vec![task_id.clone()]
+    );
+
+    daemon.completion_gate.notify_one();
+    remote_worker_exited(&task_id).await;
+    let saved = read_task(&task.paths.json).unwrap();
+    assert_eq!(saved.status, BgTaskStatus::Failed);
+    assert_eq!(saved.exit_code, Some(7));
+    assert!(saved.completion_delivered);
+    assert!(!saved.remote.unwrap().cancel_pending);
+    assert!(!owed_cancel_marker(&task.paths).unwrap().exists());
+    assert!(registry
+        .drain_completions_for_session(Some("session"))
+        .is_empty());
+}
+
+#[tokio::test]
+async fn remote_cancel_accepted_job_confirmed_within_bound_keeps_killed_outcome() {
+    let daemon = daemon(Script::Cancel, "exec-remote/v1").await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for_accepted_queue(&task).await;
+
+    let (done, _) = timed_kill(&registry, &task_id, None).await;
+    clock.advance(CANCEL_WAIT);
+    assert_eq!(done.unwrap().info.status, BgTaskStatus::Killed);
+    let saved = read_task(&task.paths.json).unwrap();
+    assert_eq!(saved.status, BgTaskStatus::Killed);
+    let remote = saved.remote.unwrap();
+    assert!(matches!(
+        exec::grade(&remote.terminal.unwrap()),
+        Verdict::Cancelled | Verdict::CancelKilled
+    ));
+    assert!(!remote.cancel_pending);
+}
+
+#[tokio::test]
+async fn remote_cancel_accepted_stall_keeps_original_deadline_across_restart() {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_clients(
+        Script::AcceptedCancelStalls,
+        "exec-remote/v1",
+        2,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let original = registry();
+    let task_id = start(&original, dir.path(), daemon.connection.clone());
+    let task = original.task(&task_id).unwrap();
+    wait_for_accepted_queue(&task).await;
+    stopped_draining_roots()
+        .lock()
+        .unwrap()
+        .insert(dir.path().into());
+    let (pending, _) = timed_kill(&original, &task_id, Some(Duration::from_millis(250))).await;
+    assert!(pending.unwrap_err().contains("remote cancellation pending"));
+    remote_worker_exited(&task_id).await;
+    assert!(!read_task(&task.paths.json).unwrap().is_terminal());
+    drop(task);
+    drop(original);
+
+    let elapsed = Duration::from_secs(90);
+    clock.advance(elapsed);
+    let restarted = registry();
+    restarted.replay_session(dir.path(), "session").unwrap();
+    daemon.wait_for_requests("exec.attach", 1).await;
+    clock.advance(CANCEL_WAIT - elapsed);
+    let done = tokio::time::timeout(Duration::from_millis(900), terminal(&restarted, &task_id))
+        .await
+        .expect("a restart must not reset the accepted job's kill deadline");
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
+    assert_eq!(done.info.status_reason.as_deref(), Some(KILL_UNCONFIRMED));
+    assert_eq!(exec_runs(&daemon).len(), 1);
+    daemon.completion_gate.notify_one();
+    wait_for("the restarted worker must record the exit and stop", || {
+        (remote_workers(&task_id).1 == 2).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]

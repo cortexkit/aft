@@ -1103,6 +1103,92 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scope_background_tasks_excludes_locally_ended_remote_kill_from_saved_rows() {
+        use crate::bash_background::BgTaskStatus;
+        use aft_engine::test_bridge::bash_remote::{remote_support as fixture, remote_wire};
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = fixture::PausedReattachClock::new(dir.path());
+        let daemon =
+            remote_wire::daemon(remote_wire::Script::AcceptedCancelStalls, "exec-remote/v1").await;
+        let database = dir.path().join("aft.db");
+        let registry = fixture::registry();
+        registry.set_harness(crate::harness::Harness::Opencode);
+        registry.set_db_pool(Arc::new(std::sync::Mutex::new(
+            crate::db::open(&database).unwrap(),
+        )));
+        let selected = selector();
+        let scope = subc_protocol::scope::ScopeStamp::new(
+            selected.owner.clone(),
+            selected.scope_ref.clone(),
+            selected.epoch,
+            subc_protocol::scope::ScopeKind::Worker,
+        );
+        let task = fixture::start_scoped_runon_retry(
+            &registry,
+            dir.path(),
+            daemon.connection.clone(),
+            &scope,
+        );
+        fixture::wait_for("the runner must accept the scoped task", || {
+            let snapshot = registry.status(&task, "session", None, None, 0).ok()?;
+            (snapshot.info.status == BgTaskStatus::Running).then_some(())
+        })
+        .await;
+        // Omit the live registry to exercise the SQL fallback used before a
+        // project has been loaded.
+        let observe = || {
+            answer(
+                json!({"scope": selected}),
+                Some(&selected.owner),
+                &[],
+                dir.path(),
+                &[],
+            )
+        };
+        fixture::wait_for("the SQL fallback must see the saved running task", || {
+            (observe().data["reason"] == "registry_not_loaded").then_some(())
+        })
+        .await;
+
+        let killing = registry.clone();
+        let killed_id = task.clone();
+        let kill = tokio::task::spawn_blocking(move || killing.kill(&killed_id, "session"));
+        daemon.wait_for_requests("exec.attach", 1).await;
+        clock.advance(Duration::from_secs(120));
+        let done = tokio::time::timeout(
+            Duration::from_millis(900),
+            fixture::terminal(&registry, &task),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
+        let reply = fixture::wait_for("the terminal write must reach the SQL fallback", || {
+            let reply = observe();
+            (reply.data["complete"] == true).then_some(reply)
+        })
+        .await;
+        assert_eq!(reply.data["running"], json!([]));
+        let conn = crate::db::open(&database).unwrap();
+        let row: (String, Option<i64>) = conn
+            .query_row(
+                "SELECT status, completed_at FROM bash_tasks WHERE task_id = ?1",
+                [&task],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "fate_unknown");
+        assert!(row.1.is_some());
+        assert_eq!(
+            kill.await.unwrap().unwrap().info.status,
+            BgTaskStatus::FateUnknown
+        );
+        daemon.completion_gate.notify_one();
+        fixture::remote_worker_exited(&task).await;
+    }
+
     #[test]
     fn scope_background_tasks_failed_mirror_is_scoped_and_recovers() {
         use aft_engine::test_bridge::bash_remote::PersistedTaskTestExt;
