@@ -1068,6 +1068,11 @@ mod tests {
     async fn head_catalog_waits_for_database_and_persists_mode() {
         use std::future::Future;
         let (dir, root) = test_support::test_root("head-catalog-database-wait");
+        // Open the fixture database before starting the request's admission
+        // clock. Install the handle only after the request is waiting.
+        let opened_db = Arc::new(std::sync::Mutex::new(
+            crate::db::open(&dir.path().join("aft.db")).unwrap(),
+        ));
         let ctx = test_support::test_ctx();
         // Bind acknowledges a configured root before the deferred open installs
         // its handle. Hold that state explicitly, without racing a real open.
@@ -1091,9 +1096,7 @@ mod tests {
                     std::task::Poll::Ready(())
                 })
                 .await;
-                ctx.set_db(Arc::new(std::sync::Mutex::new(
-                    crate::db::open(&dir.path().join("aft.db")).unwrap(),
-                )));
+                ctx.set_db(opened_db);
                 ctx.finish_database_runtime(Ok(()));
                 resumed.await
             }
