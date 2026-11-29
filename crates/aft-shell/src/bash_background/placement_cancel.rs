@@ -1,6 +1,6 @@
 use super::*;
 use crate::bash_background::HardKill;
-use crate::exec_remote::wire_fixture::AdmissionCancel;
+use crate::exec_remote::wire_fixture::{AdmissionCancel, Daemon, LATE_CANCEL_OUTPUT};
 
 const CANCEL_WAIT: Duration = Duration::from_secs(120);
 const UNCONFIRMED: &str = "cancelled before start; runner did not confirm cancellation";
@@ -367,7 +367,7 @@ async fn wait_for_job(task: &BgTask, started: bool) {
 
 #[tokio::test]
 async fn remote_cancel_placement_stall_finishes_locally_then_records_late_exit_once() {
-    let daemon = stalled_runner(false).await;
+    let daemon = daemon(Script::PlacementCancelStallsWithOutput, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let clock = PausedReattachClock::new(dir.path());
     let registry = registry();
@@ -397,6 +397,7 @@ async fn remote_cancel_placement_stall_finishes_locally_then_records_late_exit_o
     assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
     assert!(done.output_preview.contains(UNCONFIRMED), "{done:?}");
     assert!(!done.output_preview.contains("ran remotely"), "{done:?}");
+    assert!(!done.output_preview.contains(LATE_CANCEL_OUTPUT));
     assert_eq!(
         kill.await.unwrap().unwrap().info.status,
         BgTaskStatus::FateUnknown
@@ -419,6 +420,7 @@ async fn remote_cancel_placement_stall_finishes_locally_then_records_late_exit_o
         vec![task_id.clone()]
     );
 
+    assert_late_output_before_exit(&daemon, &registry, &task).await;
     daemon.completion_gate.notify_one();
     remote_worker_exited(&task_id).await;
     assert!(registry
@@ -435,11 +437,39 @@ async fn remote_cancel_placement_stall_finishes_locally_then_records_late_exit_o
     );
     assert!(!remote.cancel_pending);
     assert!(!owed_cancel_marker(&task.paths).unwrap().exists());
+    assert!(task.state.lock().unwrap().terminal_output_cache.is_none());
     let snapshot = registry
         .status(&task_id, "session", None, None, 1024)
         .unwrap();
     assert_eq!(snapshot.info.status, BgTaskStatus::Completed);
     assert_eq!(snapshot.exit_code, Some(0));
+    assert!(snapshot
+        .output_preview
+        .contains(LATE_CANCEL_OUTPUT.trim_end()));
+}
+
+async fn assert_late_output_before_exit(daemon: &Daemon, registry: &BgTaskRegistry, task: &BgTask) {
+    daemon.output_gate.notify_one();
+    wait_for("late stdout must reach the task before final exit", || {
+        let state = task.state.lock().unwrap();
+        state
+            .metadata
+            .remote
+            .as_ref()?
+            .output_received
+            .then_some(())
+    })
+    .await;
+    let snapshot = registry
+        .status(&task.task_id, "session", None, None, 1024)
+        .unwrap();
+    assert_eq!(snapshot.info.status, BgTaskStatus::FateUnknown);
+    assert!(
+        snapshot
+            .output_preview
+            .contains(LATE_CANCEL_OUTPUT.trim_end()),
+        "late stdout missing from bash_status: {snapshot:?}"
+    );
 }
 
 #[tokio::test]
@@ -489,7 +519,7 @@ async fn wait_for_accepted_queue(task: &BgTask) {
 
 #[tokio::test]
 async fn remote_cancel_accepted_stall_ends_locally_then_records_late_exit_once() {
-    let daemon = daemon(Script::AcceptedCancelStalls, "exec-remote/v1").await;
+    let daemon = daemon(Script::AcceptedCancelStallsWithOutput, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let clock = PausedReattachClock::new(dir.path());
     let registry = registry();
@@ -509,6 +539,7 @@ async fn remote_cancel_accepted_stall_ends_locally_then_records_late_exit_once()
         .expect("an accepted runner job must stop counting as running at the kill deadline");
     assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
     assert_eq!(done.info.status_reason.as_deref(), Some(KILL_UNCONFIRMED));
+    assert!(!done.output_preview.contains(LATE_CANCEL_OUTPUT));
     let saved = read_task(&task.paths.json).unwrap();
     assert!(saved.finished_at.is_some());
     assert!(saved.remote.unwrap().cancel_pending);
@@ -528,6 +559,7 @@ async fn remote_cancel_accepted_stall_ends_locally_then_records_late_exit_once()
         vec![task_id.clone()]
     );
 
+    assert_late_output_before_exit(&daemon, &registry, &task).await;
     daemon.completion_gate.notify_one();
     remote_worker_exited(&task_id).await;
     let saved = read_task(&task.paths.json).unwrap();
@@ -536,11 +568,15 @@ async fn remote_cancel_accepted_stall_ends_locally_then_records_late_exit_once()
     assert!(saved.completion_delivered);
     assert!(!saved.remote.unwrap().cancel_pending);
     assert!(!owed_cancel_marker(&task.paths).unwrap().exists());
+    assert!(task.state.lock().unwrap().terminal_output_cache.is_none());
     let snapshot = registry
         .status(&task_id, "session", None, None, 1024)
         .unwrap();
     assert_eq!(snapshot.info.status, BgTaskStatus::Failed);
     assert_eq!(snapshot.exit_code, Some(7));
+    assert!(snapshot
+        .output_preview
+        .contains(LATE_CANCEL_OUTPUT.trim_end()));
     assert!(registry
         .drain_completions_for_session(Some("session"))
         .is_empty());

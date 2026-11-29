@@ -246,7 +246,9 @@ pub enum Script {
     PlacementCancelStalls {
         started: bool,
     },
+    PlacementCancelStallsWithOutput,
     AcceptedCancelStalls,
+    AcceptedCancelStallsWithOutput,
     GatedAdmissionBackstop {
         connect: bool,
         cancel: AdmissionCancel,
@@ -677,24 +679,34 @@ pub(super) async fn daemon_with_route_restart(
                                 replies.push(reply(FrameType::StreamEnd, Value::Null));
                             }
                         }
-                         "exec.run" if matches!(script, Script::AcceptedCancelStalls) => {
+                         "exec.run" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput) => {
                              replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap()));
                          }
-                         "exec.attach" if matches!(script, Script::AcceptedCancelStalls) => {
+                         "exec.attach" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput) => {
                              assert_eq!(body["params"]["job_id"], id().to_string());
-                             let terminal = TerminalRecord::new(id(), Outcome::Exit { code: 7 }, 0, 0, 0).with_ran(Ran::Remote);
+                             let output = matches!(script, Script::AcceptedCancelStallsWithOutput).then(|| {
+                                 reply(FrameType::StreamData, serde_json::to_value(late_cancel_output()).unwrap())
+                             });
+                             let terminal = TerminalRecord::new(id(), Outcome::Exit { code: 7 }, u64::from(output.is_some()), 0, 0).with_ran(Ran::Remote);
                              let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(terminal)).unwrap());
                              let end = reply(FrameType::StreamEnd, Value::Null);
                              let writer = writer.clone();
+                             let output_gate = server_output_gate.clone();
                              let gate = server_completion_gate.clone();
                              producers.push(tokio::spawn(async move {
+                                 if let Some(output) = output {
+                                     output_gate.notified().await;
+                                     if subc_transport::write_frame(&mut *writer.lock().await, &output).await.is_err() {
+                                         return;
+                                     }
+                                 }
                                  gate.notified().await;
                                  let mut writer = writer.lock().await;
                                  let _ = subc_transport::write_frame(&mut *writer, &terminal).await;
                                  let _ = subc_transport::write_frame(&mut *writer, &end).await;
                              }));
                          }
-                         "exec.run" | "exec.attach" if matches!(script, Script::PlacementCancelStalls { .. }) => {
+                         "exec.run" | "exec.attach" if matches!(script, Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput) => {
                             if body["method"] == "exec.run" {
                                 let progress = Progress::new(ProgressPhase::PlacementWait, 0, None).unwrap().with_job_id(id());
                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(progress)).unwrap()));
@@ -709,12 +721,22 @@ pub(super) async fn daemon_with_route_restart(
                                  } else {
                                      (Outcome::Exit { code: 0 }, Ran::Remote)
                                 };
-                                let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), outcome, 0, 0, 0).with_ran(ran))).unwrap());
-                                let end = reply(FrameType::StreamEnd, Value::Null);
-                                let writer = writer.clone();
-                                let gate = server_completion_gate.clone();
-                                producers.push(tokio::spawn(async move {
-                                    gate.notified().await;
+                                 let output = matches!(script, Script::PlacementCancelStallsWithOutput).then(|| {
+                                     reply(FrameType::StreamData, serde_json::to_value(late_cancel_output()).unwrap())
+                                 });
+                                 let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), outcome, u64::from(output.is_some()), 0, 0).with_ran(ran))).unwrap());
+                                 let end = reply(FrameType::StreamEnd, Value::Null);
+                                 let writer = writer.clone();
+                                 let output_gate = server_output_gate.clone();
+                                 let gate = server_completion_gate.clone();
+                                 producers.push(tokio::spawn(async move {
+                                     if let Some(output) = output {
+                                         output_gate.notified().await;
+                                         if subc_transport::write_frame(&mut *writer.lock().await, &output).await.is_err() {
+                                             return;
+                                         }
+                                     }
+                                     gate.notified().await;
                                     let mut writer = writer.lock().await;
                                     let _ = subc_transport::write_frame(&mut *writer, &terminal).await;
                                     let _ = subc_transport::write_frame(&mut *writer, &end).await;
@@ -972,7 +994,7 @@ pub(super) async fn daemon_with_route_restart(
                         _ => panic!("unexpected caller operation {body}"),
                     }
                 },
-                 FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::AcceptedCancelStalls | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
+                 FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput | Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
                 FrameType::Cancel => {cancelled = true; stop.store(true,std::sync::atomic::Ordering::SeqCst);},
                 _ => {},
             }
@@ -1890,6 +1912,16 @@ impl OutageDaemon {
     pub fn connects(&self) -> &Arc<tokio::sync::watch::Sender<usize>> {
         &self.connects
     }
+}
+
+pub(crate) const LATE_CANCEL_OUTPUT: &str = "late-runner-output\n";
+
+fn late_cancel_output() -> StreamRecord {
+    StreamRecord::Output(Output::new(
+        0,
+        OutputStream::Stdout,
+        BytePayload(LATE_CANCEL_OUTPUT.as_bytes().to_vec()),
+    ))
 }
 
 /// Check the packaged acceptance bytes, independent of the workspace lockfile.
