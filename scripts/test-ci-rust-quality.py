@@ -39,7 +39,7 @@ class RustWorkflowQualityTests(unittest.TestCase):
 
     def test_linux_unit_job_runs_rust_quality_checks(self):
         job = self.job("_unit-suite.yml", "unit-linux")
-        self.assertEqual(job["if"], "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(job["if"], "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         for command in (
             "cargo fmt --all -- --check",
             "python3 scripts/test-ci-rust-quality.py",

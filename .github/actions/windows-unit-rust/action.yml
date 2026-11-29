@@ -1,0 +1,13 @@
+name: Set up Rust for Windows unit tests
+description: Install the native MSVC host toolchain for the current runner architecture
+
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        # Pin the ARM64 host, not just its target libraries. Cargo can then
+        # build native test binaries without changing the archive's layout.
+        toolchain: ${{ runner.arch == 'ARM64' && '1.99.1-aarch64-pc-windows-msvc' || 'stable' }}
+        targets: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+        components: rustfmt, clippy, rust-analyzer

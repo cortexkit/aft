@@ -66,7 +66,7 @@ class MergeQueueWorkflowTests(unittest.TestCase):
                 condition = nested.get("if", "")
                 if nested_id == "unit-linux-storm-profile-probe":
                     self.assertEqual(job_id, "unit")
-                    self.assertEqual(condition, "${{ inputs.storm_profile_probe && github.event_name != 'pull_request' }}")
+                    self.assertEqual(condition, "${{ inputs.storm_profile_probe && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
                     required = (ROOT / ".github/required-checks.txt").read_text().splitlines()
                     self.assertNotIn(f"{name} / {nested['name']}", required)
                     continue
@@ -74,6 +74,9 @@ class MergeQueueWorkflowTests(unittest.TestCase):
                     "${{ github.event_name != 'pull_request' }}",
                     "${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}",
                     "${{ always() && github.event_name != 'pull_request' }}",
+                    "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",
+                    "${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}",
+                    "${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",
                 ))
                 self.assertNotIn("github.ref", condition)
         self.assertEqual(jobs["e2e"]["with"]["cargo_profile"], "stage")

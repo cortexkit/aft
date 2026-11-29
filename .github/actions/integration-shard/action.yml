@@ -21,11 +21,8 @@ runs:
       if: inputs.platform == 'macos'
       with:
         components: rustfmt, clippy, rust-analyzer
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: ./.github/actions/windows-unit-rust
       if: inputs.platform == 'windows'
-      with:
-        targets: x86_64-pc-windows-msvc
-        components: rustfmt, clippy, rust-analyzer
 
     - uses: ./.github/actions/setup-nextest
 
