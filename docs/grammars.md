@@ -1,6 +1,6 @@
 # Downloadable grammars
 
-Most languages AFT understands are compiled into AFT itself. A downloadable grammar adds a language without a new AFT build: AFT fetches the language's grammar the first time a project uses it. Luau is the first language delivered this way. The 33 built-in languages work as before.
+Most languages AFT understands are compiled into AFT itself. A downloadable grammar adds a language without a new AFT build: AFT fetches the language's grammar the first time a project uses it. Luau is the first language delivered this way. The 34 built-in languages work as before.
 
 ## What Luau projects get
 

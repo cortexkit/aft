@@ -2134,6 +2134,9 @@ test("harness block with a non-refusal invalid formatter value is dropped whole"
   const config = JSON.parse(loaded.stdout);
   expect(config.formatter).toEqual({ go: "gofmt" });
   expect(config.validate_on_edit).toBeUndefined();
+  // The dropped block must still say why, like the generic branch does.
+  expect(loaded.stderr).toContain("Discarded invalid configuration section: harnesses");
+  expect(loaded.stderr).toContain("harnesses.pi.formatter.rust");
 });
 
 test("top-level formatter map with a non-refusal invalid value keeps the whole-section drop", () => {

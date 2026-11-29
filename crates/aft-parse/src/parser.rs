@@ -9581,18 +9581,18 @@ mod tests {
 
     #[test]
     fn nix_indented_string_semicolons_neither_trigger_nor_suppress_the_hint() {
-        use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         // The only top-level `;` shape here sits inside an indented string;
         // the scanner must not read it as a second binding.
         assert!(
-            detect_pattern_hint("$A = ''a; b'';", &lang).is_none(),
+            detect_compile_error_hint("$A = ''a; b'';", &lang).is_none(),
             "a semicolon inside an indented string must not earn the hint"
         );
         // Two real bindings still earn it even when each value is an
         // indented string.
-        let hint = detect_pattern_hint("$A = ''x''; $B = ''y'';", &lang)
+        let hint = detect_compile_error_hint("$A = ''x''; $B = ''y'';", &lang)
             .expect("two real bindings earn the nix hint");
         assert!(
             hint.contains("nix pattern must contain one binding or one inherit clause"),
@@ -9602,7 +9602,7 @@ mod tests {
 
     #[test]
     fn nix_two_binding_pattern_error_carries_hint() {
-        use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         let pattern = "$A = true; $B = false;";
@@ -9610,7 +9610,7 @@ mod tests {
             lang.compile_pattern(pattern).is_err(),
             "an attrset body has no single node to bind"
         );
-        let hint = detect_pattern_hint(pattern, &lang)
+        let hint = detect_compile_error_hint(pattern, &lang)
             .expect("a multi-binding pattern earns the nix hint");
         assert!(
             hint.contains("nix pattern must contain one binding or one inherit clause"),
@@ -9620,7 +9620,7 @@ mod tests {
 
     #[test]
     fn nix_binding_plus_inherit_pattern_error_carries_hint() {
-        use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         let pattern = "$A = true; inherit $B;";
@@ -9628,7 +9628,7 @@ mod tests {
             lang.compile_pattern(pattern).is_err(),
             "a binding plus an inherit clause is two members"
         );
-        let hint = detect_pattern_hint(pattern, &lang)
+        let hint = detect_compile_error_hint(pattern, &lang)
             .expect("a binding-plus-inherit pattern earns the nix hint");
         assert!(
             hint.contains("nix pattern must contain one binding or one inherit clause"),
@@ -9649,11 +9649,11 @@ mod tests {
 
     #[test]
     fn nix_comment_or_quoted_member_after_semicolon_still_carries_hint() {
-        use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         for pattern in ["$A = true; # c\n $B = false;", "$A = true; \"quoted\" = 2;"] {
-            let hint = detect_pattern_hint(pattern, &lang)
+            let hint = detect_compile_error_hint(pattern, &lang)
                 .expect("a member hidden by a comment or quote still earns the hint");
             assert!(
                 hint.contains("nix pattern must contain one binding or one inherit clause"),
@@ -9661,37 +9661,37 @@ mod tests {
             );
         }
         assert!(
-            detect_pattern_hint("$A = true; # trailing comment only\n", &lang).is_none(),
+            detect_compile_error_hint("$A = true; # trailing comment only\n", &lang).is_none(),
             "a single binding with a trailing comment earns no hint"
         );
         assert!(
-            detect_pattern_hint("$A = { b = 1; }; } ; $B = 2;", &lang).is_some(),
+            detect_compile_error_hint("$A = { b = 1; }; } ; $B = 2;", &lang).is_some(),
             "a stray closer must not mask the second member"
         );
     }
 
     #[test]
     fn nix_indented_string_escapes_keep_the_hint_scanner_in_range() {
-        use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         assert!(
-            detect_pattern_hint("$A = ''x''${y};'';", &lang).is_none(),
+            detect_compile_error_hint("$A = ''x''${y};'';", &lang).is_none(),
             "a `;` inside an indented string (past a double-quote-dollar escape) is not a separator"
         );
         assert!(
-            detect_pattern_hint("$A = ''x'';''; $B = 2;", &lang).is_some(),
+            detect_compile_error_hint("$A = ''x'';''; $B = 2;", &lang).is_some(),
             "the real separator after the closed indented string still earns the hint"
         );
         assert!(
-            detect_pattern_hint("$A = ''''; $B = 1;", &lang).is_some(),
+            detect_compile_error_hint("$A = ''''; $B = 1;", &lang).is_some(),
             "'''' is an empty indented string; the ; after it is top level"
         );
     }
 
     #[test]
     fn nix_quotes_nested_in_interpolation_keep_the_hint_scanner_in_range() {
-        use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         // Interpolation bodies are full expressions and may nest strings; a
@@ -9705,7 +9705,7 @@ mod tests {
             "$A = ''${ /* ; */ f }'';",
         ] {
             assert!(
-                detect_pattern_hint(pattern, &lang).is_none(),
+                detect_compile_error_hint(pattern, &lang).is_none(),
                 "nested string contents must not trigger the multi-binding hint: {pattern}"
             );
         }
@@ -9713,65 +9713,90 @@ mod tests {
 
     #[test]
     fn nix_line_comment_hides_semicolons_from_the_hint_scanner() {
-        use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         // One binding with a trailing comment: a `;` inside the comment must
         // not read as a member terminator.
         assert!(
-            detect_pattern_hint("a = 1; # TODO ; revisit later", &lang).is_none(),
+            detect_compile_error_hint("a = 1; # TODO ; revisit later", &lang).is_none(),
             "a `;` inside a line comment is not a member terminator"
         );
     }
 
     #[test]
     fn nix_block_comment_hides_semicolons_from_the_hint_scanner() {
-        use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         // A single-binding pattern whose block comment contains `; x = 2;`
         // must not read as multiple bindings.
         assert!(
-            detect_pattern_hint("$A = /* ; x = 2; */ true;", &lang).is_none(),
+            detect_compile_error_hint("$A = /* ; x = 2; */ true;", &lang).is_none(),
             "a `;` inside a block comment is not a member terminator"
         );
         // Positive control: a real second member behind a block comment is
         // still two bindings and still gets the hint.
         assert!(
-            detect_pattern_hint("$A = 1; /* why */ $B = 2;", &lang).is_some(),
+            detect_compile_error_hint("$A = 1; /* why */ $B = 2;", &lang).is_some(),
             "a member hidden behind a block comment is still a second binding"
         );
     }
 
     #[test]
     fn nix_let_in_terminator_after_semicolon_carries_no_hint() {
-        use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         for pattern in ["let a = 1; in a", "let a = 1; in b", "let a = 1; in $B"] {
             assert!(
-                detect_pattern_hint(pattern, &lang).is_none(),
+                detect_compile_error_hint(pattern, &lang).is_none(),
                 "`{pattern}` is one let-expression member, not two bindings"
             );
         }
     }
 
     #[test]
-    fn nix_apostrophe_in_identifier_does_not_open_a_string() {
+    fn nix_wrapper_semicolons_do_not_claim_a_multi_binding_pattern() {
         use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_lang::AstGrepLang;
+        let lang = AstGrepLang::Nix;
+        // `with`/`assert` use `;` inside one expression. Those are not member
+        // terminators, and the pattern compiles, so the zero-match hint must
+        // not claim it "will not parse".
+        for pattern in [
+            "with pkgs; hello",
+            "assert true; foo",
+            "$A = with lib; id;",
+            "$A = assert true; id;",
+        ] {
+            assert!(
+                lang.compile_pattern(pattern).is_ok(),
+                "{pattern} is a complete Nix expression"
+            );
+            assert!(
+                detect_pattern_hint(pattern, &lang).is_none(),
+                "{pattern} compiles and must not earn the multi-binding hint"
+            );
+        }
+    }
+
+    #[test]
+    fn nix_apostrophe_in_identifier_does_not_open_a_string() {
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         // Nix identifiers may contain apostrophes: `foo''` is one
         // identifier, not an indented-string opener. A `;` after it is a
         // real member terminator, so the multi-binding hint must fire.
-        let hint = detect_pattern_hint("foo'' = true; bar = 1;", &lang)
+        let hint = detect_compile_error_hint("foo'' = true; bar = 1;", &lang)
             .expect("apostrophe pair must not swallow the member terminator");
         assert!(hint.contains("one binding or one inherit"), "{hint}");
     }
 
     #[test]
     fn nix_single_binding_pattern_compiles_without_hint() {
-        use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         let pattern = "$NAME = true;";
@@ -9780,21 +9805,21 @@ mod tests {
             "a single binding compiles via the contextual fallback"
         );
         assert!(
-            detect_pattern_hint(pattern, &lang).is_none(),
+            detect_compile_error_hint(pattern, &lang).is_none(),
             "a valid single binding earns no hint"
         );
     }
 
     #[test]
     fn nix_composed_pattern_error_names_nix() {
-        use crate::ast_grep_hints::detect_pattern_hint;
+        use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
         let lang = AstGrepLang::Nix;
         let pattern = "$A = true; $B = false;";
         let err = lang
             .compile_pattern(pattern)
             .expect_err("two bindings cannot compile");
-        let hint = detect_pattern_hint(pattern, &lang).expect("the hint fires");
+        let hint = detect_compile_error_hint(pattern, &lang).expect("the hint fires");
         // Mirrors how the ast-search/replace commands compose the user-facing
         // message: the generic pattern error plus the hint on a blank line.
         let message = format!("invalid AST pattern: {err}\n\n{hint}");

@@ -1417,6 +1417,7 @@ function parseConfigPartially(rawConfig: Record<string, unknown>): AftConfig | n
       // as before — mirroring the resolver, which drops the entry, not the block.
       const keptBlocks: Record<string, unknown> = {};
       const droppedBlocks: string[] = [];
+      const droppedDetails: string[] = [];
       const recovered: string[] = [];
       for (const [name, block] of Object.entries(configForParsing.harnesses)) {
         const direct = AftConfigSchema.safeParse({ harnesses: { [name]: block } });
@@ -1429,6 +1430,11 @@ function parseConfigPartially(rawConfig: Record<string, unknown>): AftConfig | n
         }
         if (!isConfigRecord(block) || !isConfigRecord(block.formatter)) {
           droppedBlocks.push(name);
+          const issues = direct.error.issues
+            .filter((issue) => issue.path[0] === "harnesses" && issue.path[1] === name)
+            .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+            .join(", ");
+          if (issues) droppedDetails.push(`${name}: ${issues}`);
           continue;
         }
         const recoveredFormatter: Record<string, unknown> = {};
@@ -1456,6 +1462,11 @@ function parseConfigPartially(rawConfig: Record<string, unknown>): AftConfig | n
           }
         } else {
           droppedBlocks.push(name);
+          const issues = retried.error.issues
+            .filter((issue) => issue.path[0] === "harnesses" && issue.path[1] === name)
+            .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+            .join(", ");
+          if (issues) droppedDetails.push(`${name}: ${issues}`);
         }
       }
       if (Object.keys(keptBlocks).length > 0) {
@@ -1465,7 +1476,15 @@ function parseConfigPartially(rawConfig: Record<string, unknown>): AftConfig | n
         warn(`Recovered harness blocks after dropping refused formatter pairs: ${recovered.join(", ")}`);
       }
       if (droppedBlocks.length > 0) {
-        invalidSections.push(`harnesses: dropped ${droppedBlocks.join(", ")} — refused or invalid block`);
+        // Nothing was recovered from the section: keep the whole-section
+        // notice the generic branch emits, then name each block's reason.
+        if (Object.keys(keptBlocks).length === 0) {
+          warn("Discarded invalid configuration section: harnesses");
+        }
+        const detail = droppedDetails.length > 0 ? ` (${droppedDetails.join("; ")})` : "";
+        invalidSections.push(
+          `harnesses: dropped ${droppedBlocks.join(", ")} — refused or invalid block${detail}`,
+        );
       }
     } else {
       warn(`Discarded invalid configuration section: ${key}`);

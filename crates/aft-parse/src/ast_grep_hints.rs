@@ -20,12 +20,21 @@
 
 use crate::ast_grep_lang::AstGrepLang;
 
-/// Returns a human-readable hint when a pattern looks like a common mistake,
-/// `None` otherwise. Order matters: regex-shaped patterns are flagged before
-/// language-specific shape mistakes, because regex syntax dominates the
-/// failure-mode signal.
+/// Returns a human-readable hint when a pattern compiled but matched nothing
+/// and looks like a common mistake, `None` otherwise. Order matters:
+/// regex-shaped patterns are flagged before language-specific shape mistakes,
+/// because regex syntax dominates the failure-mode signal.
 pub fn detect_pattern_hint(pattern: &str, lang: &AstGrepLang) -> Option<String> {
-    detect_regex_misuse(pattern).or_else(|| detect_language_specific_mistake(pattern, lang))
+    detect_regex_misuse(pattern)
+        .or_else(|| detect_language_specific_mistake_with_context(pattern, lang, false))
+}
+
+/// Returns a hint for a pattern the parser rejected. The Nix multi-binding
+/// claim ("it will not parse") belongs only on this path: a pattern that
+/// compiled and merely matched nothing must not be told it failed to parse.
+pub fn detect_compile_error_hint(pattern: &str, lang: &AstGrepLang) -> Option<String> {
+    detect_regex_misuse(pattern)
+        .or_else(|| detect_language_specific_mistake_with_context(pattern, lang, true))
 }
 
 /// Detect regex-flavored patterns that don't apply to ast-grep.
@@ -89,6 +98,14 @@ pub fn detect_regex_misuse(pattern: &str) -> Option<String> {
 /// Detect language-specific shape mistakes — patterns that are syntactically
 /// "almost right" but don't form a complete AST node for the target language.
 pub fn detect_language_specific_mistake(pattern: &str, lang: &AstGrepLang) -> Option<String> {
+    detect_language_specific_mistake_with_context(pattern, lang, false)
+}
+
+fn detect_language_specific_mistake_with_context(
+    pattern: &str,
+    lang: &AstGrepLang,
+    compile_error: bool,
+) -> Option<String> {
     let src = pattern.trim();
 
     match lang {
@@ -143,7 +160,10 @@ pub fn detect_language_specific_mistake(pattern: &str, lang: &AstGrepLang) -> Op
             // An attrset body (`a = 1; b = 2;` / `a = 1; inherit b;`) is several
             // sibling expressions with no single AST node to bind, so the
             // contextual fallback refuses it. Scope the pattern to one member.
-            if nix_pattern_has_multiple_bindings(src) {
+            // Only a refused pattern earns this claim: `with p; x` and
+            // `assert c; x` are complete expressions whose `;` is not a member
+            // terminator, and they compile.
+            if compile_error && nix_pattern_has_multiple_bindings(src) {
                 return Some(
                     "Hint: A nix pattern must contain one binding or one inherit clause \
                      (e.g. \"$NAME = $VALUE;\" or \"inherit $NAME;\"). An attrset body is \

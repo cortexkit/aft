@@ -865,8 +865,8 @@ mod tests {
             "a wrapper with an inherit member is rejected"
         );
 
-        // The `_` sentinel only rewrites `$`-metavariables; a literal identifier
-        // written with a leading underscore stays literal and matches itself.
+        // The `_` sentinel only rewrites `$`-metavariables; a literal
+        // `_`-prefixed lowercase identifier stays literal and matches itself.
         let underscore = lang
             .compile_pattern("_module.args = $V;")
             .expect("underscore pattern compiles");
@@ -892,6 +892,29 @@ mod tests {
             .find_all(&upper)
             .count();
         assert_eq!(upper_matches, 2, "`_` + uppercase binds as a metavariable");
+        // A capitalised name is not the all-uppercase sentinel shape, and the
+        // `__` prefix strips to a lowercase first char: both stay literal.
+        let capitalised = lang
+            .compile_pattern("_Foo = $V;")
+            .expect("capitalised pattern compiles");
+        let capitalised_matches = lang
+            .ast_grep("{ _Foo = 1; _FOO = 2; other = 3; }")
+            .root()
+            .find_all(&capitalised)
+            .count();
+        assert_eq!(
+            capitalised_matches, 1,
+            "`_Foo` is literal and must not widen to `_FOO`"
+        );
+        let functor = lang
+            .compile_pattern("__functor = $V;")
+            .expect("double-underscore attribute pattern compiles");
+        let functor_matches = lang
+            .ast_grep("{ __functor = 1; other = 2; }")
+            .root()
+            .find_all(&functor)
+            .count();
+        assert_eq!(functor_matches, 1, "`__functor` is a literal attribute");
     }
 
     #[test]
@@ -920,6 +943,42 @@ mod tests {
             .map(|node| node.text().to_string())
             .collect();
         assert_eq!(matched, vec!["inherit (lib) mkIf;"]);
+
+        // Replace rewrites only the matched inherit clause: the sibling
+        // binding and the other inherit form keep their bytes.
+        let mut edits = lang
+            .ast_grep(source)
+            .root()
+            .replace_all(&plain, "inherit baz;");
+        edits.sort_by(|a, b| b.position.cmp(&a.position));
+        let mut bytes = source.as_bytes().to_vec();
+        for edit in edits {
+            bytes.splice(
+                edit.position..edit.position + edit.deleted_length,
+                edit.inserted_text.iter().copied(),
+            );
+        }
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "{ foo = true; inherit baz; inherit (lib) mkIf; }"
+        );
+
+        let mut edits = lang
+            .ast_grep(source)
+            .root()
+            .replace_all(&from, "inherit (lib) mkIfAlias;");
+        edits.sort_by(|a, b| b.position.cmp(&a.position));
+        let mut bytes = source.as_bytes().to_vec();
+        for edit in edits {
+            bytes.splice(
+                edit.position..edit.position + edit.deleted_length,
+                edit.inserted_text.iter().copied(),
+            );
+        }
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "{ foo = true; inherit bar; inherit (lib) mkIfAlias; }"
+        );
     }
 
     #[test]

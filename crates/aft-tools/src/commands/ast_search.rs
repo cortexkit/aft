@@ -5,7 +5,7 @@ use std::path::Path;
 
 use ast_grep_core::tree_sitter::LanguageExt;
 
-use crate::ast_grep_hints::detect_pattern_hint;
+use crate::ast_grep_hints::{detect_compile_error_hint, detect_pattern_hint};
 use crate::ast_grep_lang::AstGrepLang;
 use crate::commands::ast_scope::collect_ast_files;
 use crate::context::AppContext;
@@ -101,7 +101,7 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
             // hint helps less-capable agents recover from regex-shaped patterns
             // and language-specific shape gotchas.
             let mut message = format!("invalid AST pattern: {}", err);
-            if let Some(hint) = detect_pattern_hint(&pattern, &lang) {
+            if let Some(hint) = detect_compile_error_hint(&pattern, &lang) {
                 message.push_str("\n\n");
                 message.push_str(&hint);
             }
