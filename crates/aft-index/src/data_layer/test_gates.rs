@@ -1,6 +1,8 @@
 //! Root-scoped rendezvous for publication/fill interleaving tests.
 
 use std::collections::HashMap;
+#[cfg(feature = "wasm-grammars")]
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -13,33 +15,28 @@ pub enum Point {
     #[cfg(feature = "wasm-grammars")]
     GrammarRetryRead,
     #[cfg(feature = "wasm-grammars")]
+    GrammarRetryFailed,
+    #[cfg(feature = "wasm-grammars")]
     GrammarSubscription,
 }
 
 #[cfg(feature = "wasm-grammars")]
-static RETRY_FAILURES: LazyLock<Mutex<HashMap<PathBuf, Arc<std::sync::atomic::AtomicBool>>>> =
-    LazyLock::new(Mutex::default);
+static RETRY_FAILURES: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 
 #[cfg(feature = "wasm-grammars")]
-pub fn fail_next_grammar_retry(root: &Path) -> Arc<std::sync::atomic::AtomicBool> {
-    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    RETRY_FAILURES
-        .lock()
-        .unwrap()
-        .insert(root.to_path_buf(), failed.clone());
+pub fn fail_next_grammar_retry(root: &Path) -> Hold {
+    let failed = hold(root, Point::GrammarRetryFailed);
+    assert!(RETRY_FAILURES.lock().unwrap().insert(root.to_path_buf()));
     failed
 }
 
 #[cfg(feature = "wasm-grammars")]
 pub(crate) fn fail_grammar_retry(root: &Path) -> bool {
-    RETRY_FAILURES
-        .lock()
-        .unwrap()
-        .remove(root)
-        .is_some_and(|failed| {
-            failed.store(true, std::sync::atomic::Ordering::Release);
-            true
-        })
+    let fail = RETRY_FAILURES.lock().unwrap().remove(root);
+    if fail {
+        arrive(root, Point::GrammarRetryFailed);
+    }
+    fail
 }
 
 #[derive(Default)]
