@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "CI only: the Windows arm64 lanes find Git's clangarm64 tools and pass the aarch64 Rust target to CI setup. No search code, ranking input or reference changes."
+}
