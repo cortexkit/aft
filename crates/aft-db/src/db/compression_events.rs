@@ -1399,12 +1399,12 @@ pub(crate) fn run_write_chores(db: &std::sync::Mutex<crate::db::TrackedConnectio
 }
 
 fn heavy_retention_due(db: &SharedDb, now_ms: i64) -> bool {
+    #[cfg(feature = "test-hooks")]
+    wait_at_retention_due_probe_for_test();
     let Ok(conn) = db.try_lock() else {
         // Let the normal sweep report contention and schedule a retry.
         return true;
     };
-    #[cfg(feature = "test-hooks")]
-    wait_at_retention_due_probe_for_test();
     let due = || -> rusqlite::Result<bool> {
         Ok(
             crate::db::bash_tasks::terminal_retention_due(&conn, now_ms)?
@@ -1415,8 +1415,9 @@ fn heavy_retention_due(db: &SharedDb, now_ms: i64) -> bool {
     due().unwrap_or(true)
 }
 
-/// Pause with the connection acquired, before the indexed reads. The test can
-/// commit a candidate and take the foreign write lock before the probe sees it.
+/// Pause before trying the connection mutex so a concurrent ledger fold cannot
+/// bypass the gate. The test commits a candidate and takes the foreign write
+/// lock before retention can read the candidate or fall back to a sweep.
 #[cfg(feature = "test-hooks")]
 fn wait_at_retention_due_probe_for_test() {
     let Some(directory) = std::env::var_os("AFT_TEST_RETENTION_DUE_PROBE_GATE") else {
