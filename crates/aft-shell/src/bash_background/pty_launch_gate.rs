@@ -67,8 +67,9 @@ pub(crate) fn release_line(token: &str) -> Vec<u8> {
 /// still be the echo (at most the token length plus two bytes) and passes
 /// everything else through in order.
 ///
-/// Scanning only the first [`MAX_BYTES_BEFORE_ECHO`] bytes bounds the work
-/// when the echo never comes, without depending on how warning lines break.
+/// The Linux sandbox warning can include long lists of configured paths. The
+/// 64 KiB window gives those lists room while bounding the work when the echo
+/// never comes, without depending on how warning lines break.
 pub(crate) struct ReleaseEchoFilter {
     echoes: Option<[Vec<u8>; 2]>,
     held: Vec<u8>,
@@ -76,7 +77,7 @@ pub(crate) struct ReleaseEchoFilter {
 }
 
 /// Size of the output window in which the complete echo must appear.
-pub(crate) const MAX_BYTES_BEFORE_ECHO: usize = 4096;
+pub(crate) const MAX_BYTES_BEFORE_ECHO: usize = 64 * 1024;
 
 impl ReleaseEchoFilter {
     pub(crate) fn new(token: &str) -> Self {
@@ -214,6 +215,24 @@ mod tests {
             let single: Vec<&[u8]> = bytes.chunks(1).collect();
             assert_eq!(run(&single), expected);
         }
+    }
+
+    #[test]
+    fn release_echo_after_a_long_launcher_warning_is_dropped() {
+        let paths = (0..256)
+            .map(|index| format!("/workspace/blocked/project-{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let warning = format!(
+            "sandbox-launch: unenforced=[socket_deny] nested_write_deny_paths=[{paths}]\r\n"
+        );
+        assert!(warning.len() > 4 * 1024);
+        let output = format!("{warning}{TOKEN}\r\nout");
+        let chunks: Vec<&[u8]> = output.as_bytes().chunks(1024).collect();
+        assert_eq!(
+            run(&chunks).strip_prefix(warning.as_bytes()),
+            Some(b"out".as_slice())
+        );
     }
 
     #[test]

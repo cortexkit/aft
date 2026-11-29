@@ -53,19 +53,9 @@ impl SpawnedPtyChild {
             root,
         }
     }
-}
 
-impl Drop for SpawnedPtyChild {
-    fn drop(&mut self) {
-        // Close the master before waiting on the child. On macOS a session
-        // leader's exit drains its controlling terminal: the kernel waits for
-        // pending terminal output (for example the echo of the newline and EOF
-        // that portable_pty's writer sends when it is dropped) to be read from
-        // the master. With no reader left and the master still open, the child
-        // can never finish exiting and `wait` blocks forever. Closing the
-        // master hangs up the terminal and releases that drain. Linux does not
-        // drain on exit, which is why the hang is macOS-only.
-        drop(self.master.take());
+    /// Signals the child before closing any remaining terminal I/O and reaping it.
+    fn kill_and_reap(&mut self, close_io: impl FnOnce()) {
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -79,9 +69,23 @@ impl Drop for SpawnedPtyChild {
             }
         }
         let _ = child.kill();
+        #[cfg(all(test, unix))]
+        release_write_failure_test::record_signal();
+        close_io();
+        // On macOS a session leader's exit waits for its pending terminal
+        // output to be read. Closing the master hangs up the terminal and
+        // releases that drain before we wait for the child to exit.
+        drop(self.master.take());
         if let Err(error) = reap_killed_child(child.as_mut(), PTY_SETUP_REAP_TIMEOUT, self.root) {
             crate::slog_warn!("PTY setup cleanup: {error}");
         }
+    }
+}
+
+impl Drop for SpawnedPtyChild {
+    fn drop(&mut self) {
+        drop(self.master.take());
+        self.kill_and_reap(|| {});
     }
 }
 
@@ -580,6 +584,8 @@ fn try_spawn_pty(
         .unwrap()
         .take_writer()
         .map_err(|error| format!("take PTY writer failed: {error}"))?;
+    #[cfg(all(test, unix))]
+    let writer = release_write_failure_test::wrap_writer(writer);
     #[cfg(unix)]
     let input = Arc::new(super::pty_input::PtyInput::for_master(
         writer,
@@ -635,8 +641,12 @@ fn try_spawn_pty(
         });
         if defer_bootstrap {
             bootstrap_release = Some(release);
-        } else {
-            release()?;
+        } else if let Err(error) = release() {
+            // The write may have sent the whole token without its newline.
+            // Stop the child before dropping the writer: its closing newline
+            // could otherwise complete the release line.
+            child.kill_and_reap(|| drop((writer, input, reader)));
+            return Err(error);
         }
     }
 
@@ -738,6 +748,131 @@ fn fail_pty_setup_for_test(pid: Option<u32>) -> Result<(), String> {
     })
 }
 
+#[cfg(all(test, unix))]
+mod release_write_failure_test {
+    use super::*;
+    use std::cell::RefCell;
+
+    type Events = Arc<Mutex<Vec<&'static str>>>;
+
+    thread_local! {
+        static EVENTS: RefCell<Option<Events>> = const { RefCell::new(None) };
+    }
+
+    struct FailReleaseNewline {
+        inner: Box<dyn Write + Send>,
+        events: Events,
+    }
+
+    impl Write for FailReleaseNewline {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes == b"\n" {
+                self.events.lock().unwrap().push("newline failed");
+                return Err(io::Error::other("injected release newline failure"));
+            }
+            let token = bytes.strip_suffix(b"\n").unwrap();
+            self.inner.write_all(token)?;
+            self.events.lock().unwrap().push("token written");
+            Ok(token.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Drop for FailReleaseNewline {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push("writer closed");
+        }
+    }
+
+    pub(super) fn wrap_writer(writer: Box<dyn Write + Send>) -> Box<dyn Write + Send> {
+        match EVENTS.with_borrow(Clone::clone) {
+            Some(events) => Box::new(FailReleaseNewline {
+                inner: writer,
+                events,
+            }),
+            None => writer,
+        }
+    }
+
+    pub(super) fn record_signal() {
+        EVENTS.with_borrow(|events| {
+            if let Some(events) = events {
+                events.lock().unwrap().push("child signalled");
+            }
+        });
+    }
+
+    #[test]
+    fn pty_launch_gate_signals_before_closing_writer_when_release_newline_fails() {
+        use crate::bash_background::memory_limit::{MemoryPolicy, Monitor};
+        use crate::bash_background::persistence::{create_task_layout, BgMode};
+
+        let task_id = "bash-0000000000000a04";
+        let dir = tempfile::tempdir().unwrap();
+        let layout = create_task_layout(dir.path(), "session", task_id).unwrap();
+        let mut handles = TaskIoHandles::create(&layout, BgMode::Pty, false).unwrap();
+        let mut monitor = Monitor::recover(
+            MemoryPolicy {
+                mib: 64,
+                kind: "process-group watcher".into(),
+                cgroup: None,
+            },
+            task_id,
+        )
+        .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        EVENTS.set(Some(Arc::clone(&events)));
+        let result = try_spawn_pty(
+            &crate::bash_background::registry::BgTaskRegistry::new(Default::default()),
+            &SpawnPlan::Unsandboxed,
+            task_id,
+            "session",
+            std::ffi::OsStr::new("/bin/sh"),
+            &[
+                "-c".into(),
+                crate::bash_background::pty_launch_gate::GATE.into(),
+                "aft-memory-gate".into(),
+                "/bin/sh".into(),
+                "-c".into(),
+                ": > ran".into(),
+            ],
+            &layout.paths,
+            dir.path(),
+            &HashMap::new(),
+            24,
+            80,
+            crossbeam_channel::unbounded().0,
+            &mut handles,
+            &mut None,
+            &mut monitor,
+            &mut |_| Ok(()),
+            false,
+            None,
+            Some("0123456789abcdef0123456789abcdef"),
+        );
+        EVENTS.set(None);
+        assert_eq!(
+            result.err().as_deref(),
+            Some("memory cap launch gate failed: injected release newline failure")
+        );
+        // Check the order directly, so this does not depend on whether the
+        // shell is scheduled between the writer closing and the signal.
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "token written",
+                "newline failed",
+                "child signalled",
+                "writer closed",
+            ]
+        );
+        assert!(!dir.path().join("ran").exists(), "the gated command ran");
+    }
+}
+
 /// DSR escape sequence `\x1b[6n` is 4 bytes, so a carry of the last 3 bytes of
 /// the running stream is enough to detect a needle straddling any read boundary
 /// (see `DsrScanner`).
@@ -751,7 +886,7 @@ pub(crate) fn spawn_reader(
     coordinator: Arc<CompletionCoordinator>,
     input: Option<Arc<super::pty_input::PtyInput>>,
     // The token a gated Unix launch writes to release its start gate. The
-    // terminal echoes it at the start of the output, where it is removed.
+    // terminal echoes it near the start of the output, where it is removed.
     release_echo_token: Option<String>,
 ) -> io::Result<()> {
     #[cfg(unix)]
