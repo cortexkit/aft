@@ -47,6 +47,8 @@ benchmarks/aft-search/manifest.sha256 text eol=lf
 # Published exec-remote run-report vectors are pinned by SHA-256 of their
 # exact bytes; line endings must never be converted.
 crates/aft-shell/src/exec_remote/fixtures/reports/** -text
+# The published Accepted frames are checked against their original file hashes.
+crates/aft-shell/src/exec_remote/fixtures/frames/** -text
 # Rich-UI canonicalization vectors and templates are digested byte-for-byte:
 # the published manifest's digest is the SHA-256 of the bytes, and the phone
 # refuses the manifest when its own digest disagrees. They are read with

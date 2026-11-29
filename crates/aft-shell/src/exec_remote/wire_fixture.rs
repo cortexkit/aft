@@ -1895,13 +1895,29 @@ impl OutageDaemon {
 /// Check the packaged acceptance bytes, independent of the workspace lockfile.
 pub fn assert_accepted_021_vector() {
     use sha2::{Digest, Sha256};
+    // These hashes come from the published Prefrontal corpus in SOURCE.md,
+    // not from the local fixture or a re-encoding with the caller crate.
+    let source = include_bytes!("fixtures/frames/accepted.json");
     let canonical = include_bytes!("fixtures/frames/accepted.jcs");
-    assert_eq!(
-        format!("{:x}", Sha256::digest(canonical)),
-        include_str!("fixtures/frames/accepted.sha256")
-    );
-    let mut value: serde_json::Value =
-        serde_json::from_slice(include_bytes!("fixtures/frames/accepted.json")).unwrap();
+    let checksum = include_str!("fixtures/frames/accepted.sha256");
+    for (bytes, published) in [
+        (
+            source.as_slice(),
+            "8e8f473e8a9a1138f6a6a3490a6dbb0eb7e55110cf98561588582c4ba3f9df40",
+        ),
+        (
+            canonical.as_slice(),
+            "7ee77dd3db1fb24f5c4bf7af02ba1c8af39c9d5ecfcbb55dcf68f62954705d4c",
+        ),
+        (
+            checksum.as_bytes(),
+            "26a2ee885f7b0a9e2ad59451bd41c3768b363af9ebe0e2e9853a96fc3b6f2d43",
+        ),
+    ] {
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), published);
+    }
+    assert_eq!(format!("{:x}", Sha256::digest(canonical)), checksum);
+    let mut value: serde_json::Value = serde_json::from_slice(source).unwrap();
     // This vector contains only ASCII strings and small integers. Sorting its
     // object keys checks the JSON Canonicalization Scheme order independently of serde.
     value.as_object_mut().unwrap().sort_keys();
