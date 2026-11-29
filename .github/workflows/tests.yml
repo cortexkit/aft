@@ -149,6 +149,10 @@ jobs:
         run: |
           python3 scripts/check-crate-source-paths.py --self-test
           python3 scripts/check-crate-source-paths.py
+      - name: Attribute patterns match tracked files
+        run: |
+          python3 scripts/check-gitattributes.py --self-test
+          python3 scripts/check-gitattributes.py
       - name: Keep dependencies pointing down the AFT crate stack
         run: |
           python3 crates/aft-engine/checks/dependency-direction.py

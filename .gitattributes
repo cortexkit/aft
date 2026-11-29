@@ -2,6 +2,7 @@
 # CRLF checkout conversion on Windows changes the signed bytes and breaks
 # the generator-match and signature tests.
 crates/aft/tests/fixtures/gh_shim/** -text
+crates/aft-github/src/gh_shim_speech/fixtures/initial-manifest-v1.json -text
 # Plexus's gh.route contract vectors are parsed byte-for-byte by the shim
 # tests; they must stay LF on every platform (Windows autocrlf would
 # otherwise check them out CRLF). Later, more specific lines win over the
@@ -12,7 +13,7 @@ crates/aft/tests/fixtures/gh_shim/plexus-contract/** text eol=lf
 crates/aft/tests/fixtures/diagnostics-findings-v1/** text eol=lf
 # Binding-discovery vectors and their provenance hashes also pin LF bytes.
 crates/aft/tests/fixtures/gh_shim/plexus-bindings-contract/** text eol=lf
-crates/aft-engine/src/gh_shim_speech/fixtures/plexus-bindings-contract/** text eol=lf
+crates/aft-github/src/gh_shim_speech/fixtures/plexus-bindings-contract/** text eol=lf
 crates/aft/tests/fixtures/pty_render/*.raw binary
 # Golden render outputs are compared byte-exact against `\n`-joined screen
 # output, so they must stay LF on every platform (Windows autocrlf would
@@ -23,6 +24,7 @@ crates/aft/tests/fixtures/pty_render/*.xterm.txt eol=lf
 crates/aft/tests/fixtures/callgraph/truncation/*.txt text eol=lf
 # The tool-result cap golden is compared byte-exact against rendered text.
 crates/aft/tests/fixtures/tool-result-cap.txt text eol=lf
+crates/aft-index/tests/fixtures/tool-result-cap.txt text eol=lf
 # Outline source fixtures and byte-exact renderer goldens use LF even when
 # Windows checks out the surrounding repository with core.autocrlf=true.
 crates/aft/tests/fixtures/outline_summaries/** text eol=lf
@@ -44,7 +46,7 @@ benchmarks/aft-search/*.bin binary
 benchmarks/aft-search/manifest.sha256 text eol=lf
 # Published exec-remote run-report vectors are pinned by SHA-256 of their
 # exact bytes; line endings must never be converted.
-crates/aft-engine/src/exec_remote/fixtures/reports/** -text
+crates/aft-shell/src/exec_remote/fixtures/reports/** -text
 # Rich-UI canonicalization vectors and templates are digested byte-for-byte:
 # the published manifest's digest is the SHA-256 of the bytes, and the phone
 # refuses the manifest when its own digest disagrees. They are read with
@@ -55,6 +57,7 @@ crates/aft/tests/fixtures/rich_ui/** -text
 # Published agent-data project/session vectors are pinned by SHA-256 of their
 # exact bytes; Windows checkout conversion must not rewrite their line endings.
 crates/aft/tests/fixtures/agent_data/** -text
+crates/aft-edit/tests/fixtures/agent_data/** -text
 # Preserve checksum-pinned runner send samples byte-for-byte on Windows too.
 crates/aft/tests/fixtures/llm-runner/** -text
 # Secret-approval and Cingulate secret_use vectors are pinned by the owners'
@@ -70,9 +73,13 @@ crates/aft/tests/store_diet/*.patch -text
 crates/aft/tests/store_diet/corpus/** -text
 crates/aft/tests/store_diet/wire-*/** -text
 crates/aft/tests/fixtures/callgraph/** -text
+crates/aft-index/tests/fixtures/callgraph/** -text
+crates/aft-index/tests/fixtures/source-corpus/receiver.go -text
 # These full-file inputs are also copied into the frozen language corpus.
 crates/aft/tests/fixtures/sample.* -text
 crates/aft/tests/fixtures/imports_ts.ts -text
+crates/aft-index/tests/fixtures/sample.* -text
+crates/aft-index/tests/fixtures/imports_ts.ts -text
 # The secret-rules Public Suffix List snapshot and multi-host vectors are
 # checked against sha256 digests of their LF bytes, so they must stay LF on
 # Windows too.
