@@ -1415,11 +1415,19 @@ fn native_sandbox_gated_pty_starts_on_its_token_and_hides_it() {
         rendered.contains("Memory cap:"),
         "the launch was not memory-capped, so not gated: {raw:?}"
     );
-    let output = raw["output"].as_str().unwrap_or_default();
+    let capture_path = raw["output_path"].as_str().expect("PTY capture path");
+    let capture = String::from_utf8_lossy(&std::fs::read(capture_path).unwrap()).into_owned();
+    let command_line = capture.find("gate-variable:unset").unwrap_or_else(|| {
+        panic!("the command did not run, or inherited the gate token: {capture:?}")
+    });
+    // On Linux the launcher reports unenforceable rules on the terminal before
+    // the gate's echo; that line must survive the echo filter.
+    #[cfg(target_os = "linux")]
     assert!(
-        output.contains("gate-variable:unset"),
-        "the command did not run, or inherited the gate token: {raw:?}"
+        capture[..command_line].contains("sandbox-launch: "),
+        "the launcher's line before the echo was dropped: {capture:?}"
     );
+    let _ = command_line;
     // The token is 32 lowercase hex characters; no output surface may show it.
     let is_token = |word: &str| {
         word.len() == 32
@@ -1428,9 +1436,11 @@ fn native_sandbox_gated_pty_starts_on_its_token_and_hides_it() {
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     };
     for surface in [
-        output,
+        capture.as_str(),
+        raw["pty_screen"].as_str().unwrap_or_default(),
+        raw["output_preview"].as_str().unwrap_or_default(),
         screen["pty_screen"].as_str().unwrap_or_default(),
-        screen["output"].as_str().unwrap_or_default(),
+        screen["output_preview"].as_str().unwrap_or_default(),
     ] {
         assert!(
             !surface
@@ -1439,50 +1449,13 @@ fn native_sandbox_gated_pty_starts_on_its_token_and_hides_it() {
             "the gate token reached the output: {surface:?}"
         );
     }
-    let log = storage_pty_logs(&storage);
     assert!(
-        !log.is_empty(),
-        "no PTY capture file found under {storage:?}"
-    );
-    for (path, bytes) in &log {
-        let text = String::from_utf8_lossy(bytes);
-        assert!(
-            !text
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(is_token),
-            "the gate token reached the capture file {path:?}: {text:?}"
-        );
-    }
-    #[cfg(target_os = "linux")]
-    assert!(
-        output.contains("sandbox-launch: "),
-        "the launcher's warning line before the echo was dropped: {raw:?}"
+        screen["pty_screen"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("gate-variable:unset"),
+        "the screen lost the command's output: {screen:?}"
     );
 
     assert!(aft.shutdown().success());
-}
-
-/// Every PTY capture file (`pty`, or `<task>.pty` in the flat layout) under
-/// the storage directory.
-fn storage_pty_logs(storage: &Path) -> Vec<(PathBuf, Vec<u8>)> {
-    let mut found = Vec::new();
-    let mut pending = vec![storage.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.file_name().is_some_and(|name| name == "pty")
-                || path.extension().is_some_and(|extension| extension == "pty")
-            {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    found.push((path, bytes));
-                }
-            }
-        }
-    }
-    found
 }
