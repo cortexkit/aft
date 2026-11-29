@@ -9721,6 +9721,12 @@ mod tests {
         let hint = detect_compile_error_hint("$A = assert x; y; $B = 2;", &lang)
             .expect("a real assert wrapper plus a second binding still earns the hint");
         assert!(hint.contains("one binding or one inherit"), "{hint}");
+        // A block comment may sit immediately after a keyword token:
+        // `inherit/* note */ x;` is still the second member, so the hint
+        // survives the comment.
+        let hint = detect_compile_error_hint("$A = true; inherit/* note */ x;", &lang)
+            .expect("a block comment after a keyword must not hide the member");
+        assert!(hint.contains("one binding or one inherit"), "{hint}");
     }
 
     #[test]

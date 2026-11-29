@@ -978,8 +978,10 @@ fn nix_binding_equals(bytes: &[u8], i: usize) -> bool {
 /// led path, URI, or attr-value (`assert/tool`, `let/x`, `let:thing`)
 /// continues with `/` or `:` immediately, which no wrapper keyword syntax
 /// allows — such a word is value material, not a `assert …;` / `let … in`
-/// wrapper. Comment text is skipped before this is consulted, so a block
-/// comment ending immediately before the keyword still counts as a boundary.
+/// wrapper. A `/*` block comment right after the word is the comment
+/// opener, not a path continuation, and does not reject the keyword.
+/// Comment text is skipped before this is consulted, so a block comment
+/// ending immediately before the keyword still counts as a boundary.
 fn nix_keyword(bytes: &[u8], i: usize, word: &[u8]) -> bool {
     let boundary_before = i == 0
         || matches!(
@@ -1006,10 +1008,23 @@ fn nix_keyword(bytes: &[u8], i: usize, word: &[u8]) -> bool {
             && matches!(bytes[i - 3], b']' | b')' | b'}'));
     boundary_before
         && bytes[i..].starts_with(word)
-        && !matches!(bytes.get(i + word.len()), Some(b'/') | Some(b':'))
+        && !nix_keyword_token_continues(bytes, i + word.len())
         && !bytes
             .get(i + word.len())
             .is_some_and(|c| nix_is_ident_cont(*c))
+}
+
+/// The bytes right after a candidate keyword continue its token as value
+/// material: a path/URI separator (`/`) or attr separator (`:`) that no
+/// wrapper keyword syntax allows. A block comment (`/*`) does not continue
+/// the token — comments separate keywords legally, and the boundary check
+/// above already accepts `*/` before a word.
+fn nix_keyword_token_continues(bytes: &[u8], at: usize) -> bool {
+    match bytes.get(at) {
+        Some(b':') => true,
+        Some(b'/') => bytes.get(at + 1) != Some(&b'*'),
+        _ => false,
+    }
 }
 
 /// Recognize compact regex ranges, not subtraction inside an AST subscript.
@@ -1540,6 +1555,9 @@ mod tests {
             ("assert/tool", 0, "assert", false),
             ("let/x", 0, "let", false),
             ("let:thing", 0, "let", false),
+            ("inherit/* note */ x", 0, "inherit", true),
+            ("assert/**/x", 0, "assert", true),
+            ("inherit//not-a-comment x", 0, "inherit", false),
         ] {
             assert_eq!(
                 super::nix_keyword(text.as_bytes(), at, word.as_bytes()),
