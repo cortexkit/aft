@@ -1,4 +1,5 @@
 use super::helpers::AftProcess;
+use aft::context::AppContext;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext};
 use aft::url_fetch::{
@@ -1090,6 +1091,33 @@ fn json_outline_works() {
     assert!(aft.shutdown().success());
 }
 
+fn large_url_context(project: &Path, storage: &Path) -> AppContext {
+    aft_tools::tools_test_support::test_context(
+        Box::new(aft::parser::TreeSitterProvider::new()),
+        aft::config::Config {
+            project_root: Some(project.to_path_buf()),
+            storage_dir: Some(storage.to_path_buf()),
+            url_fetch_allow_private: true,
+            ..Default::default()
+        },
+    )
+}
+
+fn send_large_url(ctx: &AppContext, request: serde_json::Value) -> Response {
+    let req: aft::protocol::RawRequest = serde_json::from_value(request).unwrap();
+    // A standalone outline's 5 s budget leaves about 2 s to download. Give
+    // these byte and rendering assertions the normal 20 s fetch ceiling so
+    // they don't rely on how fast CI can transfer several MiB.
+    aft_base::bounded_io::with_budget(
+        Some(aft_base::bounded_io::Budget::after(Duration::from_secs(30))),
+        || match req.command.as_str() {
+            "outline" => aft::commands::outline::handle_outline(&req, ctx),
+            "zoom" => aft::commands::zoom::handle_zoom(&req, ctx),
+            command => panic!("unsupported URL fixture command: {command}"),
+        },
+    )
+}
+
 #[test]
 fn body_size_cap() {
     let project = TempDir::new().unwrap();
@@ -1106,29 +1134,10 @@ fn body_size_cap() {
         let _ = stream.write_all(body.as_bytes());
     });
     let url = server.url("/large.md");
-    let ctx = aft_tools::tools_test_support::test_context(
-        Box::new(aft::parser::TreeSitterProvider::new()),
-        aft::config::Config {
-            project_root: Some(project.path().to_path_buf()),
-            storage_dir: Some(storage.path().to_path_buf()),
-            url_fetch_allow_private: true,
-            ..Default::default()
-        },
-    );
-    let req = serde_json::from_value(json!({
-        "id": "large",
-        "command": "outline",
-        "file": url,
-        "allow_private": true,
-    }))
-    .unwrap();
-
-    // A standalone outline's 5 s request budget leaves about 2 s to download.
-    // Give this call enough time to use the normal 20 s fetch ceiling as a hang
-    // catch. The assertion is about bytes, not how fast CI transfers them.
-    let response = aft_base::bounded_io::with_budget(
-        Some(aft_base::bounded_io::Budget::after(Duration::from_secs(30))),
-        || aft::commands::outline::handle_outline(&req, &ctx),
+    let ctx = large_url_context(project.path(), storage.path());
+    let response = send_large_url(
+        &ctx,
+        json!({"id":"large", "command":"outline", "file":url, "allow_private":true}),
     );
     assert!(
         response.success,
@@ -1163,22 +1172,21 @@ fn url_json_download_and_miss_are_bounded() {
     let storage = TempDir::new().unwrap();
     let server = oversized_json_server();
     let url = server.url("/large.json");
-    let mut aft = configure_with_storage(project.path(), storage.path());
+    let ctx = large_url_context(project.path(), storage.path());
     for command in ["outline", "zoom"] {
-        let resp = aft.send(
-            &json!({
+        let response = send_large_url(
+            &ctx,
+            json!({
                 "id": command, "command": command, "url": url,
                 "symbols": ["missing"], "allow_private": true,
-            })
-            .to_string(),
+            }),
         );
-        assert_eq!(resp["success"], true, "bounded document menu: {resp:?}");
-        let text = resp["text"]
+        assert!(response.success, "bounded document menu: {response:?}");
+        let text = response.data["text"]
             .as_str()
-            .or_else(|| resp["content"].as_str())
+            .or_else(|| response.data["content"].as_str())
             .unwrap();
         assert!(text.len() <= 50 * 1024, "URL output exceeded 50 KiB");
-        let response = aft::protocol::Response::success(command, resp.clone());
         assert!(aft::subc_format::format_response(command, &response, false).len() <= 50 * 1024);
         for key in ["truncated", "sha", "tree"] {
             assert!(text.contains(key), "missing top-level key {key}: {text}");
@@ -1195,19 +1203,18 @@ fn url_json_download_and_miss_are_bounded() {
             assert!(text.contains("not found"), "missing symbol miss: {text}");
         }
     }
-    let cached = cache_content_path_for_url(storage.path(), &url, ".json");
+    let cached = cache_content_path_for_url(&ctx.cache_dir(), &url, ".json");
     assert_eq!(fs::metadata(cached).unwrap().len(), 8 * 1024 * 1024);
-    let small = aft.send(
-        &json!({"id":"small", "command":"zoom", "url":url,
-        "symbols":["truncated"], "allow_private":true})
-        .to_string(),
+    let small = send_large_url(
+        &ctx,
+        json!({"id":"small", "command":"zoom", "url":url,
+        "symbols":["truncated"], "allow_private":true}),
     );
-    assert_eq!(small["success"], true);
+    assert!(small.success, "small key lookup: {small:?}");
     assert!(
-        small["content"].as_str().unwrap().ends_with("false"),
+        small.data["content"].as_str().unwrap().ends_with("false"),
         "small key value: {small:?}"
     );
-    assert!(aft.shutdown().success());
 }
 
 #[test]
@@ -1384,31 +1391,33 @@ fn url_plain_text_does_not_dump_body_on_heading_miss() {
 fn url_unknown_download_size_and_split_utf8_are_disclosed() {
     let project = TempDir::new().unwrap();
     let storage = TempDir::new().unwrap();
-    let server = spawn_mock_server(1, |_path, stream| {
-        let body = format!("{{\"tree\":\"{}\"}}", "界".repeat(4 * 1024 * 1024));
+    let body = format!("{{\"tree\":\"{}\"}}", "界".repeat(4 * 1024 * 1024));
+    let server = spawn_mock_server(1, move |_path, stream| {
         write!(
             stream,
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n"
         )
         .unwrap();
+        // The client may close the connection after detecting truncation.
         let _ = stream.write_all(body.as_bytes());
     });
     let url = server.url("/unknown.json");
-    let mut aft = configure_with_storage(project.path(), storage.path());
-    let resp = aft.send(
-        &json!({"id":"unknown", "command":"outline", "url":url, "allow_private":true}).to_string(),
+    let ctx = large_url_context(project.path(), storage.path());
+    let response = send_large_url(
+        &ctx,
+        json!({"id":"unknown", "command":"outline", "url":url, "allow_private":true}),
     );
-    assert_eq!(
-        resp["success"], true,
-        "split UTF-8 must remain readable: {resp:?}"
+    assert!(
+        response.success,
+        "split UTF-8 must remain readable: {response:?}"
     );
-    let text = resp["text"].as_str().unwrap();
+    let text = response.data["text"].as_str().unwrap();
     assert!(text.contains("truncated at 8388608 of ≥8388609 bytes"));
     assert!(text.contains("tree"));
-    let cached = fs::read(cache_content_path_for_url(storage.path(), &url, ".json")).unwrap();
-    assert!(cached.len() <= 8 * 1024 * 1024);
+    let cached = fs::read(cache_content_path_for_url(&ctx.cache_dir(), &url, ".json")).unwrap();
+    // The download cap cuts two bytes into a three-byte character.
+    assert_eq!(cached.len(), 8 * 1024 * 1024 - 2);
     assert!(std::str::from_utf8(&cached).is_ok());
-    assert!(aft.shutdown().success());
 }
 
 #[test]
