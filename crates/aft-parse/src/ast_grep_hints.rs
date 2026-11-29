@@ -974,9 +974,12 @@ fn nix_binding_equals(bytes: &[u8], i: usize) -> bool {
 
 /// A whole Nix keyword at `i`: it must start a token, not sit inside an
 /// identifier, attrpath, path, or URI (`lib.inherit`, `foo-inherit`,
-/// `./assert`, `x:assert`, `?let`). Comment text is skipped before this is
-/// consulted, so a block comment ending immediately before the keyword still
-/// counts as a boundary.
+/// `./assert`, `x:assert`, `?let`). It must also END the token: a keyword
+/// led path, URI, or attr-value (`assert/tool`, `let/x`, `let:thing`)
+/// continues with `/` or `:` immediately, which no wrapper keyword syntax
+/// allows — such a word is value material, not a `assert …;` / `let … in`
+/// wrapper. Comment text is skipped before this is consulted, so a block
+/// comment ending immediately before the keyword still counts as a boundary.
 fn nix_keyword(bytes: &[u8], i: usize, word: &[u8]) -> bool {
     let boundary_before = i == 0
         || matches!(
@@ -1003,6 +1006,7 @@ fn nix_keyword(bytes: &[u8], i: usize, word: &[u8]) -> bool {
             && matches!(bytes[i - 3], b']' | b')' | b'}'));
     boundary_before
         && bytes[i..].starts_with(word)
+        && !matches!(bytes.get(i + word.len()), Some(b'/') | Some(b':'))
         && !bytes
             .get(i + word.len())
             .is_some_and(|c| nix_is_ident_cont(*c))
@@ -1533,6 +1537,9 @@ mod tests {
             ("./assert", 2, "assert", false),
             ("lib.inherit", 4, "inherit", false),
             ("*/assert", 2, "assert", true),
+            ("assert/tool", 0, "assert", false),
+            ("let/x", 0, "let", false),
+            ("let:thing", 0, "let", false),
         ] {
             assert_eq!(
                 super::nix_keyword(text.as_bytes(), at, word.as_bytes()),

@@ -9692,6 +9692,38 @@ mod tests {
     }
 
     #[test]
+    fn nix_path_or_uri_first_binding_keeps_the_two_binding_hint() {
+        use crate::ast_grep_hints::detect_compile_error_hint;
+        use crate::ast_grep_lang::AstGrepLang;
+        let lang = AstGrepLang::Nix;
+        // A value that merely STARTS like a keyword (`assert/tool`, `let/x`,
+        // `let:thing`) is path/URI material, not a `assert …;` / `let … in`
+        // wrapper: the `;` after it still terminates the first binding, so a
+        // second binding must earn the hint.
+        for pattern in [
+            "$A = assert/tool; $B = 2;",
+            "$A = let/x; $B = 2;",
+            "$A = let:thing; $B = 2;",
+        ] {
+            assert!(
+                lang.compile_pattern(pattern).is_err(),
+                "an attrset body has no single node to bind: {pattern}"
+            );
+            let hint = detect_compile_error_hint(pattern, &lang)
+                .unwrap_or_else(|| panic!("path/URI-led value must not swallow the hint: {pattern}"));
+            assert!(
+                hint.contains("nix pattern must contain one binding or one inherit clause"),
+                "hint missing the exact wording for {pattern}: {hint}"
+            );
+        }
+        // A real keyword wrapper still swallows its own `;` and keeps earning
+        // the hint via the LATER sibling: `assert x; y` is one value.
+        let hint = detect_compile_error_hint("$A = assert x; y; $B = 2;", &lang)
+            .expect("a real assert wrapper plus a second binding still earns the hint");
+        assert!(hint.contains("one binding or one inherit"), "{hint}");
+    }
+
+    #[test]
     fn nix_two_binding_pattern_error_carries_hint() {
         use crate::ast_grep_hints::detect_compile_error_hint;
         use crate::ast_grep_lang::AstGrepLang;
