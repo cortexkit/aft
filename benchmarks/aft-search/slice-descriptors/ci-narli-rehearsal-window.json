@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Release workflow only: a late-started nightly rehearsal skips its narli Windows builds. No search code changes."
+}

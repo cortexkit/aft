@@ -136,6 +136,64 @@ class BunSetupWorkflowTests(unittest.TestCase):
         self.assertEqual(seen_sites, expected_sites, "a Bun setup site was not checked in its caller's job")
 
 
+class ReleaseNarliWindowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        path = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+        self.jobs = workflow_gates.parse_workflow(str(path))["jobs"]
+
+    def test_gate_uses_run_attempt_start_and_window_boundaries(self) -> None:
+        gate = self.jobs["narli-window"]
+        self.assertEqual(gate["runs-on"], "ubuntu-latest")
+        self.assertEqual(gate["permissions"]["actions"], "read")
+        self.assertEqual(gate["outputs"]["allowed"], "${{ steps.window.outputs.allowed }}")
+        script = next(step["run"] for step in gate["steps"] if step.get("id") == "window")
+        fake_gh = '''gh() {
+  printf '%s\\n' "$*" > "$GH_CALL"
+  printf '%s\\n' "$STARTED_AT"
+}
+'''
+        cases = [
+            ("schedule", "2026-01-01T01:59:59Z", "false"),
+            ("schedule", "2026-01-01T02:00:00Z", "true"),
+            ("schedule", "2026-01-01T05:59:59Z", "true"),
+            ("schedule", "2026-01-01T06:00:00Z", "false"),
+            ("schedule", "2026-01-01T19:34:00Z", "false"),
+            ("workflow_dispatch", "2026-01-01T19:34:00Z", "true"),
+            ("push", "2026-01-01T19:34:00Z", "true"),
+        ]
+        summary = "Windows builds skipped: the scheduled run started outside 02:00-06:00 UTC (narli is shared)\n"
+        for event, timestamp, expected in cases:
+            with self.subTest(event=event, timestamp=timestamp), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                output, step_summary, call = (root / name for name in ("output", "summary", "call"))
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, STARTED_AT=timestamp,
+                           GITHUB_REPOSITORY="owner/repo", GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2",
+                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(step_summary), GH_CALL=str(call))
+                subprocess.run(["bash", "-eo", "pipefail", "-c", fake_gh + script], env=env, check=True)
+                self.assertEqual(output.read_text(), f"allowed={expected}\n")
+                self.assertEqual(step_summary.read_text() if step_summary.exists() else "",
+                                 summary if expected == "false" else "")
+                if event == "schedule":
+                    self.assertEqual(call.read_text(), "api repos/owner/repo/actions/runs/123/attempts/2 --jq .run_started_at\n")
+                else:
+                    self.assertFalse(call.exists())
+
+    def test_all_narli_jobs_are_gated_and_artifact_consumers_skip(self) -> None:
+        narli = {name for name, job in self.jobs.items() if job.get("runs-on") == ["self-hosted", "narli"]}
+        self.assertEqual(narli, {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"})
+        for name in narli:
+            job = self.jobs[name]
+            needs = job["needs"] if isinstance(job["needs"], list) else [job["needs"]]
+            self.assertIn("narli-window", needs, name)
+            self.assertEqual(job["if"], "needs.narli-window.outputs.allowed == 'true'", name)
+        self.assertIn("build-win32-x64", self.jobs["e2e-win32-x64"]["needs"])
+        rehearsal = self.jobs["rehearse-publish"]
+        self.assertTrue({"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"} <= set(rehearsal["needs"]))
+        self.assertNotIn("always()", rehearsal["if"])
+        for name in ("build-js-packages", "build-darwin-arm64", "build-darwin-x64", "build-linux-arm64", "build-linux-x64"):
+            self.assertNotIn("narli-window", self.jobs[name].get("needs", []), name)
+
+
 class ReleaseDebugArtifactWorkflowTests(unittest.TestCase):
     def setUp(self):
         path = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"

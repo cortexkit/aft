@@ -32,6 +32,32 @@ env:
   # Tags restore the main baseline without creating tag-private compiler caches.
   SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
 jobs:
+  narli-window:
+    name: Check narli rehearsal window
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      allowed: ${{ steps.window.outputs.allowed }}
+    steps:
+      - name: Check scheduled run start time
+        id: window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          allowed=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            started_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq .run_started_at)
+            hour=$(date -u -d "$started_at" +%H)
+            if (( 10#$hour < 2 || 10#$hour >= 6 )); then
+              allowed=false
+              echo 'Windows builds skipped: the scheduled run started outside 02:00-06:00 UTC (narli is shared)' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "allowed=$allowed" >> "$GITHUB_OUTPUT"
+
   # Main CI remains a prerequisite on the exact tagged commit. Its stage
   # binaries keep landing fast; the release-only E2E lanes below test shipped
   # fat-LTO binaries before any publication. There is no CI-gate bypass.
@@ -402,6 +428,8 @@ jobs:
 
   build-win32-arm64:
     name: Build Windows ARM64
+    needs: narli-window
+    if: needs.narli-window.outputs.allowed == 'true'
     # CortexKit's Windows host has 16 logical cores and retains Cargo outputs
     # outside checkout. Rust is administrator-managed and read-only to jobs;
     # ARM64 std and MSVC v143 ARM64 tools must be provisioned before a run.
@@ -552,6 +580,8 @@ jobs:
 
   build-win32-x64:
     name: Build Windows x64
+    needs: narli-window
+    if: needs.narli-window.outputs.allowed == 'true'
     # Same administrator-managed Windows host as the ARM64 build.
     runs-on: [self-hosted, narli]
     # v0.62.0/v0.63.3/v0.63.4: 34.8/48.1/48.7 min; twice the peak + margin.
@@ -769,7 +799,8 @@ jobs:
 
   e2e-win32-x64:
     name: Shipped E2E (Windows x64)
-    needs: build-win32-x64
+    needs: [narli-window, build-win32-x64]
+    if: needs.narli-window.outputs.allowed == 'true'
     # Same administrator-managed Windows host as the ARM64 build.
     runs-on: [self-hosted, narli]
     # v0.62.0/v0.63.3/v0.63.4: 4.8/4.6/4.6 min; twice the peak + margin.
