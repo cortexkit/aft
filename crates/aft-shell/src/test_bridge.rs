@@ -326,12 +326,16 @@ pub fn remote_running(job_id: String) -> background::scoped_tasks::scoped_tasks_
 pub struct StoreWriteTicket(background::store_writes::Ticket);
 
 pub fn store_write_ticket(storage: &Path) -> StoreWriteTicket {
-    StoreWriteTicket(background::store_writes::Ticket::new(storage))
+    StoreWriteTicket(background::store_writes::Ticket::new(
+        storage,
+        "unscoped-task",
+        None,
+    ))
 }
 
 impl StoreWriteTicket {
     pub fn resolved(self) {
-        self.0.resolved();
+        self.0.written();
     }
 }
 

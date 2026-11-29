@@ -1020,6 +1020,9 @@ pub use completion_listener::BgCompletion;
 mod scratch_retention;
 #[path = "shell_registry.rs"]
 mod shell_registry;
+mod task_row_mirror;
+#[cfg(test)]
+mod task_row_mirror_tests;
 mod terminal_watch_ack;
 
 pub use shell_registry::{ShellReader, ShellSnapshot, ShellSnapshotCache, SHELL_MASK_WITHHELD};
@@ -1574,7 +1577,7 @@ impl DbWriteOrder {
                 );
                 *written = pending.seq;
             } else if let Some(ticket) = pending.ticket {
-                ticket.resolved();
+                ticket.superseded();
             }
         }
         written
@@ -1654,7 +1657,7 @@ impl<'a> DeferredDbWrites<'a> {
             };
             if let Some(old) = pending.replace(next) {
                 if let Some(ticket) = old.ticket {
-                    ticket.resolved();
+                    ticket.superseded();
                 }
             }
         }
@@ -2298,7 +2301,7 @@ impl BgTaskRegistry {
             }
         }
         // Evicted tasks can no longer supply a row. Release their queued
-        // tickets but retain a sticky gap rather than claiming DB authority.
+        // tickets but retain their scoped gaps rather than claiming DB authority.
         let held = self
             .inner
             .tasks
@@ -2306,7 +2309,13 @@ impl BgTaskRegistry {
             .ok()
             .map(|tasks| tasks.keys().cloned().collect::<HashSet<_>>());
         if let (Ok(mut awaiting), Some(held)) = (self.inner.db_writes_awaiting_pool.lock(), held) {
-            awaiting.retain(|id, _| held.contains(id));
+            awaiting.retain(|id, ticket| {
+                let held = held.contains(id);
+                if !held {
+                    ticket.on_drop("evicted_before_pool_attached");
+                }
+                held
+            });
         }
         if written > 0 {
             crate::slog_info!(
@@ -3253,165 +3262,6 @@ impl BgTaskRegistry {
         *task.db_write_order.lock_json_writes()
     }
 
-    /// Records that `task_id`'s aft.db row write found no handle attached, and
-    /// logs the first such write of each interval without a handle.
-    fn queue_task_row_until_db_attaches(&self, task_id: &str, ticket: super::store_writes::Ticket) {
-        if let Ok(mut awaiting) = self.inner.db_writes_awaiting_pool.lock() {
-            // Ids of tasks this registry no longer holds have nothing left to
-            // write; drop them as the set grows so a root whose database never
-            // opens does not keep every id it ever ran. `try_lock`, because a
-            // caller may already hold the task map.
-            if awaiting.len() >= 1024 && awaiting.len().is_power_of_two() {
-                if let Ok(tasks) = self.inner.tasks.try_lock() {
-                    awaiting.retain(|id, _| tasks.contains_key(id));
-                }
-            }
-            if let Some(old) = awaiting.insert(task_id.to_string(), ticket) {
-                old.resolved();
-            }
-        }
-        if !self.inner.db_detached_logged.swap(true, Ordering::SeqCst) {
-            crate::slog_info!(
-                "aft.db is not attached to this registry yet; bash_task rows (first: {task_id}) are written when it attaches"
-            );
-        }
-    }
-
-    pub(crate) fn dual_write_task(&self, paths: &TaskPaths, metadata: &PersistedTask) {
-        self.dual_write_task_tracked(paths, metadata, self.task_row_ticket(paths, metadata));
-    }
-
-    fn task_row_ticket(
-        &self,
-        paths: &TaskPaths,
-        metadata: &PersistedTask,
-    ) -> Option<super::store_writes::Ticket> {
-        let harness = metadata
-            .harness
-            .clone()
-            .or_else(|| self.fallback_db_harness());
-        if harness.is_none()
-            && self
-                .inner
-                .db_pool
-                .read()
-                .ok()
-                .is_some_and(|pool| pool.is_none())
-        {
-            // Unconfigured library registries intentionally have no store.
-            return None;
-        }
-        let root = paths.session_dir.parent()?.parent()?;
-        let segment = harness
-            .and_then(|harness| harness.parse::<crate::harness::Harness>().ok())
-            .map(|harness| harness.storage_segment());
-        let storage = if segment
-            .is_some_and(|segment| root.file_name() == Some(std::ffi::OsStr::new(&segment)))
-        {
-            root.parent().unwrap_or(root)
-        } else {
-            root
-        };
-        Some(super::store_writes::Ticket::new(storage))
-    }
-
-    fn dual_write_task_tracked(
-        &self,
-        paths: &TaskPaths,
-        metadata: &PersistedTask,
-        mut ticket: Option<super::store_writes::Ticket>,
-    ) {
-        super::shell_metadata::facts_changed();
-        let pool = {
-            let slot = self.inner.db_pool.read().ok();
-            let pool = slot.as_ref().and_then(|slot| (*slot).clone());
-            if pool.is_none() {
-                // A registry without a harness belongs to an unconfigured
-                // library context, which never has a database. A configured
-                // one opens aft.db after its bind is acknowledged and releases
-                // it while unbound, so this write is expected; the task is
-                // queued and `set_db_pool` writes its current row. The read
-                // lock is held while queueing so `set_db_pool` cannot drain
-                // the queue between this check and the insert.
-                if self.fallback_db_harness().is_some() {
-                    if let Some(ticket) = ticket.take() {
-                        self.queue_task_row_until_db_attaches(&metadata.task_id, ticket);
-                    }
-                }
-            }
-            pool
-        };
-        let Some(pool) = pool else {
-            return;
-        };
-        let harness = metadata
-            .harness
-            .clone()
-            .or_else(|| self.fallback_db_harness());
-        let Some(harness) = harness else {
-            crate::slog_warn!(
-                "dual-write bash_task to DB skipped for {}: harness not configured",
-                metadata.task_id
-            );
-            return;
-        };
-        let row = match metadata.to_bash_task_row(&harness, paths) {
-            Ok(row) => row,
-            Err(error) => {
-                crate::slog_warn!(
-                    "dual-write bash_task to DB failed for {}: {}",
-                    metadata.task_id,
-                    error
-                );
-                return;
-            }
-        };
-        let conn = match pool.lock() {
-            Ok(conn) => conn,
-            Err(_) => {
-                crate::slog_warn!(
-                    "dual-write bash_task to DB failed for {}: db mutex poisoned",
-                    metadata.task_id
-                );
-                return;
-            }
-        };
-        // The first durable task write and its ledger link must commit
-        // together. Recovery must never infer a task from a reusable call key.
-        let persisted = (|| -> rusqlite::Result<()> {
-            let tx = conn.unchecked_transaction()?;
-            crate::db::bash_tasks::upsert_bash_task(&tx, &row)?;
-            if let Some(key) = LEDGER_SPAWN.with(|slot| slot.borrow().clone()) {
-                if metadata.call_key.as_ref().is_some_and(|task_key| {
-                    !task_key.minted
-                        && task_key.requester == key.carrier
-                        && task_key.key == key.call_key
-                }) {
-                    crate::db::call_ledger::link_task(&tx, &key, &metadata.task_id)?;
-                }
-            }
-            tx.commit()
-        })();
-        if let Err(error) = persisted {
-            crate::slog_warn!(
-                "dual-write bash_task to DB failed for {}: {}",
-                metadata.task_id,
-                error
-            );
-        } else {
-            if let Some(ticket) = ticket.take() {
-                ticket.resolved();
-            }
-            if let Ok(mut awaiting) = self.inner.db_writes_awaiting_pool.lock() {
-                if let Some(ticket) = awaiting.remove(&metadata.task_id) {
-                    ticket.resolved();
-                }
-            }
-        }
-        drop(conn);
-        self.settle_recovered_call(metadata, paths, row);
-    }
-
     fn settle_recovered_call(&self, metadata: &PersistedTask, paths: &TaskPaths, row: BashTaskRow) {
         let Some(key) = metadata
             .call_key
@@ -3952,6 +3802,7 @@ impl BgTaskRegistry {
                     tx.commit()
                 })() {
                     Ok(()) => {
+                        self.task_row_mirrored(&task.paths, &harness, &task.task_id);
                         crate::slog_warn!(
                             "bash_task row for {} was missing under harness {harness}; rewrote it from the live task",
                             task.task_id
@@ -24347,7 +24198,7 @@ mod tests {
         assert_eq!(row.status, "completed", "the deferred row write must land");
     }
 
-    fn scope_task_store_fixture() -> (
+    pub(super) fn scope_task_store_fixture() -> (
         tempfile::TempDir,
         BgTaskRegistry,
         Arc<Mutex<TrackedConnection>>,
@@ -24368,6 +24219,9 @@ mod tests {
             false,
         );
         metadata.harness = Some("opencode".into());
+        metadata.lifecycle_scope = Some(super::super::store_writes::test_stamp(
+            &scope_task_store_selector(),
+        ));
         metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
         metadata.completion_delivered = true;
         write_task_at(&layout, &metadata).unwrap();
@@ -24386,6 +24240,35 @@ mod tests {
         (storage, registry, db, task)
     }
 
+    pub(super) fn scope_task_store_selector() -> scoped_tasks::Selector {
+        super::super::store_writes::test_selector("mirror-worker")
+    }
+
+    fn scope_task_store_authoritative(storage: &Path) -> bool {
+        super::super::store_writes::authoritative(storage, &scope_task_store_selector())
+    }
+
+    pub(super) fn assert_scope_task_store_gap(
+        storage: &tempfile::TempDir,
+        task_id: &str,
+        reason: &str,
+        operation: impl FnOnce(),
+    ) {
+        let (_, lines) = crate::logging::capture_log_lines(operation);
+        assert!(!scope_task_store_authoritative(storage.path()));
+        assert!(super::super::store_writes::authoritative(
+            storage.path(),
+            &super::super::store_writes::test_selector("other-worker")
+        ));
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("WARN") && line.contains("bash_task mirror gap:"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{lines:?}");
+        assert!(warnings[0].contains(&format!("task_id={task_id} reason={reason}")));
+        assert!(!warnings[0].contains("private command omitted"));
+    }
+
     #[test]
     fn scope_background_tasks_store_coalesced_writes_release_tickets() {
         let (storage, registry, db, task) = scope_task_store_fixture();
@@ -24400,7 +24283,7 @@ mod tests {
         drop(newer);
         drop(older);
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(super::super::store_writes::authoritative(storage.path()));
+        assert!(scope_task_store_authoritative(storage.path()));
         assert_eq!(
             crate::db::bash_tasks::get_bash_task(
                 &db.lock().unwrap(),
@@ -24424,10 +24307,14 @@ mod tests {
         registry.dual_write_task(&task.paths, &metadata);
         registry.dual_write_task(&task.paths, &metadata);
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 1);
-        assert!(!super::super::store_writes::authoritative(storage.path()));
+        assert!(!scope_task_store_authoritative(storage.path()));
+        assert!(super::super::store_writes::authoritative(
+            storage.path(),
+            &super::super::store_writes::test_selector("other-worker")
+        ));
         registry.set_db_pool(db.clone());
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(super::super::store_writes::authoritative(storage.path()));
+        assert!(scope_task_store_authoritative(storage.path()));
         assert_eq!(
             crate::db::bash_tasks::get_bash_task(
                 &db.lock().unwrap(),
@@ -24450,9 +24337,15 @@ mod tests {
         registry.dual_write_task(&task.paths, &metadata);
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 1);
         registry.inner.tasks.lock().unwrap().remove(&task.task_id);
-        registry.set_db_pool(db);
+        assert_scope_task_store_gap(
+            &storage,
+            &task.task_id,
+            "evicted_before_pool_attached",
+            || {
+                registry.set_db_pool(db);
+            },
+        );
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(!super::super::store_writes::authoritative(storage.path()));
     }
 
     #[test]
@@ -24471,20 +24364,27 @@ mod tests {
         assert_eq!(super::super::store_writes::outstanding(&harness_root), 0);
         registry.set_db_pool(db);
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(!super::super::store_writes::authoritative(storage.path()));
+        assert!(!scope_task_store_authoritative(storage.path()));
     }
 
     #[test]
-    fn scope_background_tasks_store_successful_retry_releases_tickets_and_failure_stays_sticky() {
+    fn scope_background_tasks_store_successful_retry_releases_tickets_and_clears_failure() {
         let (storage, registry, db, task) = scope_task_store_fixture();
         let mut metadata = task.lock_state().unwrap().metadata.clone();
         db.lock()
             .unwrap()
             .execute_batch("ALTER TABLE bash_tasks RENAME TO hidden_bash_tasks")
             .unwrap();
-        registry.dual_write_task(&task.paths, &metadata);
+        assert_scope_task_store_gap(
+            &storage,
+            &task.task_id,
+            "task_row_transaction_failed",
+            || {
+                registry.dual_write_task(&task.paths, &metadata);
+                registry.dual_write_task(&task.paths, &metadata);
+            },
+        );
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(!super::super::store_writes::authoritative(storage.path()));
         db.lock()
             .unwrap()
             .execute_batch("ALTER TABLE hidden_bash_tasks RENAME TO bash_tasks")
@@ -24492,7 +24392,7 @@ mod tests {
         metadata.command = "retry landed".into();
         registry.dual_write_task(&task.paths, &metadata);
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(!super::super::store_writes::authoritative(storage.path()));
+        assert!(scope_task_store_authoritative(storage.path()));
         assert_eq!(
             crate::db::bash_tasks::get_bash_task(
                 &db.lock().unwrap(),

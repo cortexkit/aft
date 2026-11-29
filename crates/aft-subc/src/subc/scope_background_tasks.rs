@@ -213,7 +213,7 @@ fn answer(
         reply.complete = false;
         reply.reason.get_or_insert(reason);
     }
-    if !crate::bash_background::store_writes::authoritative(storage) {
+    if !crate::bash_background::store_writes::authoritative(storage, &params.scope) {
         reply.complete = false;
         reply.reason = Some("store_read_failed".into());
     }
@@ -326,7 +326,7 @@ fn scan_saved(
     deadline: Instant,
     sessions: &[PathBuf],
 ) -> Result<(), String> {
-    if !crate::bash_background::store_writes::authoritative(storage) {
+    if !crate::bash_background::store_writes::authoritative(storage, scope) {
         return Err("store_read_failed".into());
     }
     let database = storage.join("aft.db");
@@ -1193,26 +1193,32 @@ mod tests {
         crate::db::open(&dir.path().join("aft.db")).unwrap();
         let selected = selector();
         let ticket = aft_engine::test_bridge::bash_remote::store_write_ticket(dir.path());
-        let observe = || {
+        let observe = |scope: &Selector| {
             answer(
-                json!({"scope": selected}),
-                Some(&selected.owner),
+                json!({"scope": scope}),
+                Some(&scope.owner),
                 &[],
                 dir.path(),
                 &[],
             )
         };
-        let reply = observe();
+        let reply = observe(&selected);
         assert_eq!(reply.data["complete"], false);
         assert_eq!(reply.data["reason"], "store_read_failed");
         ticket.resolved();
-        assert_eq!(observe().data["complete"], true);
+        assert_eq!(observe(&selected).data["complete"], true);
         drop(aft_engine::test_bridge::bash_remote::store_write_ticket(
             dir.path(),
         ));
-        let reply = observe();
-        assert_eq!(reply.data["complete"], false);
-        assert_eq!(reply.data["reason"], "store_read_failed");
+        let other = Selector {
+            scope_ref: "unrelated-worker".into(),
+            ..selector()
+        };
+        for scope in [selected, other] {
+            let reply = observe(&scope);
+            assert_eq!(reply.data["complete"], false);
+            assert_eq!(reply.data["reason"], "store_read_failed");
+        }
     }
 
     #[test]
