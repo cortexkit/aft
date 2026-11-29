@@ -988,7 +988,13 @@ fn nix_keyword(bytes: &[u8], i: usize, word: &[u8]) -> bool {
                 | b','
                 | b'='
         )
-        || (i >= 2 && &bytes[i - 2..i] == b"*/");
+        || (i >= 2 && &bytes[i - 2..i] == b"*/")
+        // `]++ let` / `)++ let` / `}++ let`: the list-concat operator is a
+        // real boundary, while a `+` inside a URI body is not.
+        || (i >= 3
+            && bytes[i - 1] == b'+'
+            && bytes[i - 2] == b'+'
+            && matches!(bytes[i - 3], b']' | b')' | b'}'));
     boundary_before
         && bytes[i..].starts_with(word)
         && !bytes
@@ -1510,6 +1516,24 @@ mod tests {
             detect_language_specific_mistake("def $FUNC($$$):\n    $$$", &AstGrepLang::Python)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn nix_keyword_boundaries_reject_uri_and_path_material() {
+        for (text, at, word, expected) in [
+            ("[1]++let", 5, "let", true),
+            ("https://h/x+let", 12, "let", false),
+            ("x:assert", 2, "assert", false),
+            ("./assert", 2, "assert", false),
+            ("lib.inherit", 4, "inherit", false),
+            ("*/assert", 2, "assert", true),
+        ] {
+            assert_eq!(
+                super::nix_keyword(text.as_bytes(), at, word.as_bytes()),
+                expected,
+                "{text} at {at}"
+            );
+        }
     }
 
     // ----- combined detect_pattern_hint ------------------------------------
