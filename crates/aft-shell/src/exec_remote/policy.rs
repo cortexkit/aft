@@ -94,6 +94,8 @@ const MACOS_MEMORY_REFUSAL: &str =
     "only Linux and Windows jobs take a memory size; macOS jobs have fixed memory";
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const INVALID_SIZE_REFUSAL: &str = "options are net, a vCPU count like 4c and a whole number of GiB like 16gb, for example \"linux,2c,16gb\"";
+// Pending Ufuk's approval.
+const WINDOWS_INVALID_OPTION_REFUSAL: &str = "Windows jobs take only a memory size like 16gb; use windows or windows,16gb (fixed at 4 vCPUs, no network)";
 
 /// Resolve the demand a `runon` call asks for. An empty value takes the
 /// session's default demand; otherwise, AFT accepts a known runner with an
@@ -193,7 +195,7 @@ pub fn parse_demand(demand: &str) -> Result<ResolvedDemand, String> {
 
 fn invalid_demand_options(demand: &str) -> String {
     if demand.starts_with("windows,") {
-        return format!("runon {demand:?} is not valid: Windows jobs accept no options; use plain windows (fixed at 4 vCPUs, no network)");
+        return format!("runon {demand:?} is not valid: {WINDOWS_INVALID_OPTION_REFUSAL}");
     }
     if demand.starts_with("macos,") {
         return format!("runon {demand:?} is not valid: macOS jobs accept no options; use plain macos (fixed at 4 vCPUs, no network)");
@@ -322,7 +324,10 @@ mod tests {
             ("windows,4c", "fixed at 4 vCPUs"),
             ("windows,4c,16gb", "fixed at 4 vCPUs"),
             ("windows,net", "no network"),
-            ("windows,wat", "not valid"),
+            (
+                "windows,wat",
+                "Windows jobs take only a memory size like 16gb; use windows or windows,16gb (fixed at 4 vCPUs, no network)",
+            ),
         ] {
             let error = resolve_demand(demand, None).unwrap_err();
             assert!(error.contains(demand), "{error}");
