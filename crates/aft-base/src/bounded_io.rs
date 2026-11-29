@@ -956,6 +956,24 @@ fn deadline(at: Option<Instant>) -> Instant {
         .into_iter()
         .fold(Instant::now() + IO_BUDGET, Instant::min)
 }
+
+#[cfg(unix)]
+pub(crate) fn content_open_deadline(at: Option<Instant>) -> Instant {
+    HELPER_DEADLINE.with(|helper| {
+        helper
+            .get()
+            .map_or(deadline(at), |end| end.min(deadline(at)))
+    })
+}
+
+pub(crate) fn content_open_timed_out(path: &Path) -> io::Error {
+    failure(
+        path,
+        "read_deadline_exceeded",
+        "scan deadline elapsed before file access",
+    )
+}
+
 fn request_deadline(at: Option<Instant>) -> Option<Instant> {
     at.into_iter()
         .chain(current().map(|budget| budget.deadline))
@@ -2101,19 +2119,15 @@ fn local_filesystem(_: &Path) -> io::Result<bool> {
 
 pub fn read(path: &Path, at: Option<Instant>) -> io::Result<Vec<u8>> {
     if Instant::now() >= deadline(at) {
-        return Err(failure(
-            path,
-            "read_deadline_exceeded",
-            "scan deadline elapsed before file access",
-        ));
+        return Err(content_open_timed_out(path));
     }
     let access = parent(path, at)?;
     if !access.direct {
-        return run(path, at, |path| regular_read(&path, false));
+        return run(path, at, move |path| regular_read(&path, false, at));
     }
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
-        return run(path, at, |path| regular_read(&path, false));
+        return run(path, at, move |path| regular_read(&path, false, at));
     }
     if !metadata.is_file() {
         return Err(io::Error::new(
@@ -2121,10 +2135,10 @@ pub fn read(path: &Path, at: Option<Instant>) -> io::Result<Vec<u8>> {
             "not a regular file",
         ));
     }
-    match regular_read(path, true) {
+    match regular_read(path, true, at) {
         #[cfg(unix)]
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-            run(path, at, |path| regular_read(&path, false))
+            run(path, at, move |path| regular_read(&path, false, at))
         }
         result => result,
     }
@@ -2143,11 +2157,7 @@ pub struct Reader {
 
 pub fn reader(path: &Path, at: Option<Instant>) -> io::Result<Reader> {
     if Instant::now() >= deadline(at) {
-        return Err(failure(
-            path,
-            "read_deadline_exceeded",
-            "scan deadline elapsed before file access",
-        ));
+        return Err(content_open_timed_out(path));
     }
     let access = parent(path, at)?;
     let metadata = access
@@ -2164,17 +2174,17 @@ pub fn reader(path: &Path, at: Option<Instant>) -> io::Result<Reader> {
         ));
     }
     let ((file, size_at_open), direct) = if direct {
-        match regular_open_sized(path, true) {
+        match regular_open_sized(path, true, at) {
             #[cfg(unix)]
             Err(error) if error.raw_os_error() == Some(libc::ELOOP) => (
-                run(path, at, |path| regular_open_sized(&path, false))?,
+                run(path, at, move |path| regular_open_sized(&path, false, at))?,
                 false,
             ),
             result => (result?, true),
         }
     } else {
         (
-            run(path, at, |path| regular_open_sized(&path, false))?,
+            run(path, at, move |path| regular_open_sized(&path, false, at))?,
             false,
         )
     };
@@ -2273,14 +2283,10 @@ impl Reader {
     }
 }
 
-fn regular_open(path: &Path, no_follow: bool) -> io::Result<std::fs::File> {
-    regular_open_sized(path, no_follow).map(|(file, _)| file)
-}
-
 /// Open project content without waiting for a FIFO writer. Judge the opened
 /// handle so replacing an admitted path cannot bypass the regular-file check.
 pub fn open_content_file(path: &Path) -> io::Result<std::fs::File> {
-    open_content_file_sized(path, false).map(|(file, _)| file)
+    open_content_file_opened(path, false, false, None).map(|(file, _)| file)
 }
 
 /// Read UTF-8 project content with the same opened-handle requirement.
@@ -2292,11 +2298,7 @@ pub fn read_content_to_string(path: impl AsRef<Path>) -> io::Result<String> {
 /// guarded temp reads. On Windows it opens a final reparse point itself, so
 /// the caller's opened-handle check sees and refuses it.
 pub(crate) fn open_content_file_no_follow(path: &Path) -> io::Result<std::fs::File> {
-    open_content_file_opened(path, true, true).map(|(file, _)| file)
-}
-
-fn open_content_file_sized(path: &Path, no_follow: bool) -> io::Result<(std::fs::File, u64)> {
-    open_content_file_opened(path, no_follow, false)
+    open_content_file_opened(path, true, true, None).map(|(file, _)| file)
 }
 
 /// `reparse_point` is Windows-only: open a final reparse point itself rather
@@ -2306,6 +2308,7 @@ fn open_content_file_opened(
     path: &Path,
     _no_follow: bool,
     _reparse_point: bool,
+    at: Option<Instant>,
 ) -> io::Result<(std::fs::File, u64)> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -2335,12 +2338,16 @@ fn open_content_file_opened(
     }
     // Path floors judged the name; a hard link can give a protected file this
     // name too. Judge the opened file before the caller reads any byte.
-    crate::opened_floor::check(path, &file, &metadata)?;
+    crate::opened_floor::check(path, &file, &metadata, at)?;
     Ok((file, metadata.len()))
 }
 
-/// [`regular_open`], with the opened descriptor's size.
-fn regular_open_sized(path: &Path, _no_follow: bool) -> io::Result<(std::fs::File, u64)> {
+/// Open a regular file and return the opened descriptor's size.
+fn regular_open_sized(
+    path: &Path,
+    _no_follow: bool,
+    at: Option<Instant>,
+) -> io::Result<(std::fs::File, u64)> {
     if !_no_follow && !std::fs::metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2353,13 +2360,13 @@ fn regular_open_sized(path: &Path, _no_follow: bool) -> io::Result<(std::fs::Fil
     crate::io_accounting::WORK
         .content_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (file, size) = open_content_file_opened(path, _no_follow, scratch_check.is_some())?;
+    let (file, size) = open_content_file_opened(path, _no_follow, scratch_check.is_some(), at)?;
     crate::task_temp_reads::check_opened(path, scratch_check.as_ref(), &file)?;
     Ok((file, size))
 }
 
-fn regular_read(path: &Path, no_follow: bool) -> io::Result<Vec<u8>> {
-    let mut file = regular_open(path, no_follow)?;
+fn regular_read(path: &Path, no_follow: bool, at: Option<Instant>) -> io::Result<Vec<u8>> {
+    let (mut file, _) = regular_open_sized(path, no_follow, at)?;
     let metadata = file.metadata()?;
     let mut bytes = Vec::new();
     bytes

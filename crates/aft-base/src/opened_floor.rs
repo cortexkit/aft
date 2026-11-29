@@ -16,10 +16,10 @@
 //! time (`st_ctime`), and a new or replaced protected file is a new inode with
 //! a fresh change time. A complete index can allow an unknown multi-link file
 //! whose change time predates the walk. A more recent change time triggers a
-//! new walk before the file is judged. An incomplete index refuses every
-//! unknown multi-link file because the walk may have missed a protected name.
-//! The next multi-link check after a short retry interval rebuilds an
-//! incomplete index; a change to the protected roots also triggers a rebuild.
+//! background walk before the file is judged. An incomplete index refuses
+//! every unknown multi-link file because the walk may have missed a protected
+//! name. The worker retries incomplete walks on its own; adding a root also
+//! schedules a walk.
 //!
 //! Windows lists a file's names directly (`FindFirstFileNameW`), so it keeps
 //! no index and judges each name by location.
@@ -35,7 +35,9 @@ use std::collections::BTreeSet;
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 /// Folders under a CortexKit data root that file tools never open.
 #[cfg(unix)]
@@ -51,12 +53,25 @@ struct Roots {
     data_roots: BTreeSet<PathBuf>,
 }
 
+impl Roots {
+    fn extend(
+        &mut self,
+        trees: impl IntoIterator<Item = PathBuf>,
+        data_roots: impl IntoIterator<Item = PathBuf>,
+    ) -> bool {
+        let before = (self.trees.len(), self.data_roots.len());
+        self.trees.extend(trees);
+        self.data_roots.extend(data_roots);
+        before != (self.trees.len(), self.data_roots.len())
+    }
+}
+
+#[cfg(windows)]
 static ROOTS: parking_lot::Mutex<Roots> = parking_lot::Mutex::new(Roots {
     trees: BTreeSet::new(),
     data_roots: BTreeSet::new(),
 });
-/// Bumped whenever a new root is registered, so the index rebuilds.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Add protected roots. The set only grows: a root one route's policy
@@ -66,18 +81,14 @@ pub fn register(
     trees: impl IntoIterator<Item = PathBuf>,
     data_roots: impl IntoIterator<Item = PathBuf>,
 ) {
-    let mut roots = ROOTS.lock();
-    let mut added = false;
-    for tree in trees {
-        added |= roots.trees.insert(tree);
-    }
-    for root in data_roots {
-        added |= roots.data_roots.insert(root);
-    }
-    if added {
-        GENERATION.fetch_add(1, Ordering::SeqCst);
+    #[cfg(unix)]
+    unix::register(trees, data_roots);
+    #[cfg(windows)]
+    if ROOTS.lock().extend(trees, data_roots) {
         ACTIVE.store(true, Ordering::SeqCst);
     }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (trees, data_roots);
 }
 
 /// The refusal for an opened file that is also a protected file.
@@ -126,18 +137,23 @@ fn refusal(opened: &Path, protected: Option<PathBuf>) -> io::Error {
 
 /// Judge an opened content file before any byte is read. `metadata` is the
 /// opened handle's own metadata.
-pub(crate) fn check(path: &Path, file: &File, metadata: &Metadata) -> io::Result<()> {
-    if !ACTIVE.load(Ordering::Relaxed) {
-        return Ok(());
-    }
+pub(crate) fn check(
+    path: &Path,
+    file: &File,
+    metadata: &Metadata,
+    _at: Option<Instant>,
+) -> io::Result<()> {
     #[cfg(unix)]
     {
         let _ = file;
-        unix::check(path, metadata)
+        unix::check(path, metadata, _at)
     }
     #[cfg(windows)]
     {
         let _ = metadata;
+        if !ACTIVE.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         windows::check(path, file)
     }
     #[cfg(not(any(unix, windows)))]
@@ -171,268 +187,8 @@ fn is_protected_location(path: &Path, roots: &Roots) -> bool {
 }
 
 #[cfg(unix)]
-mod unix {
-    use super::*;
-    use std::collections::HashMap;
-    use std::os::unix::fs::MetadataExt;
-    use std::time::{Duration, Instant, SystemTime};
-
-    /// Clock difference allowed between the filesystem's change times and
-    /// the system clock read when an index build starts.
-    const CLOCK_SLACK: Duration = Duration::from_secs(2);
-    const WALK_ENTRY_LIMIT: usize = 20_000;
-    const WALK_TIME_LIMIT: Duration = Duration::from_millis(500);
-    const INCOMPLETE_RETRY_INTERVAL: Duration = CLOCK_SLACK;
-
-    pub(super) struct Index {
-        generation: u64,
-        built_at: SystemTime,
-        walk_started: Instant,
-        /// False when the walk stopped at its entry or time bound.
-        complete: bool,
-        examined: usize,
-        entries: HashMap<(u64, u64), PathBuf>,
-    }
-
-    static INDEX: parking_lot::Mutex<Option<Index>> = parking_lot::Mutex::new(None);
-    static LOGGED_INCOMPLETE: AtomicBool = AtomicBool::new(false);
-
-    pub(super) fn check(path: &Path, metadata: &Metadata) -> io::Result<()> {
-        if metadata.nlink() <= 1 {
-            return Ok(());
-        }
-        let identity = (metadata.dev(), metadata.ino());
-        let changed = change_time(metadata);
-        let generation = GENERATION.load(Ordering::SeqCst);
-        let mut slot = INDEX.lock();
-        refresh_index(&mut slot, generation, changed, Instant::now(), || {
-            let roots = ROOTS.lock().clone();
-            let index = Index::build(generation, &roots, WALK_ENTRY_LIMIT, WALK_TIME_LIMIT);
-            if !index.complete && !LOGGED_INCOMPLETE.swap(true, Ordering::Relaxed) {
-                log::warn!(
-                    "[aft] protected-file index stopped after {} entries; multi-link files outside the index are refused until a complete walk",
-                    index.examined
-                );
-            }
-            index
-        });
-        let Some(protected) = slot.as_ref().and_then(|index| index.verdict(identity)) else {
-            return Ok(());
-        };
-        drop(slot);
-        if is_protected_location(path, &ROOTS.lock()) {
-            return Ok(());
-        }
-        Err(refusal(path, protected))
-    }
-
-    pub(super) fn refresh_index(
-        slot: &mut Option<Index>,
-        generation: u64,
-        changed: SystemTime,
-        now: Instant,
-        build: impl FnOnce() -> Index,
-    ) {
-        if slot
-            .as_ref()
-            .is_none_or(|index| index.needs_rebuild(generation, changed, now))
-        {
-            *slot = Some(build());
-        }
-    }
-
-    fn change_time(metadata: &Metadata) -> SystemTime {
-        match (
-            u64::try_from(metadata.ctime()),
-            u32::try_from(metadata.ctime_nsec()),
-        ) {
-            (Ok(seconds), Ok(nanos)) => {
-                SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos.min(999_999_999))
-            }
-            // A change time before 1970 is long before any index build.
-            _ => SystemTime::UNIX_EPOCH,
-        }
-    }
-
-    impl Index {
-        pub(super) fn build(
-            generation: u64,
-            roots: &Roots,
-            entry_limit: usize,
-            time_limit: Duration,
-        ) -> Self {
-            let built_at = SystemTime::now();
-            let walk_started = Instant::now();
-            let mut walk = Walk {
-                entries: HashMap::new(),
-                examined: 0,
-                complete: true,
-                entry_limit,
-                deadline: walk_started + time_limit,
-            };
-            for tree in &roots.trees {
-                walk.tree(tree);
-            }
-            for root in &roots.data_roots {
-                for folder in CLOSED_DATA_FOLDERS {
-                    walk.tree(&root.join(folder));
-                }
-                walk.credential_names(root);
-            }
-            Self {
-                generation,
-                built_at,
-                walk_started,
-                complete: walk.complete,
-                examined: walk.examined,
-                entries: walk.entries,
-            }
-        }
-
-        /// Whether a file whose status last changed at `changed` already had
-        /// all its current names when this index was built.
-        fn predates(&self, changed: SystemTime) -> bool {
-            changed + CLOCK_SLACK < self.built_at
-        }
-
-        fn needs_rebuild(&self, generation: u64, changed: SystemTime, now: Instant) -> bool {
-            if self.generation != generation {
-                return true;
-            }
-            if self.complete {
-                return !self.predates(changed);
-            }
-            now.duration_since(self.walk_started) >= INCOMPLETE_RETRY_INTERVAL
-        }
-
-        /// `Some` when the file must be refused, with the protected name when
-        /// one is known. An unknown multi-link file is refused whenever the
-        /// walk was cut short, regardless of when the file last changed.
-        pub(super) fn verdict(&self, identity: (u64, u64)) -> Option<Option<PathBuf>> {
-            if let Some(protected) = self.entries.get(&identity) {
-                return Some(Some(protected.clone()));
-            }
-            (!self.complete).then_some(None)
-        }
-
-        #[cfg(test)]
-        pub(super) fn summary(&self) -> (bool, usize) {
-            (self.complete, self.examined)
-        }
-
-        #[cfg(test)]
-        pub(super) fn walk_started(&self) -> Instant {
-            self.walk_started
-        }
-    }
-
-    struct Walk {
-        entries: HashMap<(u64, u64), PathBuf>,
-        examined: usize,
-        complete: bool,
-        entry_limit: usize,
-        deadline: Instant,
-    }
-
-    impl Walk {
-        /// Count one more entry, or stop the walk at its bound.
-        fn admit(&mut self) -> bool {
-            if !self.complete {
-                return false;
-            }
-            if self.examined >= self.entry_limit || Instant::now() >= self.deadline {
-                self.complete = false;
-                return false;
-            }
-            self.examined += 1;
-            true
-        }
-
-        /// Record a multi-link regular file. Only `lstat` is used, so no
-        /// protected file (a live database included) is ever opened.
-        fn note(&mut self, path: &Path, metadata: &Metadata) {
-            if metadata.is_file() && metadata.nlink() > 1 {
-                self.entries
-                    .insert((metadata.dev(), metadata.ino()), path.to_path_buf());
-            }
-        }
-
-        fn tree(&mut self, root: &Path) {
-            if !self.admit() {
-                return;
-            }
-            let Ok(metadata) = std::fs::symlink_metadata(root) else {
-                return;
-            };
-            if !metadata.is_dir() {
-                self.note(root, &metadata);
-                return;
-            }
-            // Stay on the root's filesystem: a mount below a protected folder
-            // (a network share under /run/user, for example) is not walked.
-            let device = metadata.dev();
-            let mut pending = vec![root.to_path_buf()];
-            while let Some(directory) = pending.pop() {
-                // A folder this process cannot list is skipped, not treated
-                // as an incomplete walk: other users' runtime folders under
-                // /run/user are unreadable by design.
-                let Ok(entries) = std::fs::read_dir(&directory) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    if !self.admit() {
-                        return;
-                    }
-                    let path = entry.path();
-                    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                        continue;
-                    };
-                    if metadata.is_dir() {
-                        if metadata.dev() == device {
-                            pending.push(path);
-                        }
-                    } else {
-                        self.note(&path, &metadata);
-                    }
-                }
-            }
-        }
-
-        /// Credential-named files in a CortexKit data root's top level and in
-        /// each module folder's top level. Deeper folders hold module data
-        /// and checkouts, which are too large to walk.
-        fn credential_names(&mut self, root: &Path) {
-            let mut folders = vec![(root.to_path_buf(), true)];
-            while let Some((folder, descend)) = folders.pop() {
-                let Ok(entries) = std::fs::read_dir(&folder) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    if !self.admit() {
-                        return;
-                    }
-                    let path = entry.path();
-                    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                        continue;
-                    };
-                    if metadata.is_dir() {
-                        let closed = CLOSED_DATA_FOLDERS
-                            .iter()
-                            .any(|name| entry.file_name() == std::ffi::OsStr::new(name));
-                        if descend && !closed {
-                            folders.push((path, false));
-                        }
-                    } else if matches!(
-                        crate::cortexkit_data::floor(root, &path, false),
-                        Some(crate::cortexkit_data::Floor::Credential)
-                    ) {
-                        self.note(&path, &metadata);
-                    }
-                }
-            }
-        }
-    }
-}
+#[path = "opened_floor_unix.rs"]
+mod unix;
 
 #[cfg(windows)]
 mod windows {
