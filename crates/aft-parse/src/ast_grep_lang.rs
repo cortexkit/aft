@@ -325,42 +325,51 @@ fn nix_pattern_without_comments(pattern: &str) -> String {
     out
 }
 /// Replace ast-grep metavariables with an ordinary identifier so the grammar
-/// can parse the pattern without its metavariable sentinels.
+/// can parse the pattern without its metavariable sentinels. String-aware,
+/// like `nix_pre_process_pattern`: a `$` in string or comment bytes is
+/// literal content — the indented-string escape `''$HOME` is the sharp case,
+/// where rewriting the `$` turns the escape pair into a closing delimiter
+/// and the string frame collapses — so only code-position `$` runs (from
+/// `nix_lex_code_states`) are stand-in candidates.
 fn nix_pattern_without_meta_variables(pattern: &str) -> String {
+    let bytes = pattern.as_bytes();
+    let states = crate::ast_grep_hints::nix_lex_code_states(bytes);
     let mut plain = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character != '$' {
+    let mut chars = pattern.char_indices().peekable();
+    while let Some((offset, character)) = chars.next() {
+        if character != '$' || !states[offset] {
             plain.push(character);
             continue;
         }
-        let mut signature = String::new();
-        while chars.peek() == Some(&'$') {
-            signature.push(chars.next().expect("peeked"));
+        let mut run = 1;
+        while chars.peek().is_some_and(|&(_, next)| next == '$') {
+            chars.next().expect("peeked");
+            run += 1;
         }
-        if chars.peek() == Some(&'{') {
+        if chars.peek().is_some_and(|&(_, next)| next == '{') {
             // `$` is never a metavariable when `{` follows: the lexer treats
             // `$$` as a literal-dollar pair and the last `$` opens a `${ … }`
             // interpolation, which is exactly what `f = "$$${expr}";` needs.
             // Collapsing the run here deleted the interpolation opener.
-            plain.push('$');
-            plain.push_str(&signature);
+            for _ in 0..run {
+                plain.push('$');
+            }
             continue;
         }
-        let mut name = String::new();
-        while let Some(next) = chars.peek() {
+        let mut has_name = false;
+        while chars
+            .peek()
+            .is_some_and(|&(_, next)| next.is_alphanumeric() || next == '_')
+        {
             // `'` is deliberately excluded: it can both continue a Nix
             // identifier and close an indented-string delimiter (`''`), and
             // greediness here ate the closing delimiter of `''echo $out''`,
             // rejecting a valid pattern. Metavariable names never contain
             // `'`, so stopping early keeps string bodies intact.
-            if next.is_alphanumeric() || *next == '_' {
-                name.push(chars.next().expect("peeked"));
-            } else {
-                break;
-            }
+            chars.next().expect("peeked");
+            has_name = true;
         }
-        if signature.is_empty() && name.is_empty() {
+        if run == 1 && !has_name {
             plain.push('$');
         } else {
             plain.push_str("_aft_meta");
@@ -1039,6 +1048,52 @@ mod tests {
             .map(|n| n.text().to_string())
             .collect();
         assert!(wrong.is_empty(), "literal text must not leak into matching");
+    }
+
+    #[test]
+    fn nix_escaped_dollar_in_indented_string_survives_wrapper_preprocessing() {
+        // Greptile P2: the metavariable stand-in in `nix_wrapper_selector`
+        // rewrote `''$HOME` inside an indented string to `''_aft_meta`, so
+        // the escape pair `''$` became a closing delimiter: the string
+        // ended early, the `#` then hid the remaining binding and the
+        // wrapper brace, and a valid pattern was rejected. The stand-in is
+        // string-aware now: only code-position `$` runs collapse.
+        use ast_grep_core::tree_sitter::LanguageExt;
+        let lang = AstGrepLang::Nix;
+        for pattern in [
+            r"script = ''echo ''$HOME # note'';",
+            r"script = ''echo ''$HOME'';",
+            r"$A = ''echo ''$HOME # note'';",
+        ] {
+            let compiled = lang.compile_pattern(pattern);
+            assert!(compiled.is_ok(), "{pattern} must compile: {compiled:?}");
+        }
+        let pattern = lang
+            .compile_pattern(r"script = ''echo ''$HOME # note'';")
+            .expect("indented-string escaped dollar compiles");
+        let grep = lang.ast_grep(r"{ script = ''echo ''$HOME # note''; other = 1; }");
+        let matched: Vec<String> = grep
+            .root()
+            .find_all(&pattern)
+            .map(|n| n.text().to_string())
+            .collect();
+        assert_eq!(matched, vec![r"script = ''echo ''$HOME # note'';"]);
+        // Code-position metavariables still collapse in the same pattern:
+        // the binding name binds next to the literal escaped dollar.
+        let with_meta = lang
+            .compile_pattern(r"$A = ''echo ''$HOME # note'';")
+            .expect("metavariable plus escaped dollar compiles");
+        let grep = lang.ast_grep(r"{ script = ''echo ''$HOME # note''; other = 1; }");
+        let matched: Vec<String> = grep
+            .root()
+            .find_all(&with_meta)
+            .map(|n| n.text().to_string())
+            .collect();
+        assert_eq!(
+            matched,
+            vec![r"script = ''echo ''$HOME # note'';"],
+            "the metavariable binds the name, the escaped dollar stays literal"
+        );
     }
 
     #[test]
