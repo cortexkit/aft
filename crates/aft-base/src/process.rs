@@ -285,6 +285,7 @@ pub mod test_hooks {
     }
 
     /// Make every listing of this group fail, as an unreadable `/proc` would.
+    #[cfg(unix)]
     #[doc(hidden)]
     pub fn fail_listing(pgid: i32) {
         super::group_listing_test::fail_listing(pgid);
