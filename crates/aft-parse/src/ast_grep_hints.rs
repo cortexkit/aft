@@ -247,9 +247,9 @@ pub(crate) fn nix_skip_block_comment(bytes: &[u8], i: &mut usize) {
 /// in one forward pass, and memoizes the first run verdict that a scan
 /// resolves at a terminal byte (rather than at the pair itself). Quote pairs
 /// inside one long identifier then cost O(1) each — the rescans this replaces
-/// made an apostrophe-heavy identifier quadratic. The signature comma fold in
-/// `parser/nix.rs`'s `collapse_commas_outside_strings` tracks the same
-/// identifier-apostrophe fact — edit the two together.
+/// made an apostrophe-heavy identifier quadratic. The signature fold in
+/// `parser/nix.rs` (`normalize_signature_header`) reuses this table instead of
+/// keeping a parallel identifier machine.
 pub(crate) struct NixApostropheGuard {
     /// `run_start[i]`: start of the maximal identifier-content run ending at
     /// `i - 1`; `i` itself when the byte at `i - 1` cannot continue one.

@@ -9544,6 +9544,25 @@ mod tests {
     }
 
     #[test]
+    fn nix_signature_preserves_string_content_inside_interpolation() {
+        // A string nested inside `${…}` in a formal default is data too, even
+        // when it reuses the enclosing string's delimiter. The interpolation
+        // body itself is code, so its surrounding whitespace still folds.
+        for source in [
+            "{ f = { x ? \"${f \"a  b\"}\" }: x; }",
+            "{ f = { x ? ''${f ''a  b''}'' }: x; }",
+        ] {
+            let symbols = nix_symbols(source);
+            let f = symbols.iter().find(|symbol| symbol.name == "f").unwrap();
+            let signature = f.signature.as_deref().expect("f is a function");
+            assert!(
+                signature.contains("a  b"),
+                "nested string content lost its spacing: {signature}"
+            );
+        }
+    }
+
+    #[test]
     fn nix_flake_outline_nests_outputs_one_level() {
         let source = "{\n  outputs = inputs@{ self, nixpkgs }: {\n    devShells.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.mkShell { };\n  };\n}\n";
         let symbols = nix_symbols(source);

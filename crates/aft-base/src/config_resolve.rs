@@ -1131,6 +1131,11 @@ pub(crate) fn resolve_parsed_config_for_harness<'a>(
         } else {
             crate::bash_env::BashEnvTier::Project
         };
+        // Refuse a bad nixfmt pair in this file's own map before the active
+        // harness block can replace that map, so the file that wrote the pair
+        // still gets the warning. The post-merge call below covers whatever
+        // map survives the override.
+        sanitize_formatter_map(&mut raw, "formatter", &tier.tier, &mut warnings);
         let harness_refusal = apply_harness_override(
             &mut raw,
             harness,
@@ -4305,6 +4310,34 @@ mod tests {
         assert!(
             refusal.is_some_and(|warning| warning.tier == "project"),
             "the refusal must be reported against the file that set it: {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn nixfmt_refusal_at_the_top_level_is_reported_when_a_block_replaces_the_map() {
+        // The active harness block's formatter map replaces this file's own
+        // map. The top-level bad pair is still written in this file, so the
+        // refusal must warn even though the replacement discards the entry.
+        let result = super::resolve_config_for_harness(
+            &[tier(
+                "user",
+                r#"{"formatter":{"rust":"nixfmt"},"harnesses":{"opencode":{"formatter":{"nix":"nixfmt"}}}}"#,
+            )],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.formatter.get("nix").map(String::as_str),
+            Some("nixfmt")
+        );
+        assert!(!result.config.formatter.contains_key("rust"));
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains("formatter.rust")),
+            "the shadowed top-level refusal must still warn: {:?}",
             result.warnings
         );
     }

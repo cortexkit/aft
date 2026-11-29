@@ -162,111 +162,47 @@ fn nix_function_signature(source: &str, node: Node) -> Option<String> {
 
 /// Render a function header for display: collapse runs of whitespace outside
 /// `"…"` and `''…''` strings to one space, drop the space before a comma
-/// there, and copy string contents verbatim. Honors backslash escapes in
-/// `"…"` and the `'''` / `''$` / `''\x` escapes in indented strings. Nix
-/// identifiers may contain apostrophes, so a `''` run preceded by an
-/// identifier character is part of a name (`a''b`), not an indented-string
-/// open. `${…}` interpolation is not tracked, so whitespace and commas inside
-/// interpolated code fold like the surrounding header text.
-/// `ast_grep_hints.rs`'s `NixApostropheGuard` tracks the same lexical fact
-/// for the hint scanner — edit the two together, noting this fold is the
-/// simpler machine: name continuation here is only `[A-Za-z0-9_']`, so a
-/// `''` after a `-` (e.g. a hyphenated name `a-''b`) opens a string here
-/// even though the guard's dash run-history rule keeps it identifier-live.
+/// there, and copy string contents verbatim. Reuses
+/// [`crate::ast_grep_hints::nix_lex_code_states`] — the lexer that already
+/// models nested strings, `${…}` interpolation bodies, backslash and
+/// `'''`/`''$`/`''\x` escapes, comments, and apostrophe identifiers — so this
+/// fold cannot drift from the hint scanner's machine.
 fn normalize_signature_header(header: &str) -> String {
-    let bytes = header.as_bytes();
+    let states = crate::ast_grep_hints::nix_lex_code_states(header.as_bytes());
     let mut out = String::with_capacity(header.len());
-    // 0 = code, 1 = inside "...", 2 = inside ''...''.
-    let mut state = 0u8;
     let mut pending_space = false;
     let mut i = 0;
-    while i < bytes.len() {
+    while i < header.len() {
         let ch = header[i..].chars().next().expect("i is a char boundary");
-        match state {
-            0 => {
-                if ch.is_whitespace() {
-                    pending_space = true;
-                    i += ch.len_utf8();
-                    continue;
-                }
-                if ch == ',' {
-                    pending_space = false;
-                    out.push(',');
-                    i += 1;
-                    continue;
-                }
-                if pending_space && !out.is_empty() {
-                    out.push(' ');
-                }
-                pending_space = false;
-                if ch == '"' {
-                    state = 1;
-                } else if ch == '\''
-                    && bytes.get(i + 1) == Some(&b'\'')
-                    && !matches!(
-                        i.checked_sub(1).map_or(b' ', |p| bytes[p]),
-                        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'\''
-                    )
-                {
-                    state = 2;
-                    out.push_str("''");
-                    i += 2;
-                    continue;
-                }
-                out.push(ch);
-                i += ch.len_utf8();
+        if states.get(i) != Some(&true) {
+            // String content, escape/comment material, and interpolation
+            // delimiters are not formatting; copy them verbatim, keeping the
+            // separating space that preceded a string or comment.
+            if pending_space && !out.is_empty() {
+                out.push(' ');
             }
-            1 => {
-                if ch == '\\' {
-                    out.push('\\');
-                    i += 1;
-                    if i < bytes.len() {
-                        let escaped = header[i..].chars().next().expect("i is a char boundary");
-                        out.push(escaped);
-                        i += escaped.len_utf8();
-                    }
-                    continue;
-                }
-                out.push(ch);
-                i += ch.len_utf8();
-                if ch == '"' {
-                    state = 0;
-                }
-            }
-            _ => {
-                if ch == '\'' && bytes.get(i + 1) == Some(&b'\'') {
-                    // `'''`, `''$`, and `''\x` escape one character and leave
-                    // the indented string open (scanner.c
-                    // scan_indented_string_fragment, mirrored by
-                    // nix_string_step); anything else closes it.
-                    match bytes.get(i + 2) {
-                        Some(&b'\'') | Some(&b'$') => {
-                            out.push_str(&header[i..i + 3]);
-                            i += 3;
-                        }
-                        Some(&b'\\') if i + 3 < bytes.len() => {
-                            out.push_str(&header[i..i + 3]);
-                            i += 3;
-                            let escaped = header[i..].chars().next().expect("i is a char boundary");
-                            out.push(escaped);
-                            i += escaped.len_utf8();
-                        }
-                        Some(&b'\\') => {
-                            out.push_str(&header[i..]);
-                            i = bytes.len();
-                        }
-                        _ => {
-                            out.push_str("''");
-                            i += 2;
-                            state = 0;
-                        }
-                    }
-                    continue;
-                }
-                out.push(ch);
-                i += ch.len_utf8();
-            }
+            pending_space = false;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
         }
+        if ch.is_whitespace() {
+            pending_space = true;
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == ',' {
+            pending_space = false;
+            out.push(',');
+            i += 1;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
