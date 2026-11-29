@@ -2086,7 +2086,9 @@ async fn malformed_runon_vcpu_requests_are_refused_before_dispatch() {
         "linux,1.5gb",
         "linux,16mb",
         "linux,16gb,16gb",
-        "windows,16gb",
+        "windows,0gb",
+        "windows,16gb,8gb",
+        "windows,4c,16gb",
         "macos,16gb",
         "windows,4c",
         "windows,net",
@@ -2103,7 +2105,7 @@ async fn malformed_runon_vcpu_requests_are_refused_before_dispatch() {
         assert!(!response.success, "{runon}: {response:?}");
         let message = response.data["message"].as_str().unwrap_or_default();
         assert!(message.contains(runon), "{runon}: {response:?}");
-        let reason = if runon == "windows,4c" || runon == "macos,4c" {
+        let reason = if matches!(runon, "windows,4c" | "windows,4c,16gb" | "macos,4c") {
             "fixed at 4 vCPUs"
         } else if runon == "windows,net" || runon == "macos,net" {
             "no network"

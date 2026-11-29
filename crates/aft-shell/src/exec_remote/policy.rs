@@ -90,8 +90,8 @@ pub struct ResolvedDemand {
 }
 
 // Agent-visible text, approved by Ufuk; change it only with his approval.
-const NON_LINUX_MEMORY_REFUSAL: &str =
-    "only Linux jobs take a memory size; Windows and macOS jobs have fixed memory";
+const MACOS_MEMORY_REFUSAL: &str =
+    "only Linux and Windows jobs take a memory size; macOS jobs have fixed memory";
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const INVALID_SIZE_REFUSAL: &str = "options are net, a vCPU count like 4c and a whole number of GiB like 16gb, for example \"linux,2c,16gb\"";
 
@@ -147,9 +147,9 @@ pub fn parse_demand(demand: &str) -> Result<ResolvedDemand, String> {
             continue;
         }
         if let Some(digits) = token.strip_suffix("gb") {
-            if platform != "linux" {
+            if platform == "macos" {
                 return Err(format!(
-                    "runon {demand:?} is not valid: {NON_LINUX_MEMORY_REFUSAL}"
+                    "runon {demand:?} is not valid: {MACOS_MEMORY_REFUSAL}"
                 ));
             }
             let memory_mib = (!digits.is_empty()
@@ -159,7 +159,9 @@ pub fn parse_demand(demand: &str) -> Result<ResolvedDemand, String> {
             .filter(|size| *size > 0)
             .and_then(|size| size.checked_mul(1024));
             if memory_mib.is_none() || resolved.memory_mib.is_some() {
-                return Err(invalid_demand_options(demand));
+                return Err(format!(
+                    "runon {demand:?} is not valid: {INVALID_SIZE_REFUSAL}"
+                ));
             }
             resolved.memory_mib = memory_mib;
             continue;
@@ -279,14 +281,27 @@ mod tests {
     }
 
     #[test]
-    fn runon_memory_refuses_non_linux_sizes() {
-        for demand in ["windows,16gb", "macos,16gb"] {
+    fn runon_memory_refuses_macos_sizes() {
+        assert_eq!(
+            super::parse_demand("macos,16gb").unwrap_err(),
+            "runon \"macos,16gb\" is not valid: only Linux and Windows jobs take a memory size; macOS jobs have fixed memory"
+        );
+    }
+
+    #[test]
+    fn runon_windows_memory_uses_the_linux_size_rules() {
+        let resolved = resolve_demand("windows,16gb", None).unwrap();
+        assert_eq!(resolved.memory_mib, Some(16_384));
+        assert_eq!(resolved.weight_hint, None);
+        assert!(!resolved.network);
+        assert_eq!(
+            resolve_demand("windows,32gb", None).unwrap().memory_mib,
+            Some(32_768)
+        );
+        for demand in ["windows,0gb", "windows,16gb,8gb"] {
             assert_eq!(
                 super::parse_demand(demand).unwrap_err(),
-                format!(
-                    "runon {demand:?} is not valid: {}",
-                    super::NON_LINUX_MEMORY_REFUSAL
-                )
+                format!("runon {demand:?} is not valid: {INVALID_SIZE_REFUSAL}")
             );
         }
     }
@@ -305,6 +320,7 @@ mod tests {
         assert_eq!(resolve_demand("", Some("windows")).unwrap(), resolved);
         for (demand, reason) in [
             ("windows,4c", "fixed at 4 vCPUs"),
+            ("windows,4c,16gb", "fixed at 4 vCPUs"),
             ("windows,net", "no network"),
             ("windows,wat", "not valid"),
         ] {
