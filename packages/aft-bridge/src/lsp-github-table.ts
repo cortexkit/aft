@@ -26,7 +26,7 @@ export type Arch = "x64" | "arm64";
 export type ArchiveType = "tar.gz" | "tar.xz" | "zip";
 
 export interface GithubServerSpec {
-  /** AFT server-kind id (matches `crates/aft/src/lsp/registry.rs::ServerKind::id_str`). */
+  /** AFT server-kind id (matches `crates/aft-inspect/src/lsp/registry.rs::ServerKind::id_str`). */
   readonly id: string;
   /** GitHub `owner/repo`. */
   readonly githubRepo: string;

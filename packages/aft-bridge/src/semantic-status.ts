@@ -10,7 +10,7 @@
 
 /**
  * Opening words of every missing-runtime message the daemon produces
- * (`ONNX_RUNTIME_MISSING_PREFIX` in crates/aft/src/semantic_index.rs). It
+ * (`ONNX_RUNTIME_MISSING_PREFIX` in crates/aft-base/src/ort_pin.rs). It
  * arrives wrapped in other text — as a build stage, as a status error, inside a
  * search reply — so callers match it anywhere in the string.
  */
@@ -32,7 +32,7 @@ const REBUILDING_LABEL = "Rebuilding (model changed)";
 /**
  * Build stage the daemon reports while it waits for the plugin to finish
  * downloading ONNX Runtime (`WAITING_FOR_ONNX_RUNTIME_DOWNLOAD_STAGE` in
- * crates/aft/src/semantic_index.rs). The runtime is absent at that moment, but
+ * crates/aft-index/src/semantic_index.rs). The runtime is absent at that moment, but
  * it is on its way and the index builds as soon as it lands, so the reader is
  * told to wait rather than to run `doctor --fix`.
  */
@@ -42,7 +42,7 @@ const WAITING_FOR_ONNX_RUNTIME_DOWNLOAD_LABEL = "waiting for ONNX Runtime downlo
 /**
  * Stage the daemon reports while its first reachability check of a remote
  * embedding backend is still out (`CHECKING_EMBEDDING_BACKEND_STAGE` in
- * crates/aft/src/semantic_index.rs). The check runs off the status path, so
+ * crates/aft-index/src/semantic_index.rs). The check runs off the status path, so
  * until it answers the honest reading is "being checked", not "building".
  */
 const CHECKING_EMBEDDING_BACKEND_STAGE = "checking_embedding_backend";
@@ -54,7 +54,7 @@ const CHECKING_EMBEDDING_BACKEND_LABEL = "checking the backend";
  * `progress` means an attempt is under way and waiting is the right response;
  * `failure` means it is not, and nothing in the failure family may borrow a
  * progress rendering. The daemon's own list of words is
- * `SEMANTIC_INDEX_STATUS_WORDS` in crates/aft/src/semantic_index.rs, and a test
+ * `SEMANTIC_INDEX_STATUS_WORDS` in crates/aft-index/src/semantic_index.rs, and a test
  * checks this mapping covers all of it — so a word the daemon can send but a
  * plugin cannot classify is a failing test rather than raw text in the UI.
  */

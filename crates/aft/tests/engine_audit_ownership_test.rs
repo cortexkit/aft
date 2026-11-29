@@ -31,7 +31,7 @@ struct Slice {
 }
 
 const SEMANTIC_MODULE_PREFIX: &str = "crates/aft-tools/src/commands/semantic_search/";
-const SEARCH_STATE_PREFIX: &str = "crates/aft-engine/src/search_state/";
+const SEARCH_STATE_PREFIX: &str = "crates/aft-index/src/search_state/";
 const ENGINE_FIXTURE_PREFIX: &str = "benchmarks/aft-search/engine-fixtures/";
 const ENGINE_TEST_PREFIX: &str = "crates/aft/tests/engine_";
 const RANKING_DIRECTORY: &str = "crates/aft/src/ranking";
@@ -40,9 +40,9 @@ const FIRST_SLICE: &str = "A1-seam-comparator-descriptor";
 
 const B_OWNED_EXACT: &[&str] = &[
     "crates/aft-base/src/query_shape.rs",
-    "crates/aft-engine/src/semantic_index.rs",
-    "crates/aft-engine/src/semantic_index/query_worker.rs",
-    "crates/aft-engine/src/semantic_index/root_state.rs",
+    "crates/aft-index/src/semantic_index.rs",
+    "crates/aft-index/src/semantic_index/query_worker.rs",
+    "crates/aft-index/src/semantic_index/root_state.rs",
     "benchmarks/aft-search/fixtures.json",
     "benchmarks/aft-search/real-query-manifest.json",
     "benchmarks/aft-search/real-query-baseline.json",
@@ -52,8 +52,8 @@ const B_OWNED_EXACT: &[&str] = &[
 const SEAM_PATHS: &[&str] = &[
     "crates/aft-tools/src/commands/semantic_search.rs",
     "crates/aft-tools/src/commands/semantic_search/mod.rs",
-    "crates/aft-engine/src/search_b2/plan_table.rs",
-    "crates/aft-engine/src/search_state/generation_token.rs",
+    "crates/aft-index/src/search_b2/plan_table.rs",
+    "crates/aft-index/src/search_state/generation_token.rs",
 ];
 
 fn slices() -> Vec<Slice> {
@@ -66,29 +66,29 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/checkout_gaps.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/comparator.rs"),
-                FenceRule::Exact("crates/aft-engine/src/search_state/candidate.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_state/candidate.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/data_file.rs"),
                 FenceRule::Exact(
-                    "crates/aft-engine/src/search_state/evidence_descriptor.rs",
+                    "crates/aft-index/src/search_state/evidence_descriptor.rs",
                 ),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/external_disk_check.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/external_exact.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/external_pattern.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/first_text_wait.rs"),
-                FenceRule::Exact("crates/aft-engine/src/search_state/generation_token.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_state/generation_token.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/mod.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/entry.rs"),
                 FenceRule::Exact(
                     "crates/aft-tools/src/commands/semantic_search/entry/external_hook_tests.rs",
                 ),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/nearest_names.rs"),
-                FenceRule::Exact("crates/aft-engine/src/search_b2/plan_table.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_b2/plan_table.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/recall_audit.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/regex_route.rs"),
-                FenceRule::Exact("crates/aft-engine/src/search_state/request_files.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_state/request_files.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/snippet_bounds.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/split_query.rs"),
-                FenceRule::Exact("crates/aft-engine/src/search_state/waits.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_state/waits.rs"),
                 FenceRule::Exact("crates/aft/tests/engine_comparator_test.rs"),
                 FenceRule::Exact("crates/aft/tests/engine_lint_test.rs"),
                 FenceRule::Exact("crates/aft/tests/engine_plan_table_test.rs"),
@@ -100,25 +100,25 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-tools/src/commands/semantic_search.rs",
                 "crates/aft-tools/src/commands/semantic_search/checkout_gaps.rs",
                 "crates/aft-tools/src/commands/semantic_search/comparator.rs",
-                "crates/aft-engine/src/search_state/candidate.rs",
+                "crates/aft-index/src/search_state/candidate.rs",
                 "crates/aft-tools/src/commands/semantic_search/data_file.rs",
-                "crates/aft-engine/src/search_state/evidence_descriptor.rs",
+                "crates/aft-index/src/search_state/evidence_descriptor.rs",
                 "crates/aft-tools/src/commands/semantic_search/external_disk_check.rs",
                 "crates/aft-tools/src/commands/semantic_search/external_exact.rs",
                 "crates/aft-tools/src/commands/semantic_search/external_pattern.rs",
                 "crates/aft-tools/src/commands/semantic_search/first_text_wait.rs",
-                "crates/aft-engine/src/search_state/generation_token.rs",
+                "crates/aft-index/src/search_state/generation_token.rs",
                 "crates/aft-tools/src/commands/semantic_search/mod.rs",
                 "crates/aft-tools/src/commands/semantic_search/entry.rs",
                 "crates/aft-tools/src/commands/semantic_search/entry/external_hook_tests.rs",
                 "crates/aft-tools/src/commands/semantic_search/nearest_names.rs",
-                "crates/aft-engine/src/search_b2/plan_table.rs",
+                "crates/aft-index/src/search_b2/plan_table.rs",
                 "crates/aft-tools/src/commands/semantic_search/recall_audit.rs",
                 "crates/aft-tools/src/commands/semantic_search/regex_route.rs",
-                "crates/aft-engine/src/search_state/request_files.rs",
+                "crates/aft-index/src/search_state/request_files.rs",
                 "crates/aft-tools/src/commands/semantic_search/snippet_bounds.rs",
                 "crates/aft-tools/src/commands/semantic_search/split_query.rs",
-                "crates/aft-engine/src/search_state/waits.rs",
+                "crates/aft-index/src/search_state/waits.rs",
                 "crates/aft/tests/engine_comparator_test.rs",
                 "crates/aft/tests/engine_lint_test.rs",
                 "crates/aft/tests/engine_plan_table_test.rs",
@@ -129,13 +129,13 @@ fn slices() -> Vec<Slice> {
             fence: vec![
                 FenceRule::Prefix("benchmarks/aft-search/engine-fixtures/exact/"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/exact_lane.rs"),
-                FenceRule::Exact("crates/aft-engine/src/search_index/exact_lane.rs"),
-                FenceRule::Exact("crates/aft-engine/src/search_state/memo.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_index/exact_lane.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_state/memo.rs"),
                 FenceRule::Exact(
-                    "crates/aft-engine/src/search_index/path_order_held_rows_for_test.rs",
+                    "crates/aft-index/src/search_index/path_order_held_rows_for_test.rs",
                 ),
-                FenceRule::Exact("crates/aft-engine/src/search_index.rs"),
-                FenceRule::Exact("crates/aft-engine/src/search_state/mod.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_index.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_state/mod.rs"),
                 FenceRule::Exact("crates/aft/tests/engine_content_binding_test.rs"),
                 FenceRule::Exact("crates/aft/tests/engine_exact_test.rs"),
                 FenceRule::Exact("crates/aft/tests/engine_fallback_test.rs"),
@@ -148,11 +148,11 @@ fn slices() -> Vec<Slice> {
                 "benchmarks/aft-search/engine-fixtures/exact/fallback_bounds.json",
                 "benchmarks/aft-search/engine-fixtures/exact/uncapped_ready.json",
                 "crates/aft-tools/src/commands/semantic_search/exact_lane.rs",
-                "crates/aft-engine/src/search_index/exact_lane.rs",
-                "crates/aft-engine/src/search_index/path_order_held_rows_for_test.rs",
-                "crates/aft-engine/src/search_state/memo.rs",
-                "crates/aft-engine/src/search_index.rs",
-                "crates/aft-engine/src/search_state/mod.rs",
+                "crates/aft-index/src/search_index/exact_lane.rs",
+                "crates/aft-index/src/search_index/path_order_held_rows_for_test.rs",
+                "crates/aft-index/src/search_state/memo.rs",
+                "crates/aft-index/src/search_index.rs",
+                "crates/aft-index/src/search_state/mod.rs",
                 "crates/aft/tests/engine_content_binding_test.rs",
                 "crates/aft/tests/engine_exact_test.rs",
                 "crates/aft/tests/engine_fallback_test.rs",
@@ -291,19 +291,21 @@ fn slices() -> Vec<Slice> {
             id: "C1-rerank-core",
             fence: vec![
                 FenceRule::Prefix("crates/aft-tools/src/commands/semantic_search/rerank/"),
-                FenceRule::Prefix("crates/aft-engine/src/search_state/rerank/"),
+                FenceRule::Prefix("crates/aft-index/src/search_state/rerank/"),
             ],
             landed_paths: vec![
-                "crates/aft-engine/src/search_state/rerank/fixture.rs",
+                "crates/aft-index/src/search_state/rerank/fixture.rs",
                 "crates/aft-tools/src/commands/semantic_search/rerank/mod.rs",
-                "crates/aft-engine/src/search_state/rerank/mod.rs",
-                "crates/aft-engine/src/search_state/rerank/onnx.rs",
+                "crates/aft-index/src/search_state/rerank/mod.rs",
+                "crates/aft-index/src/search_state/rerank/onnx.rs",
+                "crates/aft-index/src/search_state/rerank/onnx/test_tuning.rs",
                 "crates/aft-tools/src/commands/semantic_search/rerank/pool_export.rs",
-                "crates/aft-engine/src/search_state/rerank/remote.rs",
-                "crates/aft-engine/src/search_state/rerank/remote_fixture.rs",
-                "crates/aft-engine/src/search_state/rerank/slot.rs",
-                "crates/aft-engine/src/search_state/rerank/synapse.rs",
-                "crates/aft-engine/src/search_state/rerank/synapse_fixture.rs",
+                "crates/aft-index/src/search_state/rerank/remote.rs",
+                "crates/aft-index/src/search_state/rerank/remote_fixture.rs",
+                "crates/aft-index/src/search_state/rerank/slot.rs",
+                "crates/aft-index/src/search_state/rerank/synapse.rs",
+                "crates/aft-index/src/search_state/rerank/synapse_fixture.rs",
+                "crates/aft-index/src/search_state/rerank/test_build_inputs.rs",
                 "crates/aft-tools/src/commands/semantic_search/rerank/tests.rs",
             ],
         },
@@ -324,18 +326,18 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/path_lookup.rs"),
                 FenceRule::Prefix("crates/aft-tools/src/commands/semantic_search/planner/"),
                 FenceRule::Exact("crates/aft-tools/src/commands/data_search.rs"),
-                FenceRule::Exact("crates/aft-engine/src/data_layer/meaning_query.rs"),
+                FenceRule::Exact("crates/aft-index/src/data_layer/meaning_query.rs"),
                 FenceRule::Exact("crates/aft-engine/src/parent_search/external.rs"),
-                FenceRule::Exact("crates/aft-engine/src/search_b2/contracts.rs"),
-                FenceRule::Exact("crates/aft-engine/src/grep_executor/multi_path.rs"),
-                FenceRule::Exact("crates/aft-engine/src/grep_executor/git_exclude.rs"),
-                FenceRule::Exact("crates/aft-engine/src/grep_executor/walk_coverage.rs"),
-                FenceRule::Exact("crates/aft-engine/src/search_index/indexed_glob.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_b2/contracts.rs"),
+                FenceRule::Exact("crates/aft-index/src/grep_executor/multi_path.rs"),
+                FenceRule::Exact("crates/aft-index/src/grep_executor/git_exclude.rs"),
+                FenceRule::Exact("crates/aft-index/src/grep_executor/walk_coverage.rs"),
+                FenceRule::Exact("crates/aft-index/src/search_index/indexed_glob.rs"),
                 FenceRule::Exact("crates/aft-parse/src/parser/file_language.rs"),
                 FenceRule::Exact("crates/aft-parse/src/callgraph_store/dispatch_type_hints.rs"),
-                FenceRule::Exact("crates/aft-engine/src/data_layer/checkout/lifetimes.rs"),
+                FenceRule::Exact("crates/aft-index/src/data_layer/checkout/lifetimes.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/inspect/entry.rs"),
-                FenceRule::Exact("crates/aft-engine/src/inspect/manager/flight_lifetime.rs"),
+                FenceRule::Exact("crates/aft-inspect/src/inspect/manager/flight_lifetime.rs"),
             ],
             landed_paths: vec![
                 "crates/aft-tools/src/commands/semantic_search/path_lookup.rs",
@@ -343,18 +345,18 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-tools/src/commands/semantic_search/planner/lane_plan.rs",
                 "crates/aft-tools/src/commands/semantic_search/planner/readiness.rs",
                 "crates/aft-tools/src/commands/data_search.rs",
-                "crates/aft-engine/src/data_layer/meaning_query.rs",
+                "crates/aft-index/src/data_layer/meaning_query.rs",
                 "crates/aft-engine/src/parent_search/external.rs",
-                "crates/aft-engine/src/search_b2/contracts.rs",
-                "crates/aft-engine/src/grep_executor/multi_path.rs",
-                "crates/aft-engine/src/grep_executor/git_exclude.rs",
-                "crates/aft-engine/src/grep_executor/walk_coverage.rs",
-                "crates/aft-engine/src/search_index/indexed_glob.rs",
+                "crates/aft-index/src/search_b2/contracts.rs",
+                "crates/aft-index/src/grep_executor/multi_path.rs",
+                "crates/aft-index/src/grep_executor/git_exclude.rs",
+                "crates/aft-index/src/grep_executor/walk_coverage.rs",
+                "crates/aft-index/src/search_index/indexed_glob.rs",
                 "crates/aft-parse/src/parser/file_language.rs",
                 "crates/aft-parse/src/callgraph_store/dispatch_type_hints.rs",
-                "crates/aft-engine/src/data_layer/checkout/lifetimes.rs",
+                "crates/aft-index/src/data_layer/checkout/lifetimes.rs",
                 "crates/aft-tools/src/commands/inspect/entry.rs",
-                "crates/aft-engine/src/inspect/manager/flight_lifetime.rs",
+                "crates/aft-inspect/src/inspect/manager/flight_lifetime.rs",
             ],
         },
     ]
@@ -393,24 +395,24 @@ fn collect_files(root: &Path, relative_dir: &str, output: &mut BTreeSet<String>)
 
 fn constraint_paths(root: &Path) -> BTreeSet<String> {
     let mut paths = BTreeSet::from([
-        "crates/aft-engine/src/search_b2/plan_table.rs".to_string(),
-        "crates/aft-engine/src/search_b2/contracts.rs".to_string(),
-        "crates/aft-engine/src/grep_executor/multi_path.rs".to_string(),
-        "crates/aft-engine/src/grep_executor/git_exclude.rs".to_string(),
-        "crates/aft-engine/src/grep_executor/walk_coverage.rs".to_string(),
+        "crates/aft-index/src/search_b2/plan_table.rs".to_string(),
+        "crates/aft-index/src/search_b2/contracts.rs".to_string(),
+        "crates/aft-index/src/grep_executor/multi_path.rs".to_string(),
+        "crates/aft-index/src/grep_executor/git_exclude.rs".to_string(),
+        "crates/aft-index/src/grep_executor/walk_coverage.rs".to_string(),
         "crates/aft-parse/src/parser/file_language.rs".to_string(),
         "crates/aft-parse/src/callgraph_store/dispatch_type_hints.rs".to_string(),
-        "crates/aft-engine/src/data_layer/checkout/lifetimes.rs".to_string(),
+        "crates/aft-index/src/data_layer/checkout/lifetimes.rs".to_string(),
         "crates/aft-tools/src/commands/inspect/entry.rs".to_string(),
-        "crates/aft-engine/src/inspect/manager/flight_lifetime.rs".to_string(),
+        "crates/aft-inspect/src/inspect/manager/flight_lifetime.rs".to_string(),
         "crates/aft-tools/src/commands/data_search.rs".to_string(),
-        "crates/aft-engine/src/data_layer/meaning_query.rs".to_string(),
+        "crates/aft-index/src/data_layer/meaning_query.rs".to_string(),
         "crates/aft-engine/src/parent_search/external.rs".to_string(),
         "crates/aft-tools/src/commands/semantic_search.rs".to_string(),
-        "crates/aft-engine/src/search_index.rs".to_string(),
-        "crates/aft-engine/src/search_index/exact_lane.rs".to_string(),
-        "crates/aft-engine/src/search_index/indexed_glob.rs".to_string(),
-        "crates/aft-engine/src/search_index/path_order_held_rows_for_test.rs".to_string(),
+        "crates/aft-index/src/search_index.rs".to_string(),
+        "crates/aft-index/src/search_index/exact_lane.rs".to_string(),
+        "crates/aft-index/src/search_index/indexed_glob.rs".to_string(),
+        "crates/aft-index/src/search_index/path_order_held_rows_for_test.rs".to_string(),
         "crates/aft-subc/src/subc_tool_schemas.json".to_string(),
         "packages/opencode-plugin/src/__tests__/semantic.test.ts".to_string(),
         "packages/opencode-plugin/src/tools/semantic.ts".to_string(),
@@ -423,7 +425,7 @@ fn constraint_paths(root: &Path) -> BTreeSet<String> {
         "crates/aft-tools/src/commands/semantic_search",
         &mut paths,
     );
-    collect_files(root, "crates/aft-engine/src/search_state", &mut paths);
+    collect_files(root, "crates/aft-index/src/search_state", &mut paths);
     collect_files(root, "benchmarks/aft-search/engine-fixtures", &mut paths);
 
     for entry in fs::read_dir(root.join("crates/aft/tests")).expect("read engine tests") {
@@ -568,7 +570,7 @@ fn semantic_stage_modules_have_one_owner_and_the_first_slice_owns_the_seam() {
         .collect::<BTreeSet<_>>();
     assert_eq!(
         modules.len(),
-        48,
+        50,
         "every semantic lane/stage module is inventoried"
     );
     for module in modules {
@@ -651,7 +653,7 @@ fn audit_rejects_an_out_of_fence_landing() {
     let mut slices = slices();
     slices[0]
         .landed_paths
-        .push("crates/aft-engine/src/semantic_index.rs");
+        .push("crates/aft-index/src/semantic_index.rs");
     let error = validate_slice_map(&root, &slices).expect_err("out-of-fence landing must fail");
     assert!(error.contains("outside its fence"));
 }

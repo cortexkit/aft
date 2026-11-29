@@ -1,0 +1,132 @@
+//! The runtime facts used by index queries and background index work.
+
+use crate::config::{Config, SemanticBackendConfig};
+use crate::data_layer::checkout::CheckoutView;
+pub use crate::data_layer::parent::ChildCheckouts;
+pub use crate::data_layer::runtime::DataCheckout;
+use crate::data_layer::status::{EmbeddingBackendHealthSnapshot, SemanticIndexStatus};
+use crate::data_layer::surfaces::{DataCheckoutProbe, Withheld};
+use crate::executor::RootMaintenanceExecutor;
+use crate::parser::SharedSymbolCache;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The text checkout available to serve a query at the moment it chooses a source.
+pub enum TextView {
+    Ready(CheckoutView),
+    Building,
+    Unavailable,
+}
+
+/// Runtime-owned state, exposed without giving the index an application context.
+pub trait IndexHost: Send + Sync {
+    fn probe_data_checkout(&self) -> Option<DataCheckoutProbe>;
+    fn data_checkout(&self) -> Option<Arc<DataCheckout>>;
+    fn text_view(&self) -> TextView;
+    fn data_meaning_config(&self) -> Option<SemanticBackendConfig>;
+    fn data_layer_withheld(&self) -> Option<Withheld>;
+    fn data_layer_serves_meaning(&self) -> bool;
+    fn canonical_cache_root_opt(&self) -> Option<PathBuf>;
+    fn storage_dir(&self) -> PathBuf;
+    fn data_executor(&self) -> Option<RootMaintenanceExecutor>;
+    fn data_children(&self) -> &ChildCheckouts;
+    fn config(&self) -> Arc<Config>;
+    fn explicit_task_artifacts(&self, session: &str, root: &Path) -> Option<Vec<PathBuf>>;
+    fn note_view_load_failure(&self, plane: &'static str, error: &str);
+    fn cache_unavailable_reason(&self) -> Option<String>;
+    fn artifact_identity_provisional_reason(&self) -> Option<String>;
+    fn cache_dir(&self) -> PathBuf;
+    fn cached_artifact_cache_key(&self, root: &Path) -> Option<String>;
+    fn semantic_building(&self) -> bool;
+    fn semantic_building_now(&self) -> bool;
+    /// `None` means the status is being updated.
+    fn try_semantic_index_status(&self) -> Option<SemanticIndexStatus>;
+    /// `None` means the resident index is being updated.
+    fn try_semantic_index_resident(&self) -> Option<bool>;
+    /// Also reports an in-progress build while its event receiver is locked.
+    fn semantic_build_in_progress(&self) -> bool;
+    fn try_semantic_backend_health_snapshot(&self) -> Option<EmbeddingBackendHealthSnapshot>;
+    /// The snapshot reported separately by the root's callgraph memory accounting.
+    /// Its shared allocation must not also be counted as index memory.
+    fn callgraph_projection(&self) -> Option<Arc<super::dead_code_snapshot::CallgraphSnapshot>>;
+    /// The parser-owned cache used to prewarm symbols.
+    fn symbol_cache(&self) -> SharedSymbolCache;
+}
+
+impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
+    fn probe_data_checkout(&self) -> Option<DataCheckoutProbe> {
+        (**self).probe_data_checkout()
+    }
+    fn data_checkout(&self) -> Option<Arc<DataCheckout>> {
+        (**self).data_checkout()
+    }
+    fn text_view(&self) -> TextView {
+        (**self).text_view()
+    }
+    fn data_meaning_config(&self) -> Option<SemanticBackendConfig> {
+        (**self).data_meaning_config()
+    }
+    fn data_layer_withheld(&self) -> Option<Withheld> {
+        (**self).data_layer_withheld()
+    }
+    fn data_layer_serves_meaning(&self) -> bool {
+        (**self).data_layer_serves_meaning()
+    }
+    fn canonical_cache_root_opt(&self) -> Option<PathBuf> {
+        (**self).canonical_cache_root_opt()
+    }
+    fn storage_dir(&self) -> PathBuf {
+        (**self).storage_dir()
+    }
+    fn data_executor(&self) -> Option<RootMaintenanceExecutor> {
+        (**self).data_executor()
+    }
+    fn data_children(&self) -> &ChildCheckouts {
+        (**self).data_children()
+    }
+    fn config(&self) -> Arc<Config> {
+        (**self).config()
+    }
+    fn explicit_task_artifacts(&self, session: &str, root: &Path) -> Option<Vec<PathBuf>> {
+        (**self).explicit_task_artifacts(session, root)
+    }
+    fn note_view_load_failure(&self, plane: &'static str, error: &str) {
+        (**self).note_view_load_failure(plane, error)
+    }
+    fn cache_unavailable_reason(&self) -> Option<String> {
+        (**self).cache_unavailable_reason()
+    }
+    fn artifact_identity_provisional_reason(&self) -> Option<String> {
+        (**self).artifact_identity_provisional_reason()
+    }
+    fn cache_dir(&self) -> PathBuf {
+        (**self).cache_dir()
+    }
+    fn cached_artifact_cache_key(&self, root: &Path) -> Option<String> {
+        (**self).cached_artifact_cache_key(root)
+    }
+    fn semantic_building(&self) -> bool {
+        (**self).semantic_building()
+    }
+    fn semantic_building_now(&self) -> bool {
+        (**self).semantic_building_now()
+    }
+    fn try_semantic_index_status(&self) -> Option<SemanticIndexStatus> {
+        (**self).try_semantic_index_status()
+    }
+    fn try_semantic_index_resident(&self) -> Option<bool> {
+        (**self).try_semantic_index_resident()
+    }
+    fn semantic_build_in_progress(&self) -> bool {
+        (**self).semantic_build_in_progress()
+    }
+    fn try_semantic_backend_health_snapshot(&self) -> Option<EmbeddingBackendHealthSnapshot> {
+        (**self).try_semantic_backend_health_snapshot()
+    }
+    fn callgraph_projection(&self) -> Option<Arc<super::dead_code_snapshot::CallgraphSnapshot>> {
+        (**self).callgraph_projection()
+    }
+    fn symbol_cache(&self) -> SharedSymbolCache {
+        (**self).symbol_cache()
+    }
+}

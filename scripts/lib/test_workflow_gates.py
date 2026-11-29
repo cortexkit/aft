@@ -1168,6 +1168,8 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         archive = suite["jobs"]["unit-windows-nextest-archive"]
         commands = [step.get("run", "") for step in archive["steps"]]
         build = next(i for i, command in enumerate(commands) if command.startswith("cargo nextest archive "))
+        self.assertIn("--workspace", commands[build].split())
+        self.assertIn("kind(lib)", commands[build])
         proof = commands.index("python scripts/rust-test-inventory-proof.py")
 
         for probe in ("tls", "backtrace"):
@@ -1182,7 +1184,12 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         for command in commands:
             self.assertEqual(cargo_test_execution_lines(command), [], command)
         audit = next(step for step in archive["steps"] if step.get("name") == "Audit native engine compiler inputs (Windows)")
-        self.assertIsNotNone(ENGINE_SOURCE_AUDIT.fullmatch("\n".join(audit["run"].splitlines()[-2:])))
+        lines = audit["run"].splitlines()
+        self.assertIsNotNone(ENGINE_SOURCE_AUDIT.fullmatch("\n".join(lines[-4:-2])))
+        self.assertEqual(lines[-2:], [
+            "python crates/aft-engine/checks/github-fixture-copies.py",
+            "python crates/aft-engine/checks/shell-fixture-copies.py",
+        ])
         self.assertNotIn("CARGO_TARGET_DIR", audit.get("env", {}))
         python = next(i for i, step in enumerate(archive["steps"]) if step.get("uses") == "actions/setup-python@v6")
         tls = next(i for i, step in enumerate(archive["steps"]) if "--probe tls" in step.get("run", ""))
@@ -1507,16 +1514,17 @@ class UnitShardPartitionCountTests(unittest.TestCase):
 set -euo pipefail
 if [[ $1 == --version ]]; then echo 'cargo fixture'; exit 0; fi
 case "$*" in
-  *' -p aft-engine --lib '*) count=20 ;;
+  *' -p aft-engine --lib '*) count=1 ;;
+  *' -p aft-shell --lib '*) count=19 ;;
   *' -p aft-tools --lib '*) count=1 ;;
   *) echo "unexpected test selection: $*" >&2; exit 9 ;;
 esac
 if [[ $* == *' --list' ]]; then
-  if [[ ${EMPTY_TASK_SCOPE_FIXTURE:-0} == 1 && $count == 1 ]]; then count=0; fi
+  if [[ ${EMPTY_TASK_SCOPE_FIXTURE:-0} == 1 && $* == *' -p aft-tools --lib '* ]]; then count=0; fi
   for ((i=0; i<count; i++)); do printf 'task_scope_case_%s: test\n' "$i"; done
 else
-  if [[ $count == 20 ]]; then
-    echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out'
+  if [[ $count == 19 ]]; then
+    echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out'
   fi
   printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n' "$count"
 fi
@@ -1598,7 +1606,12 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
             self.assertIn('--config "$LIBTEST_CARGO_CONFIG"', command)
         audit = next(step for step in job["steps"] if step.get("name") == "Audit native compiler inputs (macOS)")
         self.assertIn(audit["run"], build_steps)
-        self.assertIsNotNone(ENGINE_SOURCE_AUDIT.fullmatch("\n".join(audit["run"].splitlines()[-2:])))
+        lines = audit["run"].splitlines()
+        self.assertIsNotNone(ENGINE_SOURCE_AUDIT.fullmatch("\n".join(lines[-4:-2])))
+        self.assertEqual(lines[-2:], [
+            "python3 crates/aft-engine/checks/github-fixture-copies.py",
+            "python3 crates/aft-engine/checks/shell-fixture-copies.py",
+        ])
         self.assertNotIn("CARGO_TARGET_DIR", audit.get("env", {}))
         archive = next(command for command in build_steps if "nextest archive" in command)
         self.assertIn("--timings", archive)

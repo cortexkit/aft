@@ -798,7 +798,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   // already running are not restarted (that would discard warm
   // trigram/semantic/LSP state); one that started during the download has been
   // waiting on the installer's lock file and loads the published runtime itself
-  // (`late_onnx_runtime` in crates/aft/src/semantic_index.rs).
+  // (`late_onnx_runtime` in crates/aft-index/src/semantic_index.rs).
   const settleOnnxRuntime = (onnxRuntimePromise: Promise<string | null>): void => {
     onnxRuntimePromise.then(
       (ortDylibDir) => {

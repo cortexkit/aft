@@ -41,7 +41,6 @@ similar = "2"
 regex = "1"
 sha2 = { version = "0.10", features = ["compress"] }
 blake3 = "1"
-rustc-demangle = "0.1"
 rusqlite = { version = "0.32", features = ["bundled", "backup", "trace", "functions"] }
 aft-tokenizer = { path = "../aft-tokenizer", version = "0.68.1" }
 # Shared secret placeholder and audit record types.
@@ -101,6 +100,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ProcessStatus",
     "Win32_UI_Shell",
 ] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+rustc-demangle = "0.1"
 
 [dev-dependencies]
 # The app catalog checker belongs to view tests, not the shipped tool provider.

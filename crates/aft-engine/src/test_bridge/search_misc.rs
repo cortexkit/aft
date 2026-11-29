@@ -31,7 +31,7 @@ pub fn cleanup_expired(
     harness: &Path,
     retention: std::time::Duration,
 ) -> crate::output_store::CleanupReport {
-    crate::output_store::cleanup_expired(harness, retention)
+    aft_shell::test_bridge::cleanup_expired(harness, retention)
 }
 
 pub fn watcher_path_is_infra_skip_under(root: &Path, path: &Path) -> bool {
@@ -75,19 +75,7 @@ pub fn bounded_grep_line_text_bytes(line: &[u8]) -> String {
     crate::search_index::bounded_grep_line_text_bytes(line)
 }
 
-pub mod edit_bash {
-    pub use crate::edit::bash::{
-        find_bash, reported_line, run_bash, with_runner, CheckOutcome, Runner, CHECK_TIMEOUT,
-        SYNTAX_ERROR_STATUS,
-    };
-}
-
-pub mod edit_swift {
-    pub use crate::edit::swift::{
-        cached_lookup, parse_outcome, parse_with_lookup, run_command, with_runner, LookupOutcome,
-        ParseOutcome, Runner, BROKEN, TUPLE,
-    };
-}
+pub use aft_edit::edit::test_support::{bash as edit_bash, swift as edit_swift};
 
 pub mod executor_test_support {
     pub use crate::executor::test_support::test_executor;
@@ -103,38 +91,9 @@ pub fn build_display_metadata(
     crate::hashline::integration::build_display_metadata(display_files, project_root)
 }
 
-pub fn diff_budget_remaining(budget: &crate::edit::DiffBudget) -> usize {
-    budget.remaining
-}
-
-pub fn set_diff_budget_remaining(budget: &mut crate::edit::DiffBudget, remaining: usize) {
-    budget.remaining = remaining;
-}
-
-pub fn diff_budget_omitted(budget: &crate::edit::DiffBudget) -> bool {
-    budget.omitted
-}
-
-pub struct BoundedDiffText(crate::edit::BoundedDiffText);
-
-impl BoundedDiffText {
-    pub fn new(limit: usize) -> Self {
-        Self(crate::edit::BoundedDiffText {
-            text: String::new(),
-            limit,
-        })
-    }
-
-    pub fn text(&self) -> &String {
-        &self.0.text
-    }
-}
-
-impl std::fmt::Write for BoundedDiffText {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        std::fmt::Write::write_str(&mut self.0, text)
-    }
-}
+pub use aft_edit::edit::test_support::{
+    diff_budget_omitted, diff_budget_remaining, set_diff_budget_remaining, BoundedDiffText,
+};
 
 pub mod watcher;
 
@@ -203,18 +162,15 @@ pub mod lsp_startup {
         args: &[String],
         note: Option<&str>,
     ) -> std::io::Result<()> {
-        let mut client = crate::lsp::client::LspClient::spawn_with_reclaim_root(
+        let (client, _) = crate::lsp::manager::startup_fixture::spawn_client_for_test(
+            &ctx.lsp(),
             kind,
             root,
             binary,
             args,
-            &std::collections::HashMap::new(),
-            ctx.lsp().event_sender_for_test(),
             crate::lsp::child_registry::LspChildRegistry::new(),
-            None,
-            false,
+            note,
         )?;
-        client.runtime_note = note.map(str::to_owned);
         ctx.lsp().insert_client_for_test(client);
         Ok(())
     }
@@ -270,7 +226,7 @@ pub fn keep_request_file(
     guard.files().keep_read(path, bytes, stat)
 }
 
-pub mod output;
+pub use aft_shell::test_bridge::output_files as output;
 pub mod search;
 
 #[cfg(unix)]
@@ -284,59 +240,7 @@ pub fn capture_probe_command_for_test(
         .map_err(|error| error.to_string())
 }
 
-pub mod edit {
-    use std::cell::RefCell;
-    use std::thread::LocalKey;
-    use std::time::Duration;
-
-    fn with_slot<T: 'static, R>(
-        key: &'static LocalKey<RefCell<Option<T>>>,
-        value: T,
-        run: impl FnOnce() -> R,
-    ) -> (R, Option<T>) {
-        struct Restore<'a, T>(&'a RefCell<Option<T>>, Option<T>);
-
-        impl<T> Drop for Restore<'_, T> {
-            fn drop(&mut self) {
-                self.0.replace(self.1.take());
-            }
-        }
-
-        key.with(|slot| {
-            let _restore = Restore(slot, slot.replace(Some(value)));
-            let result = run();
-            (result, slot.take())
-        })
-    }
-
-    pub fn capture_reported_files_for_test<R>(
-        run: impl FnOnce() -> R,
-    ) -> (R, Vec<(String, &'static str)>) {
-        let (result, files) = with_slot(&crate::edit::REPORTED_FILES, Vec::new(), run);
-        (result, files.unwrap())
-    }
-
-    pub fn measure_batch_syntax_hold_for_test<R>(run: impl FnOnce() -> R) -> (R, Vec<Duration>) {
-        let (result, times) = with_slot(&crate::edit::BATCH_SYNTAX_HOLD_TIMES, Vec::new(), run);
-        (result, times.unwrap())
-    }
-
-    pub fn with_before_syntax_rollback_for_test<R>(
-        hook: impl FnOnce() + 'static,
-        run: impl FnOnce() -> R,
-    ) -> R {
-        with_slot(&crate::edit::BEFORE_SYNTAX_ROLLBACK, Box::new(hook), run).0
-    }
-
-    pub fn file_reporter_registered() -> bool {
-        crate::edit::file_reporter_registered()
-    }
-
-    pub use crate::edit::{
-        A03_DIFF_CONSTRUCTIONS, A03_LINE_INDEX_PASSES, FORCE_MODE_RESTORE_FAILURE,
-        LINE_OFFSET_BYTES_SCANNED,
-    };
-}
+pub use aft_edit::edit::test_support::edit;
 
 pub fn session_call_counts(
     breaker: &crate::repeat_state::RepeatBreaker,
@@ -401,7 +305,7 @@ impl BackupStoreTest for crate::backup::BackupStore {
     }
 
     fn discard_paths_for_tests(&self) -> &Vec<PathBuf> {
-        &self.discard_paths_for_tests
+        self.discard_paths_for_tests()
     }
 
     fn disk_io_count_for_tests(&self) -> u64 {
@@ -465,7 +369,7 @@ pub trait LspManagerTestExt {
 
 impl LspManagerTestExt for crate::lsp::manager::LspManager {
     fn resume(&self) {
-        self.resume();
+        self.resume_for_composition();
     }
 }
 
@@ -475,7 +379,7 @@ pub trait LspClientTestExt {
 
 impl LspClientTestExt for crate::lsp::client::LspClient {
     fn child_pid(&self) -> u32 {
-        self.child_pid()
+        crate::lsp::test_support::child_pid_for_test(self)
     }
 }
 
@@ -505,7 +409,7 @@ pub trait ConfigReloadSignalTestExt {
 
 impl ConfigReloadSignalTestExt for crate::watcher_filter::config_events::ConfigReloadSignal {
     fn due_at_ms(&self) -> &std::sync::atomic::AtomicU64 {
-        &self.due_at_ms
+        self.due_at_ms_for_test()
     }
 }
 

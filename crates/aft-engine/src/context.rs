@@ -1,4 +1,16 @@
 pub use crate::secret::call_context;
+#[doc(hidden)]
+pub use aft_base::policy_path::canonicalize_lenient;
+
+#[cfg(test)]
+thread_local! {
+    static DB_CATALOG_REFRESHES_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn db_catalog_refreshes_for_test() -> usize {
+    DB_CATALOG_REFRESHES_FOR_TEST.get()
+}
 
 pub use crate::callgraph_store::access::CallgraphStoreAccess;
 pub use crate::data_layer::status::view_load_error_response;
@@ -13,6 +25,15 @@ pub use crate::data_layer::status::{
 pub(crate) use crate::executor::root_lifecycle::SubcLifecycleAdmission;
 pub(crate) use crate::watcher_backend::counters::WatcherCounters;
 pub use crate::watcher_backend::counters::{watcher_counters_for_root, WatcherCountersSnapshot};
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use aft_base::test_support::memory_walk::memory_walk_now_for_test;
+#[cfg(feature = "test-support")]
+pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_test;
+
+mod watcher_changes;
+#[doc(hidden)]
+pub use watcher_changes::{BashChanges, WatcherCountersHandle};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{self, BufWriter};
@@ -179,6 +200,7 @@ use crate::watcher_filter::{SharedGitignore, WatcherDispatchEvent, WatcherThread
 
 use crate::data_layer::ignore_rules as gitignore_state;
 mod cache_recovery;
+mod edit_diagnostics;
 #[path = "context_executor.rs"]
 mod executor_adapter;
 #[path = "context_index_host.rs"]
@@ -201,8 +223,7 @@ pub mod launch_grants;
 #[cfg(test)]
 pub(crate) use gitignore_state::ignore_rules_fixture;
 
-pub type ProgressSender = Arc<Box<dyn Fn(PushFrame) + Send + Sync>>;
-pub type SharedProgressSender = Arc<Mutex<Option<ProgressSender>>>;
+pub use aft_base::progress_sender::{ProgressSender, SharedProgressSender};
 
 thread_local! {
     static REQUEST_PROGRESS_ORIGIN: std::cell::RefCell<Option<(String, crate::protocol::ProgressOrigin)>> = const { std::cell::RefCell::new(None) };
@@ -343,88 +364,6 @@ thread_local! {
     /// Ignore-file walks run by this thread; see
     /// `AppContext::ignore_walks_on_current_thread_for_test`.
     static IGNORE_WALKS_ON_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Canonicalize a path that may no longer exist (pending callgraph paths
-/// legitimately include deleted files): canonicalize the nearest existing
-/// ancestor of the ORIGINAL spelling and re-append the missing tail, so alias
-/// spellings (macOS /var vs /private/var) normalize even for dead paths.
-///
-/// Symlink semantics match the callgraph store's `normalize_file_path`
-/// (filesystem-first): `root/link/../x` where `link` targets a foreign
-/// directory canonicalizes to the FOREIGN parent, not a lexical `root/x`.
-/// Lexical `.`/`..` resolution applies only past the deepest existing
-/// component (a nonexistent component cannot be a symlink) and to the tail
-/// appended onto an already-canonical, symlink-free base.
-/// Component-wise lenient canonicalization with filesystem-first semantics
-/// (matching the callgraph store's `normalize_file_path`): each existing
-/// component — including symlinks — resolves through the filesystem; genuinely
-/// absent components accumulate on a missing stack and resolve lexically. `..`
-/// pops the missing stack first, and only when the stack is empty does it take
-/// the parent of the canonical base (symlink-free, so a lexical parent is
-/// sound there). Handles re-entry: in `dead/../link/../x`, `dead/..` drains
-/// back to the existing base and `link` (a symlink) resolves through the
-/// filesystem instead of being erased lexically.
-///
-/// Returns `None` — and containment fails closed — where realpath would not
-/// resolve either: a dangling symlink or other filesystem error on an existing
-/// component (the store falls back to the raw spelling for those, which
-/// `relative_path` keeps as an absolute out-of-root key), and `..` traversal
-/// through a non-directory (realpath ENOTDIR).
-pub(crate) fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return Some(canonical);
-    }
-    let mut resolved = PathBuf::new();
-    let mut missing: Vec<std::ffi::OsString> = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir => {
-                resolved.push(component.as_os_str());
-                // Canonicalize the anchor so a missing child directly under a
-                // drive/UNC root compares in the same (verbatim) spelling as a
-                // canonicalized root on Windows; "/" is a no-op on Unix.
-                if let Ok(canonical_anchor) = std::fs::canonicalize(&resolved) {
-                    resolved = canonical_anchor;
-                }
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if missing.pop().is_none() {
-                    if !resolved.as_os_str().is_empty() && !resolved.is_dir() {
-                        // `file/..` — realpath rejects with ENOTDIR.
-                        return None;
-                    }
-                    resolved.pop();
-                }
-            }
-            Component::Normal(name) => {
-                if missing.is_empty() {
-                    let candidate = resolved.join(name);
-                    match std::fs::canonicalize(&candidate) {
-                        Ok(canonical) => resolved = canonical,
-                        Err(_) => match std::fs::symlink_metadata(&candidate) {
-                            // Genuinely absent: lexical from here until `..`
-                            // drains back.
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                missing.push(name.to_owned())
-                            }
-                            // Exists but does not canonicalize (dangling
-                            // symlink) or the probe itself failed: fail closed.
-                            _ => return None,
-                        },
-                    }
-                } else {
-                    missing.push(name.to_owned());
-                }
-            }
-        }
-    }
-    for name in missing {
-        resolved.push(name);
-    }
-    Some(resolved)
 }
 
 /// Numeric projection for consumers that still require the legacy status-bar
@@ -999,29 +938,6 @@ thread_local! {
     /// symbol cache, in that order.
     static MEMORY_INDEX_WALKS: std::cell::RefCell<[usize; 3]> = const { std::cell::RefCell::new([0; 3]) };
 }
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    static MEMORY_WALK_CLOCK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-}
-
-/// Override only this thread's memory-walk clock for a synchronous test refresh.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn with_memory_walk_clock_for_test<T>(now: Instant, refresh: impl FnOnce() -> T) -> T {
-    struct Reset(Option<Instant>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            MEMORY_WALK_CLOCK.with(|clock| clock.set(self.0));
-        }
-    }
-    let _reset = Reset(MEMORY_WALK_CLOCK.with(|clock| clock.replace(Some(now))));
-    refresh()
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn memory_walk_now_for_test() -> Instant {
-    MEMORY_WALK_CLOCK.with(|clock| clock.get().unwrap_or_else(Instant::now))
-}
-
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn memory_estimate_walks_for_test() -> usize {
     MEMORY_ESTIMATE_WALKS.with(std::cell::Cell::get)
@@ -2432,6 +2348,8 @@ impl App {
             // the next restart. Describe the storage root again now that it
             // has one.
             if let Some(storage_root) = path.parent() {
+                #[cfg(test)]
+                DB_CATALOG_REFRESHES_FOR_TEST.with(|count| count.set(count.get() + 1));
                 crate::engram_catalog::refresh_catalog(storage_root);
             }
         }
@@ -2942,7 +2860,7 @@ pub struct AppContext {
     bash_background: BgTaskRegistry,
     output_files: Arc<crate::output_store::OutputFiles>,
     #[cfg(unix)]
-    escalation_grants: Arc<parking_lot::Mutex<crate::sandbox_spawn::EscalationGrantStore>>,
+    escalation_grants: Arc<aft_shell::sandbox_spawn::EscalationGrantState>,
     /// Thread-safe registry of TOML output filters. Lazy-built on first
     /// access; populated atomically via `RwLock`. Shared between command
     /// handlers (which use it through `filter_registry()` -> read guard) and
@@ -3215,13 +3133,13 @@ impl AppContext {
             }
         }
         let bash_compress_enabled = config.experimental_bash_compress;
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         let backup = if app.has_isolated_test_storage() {
             BackupStore::new_for_unit_test()
         } else {
             BackupStore::new()
         };
-        #[cfg(not(feature = "test-support"))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let backup = BackupStore::new();
         let watcher_counters = config
             .project_root
@@ -3347,7 +3265,7 @@ impl AppContext {
             watcher_runtime_identity: parking_lot::Mutex::new(None),
             watcher_counters: RwLock::new(watcher_counters),
             lsp_rust_worker_policy: lsp_manager.rust_worker_policy(),
-            lsp_diagnostics_activity: Arc::clone(&lsp_manager.diagnostics_activity),
+            lsp_diagnostics_activity: lsp_manager.diagnostics_activity(),
             lsp_manager: Arc::new(parking_lot::Mutex::new(lsp_manager)),
             project_applicability_epoch: Arc::new(AtomicU64::new(0)),
             project_applicability_progress: Arc::default(),
@@ -3403,9 +3321,7 @@ impl AppContext {
             bash_background,
             output_files: crate::output_store::OutputFiles::shared(),
             #[cfg(unix)]
-            escalation_grants: Arc::new(parking_lot::Mutex::new(
-                crate::sandbox_spawn::EscalationGrantStore::default(),
-            )),
+            escalation_grants: Arc::default(),
             filter_registry: Arc::new(std::sync::RwLock::new(
                 crate::compress::toml_filter::FilterRegistry::default(),
             )),
@@ -4324,7 +4240,7 @@ impl AppContext {
     }
 
     pub fn mark_subc_bound(&self) {
-        self.lsp().resume();
+        self.lsp().resume_for_composition();
         self.subc_lifecycle.mark_bound();
         // Idle release holds the lifecycle gate while clearing the pools. Once
         // mark_bound returns, an earlier release has finished and later releases
@@ -5243,18 +5159,8 @@ impl AppContext {
     }
 
     #[cfg(unix)]
-    pub(crate) fn escalation_grants(
-        &self,
-    ) -> &parking_lot::Mutex<crate::sandbox_spawn::EscalationGrantStore> {
+    pub(crate) fn escalation_grants(&self) -> &Arc<aft_shell::sandbox_spawn::EscalationGrantState> {
         &self.escalation_grants
-    }
-
-    #[cfg(unix)]
-    /// The expiry timer must not keep a project's grant store alive after unbind.
-    pub(crate) fn escalation_grant_owner(
-        &self,
-    ) -> std::sync::Weak<parking_lot::Mutex<crate::sandbox_spawn::EscalationGrantStore>> {
-        Arc::downgrade(&self.escalation_grants)
     }
 
     pub fn drain_bg_completions(&self) -> Vec<BgCompletion> {
@@ -5417,7 +5323,7 @@ impl AppContext {
                 backup.set_db_pool(shared.clone());
             }
         }
-        if !self.bash_background.uses_db_pool(&shared) {
+        if !self.bash_background.shares_db_pool(&shared) {
             self.bash_background.set_db_pool(shared);
         }
         true
@@ -7029,11 +6935,7 @@ impl AppContext {
     }
 
     pub(crate) fn record_checkout_pending_watcher_gap(&self) {
-        if self
-            .watcher_counters()
-            .checkout_watcher_gap_pending
-            .swap(false, Ordering::AcqRel)
-        {}
+        self.watcher_counters().take_checkout_watcher_gap();
     }
 
     pub(crate) fn install_callgraph_executor(
@@ -7972,15 +7874,6 @@ impl AppContext {
         &self.watcher
     }
 
-    pub fn watcher_counters(&self) -> Arc<WatcherCounters> {
-        Arc::clone(
-            &self
-                .watcher_counters
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
     /// Access the pre-filtered watcher event receiver.
     pub fn watcher_rx(
         &self,
@@ -8296,7 +8189,7 @@ impl AppContext {
         if self.inspect_manager.tier2_any_in_flight() {
             return Some(ArtifactEvictionBlocker::InspectTier2);
         }
-        if !self.bash_background.running_tasks().is_empty() {
+        if self.bash_background.has_running_tasks() {
             return Some(ArtifactEvictionBlocker::BashRunning);
         }
         if !self.pending_tier2_paths.lock().is_empty()
@@ -8410,7 +8303,7 @@ impl AppContext {
             Some(root) => self
                 .bash_background
                 .try_has_reclaimable_tasks_for_root(root),
-            None => self.bash_background.try_has_running_tasks(),
+            None => self.bash_background.try_any_running_tasks(),
         };
         match bash_busy {
             None => return Some(Blocker::LockContended),
@@ -9377,75 +9270,6 @@ impl AppContext {
         ))
     }
 
-    /// Post-write LSP hook: notify server and optionally collect diagnostics.
-    ///
-    /// This is the single call site for all command handlers after `write_format_validate`.
-    /// Behavior:
-    /// - When `diagnostics: true` is in `params`, notifies the server, waits
-    ///   until matching diagnostics arrive or the timeout expires, and returns
-    ///   `Some(outcome)` with the verified-fresh diagnostics + per-server
-    ///   status.
-    /// - When `diagnostics: false` (or absent), just notifies (fire-and-forget)
-    ///   and returns `None`. Callers must NOT wrap this in `Some(...)`; the
-    ///   `None` is what tells the response builder to omit the LSP fields
-    ///   entirely (preserves the no-diagnostics-requested response shape).
-    ///
-    /// v0.17.3: default `wait_ms` raised from 1500 to 3000 because real-world
-    /// tsserver re-analysis on monorepo files routinely takes 2-5s. Still
-    /// capped at 10000ms.
-    pub fn lsp_post_write(
-        &self,
-        file_path: &Path,
-        content: &str,
-        params: &serde_json::Value,
-    ) -> Option<crate::lsp::manager::PostEditWaitOutcome> {
-        let _phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Lsp);
-        let wants_diagnostics = params
-            .get("diagnostics")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let custom_markers = self.custom_lsp_root_markers();
-        if let Some(file_paths) = Self::multi_file_write_paths(params) {
-            self.add_pending_tier2_paths(file_paths);
-        } else {
-            self.add_pending_tier2_paths([file_path.to_path_buf()]);
-        }
-
-        if !wants_diagnostics {
-            if let Some(file_paths) = Self::multi_file_write_paths(params) {
-                self.notify_watched_config_files(&file_paths);
-            } else if let Some(config_events) =
-                Self::watched_file_events_from_params(params, &custom_markers)
-            {
-                self.notify_watched_config_events(&config_events);
-            }
-            self.lsp_notify_file_changed(file_path, content);
-            return None;
-        }
-
-        let wait_ms = params
-            .get("wait_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(3000)
-            .min(10_000); // Cap at 10 seconds to prevent hangs from adversarial input
-
-        if let Some(file_paths) = Self::multi_file_write_paths(params) {
-            return self.lsp_post_multi_file_write(file_path, content, &file_paths, params);
-        }
-
-        if let Some(config_events) = Self::watched_file_events_from_params(params, &custom_markers)
-        {
-            self.notify_watched_config_events(&config_events);
-        }
-
-        Some(self.lsp_notify_and_collect_diagnostics(
-            file_path,
-            content,
-            std::time::Duration::from_millis(wait_ms),
-        ))
-    }
-
     fn resolved_path_restriction_root(&self, root: &Path) -> PathBuf {
         let mut memo = self.path_restriction_root_memo.lock();
         if let Some(cached) = memo.as_ref() {
@@ -9732,7 +9556,7 @@ impl AppContext {
         allow_approval: bool,
     ) -> Result<std::path::PathBuf, crate::protocol::Response> {
         self.output_files
-            .restore(self, session_id, &self.resolve_relative_path(path));
+            .restore_for_policy(self, session_id, &self.resolve_relative_path(path));
         let result = self.validate_path_with_artifact_session(
             req_id,
             path,
@@ -9988,7 +9812,7 @@ impl AppContext {
             return Ok(());
         };
         let owned_artifact = artifact_session.is_some_and(|session| {
-            self.output_files.owner(path).as_deref() == Some(session)
+            self.output_files.owner_for_policy(path).as_deref() == Some(session)
                 || self
                     .bash_background
                     .is_session_owned_artifact_path(session, path)
@@ -10390,8 +10214,9 @@ impl AppContext {
         } else {
             identify(resolved.to_path_buf())
         };
-        let owned_tool_output = artifact_session
-            .is_some_and(|session| self.output_files.owner(&identity).as_deref() == Some(session));
+        let owned_tool_output = artifact_session.is_some_and(|session| {
+            self.output_files.owner_for_policy(&identity).as_deref() == Some(session)
+        });
         if crate::context::confinement::for_request(req_id)
             && self.request_force_restrict(req_id)
             && !owned_tool_output
@@ -10422,7 +10247,7 @@ impl AppContext {
                     .bash_background
                     .is_readable_task_path(session, &identity)
         });
-        if self.output_files.is_result_path(self, &identity)
+        if self.output_files.result_path_for_policy(self, &identity)
             && (operation != AccessOperation::Read || !owned_tool_output)
         {
             return Err(crate::protocol::Response::error(
@@ -12916,6 +12741,7 @@ mod status_emitter_tests {
 mod health_warming_honesty_tests {
     use super::*;
     use crate::parser::TreeSitterProvider;
+    use aft_inspect::inspect::compatibility_test::InspectManagerTest as _;
 
     fn ctx_with_config(config: Config) -> AppContext {
         AppContext::new(Box::new(TreeSitterProvider::new()), config)
@@ -12959,7 +12785,7 @@ mod health_warming_honesty_tests {
         ctx.inspect_manager().record_tier2_attempt_outcome_for_test(
             crate::inspect_category::InspectCategory::DeadCode,
             crate::inspect::JobOutcome::Fresh {
-                payload: crate::inspect::scanners::dead_code::callgraph_unavailable_aggregate(0),
+                payload: crate::inspect::compatibility_test::callgraph_unavailable_aggregate(0),
             },
         );
         assert_eq!(

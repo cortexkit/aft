@@ -19,7 +19,7 @@ import sys
 import tomllib
 
 missing = {}
-for crate in ("aft-engine", "aft-tools", "aft-subc"):
+for crate in ("aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-engine", "aft-tools", "aft-subc"):
     manifest = Path("crates") / crate / "Cargo.toml"
     if not manifest.is_file():
         missing[crate] = manifest
@@ -81,6 +81,31 @@ cargo publish --package aft-db \
 sleep 30
 cargo publish --package aft-parse \
   || { ec=$?; cargo publish --package aft-parse --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
+if [[ -f crates/aft-edit/Cargo.toml ]]; then
+  sleep 30
+  cargo publish --package aft-edit \
+    || { ec=$?; cargo publish --package aft-edit --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
+fi
+if [[ -f crates/aft-index/Cargo.toml ]]; then
+  sleep 30
+  cargo publish --package aft-index \
+    || { ec=$?; cargo publish --package aft-index --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
+fi
+if [[ -f crates/aft-inspect/Cargo.toml ]]; then
+  sleep 30
+  cargo publish --package aft-inspect \
+    || { ec=$?; cargo publish --package aft-inspect --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
+fi
+if [[ -f crates/aft-github/Cargo.toml ]]; then
+  sleep 30
+  cargo publish --package aft-github \
+    || { ec=$?; cargo publish --package aft-github --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
+fi
+if [[ -f crates/aft-shell/Cargo.toml ]]; then
+  sleep 30
+  cargo publish --package aft-shell \
+    || { ec=$?; cargo publish --package aft-shell --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
+fi
 if [[ -f crates/aft-engine/Cargo.toml ]]; then
   sleep 30
   cargo publish --package aft-engine \

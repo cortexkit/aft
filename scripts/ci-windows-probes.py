@@ -21,7 +21,7 @@ PROBES = {
 # Each probe runs from the library harness of the crate that defines it, in that
 # crate's package directory, as `cargo test -p <crate> --lib` would.
 PROBE_CRATES = {
-    "tls": ("aft_engine", "crates/aft-engine"),
+    "tls": ("aft_index", "crates/aft-index"),
     "backtrace": ("aft_base", "crates/aft-base"),
 }
 # nextest gave these probes a 10-minute slow-test kill when it ran them. A probe

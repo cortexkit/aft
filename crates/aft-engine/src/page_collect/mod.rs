@@ -315,24 +315,7 @@ fn has_scheme(value: &str) -> bool {
 /// Percent-decode one URL segment into UTF-8, or `None` when the bytes are
 /// not UTF-8. A `%` not followed by two hex digits is kept literally, as
 /// URL parsing does.
-pub(crate) fn percent_decode(segment: &str) -> Option<String> {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |byte: u8| (byte as char).to_digit(16);
-            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push((high * 16 + low) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).ok()
-}
+use aft_base::percent_decode::percent_decode;
 
 /// The MIME type for a file name, by extension.
 pub(crate) fn mime_for(path: &str) -> &'static str {

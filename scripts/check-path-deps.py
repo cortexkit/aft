@@ -179,7 +179,11 @@ def check_root(root: Path) -> tuple[list[str], list[str], list[str], int, int, i
                 # corpus) are parsed as source, never built, and sit inside
                 # the repository's workspace without being members of it.
                 if relative.startswith(
-                    ("crates/aft/tests/fixtures/", "crates/aft/tests/store_diet/corpus/")
+                    (
+                        "crates/aft/tests/fixtures/",
+                        "crates/aft/tests/store_diet/corpus/",
+                        "crates/aft-index/tests/fixtures/callgraph/",
+                    )
                 ):
                     unchecked.append(message)
                 else:
@@ -454,6 +458,22 @@ def self_test(selected_case: str | None = None) -> int:
     verify(
         "inside-repository dependencies and workspace members pass; generated trees are skipped",
         inside_only,
+    )
+
+    def relocated_fixture_manifest(root: Path, outside: Path) -> None:
+        _cargo_package(root, "fixture-root")
+        with (root / "Cargo.toml").open("a", encoding="utf-8") as file:
+            file.write('\n[workspace]\nmembers = []\n')
+        _cargo_package(root / "crates/aft-index/tests/fixtures/callgraph/rust_bin_targets", "callgraph")
+        _cargo_package(root / "crates/aft-index/tests/other-package", "other-package")
+        error = _prepare_lock(root)
+        assert error is None, error
+
+    verify(
+        "relocated callgraph input is unchecked but other nonmember crates remain errors",
+        relocated_fixture_manifest,
+        expected_errors=(("crates/aft-index/tests/other-package/Cargo.toml", "current package believes"),),
+        expected_unchecked=(("crates/aft-index/tests/fixtures/callgraph/rust_bin_targets/Cargo.toml", "current package believes"),),
     )
 
     verify(

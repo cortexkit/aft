@@ -552,7 +552,7 @@ export async function prepareBridgeEnvironment(
   // later spawns get it in their environment. A bridge spawned during the
   // download does not need a restart: its semantic build waits while the
   // installer holds its lock file and loads the runtime once it is published
-  // (see `late_onnx_runtime` in crates/aft/src/semantic_index.rs).
+  // (see `late_onnx_runtime` in crates/aft-index/src/semantic_index.rs).
   let onnxRuntime: Promise<string | null> | null = null;
   const fastembed = (config.semantic?.backend ?? "fastembed") === "fastembed";
   if (resolvedIndexes(config).semantic && fastembed) {

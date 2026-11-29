@@ -1,7 +1,3 @@
-pub fn with_test_reader<T>(reader: Option<&str>, run: impl FnOnce() -> T) -> T {
-    crate::late_result_bus::with_test_reader(reader, run)
-}
-
 pub mod test_config_file {
     pub use crate::config_live::test_config_file::write;
 }
@@ -102,81 +98,6 @@ pub mod meaning {
     }
 }
 
-pub mod late_result_bus {
-    pub fn hooks() -> Option<&'static crate::late_result_bus::Hooks> {
-        crate::late_result_bus::hooks()
-    }
-
-    pub async fn card_wake(body: &[u8], msg_id: &str) -> Result<(), &'static str> {
-        crate::late_result_bus::readers::card_wake(body, msg_id).await
-    }
-
-    pub mod readers {
-        pub struct TestAttachment(crate::late_result_bus::readers::TestAttachment);
-
-        impl TestAttachment {
-            pub fn new(id: &str, attached: bool) -> Self {
-                Self(crate::late_result_bus::readers::TestAttachment::new(
-                    id, attached,
-                ))
-            }
-
-            pub fn state(&self) -> &tokio::sync::watch::Sender<bool> {
-                &self.0.state
-            }
-        }
-    }
-
-    pub mod status {
-        pub fn test_value(session: &str) -> Option<serde_json::Value> {
-            crate::late_result_bus::status::test_value(session)
-        }
-    }
-
-    pub mod display {
-        pub use crate::late_result_bus::display::ready::ReadyPublisher;
-        use crate::late_result_bus::{self, DisplayPublish, Hooks};
-
-        pub async fn announce(
-            hooks: Option<&Hooks>,
-            id: String,
-            pull_bytes: Vec<u8>,
-            publish: DisplayPublish<'_>,
-        ) -> Result<(), &'static str> {
-            late_result_bus::display::announce(hooks, id, pull_bytes, publish).await
-        }
-
-        pub fn body(id: &str) -> Result<Vec<u8>, &'static str> {
-            late_result_bus::display::body(id)
-        }
-
-        pub async fn publish_one(publisher: &(impl ReadyPublisher + Sync), hooks: Option<&Hooks>) {
-            late_result_bus::display::publish_one(publisher, hooks).await
-        }
-    }
-
-    pub mod views {
-        pub use crate::late_result_bus::views::{Publication, RecordingWriter, Writer};
-        use crate::late_result_bus::NoticeViewsReady;
-
-        pub fn confirm_notice_views(ready: &NoticeViewsReady) {
-            ready.confirm();
-        }
-
-        pub fn fail_notice_views(ready: &NoticeViewsReady, reason: &'static str) {
-            ready.fail(reason);
-        }
-
-        pub fn declaration() -> &'static cortexkit_bus_naming::ModuleBucket {
-            crate::late_result_bus::views::declaration()
-        }
-
-        pub fn key(pin: &str) -> String {
-            crate::late_result_bus::views::key(pin)
-        }
-    }
-}
-
 pub mod context {
     pub async fn await_watcher_gap_rescan_for_test(ctx: &crate::context::AppContext) {
         ctx.await_watcher_gap_rescan_for_test().await;
@@ -247,7 +168,7 @@ pub mod read_fence {
     }
 }
 
-pub use crate::data_layer::runtime::publication_fixture::PublicationFixture;
+pub use crate::index_publication_fixture::PublicationFixture;
 pub use crate::runtime_drain::watcher_fixture::watcher_context_with;
 
 pub mod surfaces {
@@ -273,12 +194,7 @@ pub mod surfaces {
         data.configure_meaning_without_fill_for_test(Some(config));
     }
 
-    pub fn reserve_build(
-        checkout: &crate::data_layer::checkout::Checkout,
-    ) -> Option<impl FnOnce() -> Result<(), crate::data_layer::checkout::DataError> + '_> {
-        let reserved = checkout.reserve_build()?;
-        Some(move || checkout.build_reserved(false, reserved).map(|_| ()))
-    }
+    pub use aft_index::data_layer::checkout::composed_checks::reserve_build;
 
     pub fn status_push(ctx: &AppContext) -> Option<crate::protocol::StatusPayload> {
         ctx.try_build_status_push_snapshot()
@@ -547,16 +463,6 @@ pub mod data_layer {
     }
 }
 
-impl crate::data_layer::checkout::RefreshCounts {
-    pub fn new_for_test(refreshes: u64, guard_fallbacks: u64, precheck_fallbacks: u64) -> Self {
-        Self {
-            refreshes,
-            guard_fallbacks,
-            precheck_fallbacks,
-        }
-    }
-}
-
 pub mod config_live {
     use std::sync::{Arc, Condvar, Mutex};
 
@@ -602,3 +508,4 @@ pub mod runtime_drain {
 pub mod database_open {
     pub use crate::database_open::recorded_open::{recorded_opens_for_test, RecordedOpen};
 }
+pub use aft_shell::test_bridge::bus::{late_result_bus, with_test_reader};

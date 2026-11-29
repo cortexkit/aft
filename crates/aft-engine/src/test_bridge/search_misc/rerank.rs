@@ -34,14 +34,7 @@ pub fn build_inputs(
     semantic: SemanticBackendConfig,
     under_subc: bool,
 ) -> slot::BuildInputs {
-    slot::BuildInputs {
-        search,
-        semantic,
-        under_subc,
-        cache_unavailable: false,
-        cache_lease: None,
-        cache_epoch: 0,
-    }
+    slot::BuildInputs::new_for_test(search, semantic, under_subc, false, None, 0)
 }
 
 pub fn search(inputs: &slot::BuildInputs) -> &SearchConfig {
@@ -71,26 +64,6 @@ pub trait BuildInputsTestExt {
     fn search_mut(&mut self) -> &mut SearchConfig;
     fn semantic(&self) -> &SemanticBackendConfig;
     fn semantic_mut(&mut self) -> &mut SemanticBackendConfig;
-}
-
-impl slot::BuildInputs {
-    pub fn new_for_test(
-        search: SearchConfig,
-        semantic: crate::config::SemanticBackendConfig,
-        under_subc: bool,
-        cache_unavailable: bool,
-        cache_lease: Option<std::sync::Arc<crate::root_cache::CacheLease>>,
-        cache_epoch: u64,
-    ) -> Self {
-        Self {
-            search,
-            semantic,
-            under_subc,
-            cache_unavailable,
-            cache_lease,
-            cache_epoch,
-        }
-    }
 }
 
 impl BuildInputsTestExt for slot::BuildInputs {
