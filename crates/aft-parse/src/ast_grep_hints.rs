@@ -270,7 +270,10 @@ pub(crate) struct NixApostropheGuard {
     /// Memo key check: a path decision consults `states`, so a cached verdict
     /// is only reusable while the table behind the run has not been (re)built
     /// — callers that construct a fresh table overwrite any earlier one.
-    memo_states: *const bool,
+    /// Keyed on pointer AND length: a pointer alone would also accept a
+    /// recycled allocation holding a different, equal-length table, and that
+    /// swap must be a miss.
+    memo_states: (*const bool, usize),
 }
 
 fn nix_is_ident_cont(c: u8) -> bool {
@@ -333,7 +336,7 @@ impl NixApostropheGuard {
             memo_has: false,
             memo_verdict: false,
             memo_ok: false,
-            memo_states: std::ptr::null(),
+            memo_states: (std::ptr::null(), usize::MAX),
         }
     }
 
@@ -346,7 +349,7 @@ impl NixApostropheGuard {
         if j == i {
             return false; // previous byte cannot be part of an identifier
         }
-        let key = states.as_ptr();
+        let key = (states.as_ptr(), states.len());
         if self.memo_j != j
             || self.memo_has != self.has_start[i]
             || !self.memo_ok
@@ -1684,6 +1687,127 @@ mod approved_audit11 {
         }
         for pattern in ["[a-z]", "[0-9]", "[A-Za-z0-9]", "[a-z]+", "foo[a-z]bar"] {
             assert!(detect_regex_misuse(pattern).is_some(), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn nix_states_table_and_string_stepper_classify_identically() {
+        // `nix_lex_code_states` and `nix_string_step` encode the same
+        // scanner.c model twice (the `''$` vs `$${` drift of an earlier
+        // round is the failure class). Drive a classification walk using
+        // ONLY the stepper's frame events for string interiors, and require
+        // byte-for-byte agreement with the states table on every input.
+        let fragments: &[&str] = &[
+            "", "a", "\"", "'", "''", "''$", "$", "$$", "${", "$${", "}", "{", "#c\n", "/*c*/",
+            "\\", "'''", "''\\", "\"y\"", "''z''", "${x}", "$$$", " ", "x$", "y'",
+        ];
+        let mut corpus: Vec<String> = Vec::new();
+        for a in fragments {
+            for b in fragments {
+                for c in fragments {
+                    corpus.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        corpus.extend(
+            [
+                r##"script = "$$${builtins.concatStringsSep "#" xs}";"##,
+                r"script = ''echo ''$HOME # note'';",
+                "f = \"/*\" + x*/y'' # c '';",
+                "$A = ''hi ${ \"don''t; do\" } x'';",
+                "$A = ''a''\\$b'';",
+                r#"f = ''${/* c */x''}''; # note"#,
+                r##"{ b = "$${''x}"; c = $B; }"##,
+            ]
+            .map(String::from),
+        );
+        for src in &corpus {
+            let bytes = src.as_bytes();
+            let states = nix_lex_code_states(bytes);
+            let mut classified = vec![true; bytes.len()];
+            let mut guard = NixApostropheGuard::new(bytes);
+            let mut stack: Vec<NixStrFrame> = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if stack.is_empty() {
+                    let b = bytes[i];
+                    if b == b'#' {
+                        classified[i] = false;
+                        i += 1;
+                        while i < bytes.len() && bytes[i] != b'\n' {
+                            classified[i] = false;
+                            i += 1;
+                        }
+                    } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        let mut j = i;
+                        nix_skip_block_comment(bytes, &mut j);
+                        for pad in i..j {
+                            classified[pad] = false;
+                        }
+                        i = j;
+                    } else if b == b'"' {
+                        classified[i] = false;
+                        stack.push(NixStrFrame {
+                            indented: false,
+                            braces: 0,
+                        });
+                        i += 1;
+                    } else if b == b'\''
+                        && bytes.get(i + 1) == Some(&b'\'')
+                        && !guard.continues(bytes, i, &states)
+                    {
+                        classified[i] = false;
+                        classified[i + 1] = false;
+                        stack.push(NixStrFrame {
+                            indented: true,
+                            braces: 0,
+                        });
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                let top = *stack.last().expect("frame checked");
+                if top.braces == 0 {
+                    // Plain string content: the stepper's whole span is
+                    // non-code, wherever it lands (escape, closer, opener).
+                    let start = i;
+                    i += nix_string_step(bytes, i, &mut stack, &states, &mut guard);
+                    for pad in start..i {
+                        classified[pad] = false;
+                    }
+                } else if bytes[i] == b'#' {
+                    classified[i] = false;
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        classified[i] = false;
+                        i += 1;
+                    }
+                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    let mut j = i;
+                    nix_skip_block_comment(bytes, &mut j);
+                    for pad in i..j {
+                        classified[pad] = false;
+                    }
+                    i = j;
+                } else if bytes[i] == b'"'
+                    || (bytes[i] == b'\''
+                        && bytes.get(i + 1) == Some(&b'\'')
+                        && !guard.continues(bytes, i, &states))
+                {
+                    // A nested string opener inside an interpolation body:
+                    // the quote bytes are string syntax, the body stays code.
+                    let start = i;
+                    i += nix_string_step(bytes, i, &mut stack, &states, &mut guard);
+                    for pad in start..i {
+                        classified[pad] = false;
+                    }
+                } else {
+                    i += nix_string_step(bytes, i, &mut stack, &states, &mut guard);
+                }
+            }
+            assert_eq!(classified, states, "engine drift for {src:?}");
         }
     }
 }
