@@ -43,13 +43,11 @@ impl ShellSignals {
 /// bubblewrap, CI job sandboxes and other tools' Seatbelt profiles. A standalone
 /// user there had working gh passthrough and must keep it.
 ///
-/// Only the worker-jail profile denies reading a canary file at a fixed path in
-/// the account's default AFT storage (see `crate::worker_jail_canary`). The
-/// deny is enforced by Landlock or Seatbelt, inherited across exec and
-/// irremovable, so clearing the environment or unsetting the ticket cannot
-/// make a fenced worker look like a head. Off workers, relaxed Linux and Windows
-/// have no proven canary fence and report it as unenforced. This gates the shim,
-/// not direct upstream execution or credential-service access.
+/// Only the worker jail denies a fixed canary path (see
+/// `crate::worker_jail_canary`). The kernel deny survives exec, so clearing the
+/// environment or unsetting the ticket cannot make a fenced worker look like a
+/// head. Off workers, Standard on plain Landlock, and Windows lack this fence.
+/// This gates the shim, not direct upstream execution or credential services.
 pub(super) fn native_sandbox_active() -> bool {
     let jailed = crate::worker_jail_canary::inside_worker_jail();
     // Support aid: show what the canary probe saw. It never changes the

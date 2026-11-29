@@ -21,7 +21,7 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("apply_patch", INITIAL),
     ("ast_replace", INITIAL),
     ("ast_search", INITIAL),
-    ("bash", ToolVersion::new(1, 1, 0)),
+    ("bash", ToolVersion::new(1, 2, 0)),
     ("bash_kill", INITIAL),
     ("bash_status", INITIAL),
     ("bash_watch", INITIAL),
@@ -53,6 +53,18 @@ static SHIPPED: LazyLock<BTreeMap<String, u64>> = LazyLock::new(|| {
 
 pub(in crate::subc) fn shipped_major(pin: &str) -> Option<u64> {
     SHIPPED.get(pin).copied()
+}
+
+/// Bash 1.1 reused the short-lived major-two schemas. Calls with their legacy
+/// pins still use major one; historical display records also use these digests.
+pub(in crate::subc) fn was_bash_1_1_legacy_pin(pin: &SchemaPin) -> bool {
+    pin.tool == "bash"
+        && pin.semantics == super::super::tool_views::BASH_SEMANTICS
+        && matches!(
+            pin.schema_digest.as_str(),
+            "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0"
+                | "b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629"
+        )
 }
 
 /// Current schemas across presets, including schemas offered only on some routes.
@@ -178,19 +190,8 @@ pub(super) fn admit_pin(
     ];
     let major = match &pin {
         VersionedSchemaPin::Tp2(pin) => pin.major,
+        VersionedSchemaPin::Tp1(pin) if call.name == "bash" && was_bash_1_1_legacy_pin(pin) => 1,
         VersionedSchemaPin::Tp1(pin) => {
-            // The required-description bash schema briefly shipped as major 2
-            // (#1536, 2026-11-28) before bash returned to major 1. Resolve
-            // exact tp1 matches in the current catalog first; keep the frozen
-            // major for historical view lookup.
-            if call.name == "bash"
-                && pin.tool == "bash"
-                && candidates.iter().flatten().any(|tool| {
-                    tool.schema_digest == pin.schema_digest && tool.semantics == pin.semantics
-                })
-            {
-                return Ok(());
-            }
             // The head-only watch grammar is not a worker tool, and the
             // hashline edit grammar is only available on a hashline route.
             let other_grammar = (head_watch.is_none()

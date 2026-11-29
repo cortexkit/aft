@@ -158,6 +158,7 @@ pub struct SandboxProfile {
     #[serde(default)]
     pub read_allow_listed: Vec<PathBuf>,
     pub read_deny: Vec<PathBuf>,
+    /// Exact Unix socket destinations denied by the backend, not their parent trees.
     pub socket_deny: Vec<PathBuf>,
     /// Shared compile servers can write outside the client's jail. Seatbelt
     /// denies only these loopback TCP destinations, not ordinary test servers.
@@ -169,6 +170,52 @@ pub struct SandboxProfile {
     /// from falling back to the operator's gh. See `crate::worker_jail_canary`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_gh_fence: Option<WorkerGhFence>,
+    /// Mount policy for the local Linux launcher. Remote Strict profiles omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_mounts: Option<LinuxMountPolicy>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinuxMountPolicy {
+    pub credential_masks: Vec<PathBuf>,
+    pub read_masks: Vec<PathBuf>,
+    pub read_only: Vec<PathBuf>,
+    /// Broad write denies that would also remove an allowed checkout write.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_read_only: Vec<PathBuf>,
+    /// Task-local symlink to the retained AFT executable. Keep the alias spelling
+    /// so bubblewrap can restore just that file if it masks the task directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_executable_alias: Option<PathBuf>,
+    /// The provisioned worker read broker socket, outside the writable task temp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_read_broker_socket: Option<PathBuf>,
+    pub cargo_homes: Vec<PathBuf>,
+    /// Strict credential writes enforced by mounts when active, and still
+    /// mandatory Landlock denies on direct fallback.
+    pub fallback_write_deny: Vec<PathBuf>,
+}
+
+impl LinuxMountPolicy {
+    fn canonicalize_credentials(
+        mut self,
+        resolved: &mut HashMap<PathBuf, PathBuf>,
+    ) -> Result<Self, SandboxProfileError> {
+        self.credential_masks = canonicalize_denies(
+            self.credential_masks,
+            "linux_mounts.credential_masks",
+            resolved,
+            true,
+        )?;
+        self.fallback_write_deny = canonicalize_denies(
+            self.fallback_write_deny,
+            "linux_mounts.fallback_write_deny",
+            resolved,
+            true,
+        )?;
+        Ok(self)
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -181,6 +228,7 @@ fn secret_bash_ordinary_profile_retains_legacy_bytes() {
     let legacy = r#"{"v":7,"mode":"strict","worker_jail":false,"deny_prefixes":[],"data_policy":{"deny":[],"read_allow":[],"write_allow":[]},"writable_roots":[],"write_deny":[],"write_deny_nested":[],"read_allow":[],"read_allow_listed":[],"read_deny":[],"socket_deny":[],"cache_roots":[],"temp_dir":"/policy"}"#;
     let profile: SandboxProfile = serde_json::from_str(legacy).unwrap();
     assert!(!profile.secret_proxy);
+    assert!(profile.linux_mounts.is_none());
     assert_eq!(serde_json::to_string(&profile).unwrap(), legacy);
 }
 
@@ -191,7 +239,8 @@ pub enum WorkerGhFence {
     /// The jail denies reads and writes of every canary file, including the
     /// account-home anchor. The launcher verifies each deny before execution.
     Canary { paths: Vec<PathBuf> },
-    /// This Unix worker profile has no canary deny (off or relaxed Linux). The
+    /// This Unix worker profile has no canary deny (Off, Credentials, or Standard
+    /// without an enforcing backend). The
     /// launcher reports the missing fence; Windows reports its lack of a native
     /// backend separately through spawn diagnostics.
     Unenforced,
@@ -227,7 +276,7 @@ impl SandboxProfile {
             data_policy: SandboxDataPolicy::default(),
             writable_roots: canonicalize_required_dirs(writable_roots, "writable_roots")?,
             writable_files: Vec::new(),
-            write_deny: canonicalize_optional_paths(write_deny, "write_deny", &mut deny_paths)?,
+            write_deny: canonicalize_denies(write_deny, "write_deny", &mut deny_paths, true)?,
             write_deny_nested: canonicalize_optional_paths(
                 write_deny_nested,
                 "write_deny_nested",
@@ -235,12 +284,18 @@ impl SandboxProfile {
             )?,
             read_allow: canonicalize_required_paths(read_allow, "read_allow")?,
             read_allow_listed: Vec::new(),
-            read_deny: canonicalize_optional_paths(read_deny, "read_deny", &mut deny_paths)?,
-            socket_deny: canonicalize_optional_paths(socket_deny, "socket_deny", &mut deny_paths)?,
+            read_deny: canonicalize_denies(read_deny, "read_deny", &mut deny_paths, true)?,
+            socket_deny: canonicalize_denies(
+                socket_deny,
+                "socket_deny",
+                &mut deny_paths,
+                cfg!(target_os = "macos"),
+            )?,
             loopback_tcp_connect_deny: Vec::new(),
             cache_roots: canonicalize_required_dirs(cache_roots, "cache_roots")?,
             temp_dir: canonicalize_required_dir(temp_dir, "temp_dir")?,
             worker_gh_fence: None,
+            linux_mounts: None,
         })
     }
 
@@ -259,12 +314,20 @@ impl SandboxProfile {
         }
 
         let mut deny_paths = HashMap::new();
-        let preserve_aliases = self.mode == crate::config::SandboxMode::Relaxed;
+        let linux_mounts = self
+            .linux_mounts
+            .map(|mounts| mounts.canonicalize_credentials(&mut deny_paths))
+            .transpose()?;
+        let preserve_aliases = matches!(
+            self.mode,
+            crate::config::SandboxMode::Standard | crate::config::SandboxMode::Credentials
+        );
         let writable_files = canonicalize_files(self.writable_files, "writable_files")?;
         let (read_allow, read_allow_listed) =
             canonicalize_read_grants(self.read_allow, self.read_allow_listed, &writable_files)?;
         Ok(Self {
             secret_proxy: self.secret_proxy,
+            linux_mounts,
             v: self.v,
             mode: self.mode,
             worker_jail: self.worker_jail,
@@ -278,7 +341,7 @@ impl SandboxProfile {
                 self.deny_prefixes,
                 "deny_prefixes",
                 &mut deny_paths,
-                preserve_aliases,
+                self.mode != crate::config::SandboxMode::Off,
             )?,
             data_policy: self
                 .data_policy
@@ -289,7 +352,7 @@ impl SandboxProfile {
                 self.write_deny,
                 "write_deny",
                 &mut deny_paths,
-                preserve_aliases,
+                self.mode != crate::config::SandboxMode::Off,
             )?,
             write_deny_nested: canonicalize_denies(
                 self.write_deny_nested,
@@ -303,12 +366,13 @@ impl SandboxProfile {
                 self.read_deny,
                 "read_deny",
                 &mut deny_paths,
-                preserve_aliases,
+                self.mode != crate::config::SandboxMode::Off,
             )?,
-            socket_deny: canonicalize_optional_paths(
+            socket_deny: canonicalize_denies(
                 self.socket_deny,
                 "socket_deny",
                 &mut deny_paths,
+                cfg!(target_os = "macos") && self.mode != crate::config::SandboxMode::Off,
             )?,
             cache_roots: canonicalize_required_dirs(self.cache_roots, "cache_roots")?,
             loopback_tcp_connect_deny: self.loopback_tcp_connect_deny,
@@ -554,10 +618,11 @@ fn canonicalize_denies(
     if preserve_aliases {
         // Protect the alias as well as its target: replacing a config symlink
         // must not replace an immutable file with worker-controlled contents.
-        for path in paths {
-            validate_normalized(&path, field)?;
-            canonical.push(path);
-        }
+        canonical.extend(
+            paths
+                .into_iter()
+                .filter(|path| validate_normalized(path, field).is_ok()),
+        );
         canonical.sort_unstable();
         canonical.dedup();
     }
@@ -1058,12 +1123,12 @@ mod tests {
         assert_eq!(missing.read_deny, vec![deny.clone()]);
         symlink(&target, &deny).unwrap();
         let existing = build();
-        assert_eq!(existing.read_deny, vec![target.clone()]);
+        // Revalidation adds the current target without dropping the spelling
+        // an agent could replace or retarget after launch.
+        let paths = vec![deny.clone(), target];
+        assert_eq!(existing.read_deny, paths);
         assert_eq!(existing.write_deny, existing.read_deny);
-        assert_eq!(
-            missing.canonicalize_for_launch().unwrap().read_deny,
-            vec![target]
-        );
+        assert_eq!(missing.canonicalize_for_launch().unwrap().read_deny, paths);
         std::fs::remove_file(&deny).unwrap();
         assert_eq!(build().read_deny, vec![deny]);
     }
@@ -1104,7 +1169,16 @@ mod tests {
             root.to_path_buf(),
         )
         .expect("compile dangling socket deny");
-        assert_eq!(socket_only.socket_deny, &[target.to_path_buf()]);
+        // An absolute file deny protects both the current target and the alias
+        // an agent could replace after the launcher resolves the symlink.
+        let mut paths = vec![deny.to_path_buf(), target.to_path_buf()];
+        paths.sort();
+        let socket_paths = if cfg!(target_os = "macos") {
+            paths.clone()
+        } else {
+            vec![target.to_path_buf()]
+        };
+        assert_eq!(socket_only.socket_deny, socket_paths);
         let compiled = SandboxProfile::build(
             raw.writable_roots.clone(),
             raw.write_deny.clone(),
@@ -1118,14 +1192,10 @@ mod tests {
         .expect("compile dangling deny");
         let launched = raw.canonicalize_for_launch().expect("launch dangling deny");
         assert_eq!(compiled, launched);
-        for paths in [
-            &compiled.write_deny,
-            &compiled.write_deny_nested,
-            &compiled.read_deny,
-            &compiled.socket_deny,
-        ] {
-            assert_eq!(paths, &[target.to_path_buf()]);
-        }
+        assert_eq!(compiled.write_deny, paths);
+        assert_eq!(compiled.read_deny, paths);
+        assert_eq!(compiled.write_deny_nested, &[target.to_path_buf()]);
+        assert_eq!(compiled.socket_deny, socket_paths);
         assert_eq!(
             compiled.clone().canonicalize_for_launch().unwrap(),
             compiled
@@ -1473,6 +1543,7 @@ mod tests {
             loopback_tcp_connect_deny: Vec::new(),
             cache_roots: Vec::new(),
             temp_dir: root.clone(),
+            linux_mounts: None,
             worker_gh_fence: None,
         }
         .canonicalize_for_launch()
@@ -1504,7 +1575,7 @@ mod tests {
             root,
         )
         .unwrap();
-        profile.mode = crate::config::SandboxMode::Relaxed;
+        profile.mode = crate::config::SandboxMode::Standard;
         profile.write_deny.push(alias.clone());
         let profile = profile.canonicalize_for_launch().unwrap();
         assert!(profile.write_deny.contains(&alias));

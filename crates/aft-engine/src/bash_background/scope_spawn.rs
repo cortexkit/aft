@@ -1,5 +1,26 @@
 use super::*;
 
+pub(super) fn attach_sandbox_metadata(metadata: &mut PersistedTask, spawn_plan: &SpawnPlan) {
+    metadata.sandbox_native = spawn_plan.is_native_launcher();
+    metadata.sandbox_temp_dir = spawn_plan.temp_dir().map(Path::to_path_buf);
+}
+
+pub(super) fn write_unenforced_sandbox_warning(
+    plan: &SpawnPlan,
+    handles: &TaskIoHandles,
+    artifact: TaskArtifact,
+) -> Result<(), String> {
+    let Some(warning) = plan.unenforced_warning() else {
+        return Ok(());
+    };
+    // Write before the child starts, using the same capture handle offset so
+    // both pipes and PTYs retain the warning alongside the command's output.
+    handles
+        .clone_file(artifact)
+        .and_then(|mut file| file.write_all(warning.as_bytes()))
+        .map_err(|error| format!("failed to report unenforced sandbox denies: {error}"))
+}
+
 /// Spawn a detached background bash child process.
 ///
 /// On Unix this is a single spawn against `/bin/sh`. On Windows it walks
@@ -125,7 +146,7 @@ pub(super) fn spawn_detached_child(
         let _ = (shell_path, scope);
         use crate::windows_shell::shell_candidates;
         match spawn_plan {
-            SpawnPlan::Unsandboxed | SpawnPlan::RelaxedUnenforced | SpawnPlan::Host { .. } => {}
+            SpawnPlan::Unsandboxed | SpawnPlan::Unenforced { .. } | SpawnPlan::Host { .. } => {}
             SpawnPlan::Refused { code, .. } => return Err((*code).to_string()),
             SpawnPlan::Launcher { .. } => return Err("sandbox_unavailable".to_string()),
         }

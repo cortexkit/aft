@@ -1,6 +1,6 @@
 {
-  "generation": "707c865dd022a7ba9ad91f4c9bb52103369f40bf4bb63612711036a1ee3bf7c3",
-  "catalog_digest": "707c865dd022a7ba9ad91f4c9bb52103369f40bf4bb63612711036a1ee3bf7c3",
+  "generation": "1d3a999332b81b27b39510437a8254b991afe4376817704c77e40b2cb83a17ea",
+  "catalog_digest": "1d3a999332b81b27b39510437a8254b991afe4376817704c77e40b2cb83a17ea",
   "tools": [
     {
       "name": "status",
@@ -21,7 +21,7 @@
     },
     {
       "name": "bash",
-      "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
+      "schema_digest": "9b34b1858aba6429a5f3a8093a2cad290ab8f57e9461191bf016a8b1566b5e27",
       "semantics": 3,
       "modes": [
         "classic",
@@ -60,6 +60,10 @@
           },
           "description": {
             "description": "Human-readable description shown in UI (5-10 words)",
+            "type": "string"
+          },
+          "escape_sandbox": {
+            "description": "Ask the person to run this exact command once outside the sandbox. Give a one-line reason (160 characters maximum); available only to local head shells.",
             "type": "string"
           },
           "wait": {

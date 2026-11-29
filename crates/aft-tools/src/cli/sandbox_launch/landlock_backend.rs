@@ -46,7 +46,11 @@ fn apply_with_write_policy(
     profile: &SandboxProfile,
     remote_folder: Option<&Path>,
 ) -> Result<AppliedLandlock, String> {
-    if profile.mode == aft::config::SandboxMode::Relaxed {
+    // The Linux launcher currently uses Standard's Landlock policy for Credentials.
+    if matches!(
+        profile.mode,
+        aft::config::SandboxMode::Standard | aft::config::SandboxMode::Credentials
+    ) {
         // Landlock cannot subtract protected paths from a root-wide grant.
         // Grant reads and writes beneath /, then list each unenforced path on
         // stderr in emit_linux_warning; relaxed is not a Linux access boundary.
@@ -173,7 +177,7 @@ fn session_read_buffer_peak() -> usize {
     SESSION_READ_BUFFER_PEAK.with(std::cell::Cell::get)
 }
 
-fn session_task_read_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
+pub(super) fn session_task_read_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
     use aft::bash_background::persistence::{
         readable_task_file_names, validate_task_id, TaskLayout,
     };

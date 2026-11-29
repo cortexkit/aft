@@ -57,6 +57,30 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
         .find(|entry| entry.tool.name == "bash" && entry.tool.semantics == BASH_SEMANTICS)
         .expect("shipped bash tail view");
     let manifest = bash_tail.history.last().unwrap().clone();
+    // These schemas appeared under both majors. Keep their exact bytes for
+    // records after the current catalog gains new optional Bash arguments.
+    let previous: BTreeMap<String, Value> =
+        serde_json::from_str(include_str!("tool_views/bash-1.1-schemas.json"))
+            .expect("previous bash view schemas");
+    for (digest, schema) in previous {
+        assert_eq!(
+            cortexkit_role_tool_provider::catalog::schema_digest(&schema).unwrap(),
+            digest
+        );
+        let pin = SchemaPin::new("bash", digest, BASH_SEMANTICS);
+        assert!(versions::was_bash_1_1_legacy_pin(&pin));
+        shipped.insert(
+            pin.encode().expect("previous bash schema pin"),
+            Shipped {
+                tool: Definition {
+                    name: "bash".to_owned(),
+                    semantics: BASH_SEMANTICS,
+                    input_schema: schema,
+                },
+                history: vec![manifest.clone()],
+            },
+        );
+    }
     for tool in versions::current_pin_tools().filter(|tool| tool.name == "bash") {
         let pin = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
             .encode()
@@ -153,9 +177,11 @@ fn versioned_source_for<'a>(
         .iter()
         .filter(|(encoded, entry)| {
             entry.tool.name == pin.tool
-                && versions::shipped_major(encoded) == Some(pin.major)
-                && SchemaPin::parse(encoded)
-                    .is_ok_and(|legacy| legacy.schema_digest == pin.schema_digest)
+                && SchemaPin::parse(encoded).is_ok_and(|legacy| {
+                    legacy.schema_digest == pin.schema_digest
+                        && (versions::shipped_major(encoded) == Some(pin.major)
+                            || (pin.major == 1 && versions::was_bash_1_1_legacy_pin(&legacy)))
+                })
         })
         .map(|(_, entry)| entry)
         .max_by_key(|entry| entry.tool.semantics)?;
@@ -178,7 +204,15 @@ static VERSIONED_VIEW_PINS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
         versioned_source(&pin)?;
         Some(pin)
     });
-    current.chain(historical).collect()
+    let before_escape = SHIPPED.keys().filter_map(|encoded| {
+        let legacy = SchemaPin::parse(encoded).expect("shipped view pin");
+        versions::was_bash_1_1_legacy_pin(&legacy).then(|| {
+            ToolMajorPin::new(legacy.tool, legacy.schema_digest, 1)
+                .encode()
+                .expect("previous bash view pin")
+        })
+    });
+    current.chain(historical).chain(before_escape).collect()
 });
 
 pub(crate) fn answer(body: Value) -> Result<Value, ErrorBody> {
@@ -545,6 +579,9 @@ mod tests {
             let current = bash.schema_pin().encode().unwrap();
             assert!(current.ends_with(":1"), "{current}");
             let old_major_one = ToolMajorPin::new("bash", old_digest, 1).encode().unwrap();
+            let previous_major_one = ToolMajorPin::new("bash", major_two_digest, 1)
+                .encode()
+                .unwrap();
             // Calls admitted while major 2 was current could leave display records.
             let historical_major_two = ToolMajorPin::new("bash", major_two_digest, 2)
                 .encode()
@@ -553,11 +590,17 @@ mod tests {
                 .encode()
                 .unwrap();
             let old = SchemaPin::new("bash", old_digest, 2).encode().unwrap();
-            let reply =
-                answer(json!({"pins":[pin,old,current,old_major_one,historical_major_two]}))
-                    .unwrap();
+            let reply = answer(json!({"pins":[
+                pin,old,current,old_major_one,previous_major_one,historical_major_two
+            ]}))
+            .unwrap();
             assert_ne!(bash.schema_digest, old_digest);
-            for versioned_pin in [&current, &old_major_one, &historical_major_two] {
+            for versioned_pin in [
+                &current,
+                &old_major_one,
+                &previous_major_one,
+                &historical_major_two,
+            ] {
                 assert!(
                     VERSIONED_VIEW_PINS.contains(versioned_pin),
                     "{versioned_pin}"
@@ -576,13 +619,17 @@ mod tests {
                     .check_pin(versioned_pin)
                     .unwrap());
             }
-            for versioned_pin in [&current, &historical_major_two] {
+            for versioned_pin in [&current, &previous_major_one, &historical_major_two] {
                 assert_eq!(
                     reply["views"][versioned_pin]["tool"]["input_schema"]["required"],
                     json!(["command", "description"]),
                     "{versioned_pin}"
                 );
             }
+            assert_eq!(
+                reply["views"][&previous_major_one]["tool"]["input_schema"],
+                reply["views"][&historical_major_two]["tool"]["input_schema"],
+            );
             assert_eq!(
                 reply["views"][&old]["record_schema"],
                 serde_json::to_value(&base[&old].history[0].record_schema).unwrap(),

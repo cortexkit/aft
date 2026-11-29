@@ -84,7 +84,7 @@ mod program_approvals {
         }
     }
 
-    fn program(f: &Fixture, worker: bool, name: &str) -> RouteIdentity {
+    pub(super) fn program(f: &Fixture, worker: bool, name: &str) -> RouteIdentity {
         f.ctx.bash_background().set_db_pool(f.ctx.db().unwrap());
         let base = if worker { &f.worker } else { &f.head };
         let mut stamp = serde_json::to_value(base.scope.as_ref().unwrap()).unwrap();
@@ -499,13 +499,12 @@ mod program_approvals {
     }
 }
 
+#[path = "sandbox_escape_tests.rs"]
+mod sandbox_escape_tests;
+
 // Consent workflow/vector cases use the consent service's '/'-rooted path
 // contract on Unix, pinned to Cingulate 6bb5f4d. Windows drive and UNC paths
 // have no agreed representation; fail-closed tests below check zero traffic.
-
-use crate::sandbox_spawn::{
-    resolve_sandbox_spawn, with_worker_jail, RequestedSandboxTier, SandboxTaskKind, SpawnPlan,
-};
 
 /// Serializes the consent tests: they share the process-wide test transport
 /// and test overrides for the answer-hold and directory-probe budgets.
@@ -540,6 +539,9 @@ struct FakeState {
     /// for the same id reports `access_withdrawn`, like Cingulate, so a
     /// sibling covered by a folder grant resumes without a second answer.
     withdrawn: std::collections::HashSet<String>,
+    /// Pending card params by sandbox elicitation id.
+    sandbox_requests: HashMap<String, Value>,
+    report_refusal: Option<String>,
     macos: bool,
     cards: HashMap<(String, String), String>,
     next_id: usize,
@@ -550,6 +552,24 @@ impl FakeState {
         self.next_id += 1;
         format!("acc_{}", self.next_id)
     }
+
+    fn new_escape_id(&mut self) -> String {
+        self.next_id += 1;
+        format!("el_{}", self.next_id)
+    }
+
+    fn sandbox_record(&self, id: &str, state: &str, choice: Option<&str>) -> Value {
+        let request = &self.sandbox_requests[id]["sandbox_escape"];
+        let mut record = json!({
+            "kind": "sandbox_escape",
+            "state": state,
+            "sandbox_escape": request,
+        });
+        if let Some(choice) = choice {
+            record["answered_choice_id"] = json!(choice);
+        }
+        record
+    }
 }
 
 // Accept only declared fields, correct types, absolute paths, nonblank strings
@@ -559,6 +579,9 @@ impl FakeState {
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum FakeAccessRequest {
+    SandboxEscape {
+        sandbox_escape: super::sandbox_escape::CardFields,
+    },
     ToolPermission {
         call_key: String,
         tool: String,
@@ -594,6 +617,11 @@ impl FakeAccessRequest {
             .map_err(|error| fake_refusal("elicitation_invalid_request", &error.to_string()))?;
         let invalid = |message| fake_refusal("elicitation_invalid_request", message);
         match &request {
+            Self::SandboxEscape { sandbox_escape } => {
+                sandbox_escape
+                    .validate()
+                    .map_err(|message| invalid(message))?;
+            }
             Self::MacosPermission {
                 folder,
                 program,
@@ -716,6 +744,19 @@ impl FakeCingulate {
         match method {
             "consent.request" => {
                 let key = match FakeAccessRequest::decode(params)? {
+                    FakeAccessRequest::SandboxEscape { sandbox_escape } => {
+                        let key = sandbox_escape.call_key;
+                        let id = match state.asks.get(&key) {
+                            Some(id) => id.clone(),
+                            None => {
+                                let id = state.new_escape_id();
+                                state.asks.insert(key, id.clone());
+                                id
+                            }
+                        };
+                        state.sandbox_requests.insert(id.clone(), params.clone());
+                        return Ok(Some(json!({"elicitation_id":id})));
+                    }
                     FakeAccessRequest::ToolPermission { call_key, .. } => call_key,
                     FakeAccessRequest::MacosPermission {
                         folder, program, ..
@@ -761,6 +802,9 @@ impl FakeCingulate {
                     return Ok(Some(answer.clone()));
                 }
                 if state.withdrawn.contains(id) {
+                    if id.starts_with("el_") {
+                        return Ok(Some(state.sandbox_record(id, "withdrawn", None)));
+                    }
                     return Ok(Some(
                         json!({"state":"refused:access_withdrawn","outcome":"access_withdrawn","code":"access_withdrawn"}),
                     ));
@@ -776,11 +820,29 @@ impl FakeCingulate {
                     if let Some(answer) = state.answers.get(id).cloned() {
                         return Ok(Some(answer));
                     }
+                    if id.starts_with("el_") {
+                        let record = state.sandbox_record(id, "withdrawn", None);
+                        state.withdrawn.insert(id.to_string());
+                        return Ok(Some(record));
+                    }
                     state.withdrawn.insert(id.to_string());
                 }
                 Ok(Some(
                     json!({"state":"refused:access_withdrawn","outcome":"access_withdrawn","code":"access_withdrawn"}),
                 ))
+            }
+            "consent.report_execution" => {
+                if let Some(code) = state.report_refusal.clone() {
+                    return Err(fake_refusal(&code, "execution report refused"));
+                }
+                let id = params["elicitation_id"].as_str().unwrap();
+                let mut record = state
+                    .answers
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| state.sandbox_record(id, "answered", Some("run_once")));
+                record["execution"] = params["execution"].clone();
+                Ok(Some(record))
             }
             _ => Ok(Some(
                 json!({"state": "refused:access_withdrawn", "outcome": "access_withdrawn", "code": "access_withdrawn"}),
@@ -824,6 +886,14 @@ impl ConsentTransport for SharedFake {
                 // An open ask long-polls until it settles or the wait ends.
                 fake.state.lock().unwrap().calls.pop();
                 if Instant::now() >= end {
+                    let id = params["elicitation_id"].as_str().unwrap_or_default();
+                    if id.starts_with("el_") {
+                        break fake
+                            .state
+                            .lock()
+                            .unwrap()
+                            .sandbox_record(id, "pending", None);
+                    }
                     break json!({"state": "pending:head"});
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -6412,129 +6482,7 @@ fn consent_vectors_settled_allow_without_answered_by_is_the_head() {
 #[path = "consent_scope_stamp_vector_tests.rs"]
 mod scope_stamp_vectors;
 
-fn jail_context(root: &Path, sandbox: bool) -> AppContext {
-    let mut config = crate::config::Config::default();
-    config.project_root = Some(root.to_path_buf());
-    config.storage_dir = Some(root.join(".store"));
-    config.sandbox.profile.worker = crate::config::SandboxMode::Strict;
-    config.sandbox.profile.head = if sandbox {
-        crate::config::SandboxMode::Strict
-    } else {
-        crate::config::SandboxMode::Off
-    };
-    crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config)
-}
-
-#[test]
-fn consent_worker_jail_never_runs_a_shell_unconfined() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("worktree");
-    let task = dir.path().join("task").join("io");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::create_dir_all(&task).unwrap();
-    let ctx = jail_context(&root, false);
-    let principal = AuthenticatedPrincipal::RouteBind {
-        trust: PrincipalTrust::FirstParty,
-        route_channel: 41,
-        route_epoch: 1,
-        project_root: root.clone(),
-        harness: "runner".into(),
-        session_id: "worker".into(),
-        principal_id: Some("reserved:broca".into()),
-    };
-    let resolve = |tier| {
-        resolve_sandbox_spawn(
-            &ctx,
-            &principal,
-            tier,
-            SandboxTaskKind::BashForeground,
-            &task,
-            None,
-        )
-    };
-    // A head (no jail) keeps the user's choice: sandbox off runs unsandboxed.
-    assert!(matches!(
-        resolve(RequestedSandboxTier::Disabled),
-        SpawnPlan::Unsandboxed
-    ));
-    for mode in [
-        crate::config::SandboxMode::Relaxed,
-        crate::config::SandboxMode::Strict,
-    ] {
-        ctx.update_config(|config| config.sandbox.profile.worker = mode);
-        with_worker_jail(true, || {
-            // The worker profile is independent of the head profile. Windows
-            // relaxed is explicitly unenforced; strict must still fail closed.
-            let native = resolve(RequestedSandboxTier::Native);
-            #[cfg(windows)]
-            {
-                assert!(!native.is_native_launcher(), "{native:?}");
-                match mode {
-                    crate::config::SandboxMode::Relaxed => {
-                        assert_eq!(native, SpawnPlan::RelaxedUnenforced);
-                    }
-                    crate::config::SandboxMode::Strict => {
-                        assert_eq!(native.refusal_code(), Some("sandbox_unavailable"));
-                    }
-                    crate::config::SandboxMode::Off => unreachable!(),
-                }
-            }
-            // macOS/Linux workers must use confinement or refuse the shell.
-            #[cfg(not(windows))]
-            assert!(
-                native.is_native_launcher() || native.refusal_code() == Some("sandbox_unavailable"),
-                "{native:?}"
-            );
-            if let SpawnPlan::Launcher { profile, .. } = &native {
-                assert_eq!(profile.mode, mode);
-                if mode == crate::config::SandboxMode::Strict {
-                    // Writes are confined to the worktree: the directory holding it
-                    // (and the sibling worktrees in it) is not writable.
-                    let worktree = root.canonicalize().unwrap();
-                    let parent = worktree.parent().unwrap();
-                    assert!(profile.writable_roots.contains(&worktree), "{profile:?}");
-                    assert!(
-                        !profile
-                            .writable_roots
-                            .iter()
-                            .any(|writable| parent.starts_with(writable)),
-                        "{profile:?}"
-                    );
-                }
-            }
-            for tier in [RequestedSandboxTier::Disabled, RequestedSandboxTier::Host] {
-                assert_eq!(resolve(tier).refusal_code(), Some("sandbox_unavailable"));
-            }
-            let untrusted = AuthenticatedPrincipal::RouteBind {
-                trust: PrincipalTrust::Untrusted,
-                route_channel: 41,
-                route_epoch: 1,
-                project_root: root.clone(),
-                harness: "runner".into(),
-                session_id: "worker".into(),
-                principal_id: None,
-            };
-            // Untrusted routes now run under strict confinement instead of being
-            // rejected solely for being untrusted. They must never inherit relaxed
-            // or off from the role profile.
-            let untrusted_plan = resolve_sandbox_spawn(
-                &ctx,
-                &untrusted,
-                RequestedSandboxTier::Native,
-                SandboxTaskKind::BashForeground,
-                &task,
-                None,
-            );
-            match untrusted_plan {
-                SpawnPlan::Launcher { profile, .. } => {
-                    assert_eq!(profile.mode, crate::config::SandboxMode::Strict);
-                }
-                plan => assert_eq!(plan.refusal_code(), Some("sandbox_unavailable")),
-            }
-        });
-    }
-    assert!(!crate::sandbox_spawn::worker_jail_active());
-}
+include!("consent_worker_jail_tests.rs");
 
 #[cfg(unix)]
 static RERUN_STARTED: AtomicBool = AtomicBool::new(false);
@@ -8435,5 +8383,3 @@ use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
 #[cfg(test)]
 #[cfg(not(windows))]
 use aft_engine::test_bridge::bash_remote::BgTaskTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::bash_remote::SpawnPlanTestExt as _;

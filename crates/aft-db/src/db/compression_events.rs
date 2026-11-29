@@ -1385,6 +1385,12 @@ pub(crate) fn run_write_chores(db: &std::sync::Mutex<crate::db::TrackedConnectio
         }),
     );
     report(
+        "sandbox escape record",
+        crate::db::maintenance_write(db, budget, |conn| {
+            crate::db::sandbox_escape_records::sweep(conn, now_ms).map(|_| ())
+        }),
+    );
+    report(
         "codemode runner snapshot",
         crate::db::maintenance_write(db, budget, |conn| {
             crate::db::codemode_owners::sweep(conn, now_ms)

@@ -1,0 +1,136 @@
+{
+  "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "command": {
+        "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+        "type": "string"
+      },
+      "timeout": {
+        "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "workdir": {
+        "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+        "type": "string"
+      },
+      "description": {
+        "description": "Human-readable description shown in UI (5-10 words)",
+        "type": "string"
+      },
+      "wait": {
+        "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+        "type": "boolean"
+      },
+      "sandbox": {
+        "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
+        "type": "string",
+        "const": "host"
+      },
+      "background": {
+        "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+        "type": "boolean"
+      },
+      "compressed": {
+        "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+        "type": "boolean"
+      },
+      "pty": {
+        "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+        "type": "boolean"
+      },
+      "ptyRows": {
+        "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 60
+      },
+      "ptyCols": {
+        "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 140
+      }
+    },
+    "required": [
+      "command",
+      "description"
+    ]
+  },
+  "b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "command": {
+        "description": "Shell command to execute. Supports pipes, redirection, and normal shell syntax.",
+        "type": "string"
+      },
+      "timeout": {
+        "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window moves to the background as a task that won't wake you, so wait on it with bash_watch; wait:true disables promotion and remains inline until completion, the timeout, or the worker wait limit. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "workdir": {
+        "description": "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
+        "type": "string"
+      },
+      "description": {
+        "description": "Human-readable description shown in UI (5-10 words)",
+        "type": "string"
+      },
+      "wait": {
+        "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+        "type": "boolean"
+      },
+      "sandbox": {
+        "description": "Request one-command approval to run unsandboxed on the host; use only when native sandboxing blocks required work, and note that it is a no-op when sandboxing is disabled.",
+        "type": "string",
+        "const": "host"
+      },
+      "background": {
+        "description": "When true, spawn the command in the background and return a taskId for bash_status/bash_kill instead of waiting for completion. Defaults to false. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+        "type": "boolean"
+      },
+      "compressed": {
+        "description": "When true or omitted, return compressed output with noisy terminal control sequences reduced. Set to false for raw output.",
+        "type": "boolean"
+      },
+      "pty": {
+        "description": "When true, spawn the command in a real PTY for interactive programs (python/node/bash REPLs, vim). Implies background: true automatically. Inspect with bash_status({ taskId, outputMode: \"screen\" }) and drive interactively with bash_write — its input accepts either a string OR an array like [ \"iHello\", { key: \"esc\" }, \":wq\", { key: \"enter\" } ] for atomic text+key sequences.",
+        "type": "boolean"
+      },
+      "ptyRows": {
+        "description": "PTY terminal height in rows — ignored when pty is false. Defaults to 24 when pty: true. Minimum 1, maximum 60.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 60
+      },
+      "ptyCols": {
+        "description": "PTY terminal width in columns — ignored when pty is false. Defaults to 80 when pty: true. Minimum 1, maximum 140.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 140
+      },
+      "runon": {
+        "type": "string",
+        "description": "Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add \",net\" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` for a Rust build."
+      },
+      "return_paths": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "maxItems": 64,
+        "description": "With runon: up to 64 files to copy back from the build server after the command, as paths relative to workdir inside the project (up to 128 MiB in total). Each verified file replaces the local file at the same path; the result lists every path as returned or not returned, with the reason."
+      }
+    },
+    "required": [
+      "command",
+      "description"
+    ]
+  }
+}

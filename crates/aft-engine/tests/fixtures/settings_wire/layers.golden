@@ -122,8 +122,8 @@
 /revision_reads: all
 /sandbox: all
 /sandbox/profile: all
-/sandbox/profile/head: raise_only ["off","relaxed","strict"]
-/sandbox/profile/worker: raise_only ["off","relaxed","strict"]
+/sandbox/profile/head: raise_only ["off","credentials","standard","strict"]
+/sandbox/profile/worker: raise_only ["off","credentials","standard","strict"]
 /sandbox/read_deny: user
 /sandbox/read_deny/*: user
 /sandbox/write_allow: user

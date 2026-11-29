@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
+mod bubblewrap;
+#[cfg(target_os = "linux")]
 mod landlock_backend;
 #[cfg(any(target_os = "macos", test))]
 mod seatbelt;
@@ -94,6 +96,20 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
         if args.command.is_empty() {
             return Err(SandboxLaunchError::usage("missing target command after --"));
         }
+        #[cfg(target_os = "linux")]
+        if args.bwrap_inner {
+            let setup =
+                if args.remote_strict || args.profile_file.is_some() || args.profile_json.is_some()
+                {
+                    Err(SandboxLaunchError::unavailable(
+                        "--bwrap-inner accepts only a local descriptor-backed profile",
+                    ))
+                } else {
+                    bubblewrap::apply_inner(&args)
+                };
+            report_failure(&args, setup)?;
+            return exec_target(&args.command);
+        }
 
         let source_count = usize::from(args.profile_fd.is_some())
             + usize::from(args.profile_file.is_some())
@@ -127,6 +143,10 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
             .canonicalize_for_launch()
             .map_err(|error| SandboxLaunchError::unavailable(error.to_string()));
         let applied = profile.and_then(|profile| {
+            #[cfg(target_os = "linux")]
+            if !args.remote_strict && profile.linux_mounts.is_some() {
+                return bubblewrap::launch(&args, profile);
+            }
             // Seal while still privileged: confinement must not be able to
             // block descriptor flag changes. CLOEXEC keeps this launcher’s
             // error write available but closes the channel in the target.
@@ -143,17 +163,7 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
             }
             apply_sandbox(&profile)
         });
-        if let Err(error) = applied {
-            if error.exit_code == SANDBOX_UNAVAILABLE_EXIT_CODE {
-                if let Some(path) = args.failure_marker.as_deref() {
-                    let _ = write_failure_marker(path);
-                }
-                if let Some(fd) = args.failure_fd {
-                    let _ = write_failure_fd(fd);
-                }
-            }
-            return Err(error);
-        }
+        report_failure(&args, applied)?;
         exec_target(&args.command)
     }
 }
@@ -161,6 +171,8 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Debug, Default)]
 struct LaunchArgs {
+    #[cfg(target_os = "linux")]
+    bwrap_inner: bool,
     #[cfg(feature = "test-timing-hooks")]
     start_gate: Option<PathBuf>,
     profile_fd: Option<i32>,
@@ -184,6 +196,11 @@ impl LaunchArgs {
         let mut parsed = Self::default();
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
+            #[cfg(target_os = "linux")]
+            if arg == "--bwrap-inner" {
+                parsed.bwrap_inner = true;
+                continue;
+            }
             #[cfg(feature = "test-timing-hooks")]
             if arg == "--test-start-gate" {
                 parsed.start_gate = Some(PathBuf::from(args.next().ok_or_else(|| {
@@ -300,7 +317,7 @@ fn read_profile_json(value: &str) -> Result<SandboxProfile, SandboxLaunchError> 
 }
 
 #[cfg(unix)]
-fn read_profile(fd: RawFd) -> Result<SandboxProfile, SandboxLaunchError> {
+fn read_profile<T: serde::de::DeserializeOwned>(fd: RawFd) -> Result<T, SandboxLaunchError> {
     // Validate first because constructing `File` ownership from a closed raw
     // descriptor triggers Rust's IO-safety abort instead of a recoverable error.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
@@ -346,6 +363,30 @@ fn read_profile_file(path: &Path) -> Result<SandboxProfile, SandboxLaunchError> 
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn report_failure(
+    args: &LaunchArgs,
+    setup: Result<(), SandboxLaunchError>,
+) -> Result<(), SandboxLaunchError> {
+    if setup
+        .as_ref()
+        .is_err_and(|error| error.exit_code == SANDBOX_UNAVAILABLE_EXIT_CODE)
+    {
+        if let Some(path) = args.failure_marker.as_deref() {
+            let _ = write_failure_marker(path);
+        }
+        if let Some(fd) = args.failure_fd {
+            #[cfg(target_os = "linux")]
+            if args.bwrap_inner {
+                let _ = bubblewrap::mark_inner_failure(fd);
+                return setup;
+            }
+            let _ = write_failure_fd(fd);
+        }
+    }
+    setup
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn write_failure_marker(path: &Path) -> std::io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -358,6 +399,11 @@ fn write_failure_marker(path: &Path) -> std::io::Result<()> {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn write_failure_fd(fd: RawFd) -> std::io::Result<()> {
+    write_marker_fd(fd, b"sandbox_unavailable")
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_marker_fd(fd: RawFd, marker: &[u8]) -> std::io::Result<()> {
     // Validate first: building a `File` from a closed descriptor aborts
     // under Rust's IO-safety checks instead of returning an error.
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
@@ -366,7 +412,7 @@ fn write_failure_fd(fd: RawFd) -> std::io::Result<()> {
     // SAFETY: the descriptor is open and belongs to the supervising caller;
     // ManuallyDrop leaves it open so this write does not close it.
     let mut file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    file.write_all(b"sandbox_unavailable")
+    file.write_all(marker)
 }
 
 #[cfg(unix)]
@@ -402,6 +448,11 @@ fn apply_sandbox(profile: &SandboxProfile) -> Result<(), SandboxLaunchError> {
     seatbelt::apply(profile).map_err(|error| {
         SandboxLaunchError::unavailable(format!("failed to apply Seatbelt profile: {error}"))
     })?;
+    if profile.mode == aft::config::SandboxMode::Credentials
+        && profile.worker_gh_fence == Some(aft::sandbox_profile::WorkerGhFence::Unenforced)
+    {
+        eprintln!("sandbox-launch: profile=credentials unenforced=[operator gh fence: unenforced (credentials profile)]");
+    }
     verify_worker_gh_fence(profile)
 }
 
@@ -499,7 +550,11 @@ fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::Appli
     } else {
         ""
     };
-    if profile.mode == aft::config::SandboxMode::Relaxed {
+    // Both modes currently use the same allow-by-default Landlock policy.
+    if matches!(
+        profile.mode,
+        aft::config::SandboxMode::Standard | aft::config::SandboxMode::Credentials
+    ) {
         let mut denies = Vec::new();
         if profile.worker_jail {
             denies.push("session_dbus_keyring".to_string());
@@ -519,12 +574,15 @@ fn emit_linux_warning(profile: &SandboxProfile, applied: landlock_backend::Appli
             denies.push(format!("read:{}*", path.display()));
             denies.push(format!("write:{}*", path.display()));
         }
-        // Relaxed Linux cannot deny the gh-shim canary, so the shim
+        // The allow-by-default Landlock policy cannot deny the gh-shim canary, so the shim
         // cannot recognize this worker shell. Say so with the other denies.
         if profile.worker_gh_fence == Some(aft::sandbox_profile::WorkerGhFence::Unenforced) {
-            denies.push("operator gh fence: unenforced (relaxed profile)".to_string());
+            denies.push(format!(
+                "operator gh fence: unenforced ({} profile)",
+                profile.mode
+            ));
         }
-        eprintln!("sandbox-launch: profile=relaxed unenforced=[{}] (Landlock cannot subtract denies from default-allow root grants){session_bus_reason}", denies.join(","));
+        eprintln!("sandbox-launch: profile={} unenforced=[{}] (Landlock cannot subtract denies from default-allow root grants){session_bus_reason}", profile.mode, denies.join(","));
         return;
     }
     let write_roots = profile.write_allow_roots();

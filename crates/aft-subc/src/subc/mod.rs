@@ -10663,6 +10663,13 @@ async fn handle_tool_call_with_capabilities(
         executor
             .actor_context(&identity.root)
             .and_then(|ctx| ctx.database_runtime_refusal(&request_id, &bare_name))
+    })
+    .or_else(|| {
+        matches!(bare_name.as_str(), "bash" | "powershell")
+            .then(|| {
+                consent::sandbox_escape::preflight_response(&identity, &request_id, &arguments)
+            })
+            .flatten()
     }) {
         let text = crate::subc_format::format_response_with_context(
             &bare_name,
@@ -10682,17 +10689,7 @@ async fn handle_tool_call_with_capabilities(
         return send_reliable_writer_frame(tx, metrics, response_frame, "tool response").await;
     }
 
-    let requests_host = matches!(bare_name.as_str(), "bash" | "powershell")
-        && arguments
-            .get("sandbox")
-            .or_else(|| {
-                arguments
-                    .get("params")
-                    .and_then(|params| params.get("sandbox"))
-            })
-            .and_then(Value::as_str)
-            == Some("host");
-    if matches!(bind_trust, BindTrust::Untrusted) && requests_host {
+    if matches!(bind_trust, BindTrust::Untrusted) && bash::requests_host(&bare_name, &arguments) {
         let response = Response::error(
             request_id.clone(),
             "sandbox_escalation_denied",

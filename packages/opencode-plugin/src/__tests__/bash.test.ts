@@ -253,6 +253,8 @@ describe("OpenCode bash adapter", () => {
     expect(safeParse(bash.args.wait, true).success).toBe(true);
     expect(safeParse(bash.args.sandbox, "host").success).toBe(true);
     expect(safeParse(bash.args.sandbox, "native").success).toBe(false);
+    expect(safeParse(bash.args.escape_sandbox, "Use the saved login once").success).toBe(true);
+    expect(safeParse(bash.args.escape_sandbox, 42).success).toBe(false);
     expect(safeParse(bash.args.background, true).success).toBe(true);
     expect(safeParse(bash.args.compressed, false).success).toBe(true);
     expect(safeParse(bash.args.ptyRows, 50).success).toBe(true);
@@ -284,6 +286,18 @@ describe("OpenCode bash adapter", () => {
       };
       expect(jsonSchema.description?.length).toBeGreaterThan(20);
     }
+  });
+
+  test("forwards the one-time escape reason to AFT", async () => {
+    const { calls, tool: bash } = createHarness(() => ({ success: true, output: "done" }));
+    await bash.execute(
+      { command: "pwd", escape_sandbox: "Use the saved login once" },
+      createMockSdkContext(),
+    );
+    expect(calls[0]?.params).toMatchObject({
+      command: "pwd",
+      escape_sandbox: "Use the saved login once",
+    });
   });
 
   test("bash runon schema and guidance are absent without available remote execution", () => {
@@ -460,6 +474,7 @@ describe("OpenCode bash adapter", () => {
       "timeout",
       "workdir",
       "description",
+      "escape_sandbox",
       "compressed",
     ]);
     expect(bash.args.wait).toBeUndefined();

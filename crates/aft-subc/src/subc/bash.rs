@@ -8,6 +8,19 @@ mod keepalive_wait_tests;
 
 use super::*;
 
+pub(super) fn requests_host(tool: &str, arguments: &Value) -> bool {
+    matches!(tool, "bash" | "powershell")
+        && arguments
+            .get("sandbox")
+            .or_else(|| {
+                arguments
+                    .get("params")
+                    .and_then(|params| params.get("sandbox"))
+            })
+            .and_then(Value::as_str)
+            == Some("host")
+}
+
 #[derive(Clone)]
 pub(super) struct BashWaitCancel {
     pub(super) keepalive: Option<crate::tool_progress::Progress>,
@@ -2043,16 +2056,23 @@ pub(super) fn submit_deferred_bash(
 ) {
     let reply_budget = reply_budget.into();
     metrics.set_bash_unanswered_deadline(route, corr, reply_budget.deadline);
-    let program = super::secret_consent::current_identity().filter(|identity| {
-        identity
-            .run_owner
-            .as_ref()
-            .is_some_and(|owner| matches!(owner.kind, super::codemode::RunKind::Agent { .. }))
-            && matches!(
-                super::access_grants::ask_route(identity),
-                crate::access_policy::AskRoute::Consent { .. }
-            )
-    });
+    let escape = super::consent::sandbox_escape::argument(&arguments).is_some();
+    let program =
+        super::secret_consent::current_identity().filter(|identity| {
+            (escape
+                && super::consent::sandbox_escape::preflight_response(
+                    identity,
+                    &request_id,
+                    &arguments,
+                )
+                .is_none())
+                || (identity.run_owner.as_ref().is_some_and(|owner| {
+                    matches!(owner.kind, super::codemode::RunKind::Agent { .. })
+                }) && matches!(
+                    super::access_grants::ask_route(identity),
+                    crate::access_policy::AskRoute::Consent { .. }
+                ))
+        });
     if let Some(identity) = program.filter(|_| permissions_granted.is_none()) {
         let executor = executor.clone();
         let completion_tx = completion_tx.clone();
@@ -2184,8 +2204,13 @@ pub(super) fn submit_deferred_bash(
             };
             let _claim = metrics.held_bash_calls.insert(route, corr);
             held.shell_claim = Some(_claim.clone());
-            if first.0.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED
-                && call_key.is_some()
+            if matches!(
+                first.0.data["code"].as_str(),
+                Some(
+                    crate::protocol::ERROR_PERMISSION_REQUIRED
+                        | aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+                )
+            ) && call_key.is_some()
             {
                 if super::consent::persist_permission_hold(&held)
                     .await

@@ -8,24 +8,31 @@
 //! bubblewrap or another tool's sandbox. A standalone user there must keep gh
 //! passthrough.
 //!
-//! The marker is a canary file at a fixed path under the account's default AFT
-//! storage. Only the worker-jail profile denies reading it. The path comes from
-//! the password database (and `$HOME`), never from a variable a worker could
-//! point somewhere readable. It is not secret: a same-uid shim can find it, and
-//! so can the worker. Security rests on the kernel deny alone. The jail denies
-//! reads and writes of the canary directory, so the worker can neither make the
-//! canary readable nor delete, rename or replace it.
+//! Strict and Seatbelt use a fixed canary under the account's default AFT
+//! storage. Linux Standard with bubblewrap uses a fixed per-UID anchor without
+//! depending on a writable home. Only the worker jail denies reading its marker.
+//! Neither marker is secret: the shim and the worker can both name it. The
+//! kernel deny prevents the worker from reading or replacing it.
 //!
 //! Head shells (the operator's own agent) never deny the canary; their profiles
 //! grant reading it, so a sandboxed head keeps v19 passthrough.
 //!
-//! The fence applies only to strict Linux/macOS and relaxed macOS workers.
-//! Off workers, relaxed Linux and Windows have no proven canary fence; their
+//! The fence applies to Strict, Standard Seatbelt and Standard bubblewrap.
+//! Off workers, Standard Landlock and Windows have no proven canary fence; their
 //! ticket/environment checks alone do not survive a worker clearing its env.
 //! A canary gates this shim, not a directly executed upstream gh or credential
 //! services such as the macOS keychain. Those need independent confinement.
 
 use std::path::{Path, PathBuf};
+
+#[cfg(target_os = "linux")]
+mod linux_standard;
+
+/// Prepare the stable marker used only by an enforcing Linux Standard worker.
+#[cfg(target_os = "linux")]
+pub fn prepare_linux_standard() -> Result<PathBuf, String> {
+    linux_standard::prepare()
+}
 
 /// Directory, relative to an account home, that holds only the canary. It sits
 /// in AFT's default storage root, `~/.local/share/cortexkit/aft`, even when the
@@ -402,6 +409,8 @@ pub fn diagnostics() -> String {
     for home in candidate_homes() {
         lines.push(probe(&path_for_home(&home)).detail);
     }
+    #[cfg(target_os = "linux")]
+    lines.push(probe(&linux_standard::marker_path()).detail);
     lines.join("; ")
 }
 
@@ -435,6 +444,10 @@ pub(crate) fn inside_worker_jail_with_no_new_privs(result: i32) -> bool {
 }
 
 fn denied_candidate() -> bool {
+    #[cfg(target_os = "linux")]
+    if linux_standard::denied(&linux_standard::marker_path()) {
+        return true;
+    }
     candidate_homes()
         .iter()
         .any(|home| access(&path_for_home(home)) == CanaryAccess::Denied)
@@ -489,6 +502,15 @@ pub fn with_test_homes<R>(homes: Vec<PathBuf>, run: impl FnOnce() -> R) -> R {
 /// jail must deny this canary. A jail that cannot is refused, never run
 /// unfenced.
 pub fn verify_denied_after_apply(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if path == linux_standard::marker_path()
+        && !(linux_standard::denied(path) && linux_standard::mounted_read_only(path))
+    {
+        return Err(format!(
+            "the worker jail does not deny its gh-shim canary {}; refusing to start an unfenced worker shell",
+            path.display()
+        ));
+    }
     match access(path) {
         CanaryAccess::Denied => Ok(()),
         other => Err(format!(

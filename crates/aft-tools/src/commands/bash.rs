@@ -52,6 +52,8 @@ struct BashParams {
     #[serde(default)]
     sandbox: Option<BashSandbox>,
     #[serde(default)]
+    escape_sandbox: Option<String>,
+    #[serde(default)]
     shell: crate::bash_background::BashShell,
     #[serde(default)]
     permissions_granted: Vec<String>,
@@ -127,6 +129,34 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         .is_some();
     let _runon_timings =
         remote_requested.then(|| crate::bash_background::RunonTimingScope::start(launch_started));
+    if let Some(reason) = params.escape_sandbox.as_deref() {
+        if let Some(refusal) =
+            aft_engine::sandbox_spawn::sandbox_escape::validate_fields(&params.command, reason)
+        {
+            return Response::error(&req.id, refusal.code, refusal.message);
+        }
+        if remote_requested {
+            return Response::error(
+                &req.id,
+                aft_engine::sandbox_spawn::sandbox_escape::REFUSED_CODE,
+                aft_engine::sandbox_spawn::sandbox_escape::LOCAL_ONLY,
+            );
+        }
+        if cfg!(windows) {
+            return Response::error(
+                &req.id,
+                aft_engine::sandbox_spawn::sandbox_escape::REFUSED_CODE,
+                aft_engine::sandbox_spawn::sandbox_escape::WINDOWS_REFUSED,
+            );
+        }
+        if crate::sandbox_spawn::worker_jail_active() {
+            return Response::error(
+                &req.id,
+                aft_engine::sandbox_spawn::sandbox_escape::REFUSED_CODE,
+                aft_engine::sandbox_spawn::sandbox_escape::HEAD_ONLY,
+            );
+        }
+    }
     if has_secrets && remote_requested {
         return crate::bash_background::secrets::refusal(
             &req.id,
@@ -136,7 +166,7 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
     if let Some(requirement) = sandbox_requirement {
-        let tier = if params.sandbox.is_some() {
+        let tier = if params.sandbox.is_some() || params.escape_sandbox.is_some() {
             crate::sandbox_spawn::RequestedSandboxTier::Host
         } else {
             crate::sandbox_spawn::RequestedSandboxTier::Native
@@ -409,7 +439,8 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         .unwrap_or_else(|| default_workdir(ctx));
     crate::bash_background::enter_runon_phase("permission_preflight");
     let principal = crate::sandbox_spawn::current_authenticated_principal();
-    let host_requested = matches!(params.sandbox, Some(BashSandbox::Host));
+    let host_requested =
+        matches!(params.sandbox, Some(BashSandbox::Host)) || params.escape_sandbox.is_some();
     if host_requested && !crate::sandbox_spawn::principal_is_first_party(&principal) {
         return Response::error(
             &req.id,
@@ -542,22 +573,52 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     return Response::error(&req.id, "sandbox_escalation_denied", error);
                 }
             };
+            if params.escape_sandbox.is_some()
+                && crate::sandbox_spawn::sandbox_escape::retain_host_escalation_for_escape(
+                    ctx, &grant_id,
+                )
+                .is_err()
+            {
+                return Response::error(
+                    &req.id,
+                    aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE_CODE,
+                    aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE,
+                );
+            }
             if let Some(snapshot) = snapshot {
                 crate::sandbox_spawn::save_provider_approval(ctx, &grant_id, snapshot);
             }
-            return Response::error_with_data(
-                &req.id,
-                ERROR_PERMISSION_REQUIRED,
-                "bash command requires host escalation approval",
-                json!({
-                    "asks": [{
-                        "kind": "escalation",
-                        "command": params.command,
-                        "cwd": cwd,
-                        "grant_id": grant_id,
-                    }]
-                }),
-            );
+            return if let Some(reason) = params.escape_sandbox.clone() {
+                let plan = aft_engine::sandbox_spawn::sandbox_escape::EscapePlan {
+                    grant_id,
+                    command: params.command.clone(),
+                    cwd,
+                    shell: shell_path,
+                    escapes_level: crate::sandbox_spawn::effective_sandbox_mode(ctx, &principal),
+                    background: params.background || params.pty,
+                    reason,
+                };
+                Response::error_with_data(
+                    &req.id,
+                    aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE,
+                    aft_engine::sandbox_spawn::sandbox_escape::APPROVAL_REQUIRED,
+                    json!({"sandbox_escape": plan}),
+                )
+            } else {
+                Response::error_with_data(
+                    &req.id,
+                    ERROR_PERMISSION_REQUIRED,
+                    "bash command requires host escalation approval",
+                    json!({
+                        "asks": [{
+                            "kind": "escalation",
+                            "command": params.command,
+                            "cwd": cwd,
+                            "grant_id": grant_id,
+                        }]
+                    }),
+                )
+            };
         }
     }
     // Only first-party strict requests may defer approval until the resolved
@@ -3129,7 +3190,7 @@ mod tests {
     #[test]
     fn relaxed_worker_outside_rm_requires_approval() {
         assert_worker_outside_rm_asks(
-            crate::config::SandboxMode::Relaxed,
+            crate::config::SandboxMode::Standard,
             crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty,
         );
     }
@@ -3147,7 +3208,7 @@ mod tests {
     #[test]
     fn untrusted_worker_outside_rm_requires_approval() {
         assert_worker_outside_rm_asks(
-            crate::config::SandboxMode::Relaxed,
+            crate::config::SandboxMode::Standard,
             crate::sandbox_spawn::AuthenticatedPrincipal::RouteBind {
                 trust: crate::sandbox_spawn::PrincipalTrust::Untrusted,
                 route_channel: 9,
@@ -3197,7 +3258,7 @@ mod tests {
             config.bash_permissions = true;
         });
         let request = spawn_test_request("strict-uncontained", "rm /outside-project/file", false);
-        for mode in [SandboxMode::Off, SandboxMode::Relaxed] {
+        for mode in [SandboxMode::Off, SandboxMode::Standard] {
             let plan = worker_permission_test_plan(mode, project.path(), storage.path());
             let response = with_worker_jail(true, || {
                 with_spawn_plan_for_test(plan, || handle(&request, &ctx))

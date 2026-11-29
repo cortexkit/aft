@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-fn git_controls(dir: &Path) -> [PathBuf; 3] {
-    ["config", "config.worktree", "hooks"].map(|name| dir.join(name))
+fn git_controls(dir: &Path) -> [PathBuf; 4] {
+    ["config", "config.worktree", "hooks", "info/attributes"].map(|name| dir.join(name))
 }
 
 fn aft_controls(root: &Path) -> [PathBuf; 2] {

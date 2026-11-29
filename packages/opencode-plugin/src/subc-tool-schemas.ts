@@ -255,12 +255,14 @@ export function buildSubcToolSchemas(
   // The powershell entry is always generated; whether it is advertised is
   // decided per host when the Rust manifest is served (only where pwsh runs).
   // It never carries `runon`: the remote runner runs bash, not PowerShell.
+  const powershellProperties = { ...bashProperties };
+  delete powershellProperties.escape_sandbox;
   const powershellSchema = {
     ...bashSchema,
     properties: {
-      ...bashProperties,
+      ...powershellProperties,
       description: {
-        ...(bashProperties.description as Record<string, unknown>),
+        ...(powershellProperties.description as Record<string, unknown>),
         description:
           "Short 5-10 word human-readable summary shown in OpenCode UI metadata instead of raw shell syntax.",
       },
