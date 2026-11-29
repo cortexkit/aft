@@ -9512,6 +9512,24 @@ mod tests {
     }
 
     #[test]
+    fn nix_signature_comma_collapse_spares_indented_string_escapes() {
+        // `'''`, `''$`, and `''\x` escape a character and leave the indented
+        // string open. The significant space before the comma is string
+        // content, so the fold must not collapse it.
+        for default in [r#"''a''' , b''"#, r#"''a''$ , b''"#, r#"''a''\x , b''"#] {
+            let source = format!("{{ f = {{ x ? {default} }}: x; }}\n");
+            let symbols = nix_symbols(&source);
+            let f = symbols.iter().find(|symbol| symbol.name == "f").unwrap();
+            let expected = format!("f = {{ x ? {default} }}:");
+            assert_eq!(
+                f.signature.as_deref(),
+                Some(expected.as_str()),
+                "an indented-string escape must not end the string"
+            );
+        }
+    }
+
+    #[test]
     fn nix_flake_outline_nests_outputs_one_level() {
         let source = "{\n  outputs = inputs@{ self, nixpkgs }: {\n    devShells.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.mkShell { };\n  };\n}\n";
         let symbols = nix_symbols(source);

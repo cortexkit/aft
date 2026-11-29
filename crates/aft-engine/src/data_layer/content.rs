@@ -1429,6 +1429,18 @@ mod tests {
         format!("{}{inner}{}", open.repeat(NESTING), close.repeat(NESTING))
     }
 
+    /// Fails loudly when a generated Nix fixture is malformed: tree-sitter's
+    /// error recovery can otherwise keep a walker test green on a shape it
+    /// never actually parses.
+    fn assert_nix_fixture_parses_clean(source: &str) {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&crate::parser::grammar_for(LangId::Nix).unwrap())
+            .expect("nix grammar loads");
+        let tree = parser.parse(source, None).expect("parse nix source");
+        assert!(!tree.root_node().has_error(), "fixture must parse clean");
+    }
+
     /// Extracts `source`, named `path`, on a thread with a 2 MiB stack, and
     /// fails the test if extraction errs. Store scans extract on the file
     /// walker's threads, whose stacks are 2 MiB; a walk that recursed once
@@ -1507,7 +1519,9 @@ mod tests {
                 format!("let flag_{level} = true; in {source}")
             };
         }
-        let names = extract_names_on_a_small_stack("deep.nix", format!("{source}\n"));
+        let source = format!("{source}\n");
+        assert_nix_fixture_parses_clean(&source);
+        let names = extract_names_on_a_small_stack("deep.nix", source);
         assert!(names.iter().any(|name| name == "deep"), "{names:?}");
     }
 
@@ -1531,9 +1545,10 @@ mod tests {
         // itself is oracled where no cap has run yet, in
         // nix_deep_formal_comment_strips_below_the_window_in_the_parser.
         let source = format!(
-            "{{ f = {{ x ? ( # outer\n{} ): x; }}\n",
+            "{{ f = {{ x ? ( # outer\n{} ) }}: x; }}\n",
             nested("(", "# c\n1", ")")
         );
+        assert_nix_fixture_parses_clean(&source);
         let outline = extract_outline_on_a_small_stack("deep_formal.nix", source);
         let binding = outline
             .iter()

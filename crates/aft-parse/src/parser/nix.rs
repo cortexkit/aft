@@ -204,8 +204,18 @@ fn collapse_commas_outside_strings(header: &str) -> String {
             (1, b'\\') if i + 1 < bytes.len() => i += 1,
             (1, b'"') => state = 0,
             (2, b'\'') if bytes.get(i + 1) == Some(&b'\'') => {
-                state = 0;
-                i += 1;
+                // `'''`, `''$`, and `''\x` escape one character and leave the
+                // indented string open (scanner.c scan_indented_string_fragment,
+                // mirrored by nix_string_step).
+                match bytes.get(i + 2) {
+                    Some(&b'\'') | Some(&b'$') => i += 2,
+                    Some(&b'\\') if i + 3 < bytes.len() => i += 3,
+                    Some(&b'\\') => i += 2,
+                    _ => {
+                        state = 0;
+                        i += 1;
+                    }
+                }
             }
             _ => {}
         }
