@@ -1,6 +1,19 @@
 use super::*;
 use cortexkit_role_tool_provider::catalog::schema_digest;
 
+// Local and remote bash digests from the catalogs before and after description
+// became required. The old local digest comes from df341f683a's catalog golden.
+const BASH_V1_LOCAL: &str = "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a";
+const BASH_V2_LOCAL: &str = "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0";
+const BASH_V2_REMOTE: &str = "b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629";
+
+fn head_tool(name: &str) -> &'static ServedTool {
+    served_tools(CatalogPreset::Head)
+        .iter()
+        .find(|tool| tool.catalog.name == name)
+        .unwrap()
+}
+
 fn read_tool() -> &'static CatalogTool {
     &served_tools(CatalogPreset::Worker)
         .iter()
@@ -56,6 +69,110 @@ fn outline_minor_bump_keeps_major_one_pins_live() {
     let mut call = ToolCallRequest::new("outline", json!({"target":"src/main.rs"}));
     call.schema_pin = Some(previous);
     assert_eq!(admit(&call).unwrap(), CallerRole::Head);
+}
+
+#[test]
+fn catalog_majors_do_not_exceed_the_shipped_majors() {
+    // Raising a tool's major refuses every running session that still holds
+    // the old pin until its next run, so a raise needs a planned release
+    // window agreed with the maintainers and runners that re-pin sessions.
+    // Active runs keep their tool pins until the next run.
+    let shipped: BTreeMap<String, u64> =
+        serde_json::from_str(include_str!("../shipped_majors.json")).unwrap();
+    for tool in current_pin_tools() {
+        let previous = shipped
+            .get(&tool.name)
+            .unwrap_or_else(|| panic!("{} has no recorded initial major", tool.name));
+        let current = tool.version.unwrap().major;
+        assert!(
+            current <= *previous,
+            "{} increased from major {previous} to {current}; plan a runner re-pin window first",
+            tool.name
+        );
+    }
+}
+
+fn bash_call(schema_pin: Option<String>, arguments: Value) -> ToolCallRequest {
+    let mut call = ToolCallRequest::new("bash", arguments);
+    call.preset = Some("head".into());
+    call.schema_pin = schema_pin;
+    call
+}
+
+#[test]
+fn bash_admission_accepts_old_pin_without_description() {
+    let pin = format!("tp2:bash:{BASH_V1_LOCAL}:1");
+    let call = bash_call(Some(pin), json!({"command":"printf old-bash"}));
+    assert_eq!(admit(&call).unwrap(), CallerRole::Head);
+}
+
+#[test]
+fn bash_admission_accepts_old_pin_with_description() {
+    let pin = format!("tp2:bash:{BASH_V1_LOCAL}:1");
+    let call = bash_call(
+        Some(pin),
+        json!({"command":"printf old-bash","description":"Print the bash marker"}),
+    );
+    assert_eq!(admit(&call).unwrap(), CallerRole::Head);
+}
+
+#[test]
+fn bash_admission_accepts_legacy_pins_without_description() {
+    for (digest, semantics) in [
+        (BASH_V1_LOCAL, 2),
+        (BASH_V1_LOCAL, 3),
+        (BASH_V2_LOCAL, 3),
+        (BASH_V2_REMOTE, 3),
+    ] {
+        let pin = format!("tp1:bash:{digest}:{semantics}");
+        let call = bash_call(Some(pin), json!({"command":"printf old-bash"}));
+        assert_eq!(admit(&call).unwrap(), CallerRole::Head);
+    }
+}
+
+#[test]
+fn bash_admission_only_relaxes_the_advertised_description_requirement() {
+    let served = head_tool("bash");
+    for tool in [&served.catalog, served.with_runon.as_ref().unwrap()] {
+        assert_eq!(tool.version, Some(ToolVersion::new(1, 1, 0)));
+        assert_eq!(
+            tool.input_schema["required"],
+            json!(["command", "description"])
+        );
+    }
+    let pin = served.catalog.schema_pin().encode().unwrap();
+    for pin in [None, Some(pin)] {
+        let good = bash_call(pin.clone(), json!({"command":"printf current-bash"}));
+        assert_eq!(admit(&good).unwrap(), CallerRole::Head);
+        for (arguments, field) in [
+            (json!({}), "arguments"),
+            (
+                json!({"command":"printf current-bash","description":42}),
+                "description",
+            ),
+        ] {
+            let bad = bash_call(pin.clone(), arguments);
+            let refusal = admit(&bad).unwrap_err();
+            assert_eq!(refusal.code, "invalid_request");
+            assert_eq!(refusal.detail, Some(json!({"field":field})));
+        }
+    }
+}
+
+#[test]
+fn bash_admission_refuses_the_briefly_served_major_two_pin() {
+    for digest in [BASH_V2_LOCAL, BASH_V2_REMOTE] {
+        let sent = format!("tp2:bash:{digest}:2");
+        let current = format!("tp2:bash:{digest}:1");
+        let call = bash_call(Some(sent.clone()), json!({"command":"printf old-bash"}));
+        let refusal = admit(&call).unwrap_err();
+        assert_eq!(refusal.code, "tool_major_changed");
+        assert_eq!(refusal.message, "this tool changed incompatibly");
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"tool":"bash","expected":sent,"current":current}))
+        );
+    }
 }
 
 #[test]
@@ -171,11 +288,18 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
             let pin = SchemaPin::new(&variant.name, &variant.schema_digest, variant.semantics)
                 .encode()
                 .unwrap();
-            assert_eq!(
-                SHIPPED.get(&pin),
-                Some(&variant.version.unwrap().major),
-                "{pin}"
-            );
+            // These history entries also back views of calls made with the
+            // short-lived bash major 2, even though new calls use major 1.
+            let major = if variant.name == "bash"
+                && matches!(
+                    variant.schema_digest.as_str(),
+                    BASH_V2_LOCAL | BASH_V2_REMOTE
+                ) {
+                2
+            } else {
+                variant.version.unwrap().major
+            };
+            assert_eq!(shipped_major(&pin), Some(major), "{pin}");
         }
     }
     assert_eq!(names, VERSIONS.iter().map(|(name, _)| *name).collect());

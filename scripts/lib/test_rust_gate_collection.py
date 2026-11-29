@@ -184,6 +184,9 @@ sys.exit(0)
                 target_args = ["--target-dir", result.native_target] if native_target else []
                 build = ["build", *target_args, "--features", "wasm-grammars", "-p",
                          "agent-file-tools", "--bin", "aft"]
+                tls = ["test", *target_args, "--features", "wasm-grammars", "-p",
+                       "aft-index", "--lib", "platform_verifier_tls_client_subprocess", "--quiet"]
+                self.assertIn(tls, calls)
                 self.assertIn(build, calls)
                 self.assertLess(calls.index(build), len(calls) - 1)
                 self.assertEqual(calls[-1][:1 + len(target_args)], ["test", *target_args])

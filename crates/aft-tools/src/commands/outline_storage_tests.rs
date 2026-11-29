@@ -117,7 +117,7 @@ pub fn separator() -> char {
         }
         for (from, to) in [
             ("../aft-store/src/stat.rs", "src/stat.rs"),
-            ("../aft-engine/src/data_layer/runtime.rs", "src/runtime.rs"),
+            ("../aft-index/src/data_layer/runtime.rs", "src/runtime.rs"),
             ("../aft/tests/fixtures/sample.go", "pkg/sample.go"),
         ] {
             copy(root, &crate_dir.join(from), to);
@@ -780,6 +780,4 @@ pub fn separator() -> char {
 
     #[cfg(test)]
     use aft_engine::test_bridge::display_data::CheckoutViewTestExt as _;
-    #[cfg(test)]
-    use aft_engine::test_bridge::display_data::DataCheckoutTestExt as _;
 }

@@ -1020,7 +1020,7 @@ mod bash_background {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_old_listed_awaited_cleanup_survives_an_offline_cancel_route() {
         let f = Fixture::new();
         let registry = f.ctx.bash_background();
@@ -1040,19 +1040,23 @@ mod bash_background {
         assert!(
             matches!(call(&mut calls).await, (Request::Sync(sync), None) if sync.open == [key.clone()])
         );
-        assert!(
-            matches!(call(&mut calls).await, (Request::Cancel(cancel), None) if cancel.key == key)
-        );
-        assert!(wire.listed.lock().contains(&key));
-        assert!(restarted
-            .bash_background()
-            .notice_metadata(&key)
-            .unwrap()
-            .has_pending_fallback_cancel());
+        let cancel = Request::Cancel(CancelParams {
+            instance: service.instance.clone(),
+            key: key.clone(),
+        });
+        // Observe the first attempt and a retry while the route is still down.
+        // A queued failed attempt must not count as the cancel after recovery.
+        for _ in 0..2 {
+            assert_eq!(call(&mut calls).await, (cancel.clone(), None));
+            assert!(wire.listed.lock().contains(&key));
+            assert!(restarted
+                .bash_background()
+                .notice_metadata(&key)
+                .unwrap()
+                .has_pending_fallback_cancel());
+        }
         wire.cancel_offline.store(false, Ordering::SeqCst);
-        assert!(
-            matches!(call(&mut calls).await, (Request::Cancel(cancel), None) if cancel.key == key)
-        );
+        assert_eq!(call(&mut calls).await, (cancel, None));
         tokio::time::timeout(
             Duration::from_secs(4),
             wait_for_cleanup_to_settle(restarted.bash_background(), &key),

@@ -1777,7 +1777,7 @@ export function createGithubInstaller(services: GithubInstallerHost) {
    * monorepos with nested source files.
    */
   function discoverRelevantGithubServers(projectRoot: string): Set<string> {
-    // Match crates/aft/src/lsp/registry.rs server extensions so discovery
+    // Match crates/aft-inspect/src/lsp/registry.rs server extensions so discovery
     // installs the same server kinds that Rust will select for these files.
     const extToServerIds: Record<string, string[]> = {
       c: ["clangd"],

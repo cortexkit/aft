@@ -93,6 +93,8 @@ pub mod harness;
 pub mod harness_partition_guard;
 pub mod host_tool_names;
 pub mod inspect_category;
+#[doc(hidden)]
+pub mod interrupted_storage;
 pub mod io_accounting;
 pub mod jsonc;
 pub mod jsonc_edit;
@@ -125,6 +127,8 @@ pub mod path_identity;
 pub mod pattern_compile;
 pub mod pending_notices;
 pub mod pending_response;
+#[doc(hidden)]
+pub mod percent_decode;
 pub mod persistence_gate;
 pub mod pinned_dir;
 pub mod pinned_executable;
@@ -136,21 +140,29 @@ pub mod prefrontal;
 pub mod privacy_spawn;
 #[doc(hidden)]
 pub mod private_storage;
+#[doc(hidden)]
+pub mod process;
 pub mod process_group;
 pub mod process_identity;
 pub mod process_io;
 pub mod process_spawn;
 pub mod production_storage;
+#[doc(hidden)]
+pub mod progress_sender;
 pub mod project_content;
 pub mod project_walk;
 pub mod protocol;
 pub mod pty_render;
 pub mod query_shape;
 pub mod read_policy;
+#[doc(hidden)]
+pub mod remote_shell_marker;
 pub mod runner_status_state;
 pub mod scope_watch_events;
 pub mod secret;
 pub mod secret_proxy;
+#[doc(hidden)]
+pub mod semantic_status;
 pub mod shared_timer;
 pub mod shell_format;
 pub mod stage_timer;
@@ -160,6 +172,8 @@ pub mod subc_config;
 pub mod subc_fake;
 pub mod symbols;
 pub mod system_temp;
+#[doc(hidden)]
+pub mod task_entry;
 pub mod task_temp_reads;
 pub mod task_watch_lines;
 pub mod task_watches;
@@ -175,6 +189,8 @@ pub mod test_read_denial;
 pub mod test_storage;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+#[doc(hidden)]
+pub mod tool_call_result;
 pub mod tool_gate;
 pub mod tool_path;
 pub mod tool_progress;

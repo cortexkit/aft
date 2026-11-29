@@ -108,7 +108,13 @@ impl Cache {
     }
 }
 
+fn register_launch_hooks() {
+    aft_github::gh_shim_speech::service::register_coauthor_scope(|agent| Box::new(enter(agent)));
+    aft_shell::agent_child_env::register_coauthor_lookup(line);
+}
+
 pub fn install(connection_file: PathBuf) {
+    register_launch_hooks();
     let cache = Cache::new(move |agent| {
         let transport = crate::agent_data::transport::ModuleTransport::entorhinal(
             connection_file.clone(),
@@ -227,6 +233,7 @@ pub(super) fn with_fixture<T>(
     lookup: impl Fn(&str) -> Result<Option<String>, ()> + Send + Sync + 'static,
     run: impl FnOnce() -> T,
 ) -> T {
+    register_launch_hooks();
     struct Restore(Option<Arc<Cache>>);
     impl Drop for Restore {
         fn drop(&mut self) {

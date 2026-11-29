@@ -178,8 +178,8 @@ pub mod lsp {
             };
             pub use crate::lsp::manager::idle_fixture::{
                 enqueue_maintenance_backlog_for_test, publish_after_document_sync_for_test,
-                IdleLspFixture,
             };
+            pub use crate::lsp_idle_fixture::IdleLspFixture;
         }
 
         pub fn settled_lsp<R>(
@@ -207,7 +207,7 @@ pub trait IdleLspFixtureTestExt {
     fn idle(&self) -> &std::path::PathBuf;
 }
 
-impl IdleLspFixtureTestExt for crate::lsp::manager::idle_fixture::IdleLspFixture {
+impl IdleLspFixtureTestExt for crate::lsp_idle_fixture::IdleLspFixture {
     fn ctx(&self) -> &std::sync::Arc<crate::context::AppContext> {
         &self.ctx
     }

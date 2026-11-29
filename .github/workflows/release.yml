@@ -32,6 +32,32 @@ env:
   # Tags restore the main baseline without creating tag-private compiler caches.
   SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
 jobs:
+  narli-window:
+    name: Check narli rehearsal window
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      allowed: ${{ steps.window.outputs.allowed }}
+    steps:
+      - name: Check scheduled run start time
+        id: window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          allowed=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            started_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" --jq .run_started_at)
+            hour=$(date -u -d "$started_at" +%H)
+            if (( 10#$hour < 2 || 10#$hour >= 6 )); then
+              allowed=false
+              echo 'Windows builds skipped: the scheduled run started outside 02:00-06:00 UTC (narli is shared)' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "allowed=$allowed" >> "$GITHUB_OUTPUT"
+
   # Main CI remains a prerequisite on the exact tagged commit. Its stage
   # binaries keep landing fast; the release-only E2E lanes below test shipped
   # fat-LTO binaries before any publication. There is no CI-gate bypass.
@@ -402,16 +428,22 @@ jobs:
 
   build-win32-arm64:
     name: Build Windows ARM64
+    needs: narli-window
+    if: needs.narli-window.outputs.allowed == 'true'
     # CortexKit's Windows host has 16 logical cores and retains Cargo outputs
     # outside checkout. Rust is administrator-managed and read-only to jobs;
     # ARM64 std and MSVC v143 ARM64 tools must be provisioned before a run.
     runs-on: [self-hosted, narli]
-    # v0.62.0/v0.63.3/v0.63.4: 100.5/84.8/50.2 min; twice the peak + margin.
-    timeout-minutes: 210
+    # 60 min to drain other teams' builds + 119 min for ARM64, below the 3-hour machine hold.
+    timeout-minutes: 179
     env:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
+
+      - name: Acquire MOTOR hold on narli
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase acquire
 
       - uses: actions/setup-python@v6
         if: runner.environment == 'github-hosted'
@@ -550,12 +582,19 @@ jobs:
         with:
           phase: cleanup
 
+      - name: Release MOTOR hold on narli
+        if: always()
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase release
+
   build-win32-x64:
     name: Build Windows x64
+    needs: narli-window
+    if: needs.narli-window.outputs.allowed == 'true'
     # Same administrator-managed Windows host as the ARM64 build.
     runs-on: [self-hosted, narli]
-    # v0.62.0/v0.63.3/v0.63.4: 34.8/48.1/48.7 min; twice the peak + margin.
-    timeout-minutes: 100
+    # 60 min to drain other teams' builds + 100 min for x64, below the 3-hour machine hold.
+    timeout-minutes: 160
     outputs:
       rust_version: ${{ steps.bundle.outputs.rust_version }}
     permissions:
@@ -565,6 +604,10 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
+
+      - name: Acquire MOTOR hold on narli
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase acquire
 
       - uses: actions/setup-python@v6
         if: runner.environment == 'github-hosted'
@@ -668,6 +711,11 @@ jobs:
         with:
           phase: cleanup
 
+      - name: Release MOTOR hold on narli
+        if: always()
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase release
+
 
   # E2E consumers never compile or mutate release binaries. They verify the
   # producer's checksum before and after testing and upload the original bundle
@@ -769,15 +817,21 @@ jobs:
 
   e2e-win32-x64:
     name: Shipped E2E (Windows x64)
-    needs: build-win32-x64
+    needs: [narli-window, build-win32-x64]
+    if: needs.narli-window.outputs.allowed == 'true'
     # Same administrator-managed Windows host as the ARM64 build.
     runs-on: [self-hosted, narli]
-    # v0.62.0/v0.63.3/v0.63.4: 4.8/4.6/4.6 min; twice the peak + margin.
-    timeout-minutes: 10
+    # 60 min to drain other teams' builds + 10 min for E2E, below the 3-hour machine hold.
+    timeout-minutes: 70
     env:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
+
+      - name: Acquire MOTOR hold on narli
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase acquire
+
       - uses: actions/setup-python@v6
         if: runner.environment == 'github-hosted'
         with:
@@ -855,6 +909,11 @@ jobs:
         if: always()
         with:
           phase: cleanup
+
+      - name: Release MOTOR hold on narli
+        if: always()
+        shell: pwsh
+        run: ./scripts/ci/narli-hold.ps1 -Phase release
 
   e2e-linux-x64:
     name: Shipped E2E (Linux x64 Docker)
@@ -971,12 +1030,12 @@ jobs:
       # Cargo's local registry overlay, without needing unpublished siblings on
       # crates.io. Stable Cargo >=1.90 supports this selection mode.
       - name: Rehearse crates.io publishing
-        run: cargo publish --dry-run --locked --allow-dirty -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-db -p aft-parse -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
+        run: cargo publish --dry-run --locked --allow-dirty -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
 
       # Cargo can discard the dry-run staging archives after verification.
       # Keep a package copy for inspection without compiling the crates again.
       - name: Materialize crate archives for inspection
-        run: cargo package --locked --allow-dirty --no-verify -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-db -p aft-parse -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
+        run: cargo package --locked --allow-dirty --no-verify -p aft-tokenizer -p aft-secret-rules -p aft-store -p aft-base -p aft-db -p aft-parse -p aft-edit -p aft-index -p aft-inspect -p aft-github -p aft-shell -p aft-engine -p aft-tools -p aft-subc -p agent-file-tools
 
       # Mirrors the inline 10 MiB check in scripts/release.sh (crates.io package
       # sizes). A publish dry run does not enforce the registry's upload limit.
@@ -995,7 +1054,7 @@ jobs:
           crate_dir = Path(metadata["target_directory"]) / "package"
           # Check both top-level archives and any copies in Cargo's staging folders.
           crates = sorted(crate_dir.rglob("*.crate"))
-          expected = {"aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools"}
+          expected = {"aft-tokenizer", "aft-secret-rules", "aft-store", "aft-base", "aft-db", "aft-parse", "aft-edit", "aft-index", "aft-inspect", "aft-github", "aft-shell", "aft-engine", "aft-tools", "aft-subc", "agent-file-tools"}
           filenames = {crate.name for crate in crates}
           found = {
               package["name"] for package in metadata["packages"]

@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Re-recorded reference rows (order or retrieval depth only, no score change): followup-census:832, followup-census:7972, followup-census:10215, followup-census:12976, followup-census:900010, followup-census:900014, followup-census:900017, followup-census:900019, followup-census:900020, followup-census:930001, followup-census:930003. The re-record captures the eleven search row changes already approved for #1526, with no score change and no new ranking behavior. Row 832 moves transport-factory.ts from rank 17 to 4 and drops subc-transport.ts from the top ten. Rows 7972 and 10215 reduce retrieval depth from 141 to 140 and from 380 to 379, respectively. Row 12976 swaps inspect.rs and bash_orchestrate.rs at page-zero ranks 17 and 18. Row 900010 swaps watcher_filter.rs and the v0.37.1 notes at ranks 4 and 5, and config_resolve.rs and STRUCTURE.md at page-zero ranks 40 and 41. Row 900014 moves transport-factory.ts from page-zero rank 35 to 33. Row 900017 swaps lsp-cache.ts and the codegraph comparison CLI at page-zero ranks 29 and 30. Row 900019 replaces format-on-edit-apply-patch.test.ts on page zero with harness.rs at rank 48. Rows 900020, 930001, and 930003 change only retrieval depth, from 223 to 224, 140 to 139, and 118 to 117, respectively."
+}

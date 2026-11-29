@@ -438,7 +438,7 @@ const HOST_SCOPE_RETRY_FLOOR_MS = 5_000;
 const HOST_SCOPE_RETRY_CAP_MS = 300_000;
 
 function isHostScopeSyncRefusal(code: string): boolean {
-  // crates/aft/src/gh_shim_relay/mod.rs lists scope_not_synced and scope_changed as retryable.
+  // crates/aft-github/src/gh_shim_relay/mod.rs lists scope_not_synced and scope_changed as retryable.
   // A live scope freshly reported by core can also be scope_not_live until the daemon applies it.
   return code === "scope_not_live" || code === "scope_not_synced" || code === "scope_changed";
 }

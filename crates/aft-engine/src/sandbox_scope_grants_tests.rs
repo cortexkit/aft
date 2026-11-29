@@ -1,6 +1,9 @@
 use super::*;
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+use crate::context::AppContext;
 use crate::db::access_grants::{self as grants, ScopeKey};
+use aft_shell::test_bridge::sandbox_spawn::relaxed_profile_for_test;
+use std::sync::Arc;
 
 #[test]
 fn granted_checkout_controls_join_relaxed_denies() {
@@ -49,16 +52,9 @@ fn granted_checkout_controls_join_relaxed_denies() {
     .unwrap();
     ctx.set_db(Arc::new(std::sync::Mutex::new(conn)));
     crate::access_policy::with_scope(Some(scope), || {
-        let profile = build_relaxed_profile(
-            &ctx,
-            &home,
-            &[root.clone()],
-            &[resolve_git_policy(&root).unwrap()],
-            &store,
-            &task_io,
-            &temp,
-        )
-        .unwrap();
+        let profile =
+            relaxed_profile_for_test(&ctx, &home, &[root.clone()], &root, &store, &task_io, &temp)
+                .unwrap();
         for path in [
             ".git/hooks",
             ".git/config",
@@ -71,32 +67,6 @@ fn granted_checkout_controls_join_relaxed_denies() {
             );
         }
     });
-}
-
-#[test]
-fn checkout_control_denies_preserve_nested_and_non_repository_root_semantics() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    assert!(std::process::Command::new("git")
-        .args(["init", "-q"])
-        .arg(&root)
-        .status()
-        .unwrap()
-        .success());
-    let nested = root.join("src");
-    std::fs::create_dir(&nested).unwrap();
-    let nonrepo = tempfile::tempdir().unwrap();
-    let nonrepo = nonrepo.path().canonicalize().unwrap();
-    for path in [&nested, &nonrepo] {
-        // Project roots without a local .git do not discover an ancestor
-        // repository. Grants keep that behavior and add no ancestor paths.
-        let git = resolve_git_policy(path).unwrap();
-        assert!(git.read_roots.is_empty());
-        let denies = checkout_control_denies(path, &git).unwrap();
-        assert!(denies.iter().all(|deny| deny.starts_with(path)));
-        assert!(denies.contains(&path.join(".cortexkit/aft.jsonc")));
-        assert!(denies.contains(&path.join(".git/config")));
-    }
 }
 
 #[test]
@@ -201,11 +171,11 @@ fn worker_scope_grants_reach_both_shell_profiles_without_widening() {
                 usize::from(!jailed || cfg!(target_os = "macos")),
                 || {
                     with_worker_jail(jailed, || {
-                        build_relaxed_profile(
+                        relaxed_profile_for_test(
                             &ctx,
                             &home,
                             &[root.clone()],
-                            &[resolve_git_policy(&root).unwrap()],
+                            &root,
                             &store,
                             &task_io,
                             &temp,
@@ -286,7 +256,7 @@ fn worker_scope_grants_reach_both_shell_profiles_without_widening() {
         #[cfg(target_os = "linux")]
         {
             let linux =
-                compute_linux_profile(strict, &home, &[], &[], &mut SecureReadDirectoryLister)
+                aft_shell::test_bridge::sandbox_spawn::linux_profile_for_scope_test(strict, &home)
                     .unwrap();
             assert!(linux.writable_roots.contains(&granted));
             assert!(linux.read_allow.contains(&granted));

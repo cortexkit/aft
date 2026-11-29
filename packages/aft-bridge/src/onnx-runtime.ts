@@ -456,7 +456,7 @@ function cleanupAbandonedOnnxAttempts(onnxBaseDir: string, ortDir: string): void
  * Minimum ONNX Runtime version compatible with AFT's bundled `ort` crate.
  *
  * The Rust pre-validator rejects anything below 1.20 (see
- * `crates/aft/src/semantic_index.rs::pre_validate_onnx_runtime`). When this
+ * `crates/aft-index/src/semantic_index.rs::pre_validate_onnx_runtime`). When this
  * resolver finds a system install older than that, it MUST treat the system
  * dir as absent and fall through to auto-download — otherwise the resolver
  * hands Rust a path it will refuse, semantic search stays "failed" forever,
@@ -614,7 +614,7 @@ function resolveCachedOnnxRuntimeDir(ortVersionDir: string, libName: string): st
   // because downloads and metadata are anchored there.
   //
   // MIRROR: the Rust standalone binary resolves the same layout in
-  // `crates/aft/src/semantic_index.rs::find_managed_onnx_runtime` /
+  // `crates/aft-index/src/semantic_index.rs::find_managed_onnx_runtime` /
   // `managed_ort_lib_in_version_dir` (version root, then `lib/` subdir). A
   // layout change here must update that resolver too, and vice versa.
   if (existsSync(join(ortVersionDir, libName))) return ortVersionDir;

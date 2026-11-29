@@ -58,7 +58,7 @@ SH
 }
 
 test_untracked_rust_changes_select_the_module_slice() {
-  local temp output
+  local temp output module
   temp=$(mktemp -d)
   cat > "$temp/uname" <<'SH'
 #!/bin/sh
@@ -69,13 +69,16 @@ SH
 case "$1" in
   rev-parse) printf '0000000000000000000000000000000000000000\n' ;;
   diff) : ;;
-  ls-files) printf 'crates/aft-engine/src/search_index.rs\0crates/aft-tools/src/commands/grep.rs\0crates/aft-subc/src/subc/health.rs\0' ;;
+  ls-files) printf '%s\0' crates/aft-edit/src/edit.rs crates/aft-github/src/gh_shim.rs crates/aft-index/src/search_index.rs crates/aft-inspect/src/lsp/mod.rs crates/aft-shell/src/bash_background/remote.rs crates/aft-tools/src/commands/grep.rs crates/aft-subc/src/subc/health.rs ;;
 esac
 SH
   chmod +x "$temp/uname" "$temp/git"
   output=$(PATH="$temp:$PATH" bash "$script" --plan 2>&1)
-  [[ "$output" == *'--lib search_index::'* && "$output" == *'--lib commands::'* && "$output" == *'--lib subc::'* && "$output" != *'--features test-hooks'* ]] || fail "${FUNCNAME[0]}"
-  [[ "$output" == *'-p agent-file-tools -p aft-base -p aft-db -p aft-engine -p aft-tools -p aft-subc --lib'* ]] || fail "${FUNCNAME[0]} library owners"
+  for module in edit gh_shim search_index lsp bash_background commands subc; do
+    [[ "$output" == *"--lib $module::"* ]] || fail "${FUNCNAME[0]} $module"
+  done
+  [[ "$output" != *'--features test-hooks'* ]] || fail "${FUNCNAME[0]} library features"
+  [[ "$output" == *'-p agent-file-tools -p aft-base -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-shell -p aft-tools -p aft-subc --lib'* ]] || fail "${FUNCNAME[0]} library owners"
   output=$(PATH="$temp:$PATH" bash "$script" --plan --test-target integration --features test-timing-hooks 2>&1)
   [[ "$output" == *'--test integration --features test-hooks --features test-timing-hooks'* ]] || fail "${FUNCNAME[0]} integration hooks"
   rm -rf "$temp"

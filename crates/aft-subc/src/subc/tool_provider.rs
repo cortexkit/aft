@@ -468,8 +468,9 @@ static ADMISSION_READY: LazyLock<()> = LazyLock::new(|| {
                             let (catalogs, validators) = count.get();
                             count.set((catalogs, validators + 1));
                         });
-                        let validator = jsonschema::validator_for(&tool.input_schema)
-                            .expect("embedded schemas are valid JSON schemas");
+                        let validator =
+                            jsonschema::validator_for(&versions::validator_schema(tool))
+                                .expect("embedded schemas are valid JSON schemas");
                         #[cfg(test)]
                         VALIDATORS_COMPILED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         validator
@@ -5073,45 +5074,6 @@ mod tests {
         arguments.insert("ref".into(), json!("main"));
         let request = call("read", Value::Object(arguments));
         assert!(admit(&request, false, &[], true, "session", true).is_ok());
-    }
-
-    #[test]
-    fn bash_refuses_old_major_pins_before_validating_arguments() {
-        let tool = tools_for_session(CatalogPreset::Head, &[], true, false, false)
-            .into_iter()
-            .find(|tool| tool.name == "bash")
-            .unwrap();
-        let mut request = call("bash", json!({"command":"echo"}));
-        request.preset = Some("head".into());
-        request.call_key = Some("bash-required-description".into());
-        let current = tool.schema_pin().encode().unwrap();
-        assert!(current.ends_with(":2"));
-        let old_digest = "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a";
-        for old in [
-            format!("tp2:bash:{old_digest}:1"),
-            format!("tp1:bash:{old_digest}:2"),
-            format!("tp1:bash:{old_digest}:3"),
-        ] {
-            request.schema_pin = Some(old.clone());
-            let refusal = admit(&request, false, &[], true, "session", true).unwrap_err();
-            assert_eq!(refusal.code, "tool_major_changed");
-            assert_eq!(refusal.message, "this tool changed incompatibly");
-            assert_eq!(
-                refusal.detail.unwrap(),
-                json!({"tool":"bash","expected":old,"current":current})
-            );
-        }
-        request.schema_pin = None;
-        let refusal = admit(&request, false, &[], true, "session", true).unwrap_err();
-        assert_eq!(refusal.code, "invalid_request");
-        assert_eq!(refusal.message, "\"description\" is a required property");
-        assert_eq!(refusal.detail, Some(json!({"field":"arguments"})));
-        request.arguments["description"] = json!("Print the requested test output");
-        request.schema_pin = Some(current);
-        assert_eq!(
-            admit(&request, false, &[], true, "session", true).unwrap(),
-            CallerRole::Head
-        );
     }
 
     #[test]

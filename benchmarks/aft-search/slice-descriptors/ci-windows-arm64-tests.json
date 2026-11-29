@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "CI only: adds an advisory Windows arm64 workflow that reuses the Windows unit lanes. No search code, ranking input or reference changes."
+}

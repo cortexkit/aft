@@ -3,18 +3,22 @@ name: Unit suite
 # Reusable workflow that runs all unit-level coverage (Linux, macOS, Windows
 # cargo, Windows bash e2e). The Tests workflow calls it for regular unit
 # coverage; rust-pr-advisory.yml calls it to reuse only the macOS and Windows
-# Rust shards on Rust-changing pull requests. A release does not run it again:
-# release.yml requires the tagged commit's tests.yml run to be green instead,
-# with every required check of main (the Windows bash e2e job among them)
-# concluded success.
+# Rust shards on Rust-changing pull requests; windows-arm64.yml calls it for
+# native Windows arm64 coverage. The release gate checks the tagged commit's
+# Tests run and each required check on main, including the x64 Bash job.
 #
-# Linux, macOS, and Windows cargo jobs block the caller. The Windows bash e2e
-# job is continue-on-error, so it does not fail this suite, but it is a
-# required check on main and the release gate requires it to succeed.
+# The x64 Bash job can fail without failing the full unit suite; its required
+# check still reports separately. Its arm64 counterpart must fail the advisory
+# workflow so a green run reflects every Windows lane.
 
 on:
   workflow_call:
     inputs:
+      windows_arm64_only:
+        description: Run only the Windows jobs on hosted Windows arm64 runners
+        required: false
+        type: boolean
+        default: false
       pr_platform_advisory:
         description: Run only the macOS and Windows Rust library and integration shards on pull requests
         required: false
@@ -47,7 +51,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unit-linux-nextest-archive:
     name: Cargo test archive (Linux)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
     # Warm builds from main's cache take 16-19 minutes. A run whose crate
     # layout or manifests differ from main's cache key compiles cold and needs
@@ -97,12 +101,20 @@ jobs:
         run: |
           cargo test --locked --workspace --no-run --features wasm-grammars,test-hooks --message-format=json > "$RUNNER_TEMP/aft-engine-build.jsonl"
           python3 crates/aft-engine/checks/source-inputs.py "$RUNNER_TEMP/aft-engine-build.jsonl"
+          python3 crates/aft-engine/checks/github-fixture-copies.py
+          python3 crates/aft-engine/checks/shell-fixture-copies.py
       - name: Audit packaged library test inputs
         run: |
-          cargo check --locked -p aft-engine -p aft-tools -p aft-subc --lib \
+          cargo check --locked -p aft-base -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index -p aft-inspect -p aft-shell -p aft-tools -p aft-subc --lib \
+            --features aft-base/test-hooks,aft-base/test-support,aft-db/test-hooks,aft-db/test-support \
+            --features aft-edit/test-hooks,aft-edit/test-support,aft-index/test-hooks,aft-index/test-support \
+            --features aft-github/test-hooks,aft-github/test-support \
+            --features aft-inspect/test-hooks,aft-inspect/test-support \
+            --features aft-shell/test-hooks,aft-shell/test-support \
             --features aft-engine/test-support,aft-engine/test-hooks,aft-tools/test-support,aft-tools/test-hooks,aft-subc/test-hooks,aft-subc/test-runner-notice-fixtures \
             --message-format=json > "$RUNNER_TEMP/aft-engine-packaged-build.jsonl"
           python3 crates/aft-engine/checks/source-inputs.py "$RUNNER_TEMP/aft-engine-packaged-build.jsonl" --packaged
+          python3 crates/aft-engine/checks/github-fixture-copies.py
       - name: Engine source and shell registration guards (default features)
         run: |
           output="$RUNNER_TEMP/engine-source-guards.txt"
@@ -154,7 +166,7 @@ jobs:
 
   unit-linux-summary:
     name: Unit tests (Linux)
-    if: ${{ always() && github.event_name != 'pull_request' }}
+    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs:
       - unit-linux
       - unit-linux-nextest-archive
@@ -178,7 +190,7 @@ jobs:
 
   unit-linux-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/3 (Linux)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     # Spawned ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
@@ -213,7 +225,7 @@ jobs:
 
   unit-linux:
     name: Cargo conformance + Bun tests (Linux)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
     # Green runs take 17-24 minutes (library tests, conformance, then the Bun
@@ -392,7 +404,7 @@ jobs:
 
   unit-linux-real-daemon:
     name: Real-daemon tool-provider tests (Linux)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 19
     env:
@@ -426,7 +438,7 @@ jobs:
 
   plugin-e2e-linux:
     name: Plugin e2e (${{ matrix.suite }}, Linux)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -511,7 +523,7 @@ jobs:
   # a skipped matrix does not expand its names. The shared action owns execution.
   unit-linux-nextest:
     name: Cargo integration shard 1/3 (Linux)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -524,7 +536,7 @@ jobs:
 
   unit-linux-nextest-2:
     name: Cargo integration shard 2/3 (Linux)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -537,7 +549,7 @@ jobs:
 
   unit-linux-nextest-3:
     name: Cargo integration shard 3/3 (Linux)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
     timeout-minutes: 20
@@ -550,7 +562,7 @@ jobs:
 
   worker-gh-read-landlock:
     name: Worker GitHub reads (required Landlock)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # The Ubuntu 24.04 runner kernel meets the required Landlock ABI v3 floor.
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -575,9 +587,11 @@ jobs:
         run: cargo build --features wasm-grammars -p agent-file-tools --bin aft
       - name: Run worker broker host policy and rendered socket rule regressions
         run: |
-          broker=(--features wasm-grammars,test-hooks -p agent-file-tools -p aft-engine -p aft-base -p aft-db -p aft-subc --lib -- gh_shim)
+          broker=(--features wasm-grammars,test-hooks -p agent-file-tools -p aft-engine -p aft-base -p aft-db -p aft-github -p aft-shell -p aft-subc --lib -- gh_shim)
           seatbelt=(--features wasm-grammars,test-hooks -p aft-tools --lib -- gh_shim_broker_seatbelt_root_uses_the_shared_namespace_definition)
           broker_listing="$(cargo test "${broker[@]}" --list)"
+          [[ "$broker_listing" == *"gh_shim_worker_broker::tests::gh_shim_broker_reply_shapes_keep_the_decoder_contract: test"* ]] || { echo 'missing aft-github worker broker regression' >&2; exit 1; }
+          [[ "$broker_listing" == *"gh_shim_worker_broker::tests::gh_shim_broker_t1_allowlist_precedes_authentication_and_upstream: test"* ]] || { echo 'missing aft-shell worker broker regression' >&2; exit 1; }
           [[ "$broker_listing" == *"subc::gh_relay_wait::gh_shim_relay_tests::cancellation_and_drain_interrupt_the_reply_wait_with_one_terminal: test"* ]] || { echo 'missing aft-subc worker broker regression' >&2; exit 1; }
           seatbelt_listing="$(cargo test "${seatbelt[@]}" --list)"
           [[ "$seatbelt_listing" == *"gh_shim_broker_seatbelt_root_uses_the_shared_namespace_definition: test"* ]] || { echo 'missing aft-tools seatbelt regression' >&2; exit 1; }
@@ -627,7 +641,7 @@ jobs:
   # ---------------------------------------------------------------------------
   sandbox-landlock-probes:
     name: Sandbox real-kernel Landlock probes
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -679,7 +693,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unit-linux-storm:
     name: Release storm (Linux)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     env:
@@ -712,7 +726,7 @@ jobs:
 
   unit-linux-storm-profile-probe:
     name: Storm profile comparison (thin LTO)
-    if: ${{ inputs.storm_profile_probe && github.event_name != 'pull_request' }}
+    if: ${{ inputs.storm_profile_probe && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     env:
@@ -751,7 +765,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unit-linux-msrv:
     name: MSRV check (rustc 1.92)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     env:
@@ -804,7 +818,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unit-macos-nextest-archive:
     name: Cargo test archive (macOS)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
     runs-on: macos-26
     timeout-minutes: 80
     env:
@@ -898,7 +912,7 @@ jobs:
 
   unit-macos-libtest-archive:
     name: Cargo libtest archive (macOS)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
     # Leave extra time for a cold build of all library test harnesses.
     runs-on: macos-26
     timeout-minutes: 140
@@ -986,6 +1000,8 @@ jobs:
           # Keep the archive's codegen setting so Cargo can reuse its libtest build.
           cargo test --locked --workspace --no-run --features wasm-grammars,test-hooks --message-format=json --config "$LIBTEST_CARGO_CONFIG" > "$RUNNER_TEMP/aft-engine-build.jsonl"
           python3 crates/aft-engine/checks/source-inputs.py "$RUNNER_TEMP/aft-engine-build.jsonl"
+          python3 crates/aft-engine/checks/github-fixture-copies.py
+          python3 crates/aft-engine/checks/shell-fixture-copies.py
 
       - name: Run the serial backtrace probe with local debug objects
         run: cargo test --features wasm-grammars -p agent-file-tools -p aft-base -p aft-db --features test-hooks --lib panic_hook_preserves_default_backtrace_behavior_and_persists --config "$LIBTEST_CARGO_CONFIG"
@@ -1012,7 +1028,7 @@ jobs:
 
   unit-macos-bin-archive:
     name: Cargo bin-test archive (macOS)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
     runs-on: macos-26
     timeout-minutes: 75
     env:
@@ -1094,7 +1110,7 @@ jobs:
 
   unit-macos-inventory-proof:
     name: Prove Rust test inventory (macOS)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs:
       - unit-macos-nextest-archive
       - unit-macos-libtest-archive
@@ -1171,7 +1187,7 @@ jobs:
 
   unit-macos:
     name: Unit tests (macOS)
-    if: ${{ always() && github.event_name != 'pull_request' }}
+    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs:
       - unit-macos-nextest-archive
       - unit-macos-libtest-archive
@@ -1213,7 +1229,7 @@ jobs:
 
   unit-macos-nextest:
     name: Cargo integration shard 1/3 (macOS)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
     needs: unit-macos-nextest-archive
     runs-on: macos-26
     timeout-minutes: 70
@@ -1243,7 +1259,7 @@ jobs:
 
   unit-macos-nextest-2:
     name: Cargo integration shard 2/3 (macOS)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
     needs: unit-macos-nextest-archive
     runs-on: macos-26
     timeout-minutes: 70
@@ -1273,7 +1289,7 @@ jobs:
 
   unit-macos-nextest-3:
     name: Cargo integration shard 3/3 (macOS)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
     needs: unit-macos-nextest-archive
     runs-on: macos-26
     timeout-minutes: 70
@@ -1303,7 +1319,7 @@ jobs:
 
   unit-macos-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/5 (macOS)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
     needs:
       - unit-macos-libtest-archive
       - unit-macos-bin-archive
@@ -1409,7 +1425,7 @@ jobs:
 
   unit-macos-watcher:
     name: Cargo watcher tests (macOS)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: macos-26
     timeout-minutes: 70
     env:
@@ -1504,7 +1520,7 @@ jobs:
 
   unit-macos-conformance:
     name: Cargo conformance + Bun tests (macOS)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     # This lane builds its own binary and consumes no test archives.
     # The summary still requires both conformance and every archive/shard lane.
     runs-on: macos-26
@@ -1685,12 +1701,13 @@ jobs:
   unit-windows-nextest-archive:
     name: Cargo test archive (Windows)
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
-    runs-on: windows-2025
+    runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # Pull requests build this archive cold (the compiler cache is read-only
     # there); on GitHub's 4-core Windows runner that alone takes 21-25 minutes.
     timeout-minutes: 60
     env:
       SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
@@ -1714,10 +1731,7 @@ jobs:
 
       - uses: ./.github/actions/windows-ci-defender
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy, rust-analyzer
-          targets: x86_64-pc-windows-msvc
+      - uses: ./.github/actions/windows-unit-rust
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -1725,6 +1739,8 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         continue-on-error: true
+        with:
+          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
       - name: Start compiler cache (fall back to uncached)
         shell: bash
         run: bash scripts/ci-sccache-start.sh
@@ -1735,6 +1751,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: runner.environment == 'github-hosted'
         with:
+          prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
           shared-key: unit-windows-cargo
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1753,6 +1770,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked --workspace --no-run --features wasm-grammars,test-hooks --message-format=json > "$env:RUNNER_TEMP/aft-engine-build.jsonl"
           python crates/aft-engine/checks/source-inputs.py "$env:RUNNER_TEMP/aft-engine-build.jsonl"
+          python crates/aft-engine/checks/github-fixture-copies.py
+          python crates/aft-engine/checks/shell-fixture-copies.py
 
       # Run the exact archive-built harness while its local PDB still exists.
       # A package-scoped cargo test --features wasm-grammars changes workspace feature unification and
@@ -1795,7 +1814,7 @@ jobs:
 
   unit-windows-libtest:
     name: Cargo libtest + watcher (Windows)
-    if: ${{ always() && github.event_name != 'pull_request' }}
+    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     needs:
       - unit-windows-nextest-archive
       - unit-windows-libtest-shard
@@ -1825,10 +1844,11 @@ jobs:
     name: Cargo libtest shard ${{ matrix.shard }}/6 (Windows)
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
-    runs-on: windows-2025
+    runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 20
     env:
       SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
@@ -1857,10 +1877,7 @@ jobs:
 
       - uses: ./.github/actions/windows-ci-defender
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy, rust-analyzer
-          targets: x86_64-pc-windows-msvc
+      - uses: ./.github/actions/windows-unit-rust
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -1868,6 +1885,8 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         continue-on-error: true
+        with:
+          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
       - name: Start compiler cache (fall back to uncached)
         shell: bash
         run: bash scripts/ci-sccache-start.sh
@@ -1875,6 +1894,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: runner.environment == 'github-hosted'
         with:
+          prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
           shared-key: unit-windows-cargo
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1918,10 +1938,11 @@ jobs:
   unit-windows-watcher:
     name: Cargo watcher + conformance (Windows)
     if: ${{ github.event_name != 'pull_request' }}
-    runs-on: windows-2025
+    runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 20
     env:
       SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
@@ -1945,10 +1966,7 @@ jobs:
 
       - uses: ./.github/actions/windows-ci-defender
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy, rust-analyzer
-          targets: x86_64-pc-windows-msvc
+      - uses: ./.github/actions/windows-unit-rust
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -1956,6 +1974,8 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         continue-on-error: true
+        with:
+          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
       - name: Start compiler cache (fall back to uncached)
         shell: bash
         run: bash scripts/ci-sccache-start.sh
@@ -1963,6 +1983,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: runner.environment == 'github-hosted'
         with:
+          prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
           shared-key: unit-windows-cargo
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1996,7 +2017,7 @@ jobs:
     name: Cargo integration shard 1/3 (Windows)
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
-    runs-on: windows-2025
+    runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 25
     env:
       CARGO_BUILD_JOBS: "2"
@@ -2025,7 +2046,7 @@ jobs:
     name: Cargo integration shard 2/3 (Windows)
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
-    runs-on: windows-2025
+    runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 25
     env:
       CARGO_BUILD_JOBS: "2"
@@ -2054,7 +2075,7 @@ jobs:
     name: Cargo integration shard 3/3 (Windows)
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
-    runs-on: windows-2025
+    runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 25
     env:
       CARGO_BUILD_JOBS: "2"
@@ -2090,10 +2111,11 @@ jobs:
   unit-windows-check:
     name: Cargo check deny-warnings (Windows)
     if: ${{ github.event_name != 'pull_request' }}
-    runs-on: windows-2025
+    runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
@@ -2117,10 +2139,7 @@ jobs:
 
       - uses: ./.github/actions/windows-ci-defender
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy, rust-analyzer
-          targets: x86_64-pc-windows-msvc
+      - uses: ./.github/actions/windows-unit-rust
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -2128,6 +2147,8 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         continue-on-error: true
+        with:
+          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
       - name: Start compiler cache (fall back to uncached)
         shell: bash
         run: bash scripts/ci-sccache-start.sh
@@ -2135,6 +2156,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: runner.environment == 'github-hosted'
         with:
+          prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -2179,18 +2201,19 @@ jobs:
   # Unix-only (crates/aft/tests/integration/bash_rewrite_test.rs), and Linux+macOS
   # cover them. The permission-flow tests this job exists for run and gate here.
   #
-  # Non-blocking for this suite (continue-on-error), but a required check on
-  # main, so a failure still stops a train from landing.
+  # The x64 check is required on main even though the job does not fail the
+  # unit suite. On arm64 the job fails the advisory workflow instead.
   # ---------------------------------------------------------------------------
 
   unit-windows-bash:
     name: Bash permission e2e (Windows)
     if: ${{ github.event_name != 'pull_request' }}
-    runs-on: windows-2025
+    runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 20
-    continue-on-error: true
+    continue-on-error: ${{ !inputs.windows_arm64_only }}
     env:
       SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
       RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
@@ -2214,9 +2237,7 @@ jobs:
 
       - uses: ./.github/actions/windows-ci-defender
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy, rust-analyzer
+      - uses: ./.github/actions/windows-unit-rust
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -2224,6 +2245,8 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         continue-on-error: true
+        with:
+          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
       - name: Start compiler cache (fall back to uncached)
         shell: bash
         run: bash scripts/ci-sccache-start.sh
@@ -2231,6 +2254,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         if: runner.environment == 'github-hosted'
         with:
+          prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
