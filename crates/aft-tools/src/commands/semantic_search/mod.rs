@@ -12494,15 +12494,18 @@ mod tests {
             );
             assert_eq!(subfolder_scope_paths(&reply), paths, "{reply}");
         }
+        let external_scope = external.join("scope");
         let reply = subfolder_scope_search(
             &ctx,
             serde_json::json!({
-                "pattern": "scope_marker", "path": external.join("scope"),
+                "pattern": "scope_marker", "path": external_scope,
             }),
         );
+        // The fixture's canonical path can include a Windows verbatim prefix;
+        // the reply reports the normalized external root.
         assert_eq!(
             reply["external_root"],
-            serde_json::json!(external.join("scope")),
+            serde_json::json!(crate::path_identity::normalize_path(&external_scope)),
             "{reply}"
         );
         assert_eq!(subfolder_scope_paths(&reply).len(), 3, "{reply}");
