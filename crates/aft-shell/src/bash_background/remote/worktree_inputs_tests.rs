@@ -220,7 +220,8 @@ async fn worktree_include_uses_linked_checkout_root_not_repository_or_cwd() {
     let cwd = linked.join("subdir");
     fs::create_dir(&cwd).unwrap();
     // The cwd even has its own list; only the checkout's list counts.
-    install_list(&cwd, "ignored/input.txt\n");
+    install_list(&cwd, "ignored/cwd-only.txt\n");
+    fs::write(cwd.join("ignored/cwd-only.txt"), "nested directory").unwrap();
     let daemon = runner(Script::Plain, true).await;
     let registry = registry();
     let mut launch = launch(daemon.connection.clone());
@@ -252,7 +253,8 @@ async fn worktree_include_uses_linked_checkout_root_not_repository_or_cwd() {
         requests[0]["workspace_key"],
         json!(linked.canonicalize().unwrap())
     );
-    assert_eq!(requests[0]["cwd"], json!(cwd.canonicalize().unwrap()));
+    // The request preserves the supplied cwd spelling after checking containment.
+    assert_eq!(requests[0]["cwd"], json!(cwd));
     assert_eq!(requests[0]["ignored_files"], json!(["ignored/input.txt"]));
 }
 
