@@ -23,6 +23,11 @@ const V2_BASH_TOOLS = new Set(["bash"]);
  */
 const V2_SHELL_PERMISSION = "shell";
 const ROOT_COMBINATORS = ["anyOf", "oneOf", "allOf"] as const;
+const V2_SCHEMA_TARGET = "draft-2020-12";
+
+type ArgumentEntries = [string, ToolDefinition["args"][string]][];
+type CachedInput = { entries: ArgumentEntries; input: V2ProviderTool["input"] };
+const projectedInputs = new WeakMap<ToolDefinition["args"], Map<string, CachedInput>>();
 
 export interface V2Location {
   directory: string;
@@ -266,8 +271,8 @@ function bareToolName(name: string): string {
  * canonical `path` key, so the V2 root argument map renames that field while
  * reusing its schema node. The shared definition itself remains unchanged.
  */
-function projectArguments(name: string, definition: ToolDefinition): ToolDefinition["args"] {
-  const args = renameArgumentDescriptions(definition.args);
+function projectArguments(name: string, entries: ArgumentEntries): ToolDefinition["args"] {
+  const args = renameArgumentDescriptions(entries);
   if (!V2_PATH_HEADER_TOOLS.has(bareToolName(name)) || !("filePath" in args)) {
     return args;
   }
@@ -282,9 +287,9 @@ function projectArguments(name: string, definition: ToolDefinition): ToolDefinit
  * change keeps its original schema node; one that does gets a described copy,
  * so the shared OpenCode 1 definition is never edited.
  */
-function renameArgumentDescriptions(args: ToolDefinition["args"]): ToolDefinition["args"] {
+function renameArgumentDescriptions(entries: ArgumentEntries): ToolDefinition["args"] {
   const renamed: Record<string, ToolDefinition["args"][string]> = {};
-  for (const [key, schema] of Object.entries(args)) {
+  for (const [key, schema] of entries) {
     // The shared definitions are built with zod's classic API, whose schemas
     // carry `description` and `describe()`; the plugin type names only the core.
     const described = schema as typeof schema & {
@@ -325,14 +330,14 @@ function hostPermission(name: string): string | undefined {
   return undefined;
 }
 
-function assertV2Contract(name: string, input: ReturnType<typeof tool.schema.object>): void {
+function assertV2Contract(name: string, input: ReturnType<typeof tool.schema.object>) {
   if (!V2_TOOL_NAME.test(name)) {
     throw new Error(
       `Invalid V2 tool name ${JSON.stringify(name)}; expected ${V2_TOOL_NAME.source}`,
     );
   }
 
-  const schema = tool.schema.toJSONSchema(input, { io: "input" }) as Record<string, unknown>;
+  const schema = tool.schema.toJSONSchema(input, { io: "input", target: V2_SCHEMA_TARGET });
   if (schema.type !== "object") {
     throw new Error(`V2 tool ${name} must have an object-rooted input schema`);
   }
@@ -341,6 +346,59 @@ function assertV2Contract(name: string, input: ReturnType<typeof tool.schema.obj
       throw new Error(`V2 tool ${name} input schema cannot use root ${keyword}`);
     }
   }
+  return schema;
+}
+
+function projectedInput(
+  name: string,
+  hostName: string,
+  args: ToolDefinition["args"],
+): V2ProviderTool["input"] {
+  const entries = Object.entries(args);
+  const byName = projectedInputs.get(args) ?? new Map<string, CachedInput>();
+  const cached = byName.get(name);
+  // An args map can keep its identity when a caller replaces one of its entries.
+  if (
+    cached?.entries.length === entries.length &&
+    entries.every(([key, schema], i) => {
+      const previous = cached.entries[i];
+      return previous[0] === key && previous[1] === schema;
+    })
+  ) {
+    return cached.input;
+  }
+
+  const input = tool.schema.object(projectArguments(name, entries));
+  const inputJSONSchema = assertV2Contract(hostName, input);
+  let outputJSONSchema: typeof inputJSONSchema | undefined;
+  // Use the plugin's Zod converter so the host does not lose argument metadata.
+  const toJSONSchema = (
+    io: "input" | "output",
+    { target }: Parameters<ZodType["~standard"]["jsonSchema"]["input"]>[0],
+  ) => {
+    // The normalized arguments use 2020-12. Do not mix JSON Schema versions.
+    if (target !== V2_SCHEMA_TARGET) {
+      throw new Error(`Unsupported JSON Schema target: ${target}`);
+    }
+    const json =
+      io === "input"
+        ? inputJSONSchema
+        : (outputJSONSchema ??= tool.schema.toJSONSchema(input, { io, target: V2_SCHEMA_TARGET }));
+    // Give each host call its own JSON object, as Zod does.
+    return structuredClone(json);
+  };
+  const projected = Object.assign(input, {
+    "~standard": {
+      ...input["~standard"],
+      jsonSchema: {
+        input: (options) => toJSONSchema("input", options),
+        output: (options) => toJSONSchema("output", options),
+      } satisfies ZodType["~standard"]["jsonSchema"],
+    },
+  });
+  byName.set(name, { entries, input: projected });
+  projectedInputs.set(args, byName);
+  return projected;
 }
 
 /**
@@ -438,33 +496,7 @@ export function projectV2Tool(
   consumers: V2ToolConsumers = {},
 ): V2ProviderTool {
   const hostName = v2HostToolName(name);
-  const currentInput = () => {
-    const input = tool.schema.object(projectArguments(name, definition));
-    assertV2Contract(hostName, input);
-    const toJSONSchema = (
-      io: "input" | "output",
-      { target }: Parameters<ZodType["~standard"]["jsonSchema"]["input"]>[0],
-    ) => {
-      // Normalized argument overrides emit 2020-12; reject other dialects
-      // rather than mixing their root declaration with 2020-12 properties.
-      if (target !== "draft-2020-12") {
-        throw new Error(`Unsupported JSON Schema target: ${target}`);
-      }
-      return tool.schema.toJSONSchema(input, { io, target: "draft-2020-12" });
-    };
-    // Let the host use our converter rather than traversing argument internals
-    // with a different Zod version. Keep the root schema and its validator intact.
-    return Object.assign(input, {
-      "~standard": {
-        ...input["~standard"],
-        jsonSchema: {
-          input: (options) => toJSONSchema("input", options),
-          output: (options) => toJSONSchema("output", options),
-        } satisfies ZodType["~standard"]["jsonSchema"],
-      },
-    });
-  };
-  currentInput();
+  projectedInput(name, hostName, definition.args);
   const sharedOptions = (definition as ToolDefinition & { options?: Record<string, unknown> })
     .options;
   const permission = hostPermission(name);
@@ -479,7 +511,7 @@ export function projectV2Tool(
       );
     },
     get input() {
-      return currentInput();
+      return projectedInput(name, hostName, definition.args);
     },
     options: {
       ...sharedOptions,

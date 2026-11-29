@@ -175,6 +175,15 @@ describe("OpenCode V2 tool surface", () => {
       ]),
     );
     expect(hashes).toEqual(directBase.sha256);
+    for (const { input } of added) {
+      const target = "draft-2020-12";
+      const standard = input["~standard"].jsonSchema;
+      for (const io of ["input", "output"] as const) {
+        expect(JSON.stringify(standard[io]({ target }))).toBe(
+          JSON.stringify(tool.schema.toJSONSchema(input, { io, target })),
+        );
+      }
+    }
   });
 
   test("offers exactly seven read-only copies with shared schemas and handlers", async () => {
@@ -292,6 +301,56 @@ describe("OpenCode V2 tool surface", () => {
     expect(projected.get("patch")?.options?.permission).toBe("edit");
     // OpenCode 2 evaluates shell-command rules under `shell`.
     expect(projected.get("shell")?.options?.permission).toBe("shell");
+  });
+
+  test("converts each args map once for repeated V2 input reads across Locations", () => {
+    let conversions = 0;
+    const argument = () => {
+      const { args } = normalizeToolArgSchemas({ args: { value: tool.schema.string() } });
+      const zod = args.value._zod as typeof args.value._zod & { toJSONSchema: () => unknown };
+      const convert = zod.toJSONSchema;
+      zod.toJSONSchema = () => {
+        conversions += 1;
+        return convert();
+      };
+      return args.value;
+    };
+    const definition: ToolDefinition = {
+      description: "Cache fixture",
+      args: { value: argument() },
+      execute: async () => "ok",
+    };
+    const projected = Array.from({ length: 20 }, (_, i) =>
+      projectV2Tool(
+        "cache_fixture",
+        {
+          ...definition,
+          get args() {
+            return definition.args;
+          },
+        },
+        { directory: `/work/loc-${i}` },
+      ),
+    );
+    const target = "draft-2020-12";
+    const input = projected[0].input;
+    const json = input["~standard"].jsonSchema.input({ target });
+    const properties = json.properties as Record<string, unknown>;
+    properties.value = { type: "number" };
+    for (const projection of projected) {
+      expect(projection.input["~standard"].jsonSchema.input({ target }).properties).toEqual({
+        value: { type: "string" },
+      });
+    }
+    expect(conversions).toBe(1);
+    expect(projected.every((projection) => projection.input === input)).toBe(true);
+
+    definition.args = { next: argument() };
+    const next = projected[0].input;
+    expect(next === input).toBe(false);
+    expect(next["~standard"].jsonSchema.input({ target }).required).toEqual(["next"]);
+    expect(projected[19].input === next).toBe(true);
+    expect(conversions).toBe(2);
   });
 
   test("exposes described V2 arguments through Standard JSON Schema without changing validation", async () => {
