@@ -33,6 +33,8 @@ impl PathFilters {
     #[doc(hidden)]
     pub fn admits_walk_entry(&self, path: &Path, is_dir: bool) -> bool {
         self.directory.as_ref().is_none_or(|directory| {
+            // A Windows walk from a canonical root can return verbatim paths
+            // even though the selected folder has an ordinary drive prefix.
             let path = normalize_path(path);
             path.starts_with(directory) || (is_dir && directory.starts_with(&path))
         })
@@ -52,8 +54,8 @@ impl PathFilters {
         // indexed entries may carry the Windows `\\?\` form, and a raw
         // strip_prefix between the two forms fails, which read as "no match".
         let relative = to_glob_path(&relative_to_root(
-            &normalize_path(root),
-            &normalize_path(path),
+            &lexical_normalize(root),
+            &lexical_normalize(path),
         ));
         if self
             .includes
@@ -90,7 +92,7 @@ fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>, String> {
 pub fn to_glob_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
-use crate::path_identity::lexical_normalize as normalize_path;
+use crate::path_identity::{lexical_normalize, normalize_path};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::path::{Path, PathBuf};
 
