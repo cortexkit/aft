@@ -23,7 +23,6 @@ aft-db = { path = "../aft-db", version = "0.68.1" }
 aft-edit = { path = "../aft-edit", version = "0.68.1" }
 aft-github = { path = "../aft-github", version = "0.68.1" }
 aft-index = { path = "../aft-index", version = "0.68.1" }
-aft-inspect = { path = "../aft-inspect", version = "0.68.1" }
 aft-parse = { path = "../aft-parse", version = "0.68.1" }
 aft-store = { path = "../aft-store", version = "0.68.1" }
 aft-tokenizer = { path = "../aft-tokenizer", version = "0.68.1" }
@@ -76,6 +75,9 @@ url = "2"
 which = "7"
 zeroize = "1"
 
+[target.'cfg(unix)'.dependencies]
+aft-inspect = { path = "../aft-inspect", version = "0.68.1" }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -93,10 +95,12 @@ futures-util = "0.3"
 aft-base = { path = "../aft-base", version = "0.68.1", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.68.1", features = ["test-support"] }
 aft-github = { path = "../aft-github", version = "0.68.1", features = ["test-support"] }
-aft-inspect = { path = "../aft-inspect", version = "0.68.1", features = ["test-support"] }
 cortexkit-role-tool-provider = { version = "=0.15.21", features = ["test-vectors"] }
 cortexkit-test-support = "=0.1.14"
 filetime = "0.2"
 ignore = "0.4"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+aft-inspect = { path = "../aft-inspect", version = "0.68.1", features = ["test-support"] }

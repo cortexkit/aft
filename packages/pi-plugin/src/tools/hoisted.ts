@@ -551,7 +551,7 @@ interface FileMutationDetails {
   formatted?: boolean;
   /**
    * Reason the formatter was skipped, when `formatted=false`. One of the
-   * documented values from `crates/aft/src/format.rs::auto_format`:
+   * documented values from `crates/aft-edit/src/format.rs::auto_format`:
    * `"unsupported_language"`, `"no_formatter_configured"`,
    * `"formatter_not_installed"`, `"formatter_excluded_path"`, `"timeout"`,
    * `"error"`. Pi agents read this to decide whether to retry, fix config,
