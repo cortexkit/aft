@@ -814,6 +814,8 @@ fn nix_pattern_has_multiple_bindings(src: &str) -> bool {
     let mut guard = NixApostropheGuard::new(bytes);
     let mut depth: i32 = 0;
     let mut strings: Vec<NixStrFrame> = Vec::new();
+    let mut pending_sibling = false;
+    let mut at_member_start = true;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -842,6 +844,7 @@ fn nix_pattern_has_multiple_bindings(src: &str) -> bool {
                     i += 1;
                     continue;
                 }
+                at_member_start = false;
                 strings.push(NixStrFrame {
                     indented: true,
                     braces: 0,
@@ -849,16 +852,28 @@ fn nix_pattern_has_multiple_bindings(src: &str) -> bool {
                 i += 2;
                 continue;
             }
-            b'"' => strings.push(NixStrFrame {
-                indented: false,
-                braces: 0,
-            }),
-            b'{' | b'[' | b'(' => depth += 1,
-            b'}' | b']' | b')' => depth = (depth - 1).max(0),
+            b'"' => {
+                at_member_start = false;
+                strings.push(NixStrFrame {
+                    indented: false,
+                    braces: 0,
+                });
+            }
+            b'{' | b'[' | b'(' => {
+                depth += 1;
+                at_member_start = false;
+            }
+            b'}' | b']' | b')' => {
+                depth = (depth - 1).max(0);
+                at_member_start = false;
+            }
             b';' if depth == 0 => {
                 // The next member can hide behind whitespace, `#` line
                 // comments, `/* … */` block comments, or open as a quoted
-                // attribute name (`"a" = 1;`).
+                // attribute name (`"a" = 1;`). Once one member has ended, a
+                // later binding marker is a sibling; scanning forward from
+                // this `;` again would make a many-separator pattern
+                // quadratic.
                 let mut j = i + 1;
                 while j < bytes.len() {
                     let c = bytes[j];
@@ -882,54 +897,46 @@ fn nix_pattern_has_multiple_bindings(src: &str) -> bool {
                         && !matches!(bytes.get(j + 2), Some(&w) if nix_is_ident_cont(w))
                     {
                         i = j + 2;
+                        at_member_start = true;
                         continue;
                     }
-                    if (c.is_ascii_alphabetic()
-                        || c == b'_'
-                        || c == b'$'
-                        || c == b'"'
-                        || c == b'\'')
-                        && nix_member_is_binding(bytes, &states, j)
+                    if c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c == b'"' || c == b'\''
                     {
-                        return true;
+                        pending_sibling = true;
                     }
                 }
+                at_member_start = true;
             }
-            _ => {}
+            b'=' if depth == 0 && pending_sibling && nix_binding_equals(bytes, i) => {
+                return true;
+            }
+            b'i' if depth == 0
+                && pending_sibling
+                && at_member_start
+                && nix_inherit_keyword(bytes, i) =>
+            {
+                return true;
+            }
+            c if c.is_ascii_whitespace() => {}
+            _ => at_member_start = false,
         }
         i += 1;
     }
     false
 }
 
-/// Whether a later top-level member at or after `from` is a binding
-/// (`path = …`) or an `inherit` clause, rather than every remaining member
-/// being some other expression. A `;` followed only by a plain expression
-/// (for example the `id` in a malformed `$A = with lib; id`) must not claim
-/// the multi-binding hint; a string member followed by a binding still does.
-fn nix_member_is_binding(bytes: &[u8], states: &[bool], from: usize) -> bool {
-    let mut depth = 0i32;
-    let mut i = from;
-    while i < bytes.len() {
-        if states.get(i) != Some(&true) {
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'{' | b'[' | b'(' => depth += 1,
-            b'}' | b']' | b')' => depth = (depth - 1).max(0),
-            b'=' if depth == 0 => return true,
-            b'i' if depth == 0
-                && bytes[i..].starts_with(b"inherit")
-                && !bytes.get(i + 7).is_some_and(|c| nix_is_ident_cont(*c)) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    false
+/// A binding `=`, not one half of `==`, `!=`, `<=`, or `>=`.
+fn nix_binding_equals(bytes: &[u8], i: usize) -> bool {
+    !matches!(
+        i.checked_sub(1).map(|p| bytes[p]),
+        Some(b'=') | Some(b'!') | Some(b'<') | Some(b'>')
+    ) && bytes.get(i + 1) != Some(&b'=')
+}
+
+/// The `inherit` keyword at a member start, not `inherit` inside a longer
+/// identifier or attrpath.
+fn nix_inherit_keyword(bytes: &[u8], i: usize) -> bool {
+    bytes[i..].starts_with(b"inherit") && !bytes.get(i + 7).is_some_and(|c| nix_is_ident_cont(*c))
 }
 
 /// Recognize compact regex ranges, not subtraction inside an AST subscript.
@@ -1511,6 +1518,24 @@ mod nix_guard_linear_time {
             s.push_str("''");
         }
         s
+    }
+
+    #[test]
+    fn many_top_level_semicolons_do_not_rescan_the_tail() {
+        // A malformed pattern with many `;` separators and no binding member:
+        // rescanning the tail from every separator is quadratic.
+        let pattern = "x;".repeat(30_000);
+        let start = Instant::now();
+        let hint = crate::ast_grep_hints::detect_compile_error_hint(&pattern, &AstGrepLang::Nix);
+        assert!(
+            hint.is_none(),
+            "no binding member follows the repeated separators"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "the hint scan is super-linear: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

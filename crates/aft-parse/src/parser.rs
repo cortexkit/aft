@@ -9863,7 +9863,15 @@ mod tests {
         // A single binding whose value is a `with`/`assert` expression is
         // malformed without its trailing `;`, but it is still one member; the
         // hint must not send the caller to split a single binding.
-        for pattern in ["$A = with lib; id", "$A = assert lib.isFoo; lib.name"] {
+        for pattern in [
+            "$A = with lib; id",
+            "$A = assert lib.isFoo; lib.name",
+            "$A = with lib; x == y",
+            "$A = with lib; x != y",
+            "$A = with lib; x <= y",
+            "$A = with lib; x >= y",
+            "$A = with lib; lib.reinherit",
+        ] {
             assert!(
                 lang.compile_pattern(pattern).is_err(),
                 "{pattern} is malformed"
