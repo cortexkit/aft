@@ -1,9 +1,10 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "harness-goldens"
+    "harness-goldens",
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
   ],
-  "note": "CI and test code only: the Windows arm64 lanes find Git's clangarm64 tools and pass the aarch64 Rust target to CI setup, and grammar audit tests import disk_floor directly so arm64 has no unused import. No search code, ranking input or reference changes."
+  "note": "CI and test code only: the Windows arm64 lanes find Git's clangarm64 tools and pass the aarch64 Rust target to CI setup. crates/aft-tools/src/lib.rs loses only a test-only disk_floor re-export (the grammar audit tests now import it from aft-base), which was unused on Windows arm64. No search code or ranking input changes; ranking results must stay byte-equal."
 }
