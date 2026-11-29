@@ -33,6 +33,7 @@ WORKFLOW_TEXT = (
 GATE_TEXT = (Path(__file__).resolve().parents[2] / "scripts/rust-test-gate.sh").read_text()
 PROOF_TEXT = (Path(__file__).resolve().parents[2] / "scripts/rust-test-inventory-proof.py").read_text()
 WINDOWS_UNIT_RUNNER = "${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}"
+WINDOWS_ARCHIVE_ARTIFACT = "${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-nextest-archive"
 WINDOWS_UNIT_RUST_TARGET = "${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}"
 NATIVE_STATE_SETUP = {"uses": "./.github/actions/native-ci-state"}
 WINDOWS_UNIT_NATIVE_STATE_SETUP = {**NATIVE_STATE_SETUP, "with": {"rust-target": WINDOWS_UNIT_RUST_TARGET}}
@@ -616,7 +617,8 @@ class LightPREventGateTests(unittest.TestCase):
             self.assertEqual(step["env"]["AFT_GATE_PHASES"], "nextest")
             self.assertEqual(step["env"]["AFT_GATE_SKIP_RELEASE_STORM"], "1")
         download = next(step for step in steps if step.get("uses") == "./.github/actions/download-artifact-retry")
-        self.assertEqual(download["with"]["name"], "${{ inputs.platform }}-nextest-archive")
+        self.assertEqual(download["with"]["name"],
+                         "${{ inputs.platform == 'windows' && runner.arch == 'ARM64' && 'windows-arm64' || inputs.platform }}-nextest-archive")
 
 
 class CISpeedWorkflowTests(unittest.TestCase):
@@ -895,6 +897,12 @@ class RustPRAdvisoryWorkflowTests(unittest.TestCase):
         self.assertEqual(str(caller["with"]["pr_platform_advisory"]).lower(), "true")
         self.assertNotIn("if", caller)
         self.assertFalse(any(caller["name"] in name for name in required))
+        arm64 = advisory["jobs"]["windows-arm64-rust-tests"]
+        self.assertEqual(set(advisory["jobs"]), {"platform-rust-tests", "windows-arm64-rust-tests"})
+        self.assertEqual(arm64["uses"], caller["uses"])
+        self.assertEqual(arm64["with"], {"pr_platform_advisory": "true", "windows_arm64_only": "true"})
+        self.assertNotIn("if", arm64)
+        self.assertFalse(any(name.startswith(f"{arm64['name']} / ") for name in required))
         suite_input = suite["on"]["workflow_call"]["inputs"]["pr_platform_advisory"]
         self.assertEqual(str(suite_input["required"]).lower(), "false")
         self.assertEqual(str(suite_input["default"]).lower(), "false")
@@ -1347,12 +1355,11 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
         self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"],
                          "${{ inputs.windows_arm64_only && 30 || 20 }}")
 
-    def test_arm64_caller_does_not_require_or_mask_arm64_results(self) -> None:
-        advisory = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/windows-arm64.yml"))
-        self.assertEqual(set(advisory["on"]), {"push", "workflow_dispatch"})
-        self.assertEqual(advisory["on"]["push"], {"branches": ["main"]})
-        self.assertEqual(set(advisory["jobs"]), {"unit"})
-        caller = advisory["jobs"]["unit"]
+    def test_tests_calls_arm64_without_masking_failures_or_duplicating_main_runs(self) -> None:
+        self.assertFalse((REPO_ROOT / ".github/workflows/windows-arm64.yml").exists())
+        tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
+        caller = tests["jobs"]["unit-windows-arm64"]
+        self.assertEqual(caller["if"], "${{ github.event_name != 'pull_request' }}")
         self.assertEqual(caller["uses"], "./.github/workflows/_unit-suite.yml")
         self.assertEqual(caller["with"], {"windows_arm64_only": "true"})
         self.assertNotIn("continue-on-error", caller)
@@ -1362,8 +1369,44 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
         self.assertEqual(mode["type"], "boolean")
         self.assertEqual(mode["default"], "false")
         self.assertEqual(mode["required"], "false")
-        tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
         self.assertNotIn("windows_arm64_only", tests["jobs"]["unit"].get("with", {}))
+
+    def test_required_windows_check_rejects_a_failed_arm64_suite(self) -> None:
+        tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
+        aggregate = tests["jobs"]["unit-windows-libtest"]
+        self.assertEqual(aggregate["name"], "Unit / Cargo libtest + watcher (Windows)")
+        self.assertEqual(aggregate["needs"], ["unit", "unit-windows-arm64"])
+        self.assertEqual(aggregate["if"], "${{ always() && github.event_name != 'pull_request' }}")
+        outputs = self.suite["on"]["workflow_call"]["outputs"]
+        step = aggregate["steps"][0]
+        self.assertEqual(step["env"]["ARM64_SUITE"], "${{ needs.unit-windows-arm64.result }}")
+        for lane, output, job in (
+            ("X64_ARCHIVE", "windows_archive_result", "unit-windows-nextest-archive"),
+            ("X64_LIBTEST", "windows_libtest_result", "unit-windows-libtest-shard"),
+            ("X64_WATCHER", "windows_watcher_result", "unit-windows-watcher"),
+        ):
+            self.assertEqual(outputs[output]["value"], f"${{{{ jobs.{job}.result }}}}")
+            self.assertEqual(step["env"][lane], f"${{{{ needs.unit.outputs.{output} }}}}")
+        green = dict.fromkeys(step["env"], "success")
+        for overrides, expected in (({}, 0), ({"ARM64_SUITE": "failure"}, 1), ({"X64_LIBTEST": ""}, 1)):
+            with self.subTest(overrides=overrides):
+                result = subprocess.run(["bash", "-c", step["run"]], env={**os.environ, **green, **overrides},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def test_windows_artifact_uploads_and_shard_downloads_use_the_runner_architecture(self) -> None:
+        jobs = self.suite["jobs"]
+        for job_id, action, name in (
+            ("unit-windows-nextest-archive", UPLOAD_RETRY, WINDOWS_ARCHIVE_ARTIFACT),
+            ("unit-windows-libtest-shard", DOWNLOAD_RETRY, WINDOWS_ARCHIVE_ARTIFACT),
+            ("unit-windows-libtest-shard", UPLOAD_RETRY,
+             "${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-libtest-shard-${{ matrix.shard }}-log"),
+            ("unit-windows-watcher", UPLOAD_RETRY,
+             "${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-watcher-conformance-log"),
+        ):
+            with self.subTest(job=job_id, action=action):
+                names = [step["with"]["name"] for step in jobs[job_id]["steps"] if step.get("uses") == action]
+                self.assertEqual(names, [name])
 
     def test_arm64_mode_runs_every_windows_unit_lane_and_no_other_jobs(self) -> None:
         jobs = self.suite["jobs"]
@@ -2188,6 +2231,8 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
     def test_required_native_check_names_are_unchanged(self) -> None:
         names = {f"{prefix} / {job['name']}" for prefix, suite in zip(("Unit", "E2E"), self.suites)
                  for job in suite["jobs"].values()}
+        tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
+        names.update(job["name"] for job in tests["jobs"].values())
         required = {
             "Unit / Unit tests (macOS)", "Unit / Cargo test archive (macOS)",
             "E2E / E2E (macOS native)", "Unit / Bash permission e2e (Windows)",
@@ -3150,7 +3195,7 @@ REQUIRED_DATA_UPLOADS = {
     "macos-nextest-archive",
     "macos-libtest-archive",
     "macos-bin-archive",
-    "windows-nextest-archive",
+    WINDOWS_ARCHIVE_ARTIFACT,
     "e2e-linux-${{ inputs.cargo_profile }}-binary",
     "e2e-opencode2-${{ inputs.cargo_profile }}-binary",
     "search-quality-aft-${{ github.sha }}",
