@@ -1943,7 +1943,8 @@ jobs:
     name: Cargo watcher + conformance (Windows)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 20
+    # A cold arm64 build and the serial watcher tests can take over 20 minutes.
+    timeout-minutes: ${{ inputs.windows_arm64_only && 30 || 20 }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}

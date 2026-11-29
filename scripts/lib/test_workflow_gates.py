@@ -1343,6 +1343,10 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
 
+    def test_watcher_has_extra_time_only_on_arm64(self) -> None:
+        self.assertEqual(self.suite["jobs"]["unit-windows-watcher"]["timeout-minutes"],
+                         "${{ inputs.windows_arm64_only && 30 || 20 }}")
+
     def test_arm64_caller_does_not_require_or_mask_arm64_results(self) -> None:
         advisory = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/windows-arm64.yml"))
         self.assertEqual(set(advisory["on"]), {"push", "workflow_dispatch"})
@@ -3399,7 +3403,10 @@ def retry_job_budgets() -> list[tuple[str, str, float, float]]:
                 continue
             caps = sum(step_cap_minutes(step) for step in steps[: retries[-1]])
             # GitHub's default job timeout is 360 minutes.
-            timeout = float(job.get("timeout-minutes", 360))
+            raw_timeout = job.get("timeout-minutes", "360")
+            arm64_switch = re.fullmatch(r"\$\{\{ inputs\.windows_arm64_only && (\d+) \|\| (\d+) \}\}", raw_timeout)
+            # The tighter budget must leave enough time for retries on either runner.
+            timeout = min(map(float, arm64_switch.groups())) if arm64_switch else float(raw_timeout)
             budgets.append((relative, job_id, timeout, caps))
     return budgets
 

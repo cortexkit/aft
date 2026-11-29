@@ -2466,6 +2466,17 @@ fn audit_jq_child_receives_no_operator_credential_environment() {
     result.unwrap();
     let environment = serde_json::from_slice::<Value>(&output).unwrap();
     #[cfg(windows)]
+    let environment = {
+        let mut environment = environment;
+        // Windows can set this architecture marker for emulated jq processes.
+        // It is not a credential, and AFT does not pass it to jq.
+        environment
+            .as_object_mut()
+            .expect("jq env must return an object")
+            .remove("PROCESSOR_ARCHITECTURE");
+        environment
+    };
+    #[cfg(windows)]
     let expected = json!({
         "SystemRoot": std::env::var("SystemRoot").expect("Windows SystemRoot"),
         "WINDIR": std::env::var("WINDIR").expect("Windows WINDIR"),
