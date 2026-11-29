@@ -183,6 +183,33 @@ pub mod test_hooks {
     #[cfg(target_os = "linux")]
     thread_local! { static SIGNAL_EVENTS: std::cell::RefCell<Option<(i32, std::sync::Arc<Mutex<Vec<&'static str>>>)>> = const { std::cell::RefCell::new(None) }; }
     thread_local! { static LISTING_OBSERVER: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) }; }
+    #[cfg(target_os = "linux")]
+    thread_local! { static WALK_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) }; }
+
+    /// Run `pause` once, inside the first walk of `/proc` on this thread
+    /// while `run` runs: after the walk has listed the process ids and before
+    /// it reads any of them. A test uses it to change the group exactly
+    /// between the two steps.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_walk_pause<T>(pause: impl FnOnce() + 'static, run: impl FnOnce() -> T) -> T {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                WALK_PAUSE.with(|slot| slot.take());
+            }
+        }
+        WALK_PAUSE.with(|slot| slot.replace(Some(Box::new(pause))));
+        let _restore = Restore;
+        run()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn walk_enumerated() {
+        let pause = WALK_PAUSE.with(|slot| slot.borrow_mut().take());
+        if let Some(pause) = pause {
+            pause();
+        }
+    }
 
     /// Run `observe` at every process-group listing on this thread.
     pub fn with_listing_observer<T>(observe: impl Fn() + 'static, run: impl FnOnce() -> T) -> T {
@@ -412,28 +439,74 @@ fn bounded_members<C>(
     (members, rest.count())
 }
 
+/// What one walk of the process table found for a group.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+enum GroupWalk {
+    /// Signal 0 to the group failed with ESRCH: no process is left in it,
+    /// zombies included. The kernel answers that at a single instant, so it
+    /// needs no second look.
+    Gone,
+    /// The members the walk found.
+    Listed(GroupListing),
+}
+
+/// Turn walks of the process table into one listing, walking a second time
+/// when the first found no live member.
+///
+/// A walk lists the process ids first and reads each process afterwards, so
+/// it is not one snapshot. A member can fork a child after the ids were
+/// listed and exit before its own entry is read: the walk then sees only an
+/// exited process while the child runs. A clean walk is therefore not proof
+/// on its own. A process the first walk missed was already running when the
+/// second walk listed its ids, so the second walk sees it unless it, too,
+/// forks and exits before its entry is read. The listing is clean only when
+/// two consecutive walks agree that no member is alive, or the kernel says
+/// the group is gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn confirmed_group_listing(
+    mut walk: impl FnMut() -> Result<GroupWalk, LiveDescendantsUnavailable>,
+) -> Result<GroupListing, LiveDescendantsUnavailable> {
+    match walk()? {
+        GroupWalk::Gone => return Ok(GroupListing::clean()),
+        GroupWalk::Listed(listing) if !listing.is_clean() => return Ok(listing),
+        GroupWalk::Listed(_) => {}
+    }
+    Ok(match walk()? {
+        GroupWalk::Gone => GroupListing::clean(),
+        GroupWalk::Listed(listing) => listing,
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn linux_process_group_members(
     pgid: i32,
     describe: bool,
 ) -> Result<GroupListing, LiveDescendantsUnavailable> {
+    confirmed_group_listing(|| linux_group_walk(pgid, describe))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_group_walk(pgid: i32, describe: bool) -> Result<GroupWalk, LiveDescendantsUnavailable> {
     // An empty group needs no /proc walk. EPERM still means the group exists
     // and must be enumerated, including reparented descendants.
     if pgid > 0 && process_group_gone(pgid) {
-        return Ok(GroupListing::clean());
+        return Ok(GroupWalk::Gone);
     }
     #[cfg(test)]
     PROC_SCAN_COUNT.with(|count| count.set(count.get() + 1));
     // A group that exists but cannot be listed is not an empty group.
     let entries =
         std::fs::read_dir("/proc").map_err(|_| LiveDescendantsUnavailable::ListingFailed)?;
+    let pids = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .collect::<Vec<_>>();
+    #[cfg(test)]
+    test_hooks::walk_enumerated();
     let mut candidates = Vec::new();
     let mut zombies = 0_usize;
     let mut unreadable = 0_usize;
-    for pid in entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-    {
+    for pid in pids {
         match linux_proc_entry(pid, pgid) {
             ProcEntry::Member(comm) => candidates.push((pid, comm)),
             ProcEntry::Zombie => zombies += 1,
@@ -454,7 +527,7 @@ fn linux_process_group_members(
 }
 
 /// Build a listing from the members found. An incomplete listing of a group
-/// that has exited since the walk is clean; otherwise it keeps the members it
+/// that has exited since the walk is gone; otherwise it keeps the members it
 /// did find and stays marked incomplete, so it never reads as a clean kill.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn group_listing<C>(
@@ -463,9 +536,9 @@ fn group_listing<C>(
     incomplete: bool,
     describe_members: bool,
     describe: impl FnMut(u32, C) -> Option<LiveDescendant>,
-) -> GroupListing {
+) -> GroupWalk {
     if incomplete && process_group_gone(pgid) {
-        return GroupListing::clean();
+        return GroupWalk::Gone;
     }
     let mut candidates = candidates;
     candidates.sort_by_key(|(pid, _)| *pid);
@@ -476,13 +549,13 @@ fn group_listing<C>(
     } else {
         (Vec::new(), candidates.len())
     };
-    GroupListing {
+    GroupWalk::Listed(GroupListing {
         members,
         omitted,
         incomplete,
         identities,
         identities_truncated,
-    }
+    })
 }
 
 /// Whether the group has no process left, zombies included. Signal 0 that
@@ -678,6 +751,14 @@ fn macos_process_group_members(
     pgid: i32,
     describe: bool,
 ) -> Result<GroupListing, LiveDescendantsUnavailable> {
+    confirmed_group_listing(|| macos_group_walk(pgid, describe))
+}
+
+/// One walk of the group: `proc_listpgrppids` lists its process ids at one
+/// instant, and each process is read afterwards, so a process forked between
+/// the two is missed as on Linux.
+#[cfg(target_os = "macos")]
+fn macos_group_walk(pgid: i32, describe: bool) -> Result<GroupWalk, LiveDescendantsUnavailable> {
     use std::ffi::{c_char, c_int, c_void};
 
     #[link(name = "proc")]
@@ -687,7 +768,8 @@ fn macos_process_group_members(
     }
 
     if pgid <= 0 {
-        return Ok(GroupListing::clean());
+        // Not a process group number: there is no group to list.
+        return Ok(GroupWalk::Gone);
     }
     let mut pids = vec![0_u32; 16_384];
     let count = unsafe {
@@ -1124,6 +1206,138 @@ mod tests {
         test_hooks::with_signal_events(pgid, events.clone(), || terminate_process(&mut child));
         assert_eq!(*events.lock().unwrap(), vec!["group-term"]);
         let _ = child.wait();
+    }
+
+    /// A group leader that ignores SIGTERM and, once a line arrives on its
+    /// stdin, starts a long `sleep` in the background, prints the sleep's pid
+    /// and exits. Returns once the leader has installed its trap, with its
+    /// stdin and its output. The leader stays an unreaped zombie until the
+    /// caller waits for it, so the group number cannot be reused while a test
+    /// inspects the group.
+    #[cfg(target_os = "linux")]
+    fn leader_that_forks_and_exits() -> (
+        Child,
+        std::process::ChildStdin,
+        std::io::BufReader<std::process::ChildStdout>,
+    ) {
+        use std::io::BufRead;
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "trap '' TERM; echo ready; read go; sleep 30 & echo $!; exit 0",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        start_new_session(&mut command);
+        let mut leader = command.spawn().unwrap();
+        let go = leader.stdin.take().unwrap();
+        let mut output = std::io::BufReader::new(leader.stdout.take().unwrap());
+        let mut ready = String::new();
+        output.read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n", "the leader did not start");
+        (leader, go, output)
+    }
+
+    /// A pause for the walk of `/proc`: tell the leader to fork its child and
+    /// exit, then block until it has exited, without reaping it. The fork
+    /// therefore lands after the walk listed the process ids, and the walk
+    /// later reads the leader as a zombie. Stores the forked child's pid in
+    /// `forked`, which stays 0 if the pause never ran.
+    #[cfg(target_os = "linux")]
+    fn fork_and_exit_during_the_walk(
+        leader: &Child,
+        (mut go, mut output): (
+            std::process::ChildStdin,
+            std::io::BufReader<std::process::ChildStdout>,
+        ),
+        forked: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> impl FnOnce() + 'static {
+        use std::io::{BufRead, Write};
+        let pid = leader.id();
+        move || {
+            go.write_all(b"go\n").unwrap();
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            assert_eq!(waited, 0, "waiting for the leader to exit failed");
+            let mut child = String::new();
+            output.read_line(&mut child).unwrap();
+            let child = child.trim().parse::<u32>().expect("the forked child's pid");
+            forked.store(child, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A walk of `/proc` lists the process ids before it reads them. A child
+    /// forked in between, by a member that then exits, is not in the walk;
+    /// the walk reads only the exited leader. The group still has a running
+    /// member, so the listing must not be clean.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_forked_during_the_walk_keeps_the_group_listed() {
+        let (mut leader, go, output) = leader_that_forks_and_exits();
+        let pgid = leader.id() as i32;
+        let forked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pause = fork_and_exit_during_the_walk(&leader, (go, output), forked.clone());
+        let listing = test_hooks::with_walk_pause(pause, || live_process_group_members(pgid));
+        let child = forked.load(std::sync::atomic::Ordering::SeqCst);
+        let child_running =
+            child != 0 && !has_exited(child) && process_group_of(child) == Some(pgid);
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        let _ = leader.wait();
+
+        assert_ne!(child, 0, "the walk never paused");
+        assert!(
+            child_running,
+            "the forked child should still run in the group"
+        );
+        let listing = listing.unwrap();
+        assert!(
+            !listing.is_clean(),
+            "a group with a running member was listed as having none"
+        );
+        let listed = listing
+            .identities
+            .iter()
+            .map(|identity| identity.pid)
+            .collect::<Vec<_>>();
+        assert_eq!(listed, vec![child]);
+    }
+
+    /// The same fork during the first check of the grace period: the group
+    /// still has a member that ignores SIGTERM, so termination must not take
+    /// the group as gone and must end with SIGKILL.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn termination_kills_a_child_forked_during_the_walk() {
+        let (mut leader, go, output) = leader_that_forks_and_exits();
+        let pgid = leader.id() as i32;
+        let forked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pause = fork_and_exit_during_the_walk(&leader, (go, output), forked.clone());
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let outcome = test_hooks::with_signal_events(pgid, events.clone(), || {
+            test_hooks::with_walk_pause(pause, || terminate_proven_pgid(pgid, || true))
+        });
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        let _ = leader.wait();
+
+        assert_ne!(
+            forked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the walk never paused"
+        );
+        assert_eq!(outcome, GroupTermination::Signalled);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["group-term", "group-kill"],
+            "SIGKILL was skipped while a member that ignores SIGTERM ran"
+        );
     }
 }
 
