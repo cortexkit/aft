@@ -9888,6 +9888,9 @@ mod tests {
         for pattern in [
             "$A = with lib; id; $B = 2;",
             "$A = with lib; let x = 1; in x; $B = 2;",
+            "$A = ./assert.nix; $B = 2;",
+            "$A = ./let/x; $B = 2;",
+            "$A = https://host/assert; $B = 2;",
         ] {
             let hint = detect_compile_error_hint(pattern, &lang)
                 .expect("a second binding still earns the hint");

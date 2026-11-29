@@ -972,7 +972,7 @@ fn nix_keyword(bytes: &[u8], i: usize, word: &[u8]) -> bool {
     bytes[i..].starts_with(word)
         && !i
             .checked_sub(1)
-            .is_some_and(|p| nix_is_ident_cont(bytes[p]) || bytes[p] == b'.')
+            .is_some_and(|p| nix_is_ident_cont(bytes[p]) || matches!(bytes[p], b'.' | b'/'))
         && !bytes
             .get(i + word.len())
             .is_some_and(|c| nix_is_ident_cont(*c))
