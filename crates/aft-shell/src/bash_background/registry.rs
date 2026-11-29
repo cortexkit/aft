@@ -7686,12 +7686,8 @@ impl BgTaskRegistry {
         // owner pause marks the task finished before its worker sends it).
         // Its worker is started once the task is registered below.
         #[cfg(unix)]
-        let owed_cancel = (metadata.is_terminal()
-            && metadata
-                .remote
-                .as_ref()
-                .is_some_and(|remote| remote.cancel_pending))
-        .then(|| metadata.task_id.clone());
+        let owed_cancel =
+            remote::needs_terminal_recovery(&metadata).then(|| metadata.task_id.clone());
         // A saved folder grant this command's sandbox holds may have been
         // revoked while AFT was down, when no revoke could see the command.
         let folder_check = metadata

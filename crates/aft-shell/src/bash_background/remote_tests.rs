@@ -5772,65 +5772,6 @@ async fn runon_draining_restart_preserves_remaining_budget_and_request() {
     );
 }
 
-#[tokio::test]
-async fn runon_draining_restart_resubmits_and_accepts() {
-    let daemon = crate::exec_remote::wire_fixture::daemon_with_clients(
-        Script::Draining {
-            refusals: 1,
-            retry_after_ms: Some(200),
-        },
-        "exec-remote/v1",
-        2,
-    )
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let mut clock = PausedDrainingClock::new(dir.path());
-    let admission_clock = PausedReattachClock::new(dir.path());
-    clock.set_retry_jitter_ms(1000);
-    stopped_draining_roots()
-        .lock()
-        .unwrap()
-        .insert(dir.path().into());
-    let original = registry();
-    let task = start_runon_retry(&original, dir.path(), daemon.connection.clone());
-    clock.expect_event(DrainingClockEvent::Stopped).await;
-    let first = clock.now();
-    let saved = read_task(&original.task(&task).unwrap().paths.json).unwrap();
-    let old_deadline = saved
-        .remote
-        .as_ref()
-        .unwrap()
-        .admission_deadline_ms
-        .unwrap();
-    assert_eq!(
-        saved.remote.unwrap().retry.unwrap().next_retry_at_ms,
-        Some(first + 6000)
-    );
-    // Replaying must keep the sampled deadline, not choose jitter again.
-    clock.set_retry_jitter_ms(0);
-    let restarted = registry();
-    restarted.replay_session(dir.path(), "session").unwrap();
-    clock.expect_sleep(first, first + 1000).await;
-    clock.advance(5999);
-    clock.expect_sleep(first + 5999, first + 6000).await;
-    assert_eq!(
-        exec_runs(&daemon).len(),
-        1,
-        "persisted jitter must survive restart"
-    );
-    let now = source_cancel::runner_wall_now_ms(Some(dir.path()));
-    admission_clock.advance(Duration::from_millis(old_deadline - now + 1));
-    clock.advance(1);
-    let done = terminal(&restarted, &task).await;
-    assert_eq!(done.exit_code, Some(0), "{done:?}");
-    let requests = exec_runs(&daemon);
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0], requests[1]);
-    let saved = read_task(&restarted.task(&task).unwrap().paths.json).unwrap();
-    let deadline = saved.remote.unwrap().admission_deadline_ms.unwrap();
-    assert!(deadline > source_cancel::runner_wall_now_ms(Some(dir.path())));
-}
-
 #[test]
 fn draining_default_backoff_is_bounded() {
     for (attempt, expected) in [

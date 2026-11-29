@@ -112,6 +112,13 @@ pub fn signer_refusal(detail: &str, retry_after_ms: Option<u64>) -> TerminalReco
 // Most scripts drive the Unix-only remote bash tests.
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
+pub enum AdmissionCancel {
+    Confirm,
+    ReceiptOnly,
+    Refuse,
+}
+
+#[derive(Clone, Copy)]
 pub enum Script {
     ReturnCapRefusal {
         code: &'static str,
@@ -241,6 +248,7 @@ pub enum Script {
     },
     GatedAdmissionBackstop {
         connect: bool,
+        cancel: AdmissionCancel,
     },
     /// Delay route opening before the client can submit exec.run.
     GatedRoute,
@@ -433,6 +441,7 @@ pub(super) async fn daemon_with_route_restart(
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut producers = Vec::new();
             let mut cancelled = false;
+            let placement_cancelled = Arc::new(tokio::sync::Notify::new());
             let mut route_epoch = 0;
             let mut route_closed = false;
             let mut warming = false;
@@ -695,7 +704,7 @@ pub(super) async fn daemon_with_route_restart(
                             }
                         }
                         "exec.run" | "exec.attach" if matches!(script, Script::GatedAdmissionBackstop { .. }) => {
-                            let phase = if matches!(script, Script::GatedAdmissionBackstop { connect: true }) {
+                            let phase = if matches!(script, Script::GatedAdmissionBackstop { connect: true, .. }) {
                                 ProgressPhase::Connect
                             } else {
                                 ProgressPhase::PlacementWait
@@ -704,13 +713,23 @@ pub(super) async fn daemon_with_route_restart(
                             replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(progress)).unwrap()));
                             let accepted = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap());
                             let started = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(0, 123, 1))).unwrap());
-                            let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 0, 0, 0).with_ran(Ran::Remote))).unwrap());
+                             let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 0, 0, 0).with_ran(Ran::Remote))).unwrap());
+                             let cancelled_terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::Cancelled, 0, 0, 0).with_ran(Ran::None))).unwrap());
                             let end = reply(FrameType::StreamEnd, Value::Null);
                             let writer = writer.clone();
-                            let acceptance = server_acceptance_gate.clone();
-                            let completion = server_completion_gate.clone();
-                            producers.push(tokio::spawn(async move {
-                                acceptance.notified().await;
+                             let acceptance = server_acceptance_gate.clone();
+                             let completion = server_completion_gate.clone();
+                             let cancelled = placement_cancelled.clone();
+                             producers.push(tokio::spawn(async move {
+                                 tokio::select! {
+                                     _ = acceptance.notified() => {},
+                                     _ = cancelled.notified() => {
+                                         let mut writer = writer.lock().await;
+                                         let _ = subc_transport::write_frame(&mut *writer, &cancelled_terminal).await;
+                                         let _ = subc_transport::write_frame(&mut *writer, &end).await;
+                                         return;
+                                     }
+                                 }
                                 {
                                     let mut writer = writer.lock().await;
                                     let _ = subc_transport::write_frame(&mut *writer, &accepted).await;
@@ -922,8 +941,15 @@ pub(super) async fn daemon_with_route_restart(
                             }
                             }
                         },
-                        "exec.cancel" if matches!(script, Script::CancelRefused) => replies.push(reply(FrameType::Error, json!({"code":"cancel_refused","message":"runner unavailable"}))),
-                        "exec.cancel" => { cancelled = true; stop.store(true,std::sync::atomic::Ordering::SeqCst); replies.push(reply(FrameType::Response, serde_json::to_value(CancelReply::new(id())).unwrap())); },
+                        "exec.cancel" if matches!(script, Script::CancelRefused | Script::GatedAdmissionBackstop { cancel: AdmissionCancel::Refuse, .. }) => replies.push(reply(FrameType::Error, json!({"code":"cancel_refused","message":"runner unavailable"}))),
+                        "exec.cancel" => {
+                            if matches!(script, Script::GatedAdmissionBackstop { cancel: AdmissionCancel::Confirm, .. }) {
+                                placement_cancelled.notify_one();
+                            }
+                            cancelled = true;
+                            stop.store(true,std::sync::atomic::Ordering::SeqCst);
+                            replies.push(reply(FrameType::Response, serde_json::to_value(CancelReply::new(id())).unwrap()));
+                        },
                         "exec.status" => replies.push(reply(FrameType::Response, serde_json::to_value(StatusReply::new(0, vec![], true, vec![], "rustc test")).unwrap())),
                         _ => panic!("unexpected caller operation {body}"),
                     }

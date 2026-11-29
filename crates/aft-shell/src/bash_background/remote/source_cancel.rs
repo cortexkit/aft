@@ -232,6 +232,79 @@ impl BgTaskRegistry {
     }
 }
 
+/// A locally terminal unknown outcome is not proof that the runner stopped.
+/// Use the latest submission's queue/run bounds only to limit cancellation
+/// attempts, never as evidence of a known outcome.
+pub(in crate::bash_background) fn unknown_remote_cancel_job(
+    metadata: &PersistedTask,
+) -> Option<Uuid> {
+    if metadata.status != BgTaskStatus::FateUnknown
+        || ReattachBudget::until_job_end(metadata).0.is_zero()
+    {
+        return None;
+    }
+    let remote = metadata.remote.as_ref()?;
+    if remote
+        .terminal
+        .as_ref()
+        .is_some_and(|terminal| terminal.execution_ended())
+    {
+        return None;
+    }
+    remote
+        .job_id
+        .or_else(|| remote.terminal.as_ref().map(|terminal| terminal.job_id))
+}
+
+async fn cancel_unknown_remote(metadata: &PersistedTask, job_id: Uuid) -> Result<String, String> {
+    let remote = metadata
+        .remote
+        .as_ref()
+        .ok_or("remote metadata unavailable")?;
+    let connection = remote
+        .connection_file
+        .as_ref()
+        .ok_or("no runner connection was saved")?;
+    let client = ExecRemoteClient::connect(
+        connection,
+        subc_protocol::BindIdentity::new(remote.harness.clone(), remote.session.clone()),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    client
+        .cancel_job(job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    // A cancel reply only acknowledges intent. Do not reuse a terminal record
+    // from gap recovery: the attach after cancellation must observe a new result.
+    let mut stream = client
+        .attach(ResumePoint {
+            job_id,
+            last_seq: remote.last_seq,
+            gap_recovery: None,
+            last_output_seq: remote.last_output_seq(),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut probe = CancelProbe::default();
+    loop {
+        let progress = stream.next(&mut probe).await;
+        if let Some(terminal) = probe.terminal.as_ref() {
+            return Ok(match exec::grade(terminal) {
+                Verdict::Cancelled | Verdict::CancelKilled => "runner confirmed cancellation",
+                Verdict::Exited { .. }
+                | Verdict::Signalled { .. }
+                | Verdict::DeadlineKilled
+                | Verdict::RunLocally { .. } => "runner reports job already ended",
+                _ if terminal.execution_ended() => "runner reports job already ended",
+                _ => "remote cancellation requested; outcome is still unknown",
+            }
+            .into());
+        }
+        progress.map_err(|error| error.to_string())?;
+    }
+}
+
 pub(super) fn request_cancel(remote: &mut RemoteTask, paths: &TaskPaths, owed: bool) {
     remote.cancel_requested = true;
     if owed && remote.terminal.is_none() {

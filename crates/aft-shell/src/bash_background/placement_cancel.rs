@@ -1,5 +1,6 @@
 use super::*;
 use crate::bash_background::HardKill;
+use crate::exec_remote::wire_fixture::AdmissionCancel;
 
 const CANCEL_WAIT: Duration = Duration::from_secs(120);
 const UNCONFIRMED: &str = "cancelled before start; runner did not confirm cancellation";
@@ -47,15 +48,14 @@ async fn assert_admission_stall(hard_kill: HardKill, wait: Duration) {
         id().to_string()
     );
 
-    // Even a start followed by a successful terminal is too late to replace the local result.
-    daemon.acceptance_gate.notify_one();
-    daemon.completion_gate.notify_one();
     remote_worker_exited(&task_id).await;
     let saved = read_task(&task.paths.json).unwrap();
     assert_eq!(saved.status, BgTaskStatus::Failed);
     let remote = saved.remote.unwrap();
     assert!(remote.started.is_none());
-    assert!(remote.terminal.is_none());
+    let terminal = remote.terminal.unwrap();
+    assert_eq!(terminal.ran, Some(Ran::None));
+    assert_eq!(exec::grade(&terminal), Verdict::Cancelled);
     assert!(!remote.cancel_requested);
     assert_eq!(cancel_requests(&daemon).len(), 1);
 }
@@ -75,11 +75,96 @@ async fn assert_no_admission_cancel(
 
 async fn gated_admission_runner(connect: bool) -> crate::exec_remote::wire_fixture::Daemon {
     crate::exec_remote::wire_fixture::daemon_with_capabilities(
-        Script::GatedAdmissionBackstop { connect },
+        Script::GatedAdmissionBackstop {
+            connect,
+            cancel: AdmissionCancel::Confirm,
+        },
         &["exec-remote/v1", exec::types::PROGRESS_CAPABILITY],
         1,
     )
     .await
+}
+
+#[tokio::test]
+async fn remote_admission_unconfirmed_cancel_keeps_debt_and_late_result() {
+    assert_admission_without_proof(AdmissionCancel::Refuse).await;
+}
+
+#[tokio::test]
+async fn remote_admission_cancel_receipt_is_not_terminal_proof() {
+    assert_admission_without_proof(AdmissionCancel::ReceiptOnly).await;
+}
+
+async fn assert_admission_without_proof(cancel: AdmissionCancel) {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::GatedAdmissionBackstop {
+            connect: false,
+            cancel,
+        },
+        &["exec-remote/v1", exec::types::PROGRESS_CAPABILITY],
+        2,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let registry = registry();
+    let task_id = start(&registry, dir.path(), daemon.connection.clone());
+    let task = registry.task(&task_id).unwrap();
+    wait_for_job(&task, false).await;
+    clock.advance(ADMISSION_WAIT);
+
+    let done = tokio::time::timeout(Duration::from_secs(8), terminal(&registry, &task_id))
+        .await
+        .expect("an unconfirmed cancellation must end the local wait");
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
+    assert!(done.output_preview.contains("runner never admitted the job within its queue limit; cancellation not confirmed, so it may still run"));
+    assert!(
+        read_task(&task.paths.json)
+            .unwrap()
+            .remote
+            .unwrap()
+            .cancel_pending
+    );
+    assert!(owed_cancel_marker(&task.paths).unwrap().is_file());
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        daemon.wait_for_requests("exec.cancel", 2),
+    )
+    .await
+    .expect("a worker must retry the owed cancellation");
+    let completions = wait_for("the local outcome must be reported once", || {
+        let completions = registry.drain_completions_for_session(Some("session"));
+        (!completions.is_empty()).then_some(completions)
+    })
+    .await;
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].task_id, task_id);
+    assert_eq!(
+        registry.ack_completions_for_session(Some("session"), std::slice::from_ref(&task_id)),
+        vec![task_id.clone()]
+    );
+
+    daemon.acceptance_gate.notify_one();
+    daemon.completion_gate.notify_one();
+    remote_worker_exited(&task_id).await;
+    let saved = read_task(&task.paths.json).unwrap();
+    assert_eq!(saved.status, BgTaskStatus::Completed);
+    assert!(saved.completion_delivered);
+    let remote = saved.remote.unwrap();
+    assert_eq!(
+        exec::grade(&remote.terminal.unwrap()),
+        Verdict::Exited { code: 0 }
+    );
+    assert!(!remote.cancel_pending);
+    assert!(!owed_cancel_marker(&task.paths).unwrap().exists());
+    let snapshot = registry
+        .status(&task_id, "session", None, None, 1024)
+        .unwrap();
+    assert_eq!(snapshot.info.status, BgTaskStatus::Completed);
+    assert_eq!(snapshot.exit_code, Some(0));
+    assert!(registry
+        .drain_completions_for_session(Some("session"))
+        .is_empty());
 }
 
 #[tokio::test]
@@ -168,8 +253,6 @@ async fn remote_admission_restart_uses_the_saved_deadline() {
     assert!(done.output_preview.contains(ADMISSION_EXPIRED), "{done:?}");
     assert_eq!(cancel_requests(&daemon).len(), 1);
     assert!(exec_runs(&daemon).is_empty(), "replay must not resubmit");
-    daemon.acceptance_gate.notify_one();
-    daemon.completion_gate.notify_one();
     remote_worker_exited(&task_id).await;
 }
 
@@ -436,4 +519,63 @@ async fn remote_cancel_placement_stall_keeps_original_deadline_across_restart() 
         2,
         "terminal replay must not start a worker"
     );
+}
+
+#[tokio::test]
+async fn runon_draining_restart_resubmits_and_accepts() {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_clients(
+        Script::Draining {
+            refusals: 1,
+            retry_after_ms: Some(200),
+        },
+        "exec-remote/v1",
+        2,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut clock = PausedDrainingClock::new(dir.path());
+    let admission_clock = PausedReattachClock::new(dir.path());
+    clock.set_retry_jitter_ms(1000);
+    stopped_draining_roots()
+        .lock()
+        .unwrap()
+        .insert(dir.path().into());
+    let original = registry();
+    let task = start_runon_retry(&original, dir.path(), daemon.connection.clone());
+    clock.expect_event(DrainingClockEvent::Stopped).await;
+    let first = clock.now();
+    let saved = read_task(&original.task(&task).unwrap().paths.json).unwrap();
+    let old_deadline = saved
+        .remote
+        .as_ref()
+        .unwrap()
+        .admission_deadline_ms
+        .unwrap();
+    assert_eq!(
+        saved.remote.unwrap().retry.unwrap().next_retry_at_ms,
+        Some(first + 6000)
+    );
+    // Replaying must keep the sampled deadline, not choose jitter again.
+    clock.set_retry_jitter_ms(0);
+    let restarted = registry();
+    restarted.replay_session(dir.path(), "session").unwrap();
+    clock.expect_sleep(first, first + 1000).await;
+    clock.advance(5999);
+    clock.expect_sleep(first + 5999, first + 6000).await;
+    assert_eq!(
+        exec_runs(&daemon).len(),
+        1,
+        "persisted jitter must survive restart"
+    );
+    let now = source_cancel::runner_wall_now_ms(Some(dir.path()));
+    admission_clock.advance(Duration::from_millis(old_deadline - now + 1));
+    clock.advance(1);
+    let done = terminal(&restarted, &task).await;
+    assert_eq!(done.exit_code, Some(0), "{done:?}");
+    let requests = exec_runs(&daemon);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    let saved = read_task(&restarted.task(&task).unwrap().paths.json).unwrap();
+    let deadline = saved.remote.unwrap().admission_deadline_ms.unwrap();
+    assert!(deadline > source_cancel::runner_wall_now_ms(Some(dir.path())));
 }

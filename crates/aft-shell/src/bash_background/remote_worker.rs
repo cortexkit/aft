@@ -109,6 +109,7 @@ pub(super) async fn run_diagnosed(
 pub(super) enum RemoteFinish {
     Runner(Verdict),
     AdmissionExpired,
+    AdmissionUnconfirmed,
 }
 
 impl From<Verdict> for RemoteFinish {
@@ -173,8 +174,8 @@ impl BgTaskRegistry {
     }
 }
 
-/// Keep the runner connection alive while the worker discards late results
-/// from the existing subscription after finishing the task locally.
+/// Keep the subscription available after the local wait finishes, so the
+/// worker can still account for the runner's terminal result.
 #[derive(Default)]
 pub(super) struct ActiveRemote {
     pub(super) client: Option<ExecRemoteClient>,
@@ -205,6 +206,15 @@ pub(super) fn run(
             .and_then(|rt| {
                 rt.block_on(async {
                     let mut active = ActiveRemote::default();
+                    let admission_job = task.state.lock().ok().and_then(|state| {
+                        admission::awaiting_proof(&state.metadata)
+                            .then(|| state.metadata.remote.as_ref()?.job_id)
+                            .flatten()
+                    });
+                    if let Some(job) = admission_job {
+                        admission::follow(&registry, &task, &mut active, job).await;
+                        return Ok(());
+                    }
                     let result = tokio::select! {
                         biased;
                         result = registry.run_remote_task(task.clone(), initial, timings, &mut active) => WorkerEnd::Runner(result),
@@ -214,12 +224,12 @@ pub(super) fn run(
                     let (finish, note) = match result {
                         WorkerEnd::Runner(result) => return result,
                         WorkerEnd::PlacementCancel => (
-                            Verdict::Cancelled.into(),
+                            Verdict::Cancelled,
                             "cancelled before start; runner did not confirm cancellation",
                         ),
                         WorkerEnd::AdmissionExpired(job_id) => {
-                            admission::cancel_expired_admission(active.client.as_ref(), &task, job_id).await;
-                            (RemoteFinish::AdmissionExpired, admission::ADMISSION_EXPIRED_NOTE)
+                            admission::expire(&registry, &task, &mut active, job_id).await;
+                            return Ok(());
                         }
                     };
                     registry.remote_terminal_with_note(&task, finish, None, Some(note));
