@@ -398,7 +398,10 @@ impl StandingRoots {
         conn.trace_v2(
             rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
             Some(|event: rusqlite::trace::TraceEvent<'_>| {
-                if matches!(event, rusqlite::trace::TraceEvent::Stmt(_, "BEGIN IMMEDIATE")) {
+                if matches!(
+                    event,
+                    rusqlite::trace::TraceEvent::Stmt(_, "BEGIN IMMEDIATE")
+                ) {
                     RECONCILE_IMMEDIATE.with(|count| count.set(count.get() + 1));
                 }
             }),

@@ -68,6 +68,7 @@ RANKING_FENCE_PREFIXES = (
     "crates/aft-index/src/search_index.rs",
     "crates/aft-index/src/search_index/exact_lane.rs",
     "crates/aft-index/src/search_state/",
+    "crates/aft-db/src/path_filters.rs",
     "crates/aft/src/query_shape.rs",
     "crates/aft-base/src/query_shape.rs",
     "crates/aft/src/semantic_index.rs",
