@@ -353,6 +353,62 @@ describe("OpenCode V2 tool surface", () => {
     expect(conversions).toBe(2);
   });
 
+  for (const revisionReads of [false, true]) {
+    for (const [name, probe] of [
+      ["bash", "command"],
+      ["read", "filePath"],
+      ["aft_outline", "target"],
+      ["aft_zoom", "batch"],
+    ] as const) {
+      test(`${name} converts each live args variant once (initial revision_reads=${revisionReads})`, () => {
+        const config = resolved({
+          ...ALL_TOOLS_CONFIG,
+          revision_reads: revisionReads,
+          subc: { connection_file: "/isolated/subc.json" },
+          remote_exec: { enabled: false },
+        });
+        const ctx = stubContext(config);
+        const definition = buildAftToolDefinitions(ctx, config)[name];
+        const argument = definition.args[probe];
+        const zod = argument._zod as typeof argument._zod & { toJSONSchema: () => unknown };
+        const convert = zod.toJSONSchema;
+        let conversions = 0;
+        zod.toJSONSchema = () => {
+          conversions += 1;
+          return convert();
+        };
+        const projected = projectV2Tool(name, definition, LOCATION);
+        const isBash = name === "bash";
+        const target = "draft-2020-12";
+        const variant = isBash ? "runon" : "ref";
+        let firstSchema: string | undefined;
+        const counts = [];
+        for (const toggled of [false, true, false]) {
+          ctx.config = {
+            ...config,
+            revision_reads: isBash || !toggled ? revisionReads : !revisionReads,
+            remote_exec: { enabled: isBash && toggled },
+          };
+          const offered = isBash ? toggled && process.platform !== "win32" : ctx.config.revision_reads;
+          for (let i = 0; i < 5; i += 1) {
+            const schema = projected.input["~standard"].jsonSchema.input({ target });
+            const properties = schema.properties as Record<string, unknown>;
+            expect(Object.hasOwn(properties, variant)).toBe(offered);
+            if (isBash) expect(Object.hasOwn(properties, "return_paths")).toBe(offered);
+            if (!toggled) {
+              const bytes = JSON.stringify(schema);
+              firstSchema ??= bytes;
+              expect(bytes).toBe(firstSchema);
+            }
+          }
+          counts.push(conversions);
+        }
+        const variants = isBash && process.platform === "win32" ? 1 : 2;
+        expect(counts).toEqual([1, variants, variants]);
+      });
+    }
+  }
+
   test("exposes described V2 arguments through Standard JSON Schema without changing validation", async () => {
     const definition: ToolDefinition = normalizeToolArgSchemas({
       description: "Read a filePath",

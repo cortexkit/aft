@@ -528,6 +528,7 @@ export function createReadTool(ctx: PluginContext): ToolDefinition {
       "1-based line or directory entry to start reading from (use with limit). Ignored if startLine is provided",
     ),
   };
+  const revisionArgs = { ...baseArgs, ...revisionRefArgSchema };
   return prepareToolMap({
     read: {
       // Read the live config so reloading revision_reads changes the offered schema.
@@ -537,9 +538,7 @@ export function createReadTool(ctx: PluginContext): ToolDefinition {
           : baseDescription;
       },
       get args() {
-        return revisionReadsOffered(ctx.config)
-          ? { ...baseArgs, ...revisionRefArgSchema }
-          : baseArgs;
+        return revisionReadsOffered(ctx.config) ? revisionArgs : baseArgs;
       },
       execute: async (args, context): Promise<ToolResult> => {
         const file = args.path as string;

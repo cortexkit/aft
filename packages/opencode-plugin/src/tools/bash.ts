@@ -483,7 +483,7 @@ export function createBashTool(
     runon: z.string().optional().describe(BASH_RUNON_DESCRIPTION),
     return_paths: z.array(z.string()).max(64).optional().describe(BASH_RETURN_PATHS_DESCRIPTION),
   };
-  const args = {
+  const baseArgs = {
     command: z
       .string()
       .describe("Shell command to execute. Supports pipes, redirection, and normal shell syntax."),
@@ -502,7 +502,9 @@ export function createBashTool(
     ...backgroundFlagArg,
     ...compressedArg,
     ...ptyArgs,
-  };
+  } as ToolDefinition["args"];
+  const localArgs = normalizeToolArgSchemas({ args: baseArgs }).args;
+  const remoteArgs = normalizeToolArgSchemas({ args: { ...baseArgs, ...runonArg } }).args;
 
   // This state is deliberately local to one registered tool. Every command still
   // probes the module first; it only records whether the previous command used the
@@ -538,9 +540,7 @@ export function createBashTool(
         .replaceAll(`\n\n${BASH_RUNON_GUIDANCE}`, "");
     },
     get args() {
-      return normalizeToolArgSchemas({
-        args: { ...args, ...(remoteRuns() ? runonArg : {}) } as ToolDefinition["args"],
-      }).args;
+      return remoteRuns() ? remoteArgs : localArgs;
     },
     execute: async (args, context) => {
       const bashCfg = resolveBashConfig(ctx.config);

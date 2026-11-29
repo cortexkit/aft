@@ -156,6 +156,8 @@ export function readingTools(ctx: PluginContext): Record<string, ToolDefinition>
       .optional()
       .describe("Include call-graph annotations for every entry (default: false)"),
   };
+  const outlineRevisionArgs = { ...outlineArgs, ...revisionRefArgSchema };
+  const zoomRevisionArgs = { ...zoomArgs, ...revisionRefArgSchema };
   // `ref` exists only while `revision_reads` is on; the getters below read the
   // live config each time the host asks, so a reload is reflected.
   const offered = () => revisionReadsOffered(ctx.config);
@@ -167,7 +169,7 @@ export function readingTools(ctx: PluginContext): Record<string, ToolDefinition>
           : outlineDescription;
       },
       get args() {
-        return offered() ? { ...outlineArgs, ...revisionRefArgSchema } : outlineArgs;
+        return offered() ? outlineRevisionArgs : outlineArgs;
       },
       execute: async (args, context): Promise<string> => {
         // Coerce at the boundary: a host may deliver the string|array `target` as
@@ -313,7 +315,7 @@ export function readingTools(ctx: PluginContext): Record<string, ToolDefinition>
           : zoomDescription;
       },
       get args() {
-        return offered() ? { ...zoomArgs, ...revisionRefArgSchema } : zoomArgs;
+        return offered() ? zoomRevisionArgs : zoomArgs;
       },
       execute: async (args, context): Promise<ToolResult> => {
         if (!Array.isArray(args.batch) || args.batch.length === 0)
