@@ -37,27 +37,34 @@ runs:
       env:
         NEXTEST_VERSION: ${{ inputs.version }}
         NEXTEST_RUNNER_OS: ${{ runner.os }}
+        NEXTEST_RUNNER_ARCH: ${{ runner.arch }}
       run: |
         set -euo pipefail
 
-        case "$NEXTEST_RUNNER_OS" in
-          Linux)
+        case "$NEXTEST_RUNNER_OS/$NEXTEST_RUNNER_ARCH" in
+          Linux/*)
             platform="linux"
             release_target="x86_64-unknown-linux-gnu"
             expected_sha256="3793bf0c27607b196f502c39b2108f571de89fcda7586ae6beefa11ee177b216"
             ;;
-          macOS)
+          macOS/*)
             platform="mac"
             release_target="universal-apple-darwin"
             expected_sha256="124baa34d160355fa8a8bed053856270cfcf132659e76a0bc8bbcdfc093266b7"
             ;;
-          Windows)
+          Windows/ARM64)
+            # Fetch the native archive directly from the pinned GitHub release.
+            platform=""
+            release_target="aarch64-pc-windows-msvc"
+            expected_sha256="e4d5595674916267278a0ac821b221c977faa4416f122f004fae41ae1ac2f2ac"
+            ;;
+          Windows/X64)
             platform="windows-tar"
             release_target="x86_64-pc-windows-msvc"
             expected_sha256="e4606198dd067299f16863dcf5b9be007b9cae041e468c417884fc224760c0f4"
             ;;
           *)
-            echo "Unsupported runner OS: $NEXTEST_RUNNER_OS" >&2
+            echo "Unsupported runner: $NEXTEST_RUNNER_OS/$NEXTEST_RUNNER_ARCH" >&2
             exit 1
             ;;
         esac
@@ -75,7 +82,7 @@ runs:
         fi
 
         mkdir -p "$HOME/.cargo/bin"
-        archive_name="cargo-nextest-${NEXTEST_VERSION}-${platform}.tar.gz"
+        archive_name="cargo-nextest-${NEXTEST_VERSION}-${release_target}.tar.gz"
         archive="$RUNNER_TEMP/$archive_name"
         checksum_file="$RUNNER_TEMP/cargo-nextest-${NEXTEST_VERSION}-${release_target}.sha256"
         download() {
@@ -85,10 +92,12 @@ runs:
             --retry "$retries" --retry-all-errors --retry-delay 5 --retry-max-time 180 \
             --output "$archive" "$url"
         }
-        if ! download "https://get.nexte.st/${NEXTEST_VERSION}/${platform}" 2 || [[ ! -s "$archive" ]]; then
-          echo "Nextest redirector unavailable; retrying from the pinned GitHub release asset" >&2
+        if [[ -z "$platform" ]] || ! download "https://get.nexte.st/${NEXTEST_VERSION}/${platform}" 2 || [[ ! -s "$archive" ]]; then
+          if [[ -n "$platform" ]]; then
+            echo "Nextest redirector unavailable; retrying from the pinned GitHub release asset" >&2
+          fi
           release="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}"
-          download "$release/cargo-nextest-${NEXTEST_VERSION}-${release_target}.tar.gz" 8
+          download "$release/$archive_name" 8
         fi
         test -s "$archive"
         printf '%s  %s\n' "$expected_sha256" "$archive" > "$checksum_file"

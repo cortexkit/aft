@@ -75,7 +75,7 @@ class StormWorkflowTests(unittest.TestCase):
     def test_both_lto_options_run_the_same_normal_inventory(self):
         suite = gates.parse_workflow(str(ROOT / ".github/workflows/_unit-suite.yml"))
         probe = suite["jobs"]["unit-linux-storm-profile-probe"]
-        self.assertEqual(probe["if"], "${{ inputs.storm_profile_probe && github.event_name != 'pull_request' }}")
+        self.assertEqual(probe["if"], "${{ inputs.storm_profile_probe && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(probe["env"]["CARGO_PROFILE_CI_STORM_LTO"], "thin")
         self.assertEqual(probe["runs-on"], "ubuntu-22.04")
         self.assertTrue(any(step.get("uses") == "./.github/actions/storm-suite" for step in probe["steps"]))

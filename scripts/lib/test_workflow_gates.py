@@ -32,6 +32,8 @@ WORKFLOW_TEXT = (
 ).read_text()
 GATE_TEXT = (Path(__file__).resolve().parents[2] / "scripts/rust-test-gate.sh").read_text()
 PROOF_TEXT = (Path(__file__).resolve().parents[2] / "scripts/rust-test-inventory-proof.py").read_text()
+WINDOWS_UNIT_RUNNER = "${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}"
+SKIP_ON_ARM64 = "!inputs.windows_arm64_only && "
 
 
 ENGINE_SOURCE_AUDIT = re.compile(
@@ -511,7 +513,7 @@ class LightPREventGateTests(unittest.TestCase):
         self.assertEqual(job["name"], "Worker GitHub reads (required Landlock)")
         # Like every other unit leaf job it skips pull requests and runs in the
         # merge queue and on main, so every commit that lands has passed it.
-        self.assertEqual(job["if"], "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(job["if"], "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(str(job["env"]["AFT_REQUIRE_LANDLOCK"]), "1")
 
     def test_required_landlock_jobs_stay_on_ubuntu_24_04(self) -> None:
@@ -556,6 +558,9 @@ class LightPREventGateTests(unittest.TestCase):
                         "${{ github.event_name != 'pull_request' }}",
                         "${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}",
                         "${{ always() && github.event_name != 'pull_request' }}",
+                        "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",
+                        "${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}",
+                        "${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",
                     ))
 
     def test_static_integration_shards_share_one_partition_action(self) -> None:
@@ -576,7 +581,7 @@ class LightPREventGateTests(unittest.TestCase):
             label, runner, timeout = {
                 "linux": ("Linux", "ubuntu-22.04", "20"),
                 "macos": ("macOS", "macos-26", "70"),
-                "windows": ("Windows", "windows-2025", "25"),
+                "windows": ("Windows", WINDOWS_UNIT_RUNNER, "25"),
             }[platform]
             with self.subTest(platform=platform, shard=shard):
                 self.assertEqual(job["name"], f"Cargo integration shard {shard}/3 ({label})")
@@ -694,6 +699,7 @@ class CISpeedWorkflowTests(unittest.TestCase):
             "3793bf0c27607b196f502c39b2108f571de89fcda7586ae6beefa11ee177b216",
             "124baa34d160355fa8a8bed053856270cfcf132659e76a0bc8bbcdfc093266b7",
             "e4606198dd067299f16863dcf5b9be007b9cae041e468c417884fc224760c0f4",
+            "e4d5595674916267278a0ac821b221c977faa4416f122f004fae41ae1ac2f2ac",
         ):
             self.assertIn(digest, script)
 
@@ -716,15 +722,23 @@ class CISpeedWorkflowTests(unittest.TestCase):
             self.assertNotIn('"$archive"', call)
 
     @unittest.skipIf(os.name == "nt", "uses POSIX executables for curl and tar stubs")
-    def test_nextest_dns_fallback_still_checks_the_archive_before_extraction(self) -> None:
+    def test_nextest_release_asset_checks_the_archive_before_extraction(self) -> None:
         root = Path(__file__).resolve().parents[2]
         action = workflow_gates.parse_workflow(str(root / ".github/actions/setup-nextest/action.yml"))
         install = next(step for step in action["runs"]["steps"] if step.get("name") == "Download and install cargo-nextest")
-        primary = "https://get.nexte.st/0.9.138/mac"
-        fallback = ("https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.138/"
-                    "cargo-nextest-0.9.138-universal-apple-darwin.tar.gz")
-        for valid in (True, False):
-            with self.subTest(valid=valid), tempfile.TemporaryDirectory() as tmp:
+        release = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.138"
+        cases = (
+            (
+                "macOS", ["https://get.nexte.st/0.9.138/mac", f"{release}/cargo-nextest-0.9.138-universal-apple-darwin.tar.gz"],
+                "124baa34d160355fa8a8bed053856270cfcf132659e76a0bc8bbcdfc093266b7",
+            ),
+            (
+                "Windows", [f"{release}/cargo-nextest-0.9.138-aarch64-pc-windows-msvc.tar.gz"],
+                "e4d5595674916267278a0ac821b221c977faa4416f122f004fae41ae1ac2f2ac",
+            ),
+        )
+        for (runner_os, urls, pin), valid in ((case, valid) for case in cases for valid in (True, False)):
+            with self.subTest(os=runner_os, valid=valid), tempfile.TemporaryDirectory() as tmp:
                 fixture = Path(tmp)
                 curl = fixture / "curl"
                 curl.write_text(textwrap.dedent("""\
@@ -746,14 +760,14 @@ class CISpeedWorkflowTests(unittest.TestCase):
                 tar.chmod(0o755)
                 downloads, tar_calls = fixture / "downloads", fixture / "tar-calls"
                 env = dict(os.environ, PATH=f"{fixture}:{os.environ['PATH']}", HOME=tmp, RUNNER_TEMP=tmp,
-                           RUNNER_ENVIRONMENT="github-hosted", NEXTEST_VERSION="0.9.138", NEXTEST_RUNNER_OS="macOS",
+                           RUNNER_ENVIRONMENT="github-hosted", NEXTEST_VERSION="0.9.138",
+                           NEXTEST_RUNNER_OS=runner_os, NEXTEST_RUNNER_ARCH="ARM64",
                            DOWNLOADS=str(downloads), EXTRACTIONS=str(tar_calls),
                            PAYLOAD="fixture archive" if valid else "corrupt archive")
                 # Keep the actual checksum command but give it a small, known payload.
-                pin = "124baa34d160355fa8a8bed053856270cfcf132659e76a0bc8bbcdfc093266b7"
                 script = install["run"].replace(pin, hashlib.sha256(b"fixture archive\n").hexdigest())
                 result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=15)
-                self.assertEqual(downloads.read_text().splitlines(), [primary, fallback], result.stderr)
+                self.assertEqual(downloads.read_text().splitlines(), urls, result.stderr)
                 if valid:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(tar_calls.read_text().splitlines(), ["-tzf", "-xzf"])
@@ -890,13 +904,16 @@ class RustPRAdvisoryWorkflowTests(unittest.TestCase):
         )
         for job_id in platform_jobs:
             with self.subTest(job=job_id):
+                events = "github.event_name != 'pull_request' || inputs.pr_platform_advisory"
+                if job_id.startswith("unit-macos-"):
+                    events = f"{SKIP_ON_ARM64}({events})"
                 self.assertEqual(
                     suite["jobs"][job_id]["if"],
-                    "${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}",
+                    f"${{{{ {events} }}}}",
                 )
         self.assertEqual(
             suite["jobs"]["unit-macos-watcher"]["if"],
-            "${{ github.event_name != 'pull_request' }}",
+            "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",
         )
         self.assertEqual(
             suite["jobs"]["unit-windows-watcher"]["if"],
@@ -931,7 +948,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
     def test_real_daemon_job_runs_ignored_tool_provider_tests_on_landing_events(self) -> None:
         job = self.jobs["unit-linux-real-daemon"]
         self.assertEqual(job["name"], "Real-daemon tool-provider tests (Linux)")
-        self.assertEqual(job["if"], "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(job["if"], "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
         self.assertLess(int(job["timeout-minutes"]), 20)
         self.assertNotIn("needs", job)
@@ -1091,7 +1108,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
     def test_required_linux_check_aggregates_shards_and_preserves_isolated_phases(self) -> None:
         summary = self.jobs["unit-linux-summary"]
         self.assertEqual(summary["name"], "Unit tests (Linux)")
-        self.assertEqual(summary["if"], "${{ always() && github.event_name != 'pull_request' }}")
+        self.assertEqual(summary["if"], "${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(set(summary["needs"]), {
             "unit-linux", "unit-linux-nextest-archive", "unit-linux-libtest-shard",
             "unit-linux-nextest", "unit-linux-nextest-2", "unit-linux-nextest-3",
@@ -1142,7 +1159,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
             for name, job in suite["jobs"].items():
                 steps = job.get("steps", [])
                 direct = [i for i, step in enumerate(steps) if step.get("uses") == action]
-                if job.get("runs-on") != "windows-2025":
+                if job.get("runs-on") not in ("windows-2025", WINDOWS_UNIT_RUNNER):
                     self.assertEqual(direct, [], name)
                     continue
                 shared = [step for step in steps if step.get("uses") == "./.github/actions/integration-shard"]
@@ -1228,7 +1245,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         hosted["e2e-windows"] = e2e["jobs"]["e2e-windows"]
         for name, job in hosted.items():
             with self.subTest(job=name):
-                self.assertEqual(job["runs-on"], "windows-2025")
+                self.assertEqual(job["runs-on"], "windows-2025" if name == "e2e-windows" else WINDOWS_UNIT_RUNNER)
                 self.assertEqual(job["env"]["CARGO_BUILD_JOBS"], "2")
                 self.assertNotIn("AFT_CI_TARGET_DIR", str(job))
                 self.assertNotIn("--legacy-msvc-profile-dir", str(job))
@@ -1295,7 +1312,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         for filename in ("_unit-suite.yml", "_e2e-suite.yml"):
             workflow = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows" / filename))
             for name, job in workflow["jobs"].items():
-                if job.get("runs-on") != "windows-2025":
+                if job.get("runs-on") not in ("windows-2025", WINDOWS_UNIT_RUNNER):
                     continue
                 with self.subTest(job=name):
                     steps = job["steps"]
@@ -1311,6 +1328,71 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
                     for i, step in enumerate(steps):
                         if "run" in step:
                             self.assertLess(setup, i, f"{name}: command runs before Git for Windows PATH setup")
+
+
+class WindowsArm64WorkflowTests(unittest.TestCase):
+    LANES = {
+        "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
+        "unit-windows-cargo", "unit-windows-cargo-2", "unit-windows-cargo-3",
+        "unit-windows-check", "unit-windows-bash",
+    }
+
+    def setUp(self) -> None:
+        self.suite = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/_unit-suite.yml"))
+
+    def test_arm64_caller_does_not_require_or_mask_arm64_results(self) -> None:
+        advisory = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/windows-arm64.yml"))
+        self.assertEqual(set(advisory["on"]), {"push", "workflow_dispatch"})
+        self.assertEqual(advisory["on"]["push"], {"branches": ["main"]})
+        self.assertEqual(set(advisory["jobs"]), {"unit"})
+        caller = advisory["jobs"]["unit"]
+        self.assertEqual(caller["uses"], "./.github/workflows/_unit-suite.yml")
+        self.assertEqual(caller["with"], {"windows_arm64_only": "true"})
+        self.assertNotIn("continue-on-error", caller)
+        required = (REPO_ROOT / ".github/required-checks.txt").read_text().splitlines()
+        self.assertFalse(any(check.startswith(f"{caller['name']} / ") for check in required))
+        mode = self.suite["on"]["workflow_call"]["inputs"]["windows_arm64_only"]
+        self.assertEqual(mode["type"], "boolean")
+        self.assertEqual(mode["default"], "false")
+        self.assertEqual(mode["required"], "false")
+        tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
+        self.assertNotIn("windows_arm64_only", tests["jobs"]["unit"].get("with", {}))
+
+    def test_arm64_mode_runs_every_windows_unit_lane_and_no_other_jobs(self) -> None:
+        jobs = self.suite["jobs"]
+        self.assertEqual({name for name, job in jobs.items() if SKIP_ON_ARM64 not in job["if"]}, self.LANES)
+        for name in self.LANES:
+            with self.subTest(job=name):
+                job = jobs[name]
+                self.assertEqual(job["runs-on"], WINDOWS_UNIT_RUNNER)
+                if name == "unit-windows-bash":
+                    self.assertEqual(job["continue-on-error"], "${{ !inputs.windows_arm64_only }}")
+                else:
+                    self.assertNotIn("continue-on-error", job)
+
+    def test_arm64_uses_native_toolchain_and_arch_specific_caches(self) -> None:
+        setup = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/windows-unit-rust/action.yml"))
+        rust = setup["runs"]["steps"][0]["with"]
+        self.assertEqual(rust["toolchain"], "${{ runner.arch == 'ARM64' && '1.99.1-aarch64-pc-windows-msvc' || 'stable' }}")
+        self.assertEqual(rust["targets"], "${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}")
+        for name in self.LANES:
+            with self.subTest(job=name):
+                job = self.suite["jobs"][name]
+                steps = job["steps"]
+                bun = next(step for step in steps if step.get("uses") == "oven-sh/setup-bun@v2")
+                self.assertEqual(bun["with"]["bun-version-file"], ".bun-version")
+                self.assertEqual(bun["with"]["no-cache"], "true")
+                node = next(step for step in steps if step.get("uses") == "actions/setup-node@v5")
+                self.assertEqual(node["with"]["package-manager-cache"], "false")
+                if any(step.get("uses") == "./.github/actions/integration-shard" for step in steps):
+                    continue
+                rust_cache = next(step for step in steps if step.get("uses", "").startswith("Swatinem/rust-cache@"))
+                self.assertEqual(rust_cache["with"]["prefix-key"],
+                                 "${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}")
+                sccache = next(step for step in steps if step.get("uses", "").startswith("mozilla-actions/sccache-action@"))
+                self.assertEqual(sccache["with"]["version"], "${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}")
+                self.assertEqual(job["env"]["SCCACHE_GHA_VERSION"],
+                                 "${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}")
 
 
 class UnitShardPartitionCountTests(unittest.TestCase):
@@ -1755,7 +1837,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         }
 
         self.assertIn("name: Unit tests (macOS)", summary)
-        self.assertIn("if: ${{ always() && github.event_name != 'pull_request' }}", summary)
+        self.assertIn("if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}", summary)
         for lane in expected_lanes:
             self.assertIn(f"- {lane}", summary)
             self.assertIn(f"needs.{lane}.result", summary)
@@ -2092,7 +2174,7 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
 
     def native_jobs(self):
         return [(name, job) for suite in self.suites for name, job in suite["jobs"].items()
-                if job.get("runs-on") in ("macos-26", "windows-2025")]
+                 if job.get("runs-on") in ("macos-26", "windows-2025", WINDOWS_UNIT_RUNNER)]
 
     def test_required_native_check_names_are_unchanged(self) -> None:
         names = {f"{prefix} / {job['name']}" for prefix, suite in zip(("Unit", "E2E"), self.suites)
@@ -2170,20 +2252,24 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
 
     def test_native_jobs_prepare_host_tools_and_rust_components_before_use(self) -> None:
         shard = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
+        rust_action = "dtolnay/rust-toolchain@stable"
+        windows_rust = "./.github/actions/windows-unit-rust"
+        windows_setup = workflow_gates.parse_workflow(str(REPO_ROOT / windows_rust / "action.yml"))
         for name, job in self.native_jobs():
             with self.subTest(job=name):
                 steps = job["steps"]
                 self.assertEqual(steps[3]["uses"], "oven-sh/setup-bun@v2")
                 self.assertEqual(steps[4]["uses"], "actions/setup-node@v5")
-                rust = [step for step in steps if step.get("uses") == "dtolnay/rust-toolchain@stable"]
+                rust = [step for step in steps if step.get("uses") in (rust_action, windows_rust)]
                 if not rust:
                     platform = next(step["with"]["platform"] for step in steps
                                     if step.get("uses") == "./.github/actions/integration-shard")
                     rust = [step for step in shard["runs"]["steps"]
-                            if step.get("uses") == "dtolnay/rust-toolchain@stable"
+                            if step.get("uses") in (rust_action, windows_rust)
                             and step.get("if", "").startswith(f"inputs.platform == '{platform}'")]
                 self.assertEqual(len(rust), 1)
-                self.assertEqual(set(rust[0]["with"]["components"].split(", ")),
+                setup = windows_setup["runs"]["steps"][0] if rust[0]["uses"] == windows_rust else rust[0]
+                self.assertEqual(set(setup["with"]["components"].split(", ")),
                                  {"rustfmt", "clippy", "rust-analyzer"})
                 if rust[0] in steps:
                     first_use = next((i for i, step in enumerate(steps)
