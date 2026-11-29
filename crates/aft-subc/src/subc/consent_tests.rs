@@ -7255,7 +7255,7 @@ async fn macos_walk_skips_protected_descendants_with_named_gap_and_no_card() {
         .lock()
         .unwrap()
         .query_row("SELECT COUNT(*) FROM macos_permission_cards", [], |row| {
-            row.get(0)
+            aft_base::private_storage::sqlite_integer::read_usize(row, 0)
         })
         .unwrap();
     assert_eq!(cards, 0);
