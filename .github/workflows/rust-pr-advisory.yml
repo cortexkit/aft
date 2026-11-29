@@ -23,3 +23,12 @@ jobs:
     uses: ./.github/workflows/_unit-suite.yml
     with:
       pr_platform_advisory: true
+
+  windows-arm64-rust-tests:
+    name: Windows arm64
+    uses: ./.github/workflows/_unit-suite.yml
+    permissions:
+      contents: read
+    with:
+      pr_platform_advisory: true
+      windows_arm64_only: true
