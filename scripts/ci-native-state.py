@@ -84,7 +84,13 @@ def cleanup_processes(root: Path) -> None:
 def windows_git_path_entries(exec_path: Path) -> list[Path]:
     for candidate in (exec_path, *exec_path.parents):
         if (candidate / "cmd/git.exe").is_file() or (candidate / "bin/bash.exe").is_file():
-            entries = [candidate / part for part in ("bin", "cmd", "ucrt64/bin", "usr/bin")]
+            # Prefer ucrt64 when present, but accept a clangarm64-only Git installation.
+            tool_dirs = [candidate / part for part in ("ucrt64/bin", "clangarm64/bin")]
+            tool_dir = next((path for path in tool_dirs if path.is_dir()), None)
+            if tool_dir is None:
+                raise RuntimeError("Git for Windows PATH directories missing: expected one of "
+                                   + ", ".join(map(str, tool_dirs)))
+            entries = [candidate / "bin", candidate / "cmd", tool_dir, candidate / "usr/bin"]
             missing = [str(path) for path in entries if not path.is_dir()]
             if missing:
                 raise RuntimeError("Git for Windows PATH directories missing: " + ", ".join(missing))

@@ -1718,6 +1718,8 @@ jobs:
         with:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -1864,6 +1866,8 @@ jobs:
         with:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -1953,6 +1957,8 @@ jobs:
         with:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -2027,6 +2033,8 @@ jobs:
         with:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -2056,6 +2064,8 @@ jobs:
         with:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -2085,6 +2095,8 @@ jobs:
         with:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -2126,6 +2138,8 @@ jobs:
         with:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -2224,6 +2238,8 @@ jobs:
         with:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
       - uses: oven-sh/setup-bun@v2
         with:
