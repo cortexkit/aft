@@ -342,6 +342,14 @@ impl BgTask {
 }
 
 impl registry::BgTaskRegistry {
+    pub fn mirror_task_for_test(
+        &self,
+        paths: &persistence::TaskPaths,
+        metadata: &persistence::PersistedTask,
+    ) {
+        self.dual_write_task(paths, metadata);
+    }
+
     pub fn test_task(&self, task_id: &str) -> Option<std::sync::Arc<BgTask>> {
         self.task_for_test(task_id)
     }

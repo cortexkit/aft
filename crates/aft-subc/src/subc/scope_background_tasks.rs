@@ -1104,6 +1104,90 @@ mod tests {
     }
 
     #[test]
+    fn scope_background_tasks_failed_mirror_is_scoped_and_recovers() {
+        use aft_engine::test_bridge::bash_remote::PersistedTaskTestExt;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(
+            crate::db::open(&dir.path().join("aft.db")).unwrap(),
+        ));
+        let registry = crate::bash_background::BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+        registry.set_db_pool(db.clone());
+        let selected = selector();
+        let mut metadata = crate::bash_background::persistence::PersistedTask::starting(
+            "bash-0000000000000001".into(),
+            "session".into(),
+            "true".into(),
+            dir.path().into(),
+            None,
+            None,
+            true,
+            false,
+        );
+        metadata.harness = Some("opencode".into());
+        *metadata.lifecycle_scope_mut() = Some(subc_protocol::scope::ScopeStamp::new(
+            selected.owner.clone(),
+            selected.scope_ref.clone(),
+            selected.epoch,
+            subc_protocol::scope::ScopeKind::Worker,
+        ));
+        metadata.mark_terminal(
+            crate::bash_background::BgTaskStatus::Completed,
+            Some(0),
+            None,
+        );
+        let paths = crate::bash_background::persistence::task_paths(
+            dir.path(),
+            "session",
+            &metadata.task_id,
+        )
+        .unwrap();
+        db.lock().unwrap().execute_batch(
+            "CREATE TRIGGER reject_task BEFORE INSERT ON bash_tasks BEGIN SELECT RAISE(FAIL, 'test failure'); END;",
+        ).unwrap();
+        registry.mirror_task_for_test(&paths, &metadata);
+
+        let observe = |scope: &Selector| {
+            answer(
+                json!({"scope": scope}),
+                Some(&scope.owner),
+                &[],
+                dir.path(),
+                &[],
+            )
+        };
+        let reply = observe(&selected);
+        assert_eq!(reply.data["complete"], false, "{reply:?}");
+        assert_eq!(reply.data["reason"], "store_read_failed", "{reply:?}");
+        for other in [
+            Selector {
+                epoch: selected.epoch + 1,
+                ..selector()
+            },
+            Selector {
+                scope_ref: "unrelated-worker".into(),
+                ..selector()
+            },
+            Selector {
+                owner: Principal::Direct {},
+                ..selector()
+            },
+        ] {
+            let reply = observe(&other);
+            assert_eq!(reply.data["complete"], true, "{reply:?}");
+            assert!(reply.data.get("reason").is_none(), "{reply:?}");
+        }
+
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_task")
+            .unwrap();
+        registry.mirror_task_for_test(&paths, &metadata);
+        assert_eq!(observe(&selected).data["complete"], true);
+    }
+
+    #[test]
     fn scope_background_tasks_outstanding_or_failed_write_is_a_named_gap() {
         let dir = tempfile::tempdir().unwrap();
         crate::db::open(&dir.path().join("aft.db")).unwrap();
