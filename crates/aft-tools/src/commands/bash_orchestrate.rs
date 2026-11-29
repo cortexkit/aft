@@ -1936,8 +1936,7 @@ mod tests {
             format_worker_wait_limit_message("bash-cap", 60_000, 60_000, Some(""), true, true)
                 .ends_with("No output yet.")
         );
-        let unread =
-            format_worker_wait_limit_message("bash-cap", 60_000, 60_000, None, true, true);
+        let unread = format_worker_wait_limit_message("bash-cap", 60_000, 60_000, None, true, true);
         assert!(
             unread.ends_with(
                 "Its output was not read for this reply; use bash_status({ taskId: \"bash-cap\" }) to see it."
@@ -1964,14 +1963,8 @@ mod tests {
     /// reply must promise one instead of saying the task won't wake it.
     #[test]
     fn main_session_wait_limit_reply_promises_completion_reminder() {
-        let text = format_worker_wait_limit_message(
-            "bash-main",
-            120_000,
-            120_100,
-            Some(""),
-            false,
-            false,
-        );
+        let text =
+            format_worker_wait_limit_message("bash-main", 120_000, 120_100, Some(""), false, false);
         assert!(
             !text.contains("won't wake you"),
             "main-session reply must not say the task won't wake it: {text}"
@@ -1985,9 +1978,7 @@ mod tests {
             "main-session reply names the wait limit without the worker prefix: {text}"
         );
         assert!(
-            text.contains(
-                "Inspect its output with bash_status({ taskId: \"bash-main\" })"
-            ),
+            text.contains("Inspect its output with bash_status({ taskId: \"bash-main\" })"),
             "main-session reply points at output inspection, not a finish check: {text}"
         );
     }
@@ -2242,7 +2233,14 @@ mod tests {
             format_promotion_message("bash-123", None, 8_000, true, true),
             format_wait_detach_message("bash-123", true, true),
             format_module_drain_detach_message("bash-123", true, true),
-            format_worker_wait_limit_message("bash-123", 1_800_000, 1_800_000, Some(""), true, true),
+            format_worker_wait_limit_message(
+                "bash-123",
+                1_800_000,
+                1_800_000,
+                Some(""),
+                true,
+                true,
+            ),
         ];
         for text in &worker {
             assert!(!text.contains("completion reminder"), "{text}");

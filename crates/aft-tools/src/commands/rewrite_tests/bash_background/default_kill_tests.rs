@@ -167,7 +167,9 @@ fn head_capped_wait_promotion_preserves_default_hard_kill() {
             .map(|deadline| deadline.limit_ms),
         Some(1_800_000)
     );
-    let output = response.data["output"].as_str().expect("cap handoff has output");
+    let output = response.data["output"]
+        .as_str()
+        .expect("cap handoff has output");
     assert!(
         !output.contains("won't wake you"),
         "main-session cap handoff must not say the task won't wake it: {output}"
@@ -200,7 +202,9 @@ fn worker_capped_wait_promotion_renews_default_hard_kill() {
             .limit_ms
             >= 1_801_900
     );
-    let output = response.data["output"].as_str().expect("cap handoff has output");
+    let output = response.data["output"]
+        .as_str()
+        .expect("cap handoff has output");
     assert!(
         output.contains("It won't wake you when it finishes"),
         "worker cap handoff keeps the no-wake wording: {output}"

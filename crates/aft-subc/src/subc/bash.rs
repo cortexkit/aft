@@ -3863,17 +3863,20 @@ fn blocking_cap_handoff_response(
         session_id,
         worker_session,
     );
-    Response::success(request_id, json!({
-        "output": format!(
-            "{}\nKill deadline recorded at launch (worker waits may extend the default):{kill_note}",
-            crate::commands::bash_orchestrate::format_worker_wait_limit_message(
-                task_id, cap, cap, None, worker_session, bash_watch_available,
+    Response::success(
+        request_id,
+        json!({
+            "output": format!(
+                "{}\nKill deadline recorded at launch (worker waits may extend the default):{kill_note}",
+                crate::commands::bash_orchestrate::format_worker_wait_limit_message(
+                    task_id, cap, cap, None, worker_session, bash_watch_available,
+                ),
             ),
-        ),
-        "duration_ms": cap,
-        "task_id": task_id,
-        "status": "running",
-    }))
+            "duration_ms": cap,
+            "task_id": task_id,
+            "status": "running",
+        }),
+    )
 }
 
 fn deadline_handoff_response(
