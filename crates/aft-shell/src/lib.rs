@@ -71,8 +71,8 @@ use aft_db::{
 };
 use aft_edit::{backup, edit, file_read_exact, format};
 #[cfg(unix)]
-use aft_github::{gh_shim, gh_shim_worker_endpoints};
-use aft_github::{gh_shim_relay, gh_shim_speech};
+use aft_github::gh_shim_worker_endpoints;
+use aft_github::{gh_shim, gh_shim_relay, gh_shim_speech};
 use aft_index::{watcher_backend, watcher_filter};
 #[cfg(unix)]
 use aft_inspect::{inspect, lsp};
