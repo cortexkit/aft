@@ -116,8 +116,8 @@ jobs:
           listing="$(cargo test "${args[@]}" --list)"
           if [[ "${{ matrix.os }}" == windows-11-arm ]]; then
             # Downloaded grammars don't run on Windows ARM, so aft-tools leaves out
-            # its grammar command tests there; the engine's loader tests still run.
-            [[ "$listing" == *"grammar_state_messages_are_pinned: test"* ]] || { echo 'missing aft-engine grammar loader tests' >&2; exit 1; }
+            # its grammar command tests there; aft-index's loader tests still run.
+            [[ "$listing" == *"grammar_state_messages_are_pinned: test"* ]] || { echo 'missing aft-index grammar loader tests' >&2; exit 1; }
           else
             [[ "$listing" == *"commands::grammar_tests::luau_s4_round4_non_luau_failures_preserve_main_search_contract: test"* ]] || { echo 'missing aft-tools grammar loader tests' >&2; exit 1; }
           fi

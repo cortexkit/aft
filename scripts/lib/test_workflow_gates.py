@@ -1168,6 +1168,8 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         archive = suite["jobs"]["unit-windows-nextest-archive"]
         commands = [step.get("run", "") for step in archive["steps"]]
         build = next(i for i, command in enumerate(commands) if command.startswith("cargo nextest archive "))
+        self.assertIn("--workspace", commands[build].split())
+        self.assertIn("kind(lib)", commands[build])
         proof = commands.index("python scripts/rust-test-inventory-proof.py")
 
         for probe in ("tls", "backtrace"):

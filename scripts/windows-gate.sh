@@ -76,7 +76,10 @@ fi
 job_kinds=()
 job_targets=()
 job_filters=()
-lib_packages=(-p aft-base -p aft-db -p aft-engine -p aft-tools -p aft-subc)
+lib_packages=(
+  -p aft-base -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index
+  -p aft-inspect -p aft-shell -p aft-tools -p aft-subc
+)
 add_job() {
   local kind=$1 target=$2 test_filter=$3 i
   for ((i = 0; i < ${#job_kinds[@]}; i++)); do
@@ -95,9 +98,16 @@ select_path() {
       shared=1 ;;
     crates/aft-engine/Cargo.toml|crates/aft-tools/Cargo.toml|crates/aft-subc/Cargo.toml|crates/aft-engine/src/lib.rs|crates/aft-tools/src/lib.rs|crates/aft-subc/src/lib.rs|crates/aft-engine/src/context.rs|crates/aft-engine/src/executor.rs|crates/aft-engine/src/executor/*)
       shared=1 ;;
+    crates/aft-edit/Cargo.toml|crates/aft-github/Cargo.toml|crates/aft-index/Cargo.toml|\
+    crates/aft-inspect/Cargo.toml|crates/aft-shell/Cargo.toml|\
+    crates/aft-edit/src/lib.rs|crates/aft-github/src/lib.rs|crates/aft-index/src/lib.rs|\
+    crates/aft-inspect/src/lib.rs|crates/aft-shell/src/lib.rs)
+      shared=1 ;;
     crates/aft/src/main.rs)
       add_job bin aft '' ;;
-    crates/aft/src/*.rs|crates/aft-engine/src/*.rs|crates/aft-tools/src/*.rs|crates/aft-subc/src/*.rs)
+    crates/aft/src/*.rs|crates/aft-engine/src/*.rs|crates/aft-tools/src/*.rs|crates/aft-subc/src/*.rs|\
+    crates/aft-edit/src/*.rs|crates/aft-github/src/*.rs|crates/aft-index/src/*.rs|\
+    crates/aft-inspect/src/*.rs|crates/aft-shell/src/*.rs)
       module=${path#*/src/}; module=${module%%/*}; module=${module%.rs}
       add_job lib '' "$module::" ;;
     crates/aft/tests/*.rs)
