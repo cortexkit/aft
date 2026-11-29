@@ -133,6 +133,16 @@ impl AstGrepLang {
 
     pub fn compile_pattern(&self, pattern: &str) -> Result<Pattern, PatternError> {
         if matches!(self, Self::Nix) {
+            // A pattern that is nothing but `$$$` converts to a bare `___`
+            // expression, compiles, and then panics deep inside
+            // ast-grep-core's `match_tree` ("Ellipsis should be matched in
+            // parent level") on the first match — the core never inspects
+            // the degenerate whole-pattern form for ANY language. Refuse it
+            // for Nix instead of handing searchers a crash. Comments are
+            // stripped first so `$$$ # note` is caught by the same check.
+            if nix_pre_process_pattern(&nix_pattern_without_comments(pattern)).trim() == "___" {
+                return Err(PatternError::Parse(pattern.to_string()));
+            }
             // A bare binding (`$NAME = true;`) or `inherit` clause is not a
             // complete Nix expression, so a whole-expression pattern fails to
             // parse. Match the member inside an attrset context instead: the
@@ -1131,6 +1141,24 @@ mod tests {
             .map(|n| n.text().to_string())
             .collect();
         assert_eq!(matched, vec!["x = f y {};"]);
+    }
+
+    #[test]
+    fn nix_bare_ellipsis_pattern_is_rejected_not_deferred_to_a_panic() {
+        // A pattern that is nothing but `$$$` converts to a bare `___`
+        // expression and compiles, then panics inside ast-grep-core's
+        // `match_tree` ("Ellipsis should be matched in parent level") on
+        // the first match — a cross-language core gap, but this PR makes it
+        // reachable for Nix searches, so the Nix arm refuses it up front.
+        let lang = AstGrepLang::Nix;
+        for pattern in ["$$$", " $$$ ", "$$$ # trailing note"] {
+            assert!(
+                lang.compile_pattern(pattern).is_err(),
+                "bare ellipsis {pattern:?} must be rejected"
+            );
+        }
+        // Ellipsoids inside a larger pattern remain fine (the pin above).
+        assert!(lang.compile_pattern("x = f $$$ {};").is_ok());
     }
 
     #[test]
