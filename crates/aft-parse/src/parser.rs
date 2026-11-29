@@ -9471,6 +9471,20 @@ mod tests {
     }
 
     #[test]
+    fn nix_wrapped_function_bindings_keep_kind_and_signature() {
+        // `with`, `assert`, and `let` wrappers are transparent for entry and
+        // nested attrsets; a function value behind one must stay a function
+        // and keep its formal signature.
+        for value in ["with pkgs; x: x", "assert true; x: x", "let y = 1; in x: x"] {
+            let source = format!("{{ f = {value}; }}\n");
+            let symbols = nix_symbols(&source);
+            let f = symbols.iter().find(|symbol| symbol.name == "f").unwrap();
+            assert_eq!(f.kind, SymbolKind::Function, "{value}");
+            assert_eq!(f.signature.as_deref(), Some("f = x:"), "{value}");
+        }
+    }
+
+    #[test]
     fn nix_signature_comma_collapse_spares_apostrophe_identifiers() {
         // Nix identifiers may contain apostrophes, so a doubled apostrophe
         // inside a name (`a''b`) must not desync the comma fold's string

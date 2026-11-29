@@ -62,6 +62,25 @@ fn nix_unwrap_parentheses(mut node: Node) -> Node {
     node
 }
 
+/// Unwrap parentheses and the expression-only wrappers (`with …; body`,
+/// `assert …; body`, `let … in body`) around a binding value. Applications are
+/// not followed: their result is not syntactically a function value.
+fn nix_unwrap_value(mut node: Node) -> Node {
+    loop {
+        node = nix_unwrap_parentheses(node);
+        let inner = match node.kind() {
+            "with_expression" | "assert_expression" | "let_expression" => {
+                node.child_by_field_name("body")
+            }
+            _ => return node,
+        };
+        let Some(inner) = inner else {
+            return node;
+        };
+        node = inner;
+    }
+}
+
 /// The `binding_set` a value produces after unwrapping parentheses, a function
 /// body, an application's final argument, or a `let … in` body. `None` when the
 /// value is not an attribute set.
@@ -119,7 +138,7 @@ fn nix_comment_ranges(node: Node, body_id: Option<usize>, ranges: &mut Vec<(usiz
 /// `{ config, ... }:` or `x:` for a function expression, taken from the source
 /// between the function's start and the end of its parameters.
 fn nix_function_signature(source: &str, node: Node) -> Option<String> {
-    let function = nix_unwrap_parentheses(node);
+    let function = nix_unwrap_value(node);
     if function.kind() != "function_expression" {
         return None;
     }
@@ -245,7 +264,7 @@ fn nix_emit_binding(
 
     let value = binding.child_by_field_name("expression");
     let is_function = value
-        .map(nix_unwrap_parentheses)
+        .map(nix_unwrap_value)
         .is_some_and(|node| node.kind() == "function_expression");
     let (kind, signature) = if is_function {
         (
