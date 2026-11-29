@@ -154,13 +154,18 @@ pub(crate) fn spawn_pty_for_command(
             .is_some();
         // Secret proxy setup and speech sealing may both apply; neither may
         // bypass the shared bootstrap wait before user code runs.
-        let program = if launch_gated || secret_ready {
+        let launch_token = if launch_gated || secret_ready {
+            Some(super::pty_launch_gate::new_token()?)
+        } else {
+            None
+        };
+        let program = if launch_token.is_some() {
             let mut gated = vec![
                 OsString::from("-c"),
                 OsString::from(if secret_ready {
-                    "printf '%s' ready > \"$1\" || exit 125; shift; read -r ready || exit 125; exec \"$@\""
+                    super::pty_launch_gate::SECRET_READY_GATE
                 } else {
-                    "read -r ready || exit 125; exec \"$@\""
+                    super::pty_launch_gate::GATE
                 }),
                 OsString::from("aft-memory-gate"),
             ];
@@ -228,6 +233,7 @@ pub(crate) fn spawn_pty_for_command(
             publish_memory_policy,
             defer_bootstrap,
             scope,
+            launch_token.as_deref(),
         )
     }
     #[cfg(windows)]
@@ -405,6 +411,7 @@ fn try_spawn_pty(
     publish_memory_policy: &mut dyn FnMut(&super::memory_limit::MemoryPolicy) -> Result<(), String>,
     defer_bootstrap: bool,
     #[cfg(unix)] scope: Option<(&super::task_scope::ScopeLaunch, Option<u64>)>,
+    #[cfg(unix)] launch_token: Option<&str>,
     #[cfg(windows)] memory_file_gate: bool,
     #[cfg(windows)] memory_cmd_waiter: bool,
 ) -> Result<PtyRuntime, String> {
@@ -416,6 +423,17 @@ fn try_spawn_pty(
         workdir,
         env,
     )?;
+    // Set after the plan's environment filtering and credential scrubbing so
+    // the gate always receives the token it compares against.
+    #[cfg(unix)]
+    let command = {
+        let mut command = command;
+        command.env_remove(super::pty_launch_gate::TOKEN_ENV);
+        if let Some(token) = launch_token {
+            command.env(super::pty_launch_gate::TOKEN_ENV, token);
+        }
+        command
+    };
     let spawn_program = command
         .get_argv()
         .first()
@@ -586,15 +604,17 @@ fn try_spawn_pty(
         }
     } {
         #[cfg(unix)]
-        let ready: &[u8] = b"\n";
+        let ready: Vec<u8> = super::pty_launch_gate::release_line(
+            launch_token.ok_or("gated PTY launch has no release token")?,
+        );
         #[cfg(windows)]
-        let ready: &[u8] = if memory_file_gate {
-            b""
+        let ready: Vec<u8> = if memory_file_gate {
+            Vec::new()
         } else if memory_cmd_waiter {
             // cmd's console SET /P gate needs an Enter key, not a literal LF.
-            b"aft-memory-ready\r"
+            b"aft-memory-ready\r".to_vec()
         } else {
-            b"aft-memory-ready\n"
+            b"aft-memory-ready\n".to_vec()
         };
         let gate_writer = Arc::clone(&writer);
         #[cfg(windows)]
@@ -610,7 +630,7 @@ fn try_spawn_pty(
             gate_writer
                 .lock()
                 .map_err(|_| "PTY launch writer lock poisoned".to_string())?
-                .write_all(ready)
+                .write_all(&ready)
                 .map_err(|error| format!("memory cap launch gate failed: {error}"))
         });
         if defer_bootstrap {
@@ -636,6 +656,11 @@ fn try_spawn_pty(
     let exit = io_handles
         .clone_file(TaskArtifact::Exit)
         .map_err(|error| format!("failed to clone PTY exit handle: {error}"))?;
+    // The terminal echoes the gate's release token; the reader drops it.
+    #[cfg(unix)]
+    let release_echo_token = launch_token.map(str::to_owned);
+    #[cfg(not(unix))]
+    let release_echo_token = None;
     spawn_reader(
         reader,
         spill,
@@ -643,6 +668,7 @@ fn try_spawn_pty(
         Arc::clone(&reader_eof),
         Arc::clone(&coordinator),
         Some(Arc::clone(&input)),
+        release_echo_token,
     )
     .map_err(|error| format!("failed to start PTY reader: {error}"))?;
     spawn_waiter(
@@ -724,7 +750,15 @@ pub(crate) fn spawn_reader(
     reader_eof: Arc<AtomicBool>,
     coordinator: Arc<CompletionCoordinator>,
     input: Option<Arc<super::pty_input::PtyInput>>,
+    // The token a gated Unix launch writes to release its start gate. The
+    // terminal echoes it at the start of the output, where it is removed.
+    release_echo_token: Option<String>,
 ) -> io::Result<()> {
+    #[cfg(unix)]
+    let mut release_echo =
+        release_echo_token.map(|token| super::pty_launch_gate::ReleaseEchoFilter::new(&token));
+    #[cfg(not(unix))]
+    let _ = release_echo_token;
     super::worker_thread::spawn(super::worker_thread::Worker::PtyReader, move || {
         let result = (|| -> io::Result<()> {
             let mut buf = [0_u8; 8192];
@@ -736,8 +770,29 @@ pub(crate) fn spawn_reader(
             let mut capture_error = None;
             loop {
                 match reader.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        // Bytes held back as a possible release echo are
+                        // output after all.
+                        #[cfg(unix)]
+                        if let Some(held) = release_echo.as_mut().map(|echo| echo.finish()) {
+                            if capture_error.is_none() && !held.is_empty() {
+                                if let Err(error) =
+                                    file.write_all(&held).and_then(|()| file.flush())
+                                {
+                                    capture_error = Some(error);
+                                }
+                            }
+                        }
+                        break;
+                    }
                     Ok(n) => {
+                        #[cfg(unix)]
+                        let captured = match release_echo.as_mut() {
+                            Some(echo) => echo.filter(&buf[..n]),
+                            None => std::borrow::Cow::Borrowed(&buf[..n]),
+                        };
+                        #[cfg(not(unix))]
+                        let captured = &buf[..n];
                         #[cfg(test)]
                         if capture_error.is_none()
                             && pty_fault_injected_for_test(
@@ -747,9 +802,9 @@ pub(crate) fn spawn_reader(
                         {
                             capture_error = Some(io::Error::other("injected capture failure"));
                         }
-                        if capture_error.is_none() {
+                        if capture_error.is_none() && !captured.is_empty() {
                             if let Err(error) =
-                                file.write_all(&buf[..n]).and_then(|()| file.flush())
+                                file.write_all(&captured).and_then(|()| file.flush())
                             {
                                 capture_error = Some(error);
                             }
@@ -1370,6 +1425,7 @@ mod tests {
             eof.clone(),
             coordinator,
             None,
+            None,
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1419,6 +1475,7 @@ fn lifecycle_pty_setup_failure_terminates_and_reaps_child() {
         &mut |_| Ok(()),
         false,
         None,
+        None,
     );
     let pid = pid.load(Ordering::SeqCst);
     assert_ne!(pid, 0);
@@ -1462,6 +1519,7 @@ fn approved_pty_worker_admission_failure(worker: super::worker_thread::Worker) {
                 &mut None,
                 &mut |_| Ok(()),
                 false,
+                None,
                 None,
             )
         })
