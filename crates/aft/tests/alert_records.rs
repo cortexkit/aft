@@ -235,7 +235,8 @@ fn opencode_rows_are_per_identity_durable_and_join_their_own_episode() {
                     code: row.get(9)?,
                     wording_form: row.get(10)?,
                     representation: row.get(11)?,
-                    agent_visible_response_ordinal: row.get(12)?,
+                    agent_visible_response_ordinal:
+                        aft_base::private_storage::sqlite_integer::read_u64(row, 12)?,
                     lifecycle_episode_id: row.get(13)?,
                 })
             },

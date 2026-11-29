@@ -1831,7 +1831,7 @@ async fn s1_keyed_write_during_migration_fails_closed_then_retries_exactly_once(
     );
     drop(process);
     let conn = rusqlite::Connection::open(ledger_database(&root).await).unwrap();
-    let (rows, state): (usize, String) = conn
+    let (rows, state): (i64, String) = conn
         .query_row(
             "SELECT COUNT(*), state FROM call_ledger WHERE call_key = 'migration-write'",
             [],
@@ -1887,11 +1887,11 @@ async fn s1_untrusted_keyed_shell_without_elicitation_is_refused_at_admission() 
         })
     };
     let conn = rusqlite::Connection::open(ledger_database(&root).await).unwrap();
-    let executions: usize = conn
+    let executions: i64 = conn
         .query_row("SELECT COUNT(*) FROM bash_tasks", [], |row| row.get(0))
         .unwrap();
     assert_eq!(executions, 0);
-    let admissions: usize = conn
+    let admissions: i64 = conn
         .query_row("SELECT COUNT(*) FROM call_ledger", [], |row| row.get(0))
         .unwrap();
     assert_eq!(admissions, 0);
@@ -1965,11 +1965,11 @@ async fn s1_untrusted_keyed_shell_denial_and_elicitation_errors_never_spawn() {
         );
     }
     let conn = rusqlite::Connection::open(ledger_database(&root).await).unwrap();
-    let executions: usize = conn
+    let executions: i64 = conn
         .query_row("SELECT COUNT(*) FROM bash_tasks", [], |row| row.get(0))
         .unwrap();
     assert_eq!(executions, 0);
-    let refusals: usize = conn
+    let refusals: i64 = conn
         .query_row("SELECT COUNT(*) FROM call_ledger WHERE state = 'Settled' AND outcome = 'bash_denied_untrusted'", [], |row| row.get(0))
         .unwrap();
     assert_eq!(refusals, 3);
@@ -4888,7 +4888,7 @@ async fn s1_keyed_authorization_storage_failure_answers_once_and_never_spawns() 
             !marker.exists(),
             "authorization storage failure must never spawn"
         );
-        let executions: usize = conn
+        let executions: i64 = conn
             .query_row("SELECT COUNT(*) FROM bash_tasks", [], |row| row.get(0))
             .unwrap();
         assert_eq!(executions, 0);
