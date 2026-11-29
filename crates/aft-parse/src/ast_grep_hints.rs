@@ -816,6 +816,10 @@ fn nix_pattern_has_multiple_bindings(src: &str) -> bool {
     let mut strings: Vec<NixStrFrame> = Vec::new();
     let mut pending_sibling = false;
     let mut at_member_start = true;
+    // `with`/`assert` and `let` use `;` inside one expression; only a `;`
+    // outside those wrappers can terminate a member.
+    let mut with_depth: i32 = 0;
+    let mut let_depth: i32 = 0;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -868,6 +872,19 @@ fn nix_pattern_has_multiple_bindings(src: &str) -> bool {
                 at_member_start = false;
             }
             b';' if depth == 0 => {
+                // A `;` inside `with …; body`, `assert …; body`, or a `let`
+                // binding belongs to that wrapper, not to the member.
+                if with_depth > 0 {
+                    with_depth -= 1;
+                    at_member_start = true;
+                    i += 1;
+                    continue;
+                }
+                if let_depth > 0 {
+                    at_member_start = true;
+                    i += 1;
+                    continue;
+                }
                 // The next member can hide behind whitespace, `#` line
                 // comments, `/* … */` block comments, or open as a quoted
                 // attribute name (`"a" = 1;`). Once one member has ended, a
@@ -907,13 +924,29 @@ fn nix_pattern_has_multiple_bindings(src: &str) -> bool {
                 }
                 at_member_start = true;
             }
+            b'w' if depth == 0 && nix_keyword(bytes, i, b"with") => {
+                with_depth += 1;
+                at_member_start = false;
+            }
+            b'a' if depth == 0 && nix_keyword(bytes, i, b"assert") => {
+                with_depth += 1;
+                at_member_start = false;
+            }
+            b'l' if depth == 0 && nix_keyword(bytes, i, b"let") => {
+                let_depth += 1;
+                at_member_start = false;
+            }
+            b'i' if depth == 0 && nix_keyword(bytes, i, b"in") => {
+                let_depth = (let_depth - 1).max(0);
+                at_member_start = false;
+            }
             b'=' if depth == 0 && pending_sibling && nix_binding_equals(bytes, i) => {
                 return true;
             }
             b'i' if depth == 0
                 && pending_sibling
                 && at_member_start
-                && nix_inherit_keyword(bytes, i) =>
+                && nix_keyword(bytes, i, b"inherit") =>
             {
                 return true;
             }
@@ -933,10 +966,16 @@ fn nix_binding_equals(bytes: &[u8], i: usize) -> bool {
     ) && bytes.get(i + 1) != Some(&b'=')
 }
 
-/// The `inherit` keyword at a member start, not `inherit` inside a longer
-/// identifier or attrpath.
-fn nix_inherit_keyword(bytes: &[u8], i: usize) -> bool {
-    bytes[i..].starts_with(b"inherit") && !bytes.get(i + 7).is_some_and(|c| nix_is_ident_cont(*c))
+/// A whole Nix keyword at `i`, not a suffix of a longer identifier or an
+/// attrpath segment (`lib.inherit`).
+fn nix_keyword(bytes: &[u8], i: usize, word: &[u8]) -> bool {
+    bytes[i..].starts_with(word)
+        && !i
+            .checked_sub(1)
+            .is_some_and(|p| nix_is_ident_cont(bytes[p]) || bytes[p] == b'.')
+        && !bytes
+            .get(i + word.len())
+            .is_some_and(|c| nix_is_ident_cont(*c))
 }
 
 /// Recognize compact regex ranges, not subtraction inside an AST subscript.

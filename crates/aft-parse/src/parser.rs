@@ -9871,6 +9871,8 @@ mod tests {
             "$A = with lib; x <= y",
             "$A = with lib; x >= y",
             "$A = with lib; lib.reinherit",
+            "$A = with lib; let x = 1; in x",
+            "$A = with lib; with p; x = 1",
         ] {
             assert!(
                 lang.compile_pattern(pattern).is_err(),
@@ -9881,10 +9883,16 @@ mod tests {
                 "{pattern} is one member and must not earn the multi-binding hint"
             );
         }
-        // A real second binding still earns the hint.
-        let hint = detect_compile_error_hint("$A = with lib; id; $B = 2;", &lang)
-            .expect("a second binding still earns the hint");
-        assert!(hint.contains("one binding or one inherit"), "{hint}");
+        // A real second binding still earns the hint, including after a `let`
+        // expression that is part of the first binding's value.
+        for pattern in [
+            "$A = with lib; id; $B = 2;",
+            "$A = with lib; let x = 1; in x; $B = 2;",
+        ] {
+            let hint = detect_compile_error_hint(pattern, &lang)
+                .expect("a second binding still earns the hint");
+            assert!(hint.contains("one binding or one inherit"), "{hint}");
+        }
     }
 
     #[test]
