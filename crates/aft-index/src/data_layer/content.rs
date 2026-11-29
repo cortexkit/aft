@@ -59,10 +59,11 @@ use crate::parser::LangId;
 /// `Runner` in `Arc<Runner>`), so calls can resolve to that type's methods;
 /// 15 stores each distinct method-call answer once in each file's slice of
 /// the call graph.
-/// 25 adds Rust constants, statics, type aliases, and `macro_rules!` definitions
-/// to the outline table. The TypeScript extractor marks only exported
-/// declarations and records each exported destructuring binding as a symbol.
-pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v14-resolver-precision+record-25";
+/// 25 adds Rust constants, statics, and type aliases to the outline table.
+/// The TypeScript extractor marks only exported declarations and records each
+/// exported destructuring binding as a symbol. 26 adds Rust `macro_rules!`
+/// definitions to the outline table.
+pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v14-resolver-precision+record-26";
 
 /// The language of a resolver configuration file the call graph reads raw,
 /// or the start of it. A configuration record also holds the TODO markers
@@ -1157,6 +1158,14 @@ mod tests {
 
         let source =
             "macro_rules! fixture { () => { pub fn generated() {} }; }\npub fn stable() {}\n";
+        // A record written before macro outlines must not satisfy the current lookup.
+        let content = aft_store::ids::ContentKey::of(source.as_bytes());
+        let previous = aft_store::content::RecordKey::new(
+            content,
+            "rust",
+            "ruled-callgraph-v14-resolver-precision+record-25",
+        );
+        assert_ne!(record_key(content, "rust"), previous);
         let (record, tree) = extract_with_tree(source.as_bytes(), "rust").unwrap();
         let (surface_part, body_part) = record.encode();
         let decoded = ContentRecord::decode(&surface_part, &body_part).unwrap();
