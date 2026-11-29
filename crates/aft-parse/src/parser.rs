@@ -9709,8 +9709,9 @@ mod tests {
                 lang.compile_pattern(pattern).is_err(),
                 "an attrset body has no single node to bind: {pattern}"
             );
-            let hint = detect_compile_error_hint(pattern, &lang)
-                .unwrap_or_else(|| panic!("path/URI-led value must not swallow the hint: {pattern}"));
+            let hint = detect_compile_error_hint(pattern, &lang).unwrap_or_else(|| {
+                panic!("path/URI-led value must not swallow the hint: {pattern}")
+            });
             assert!(
                 hint.contains("nix pattern must contain one binding or one inherit clause"),
                 "hint missing the exact wording for {pattern}: {hint}"
