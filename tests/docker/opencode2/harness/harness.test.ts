@@ -1554,10 +1554,10 @@ describe("source-of-truth derivation", () => {
     expect(() => validateT6(matrix, fixtures, [surface])).toThrow("unknown T6 surface");
   });
 
-  test("all nineteen list surfaces and route requirements come from the Rust registry", async () => {
+  test("all twenty list surfaces and route requirements come from the Rust registry", async () => {
     const repo = join(import.meta.dir, "../../../..");
     const surfaces = await deriveListSurfaces(repo);
-    expect(surfaces).toHaveLength(19);
+    expect(surfaces).toHaveLength(20);
     expect(surfaces.find((surface) => surface.id === "ast_search.matches.payload.matches"))
       .toMatchObject({
         owner: "ast_search",
@@ -1566,7 +1566,9 @@ describe("source-of-truth derivation", () => {
         reasons: ["budget"],
         narrow: ["paths", "globs", "pattern"],
       });
-    expect(surfaces.filter((surface) => surface.requires == null)).toHaveLength(18);
+    expect(surfaces.filter((surface) => surface.requires == null)).toHaveLength(19);
+    expect(surfaces.find((surface) => surface.id === "conflicts..payload.lines"))
+      .toMatchObject({ owner: "conflicts", unit: "lines", reasons: ["budget"], narrow: ["path"] });
     expect(surfaces.find((surface) => surface.id === "glob..payload.files")?.narrow)
       .toEqual(["path", "pattern"]);
     for (const owner of ["search", "grep"]) {
