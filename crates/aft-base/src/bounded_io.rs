@@ -2694,54 +2694,71 @@ pub mod tests {
     #[test]
     fn abandoned_helper_cap_bounds_threads_and_recovers_after_release() {
         let pool = Limiter::with_limits(1, 2);
+        let watchdog = Duration::from_secs(30);
+        let access_cap = Duration::from_millis(80);
         let mut releases = Vec::new();
         for _ in 0..2 {
             let (release, blocked) = std::sync::mpsc::channel();
+            let (started, running) = std::sync::mpsc::channel();
             releases.push(release);
-            let error = run_with_limiter(
-                Path::new("blocked"),
-                Some(Instant::now() + Duration::from_millis(200)),
-                pool.clone(),
-                move |_| {
-                    blocked.recv().unwrap();
+            let budget = Budget::after(watchdog).with_access_budget(access_cap);
+            let error = with_budget(Some(budget), || {
+                // Give admission its own watchdog so starting a helper does
+                // not have to fit within the short access cap.
+                let _admission = enter_mutation();
+                run_with_limiter(Path::new("blocked"), None, pool.clone(), move |_| {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
                     Ok(())
-                },
-            )
+                })
+            })
             .unwrap_err();
-            assert_eq!(timeout_code(&error), "read_blocked");
+            assert_eq!(timeout_code(&error), "read_blocked", "{error}");
+            running
+                .recv_timeout(watchdog)
+                .expect("the abandoned helper must have entered the blocking job");
         }
         let fired = Arc::new(AtomicBool::new(false));
         let work_fired = fired.clone();
-        let before = Instant::now();
-        let error = run_with_limiter(
-            Path::new("queued"),
-            Some(before + Duration::from_millis(80)),
-            pool.clone(),
-            move |_| {
-                work_fired.store(true, Ordering::Relaxed);
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        let health = pool.health();
+        let queued_pool = pool.clone();
+        let (result, returned) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let _ = result.send(run_with_timeout(
+                Path::new("queued"),
+                None,
+                queued_pool,
+                access_cap,
+                None,
+                move |_| {
+                    work_fired.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+            ));
+        });
+        let error = returned
+            .recv_timeout(watchdog)
+            .expect("the queued call must time out before either helper is released")
+            .unwrap_err();
+        caller.join().unwrap();
+        let health = {
+            // Take an exact snapshot even if the factory briefly holds the lock.
+            let state = pool.state.lock().unwrap();
+            pool_health_snapshot(&state, pool.max, pool.max_live, "ready")
+        };
         for release in releases {
             release.send(()).unwrap();
         }
         assert_eq!(timeout_code(&error), "read_io_queue_timeout");
         assert!(!fired.load(Ordering::Relaxed));
-        assert!(before.elapsed() < Duration::from_millis(300));
         assert_eq!(health["live"], 2);
         assert_eq!(health["abandoned"], 2);
         assert_eq!(health["spawned_total"], 2);
         assert_eq!(health["replacements_total"], 1);
         assert_eq!(health["cap_hits_total"], 1);
         assert_eq!(health["queue_timeouts_total"], 1);
-        run_with_limiter(
-            Path::new("recovered"),
-            Some(Instant::now() + Duration::from_secs(2)),
-            pool,
-            |_| Ok(()),
-        )
+        run_with_timeout(Path::new("recovered"), None, pool, watchdog, None, |_| {
+            Ok(())
+        })
         .unwrap();
     }
 
