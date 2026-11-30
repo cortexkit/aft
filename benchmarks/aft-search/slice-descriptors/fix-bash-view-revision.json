@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Raises the template revision of three bash app views and adds a view revision guard test. No search, indexing or ranking code changes."
+}

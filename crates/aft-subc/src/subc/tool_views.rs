@@ -17,10 +17,14 @@ use subc_protocol::ErrorBody;
 #[cfg(test)]
 mod checker;
 pub(super) mod current;
+#[cfg(test)]
+mod revision_tests;
 use super::rich_ui::notices;
 use super::tool_provider::versions;
 
 pub(crate) const BASH_SEMANTICS: u64 = 3;
+const BASH_REMOTE_REQUIRED_DESCRIPTION_PIN: &str =
+    "tp1:bash:b1b9c46c6f578a6ac0c77a012009ac52df08218edf3bb96814a661a08f185629:3";
 
 #[derive(Clone, Deserialize, serde::Serialize)]
 pub(crate) struct Definition {
@@ -70,11 +74,17 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
             history: vec![manifest.clone()],
         });
     }
-    for entry in shipped
-        .values_mut()
-        .filter(|entry| entry.tool.name == "bash")
+    for (pin, entry) in shipped
+        .iter_mut()
+        .filter(|(_, entry)| entry.tool.name == "bash")
     {
         current::append_bash_neutral_stop(entry);
+        if pin == BASH_REMOTE_REQUIRED_DESCRIPTION_PIN {
+            // Revision 5 shipped with older `runon` help. The two versioned
+            // pins resolve this legacy entry after the table is built.
+            let manifest = entry.history.last_mut().unwrap();
+            manifest.template_revision = manifest.template_revision.max(6);
+        }
     }
     // The new name uses the same file records and templates. Keep the old
     // view entry for OpenCode 1 and transcripts pinned before the rename.
@@ -447,8 +457,13 @@ mod tests {
             } else {
                 crate::subc::rich_ui::records::files_schema()
             };
+            let revision_step = if pin == BASH_REMOTE_REQUIRED_DESCRIPTION_PIN {
+                2
+            } else {
+                1
+            };
             if has_bash_tail(pin) {
-                assert_eq!(view.template_revision, 5);
+                assert_eq!(view.template_revision, 4 + revision_step);
                 schema.revision = 2;
                 schema.completion_fields.insert(
                     "tail".into(),
@@ -469,7 +484,10 @@ mod tests {
                 json!({"name":entry.tool.name,"input_schema":entry.tool.input_schema,"semantics":entry.tool.semantics})
             );
             let published = entry.history.iter().rev().nth(1).expect("prior revision");
-            assert_eq!(published.template_revision + 1, view.template_revision);
+            assert_eq!(
+                published.template_revision + revision_step,
+                view.template_revision
+            );
             assert_eq!(published.record_schema, view.record_schema);
             for (slot, profile) in [("row", "tool_row"), ("page", "tool_page")] {
                 let template = &view.template[slot];
