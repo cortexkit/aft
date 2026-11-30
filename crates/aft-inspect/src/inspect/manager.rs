@@ -10241,19 +10241,44 @@ mod shared_flight_cancellation_tests {
     use crate::config::Config;
     use crate::executor::{install_job_cancellation, JobCancellation};
     use crate::parser::SymbolCache;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::RwLock;
 
     const WAIT: Duration = Duration::from_secs(60);
 
     thread_local! {
         static REGISTRATION_ATTEMPT: Cell<Option<Sender<()>>> = const { Cell::new(None) };
+        static REGISTRATION_WAKE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static REGISTRATION_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
     }
 
     pub(super) fn notify_registration_attempt() {
         if let Some(attempt) = REGISTRATION_ATTEMPT.with(Cell::take) {
             attempt.send(()).unwrap();
         }
+    }
+
+    pub(super) fn take_registration_wake() -> Option<Box<dyn FnOnce()>> {
+        REGISTRATION_WAKE.with(|wake| wake.borrow_mut().take())
+    }
+
+    pub(super) fn registration_clock() -> Option<Instant> {
+        REGISTRATION_CLOCK.with(Cell::get)
+    }
+
+    fn pause_registration_after_wake(
+        clock_after_wake: Option<Instant>,
+    ) -> (Receiver<()>, Sender<()>) {
+        let (woke_tx, woke_rx) = bounded(1);
+        let (resume_tx, resume_rx) = bounded(1);
+        REGISTRATION_WAKE.with(|wake| {
+            wake.replace(Some(Box::new(move || {
+                woke_tx.send(()).unwrap();
+                resume_rx.recv_timeout(WAIT).unwrap();
+                REGISTRATION_CLOCK.with(|clock| clock.set(clock_after_wake));
+            })));
+        });
+        (woke_rx, resume_tx)
     }
 
     struct QueuedFlight {
@@ -10496,5 +10521,117 @@ mod shared_flight_cancellation_tests {
             1
         );
         manager.route_tier2_reuse_completion(stopped);
+    }
+
+    fn spawn_registration_paused_after_wake(
+        clock_after_wake: Option<Instant>,
+        register: impl FnOnce() -> JobOutcome + Send + 'static,
+    ) -> (Receiver<()>, Sender<()>, Receiver<JobOutcome>) {
+        let (attempt_tx, attempt_rx) = bounded(1);
+        let (gate_tx, gate_rx) = bounded(1);
+        let (outcome_tx, outcome_rx) = bounded(1);
+        std::thread::spawn(move || {
+            let gate = pause_registration_after_wake(clock_after_wake);
+            gate_tx.send(gate).unwrap();
+            REGISTRATION_ATTEMPT.with(|attempt| attempt.set(Some(attempt_tx)));
+            let _ = outcome_tx.send(register());
+        });
+        let (woke, resume) = gate_rx.recv_timeout(WAIT).unwrap();
+        attempt_rx
+            .recv_timeout(WAIT)
+            .expect("caller reaches the sealed flight");
+        (woke, resume, outcome_rx)
+    }
+
+    #[test]
+    fn a_new_caller_cannot_steal_the_replacement_from_a_waiting_caller() {
+        let (_dir, manager, snapshot) = fixture();
+        manager.set_cold_build_limiter(test_limiter(1));
+        let (_exit, stopped, _starter_rx) = cancelled_unpublished_flight(&manager, &snapshot);
+        let key = stopped.key.clone();
+        let (woke, resume, outcome) = spawn_registration_paused_after_wake(None, {
+            let manager = Arc::clone(&manager);
+            move || {
+                let scope = JobScope::for_project(snapshot.project_root.clone());
+                manager.tier2_run_with_reuse_blocking(snapshot, InspectCategory::Duplicates, scope)
+            }
+        });
+        manager.route_tier2_reuse_completion(stopped);
+        woke.recv_timeout(WAIT)
+            .expect("the waiting caller is notified but cannot register yet");
+
+        // A newcomer reaches the map before the notified caller can act. Its
+        // cancellation must not close the replacement already promised to that caller.
+        let newcomer = JobCancellation::new();
+        let (newcomer_tx, _newcomer_rx) = bounded(1);
+        let claimed = {
+            let _cancellation = install_job_cancellation(newcomer.clone());
+            manager
+                .register_tier2_reuse_waiter(&key, newcomer_tx)
+                .unwrap()
+        };
+        let replacement = manager.tier2_flight_exit_guard(key.clone());
+        newcomer.request_cancel();
+        let sealed = {
+            let _cancellation = install_job_cancellation(newcomer.fresh());
+            let _callers =
+                shared_flight::enter(&manager, key.clone(), replacement.identity.clone());
+            shared_flight::cancelled()
+        };
+        if claimed {
+            manager.finish_tier2_flight(
+                &key,
+                JobOutcome::Failed {
+                    message: "tier2 pass cancelled before incremental scan".into(),
+                },
+            );
+        }
+        resume.send(()).unwrap();
+        let outcome = outcome
+            .recv_timeout(WAIT)
+            .expect("waiting caller gets a result");
+        assert!(matches!(outcome, JobOutcome::Fresh { .. }), "{outcome:?}");
+        assert_eq!(
+            (claimed, sealed),
+            (false, false),
+            "the newcomer claimed and sealed a replacement ahead of the waiting caller"
+        );
+    }
+
+    #[test]
+    fn a_notified_caller_does_not_register_after_its_deadline() {
+        let (_dir, manager, snapshot) = fixture();
+        let (_exit, stopped, _starter_rx) = cancelled_unpublished_flight(&manager, &snapshot);
+        let before = manager.next_job_id.load(Ordering::SeqCst);
+        let deadline = Instant::now() + WAIT;
+        let (woke, resume, outcome) = spawn_registration_paused_after_wake(Some(deadline), {
+            let manager = Arc::clone(&manager);
+            move || {
+                let scope = JobScope::for_project(snapshot.project_root.clone());
+                manager.submit_category_until(
+                    snapshot,
+                    InspectCategory::Duplicates,
+                    scope,
+                    deadline,
+                )
+            }
+        });
+        manager.route_tier2_reuse_completion(stopped);
+        woke.recv_timeout(WAIT)
+            .expect("publication notified the caller before expiry");
+        // Resume with the registration clock at the deadline, rather than
+        // depending on a wall-clock delay to hold the thread past its budget.
+        resume.send(()).unwrap();
+        let outcome = outcome.recv_timeout(WAIT).unwrap();
+        assert!(
+            matches!(&outcome, JobOutcome::Pending { wait: Some(wait), .. }
+            if matches!(wait.cause, PendingWaitCause::DeadlineElapsed)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            manager.next_job_id.load(Ordering::SeqCst),
+            before,
+            "no replacement job was constructed"
+        );
     }
 }
