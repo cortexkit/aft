@@ -95,17 +95,19 @@ mod tests {
         drop(full);
         space.set(Some(101));
         retry().unwrap();
-        let assert_serving = |snapshot: Value| {
+        let assert_serving = |snapshot: &Value| {
             for plane in ["search_index", "callgraph_store"] {
                 assert_eq!(snapshot[plane]["status"], "ready", "{plane}");
             }
-            assert_ne!(snapshot["semantic_index"]["reason"], "disk_full");
         };
-        assert_serving(status());
+        let recovered = status();
+        assert_serving(&recovered);
+        assert_ne!(recovered["semantic_index"]["reason"], "disk_full");
         let _full = aft_base::disk_full::fail_write_for_test(storage.path(), "scratch");
         assert!(matches!(checkout.build(), Err(DataError::DiskFull)));
         let snapshot = status();
-        assert_serving(snapshot.clone());
+        assert_serving(&snapshot);
+        assert_eq!(snapshot["semantic_index"]["reason"], "disk_full");
         for plane in ["search_index", "callgraph_store"] {
             assert_eq!(snapshot[plane]["reason"], "disk_full", "{plane}");
             assert_eq!(snapshot[plane]["error"], paused, "{plane}");

@@ -13,7 +13,7 @@ thread_local! {
     static COUNTDOWN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static FULL_AT: std::cell::Cell<Option<(&'static str, u64)>> = const { std::cell::Cell::new(None) };
+    static FULL_AT: std::cell::Cell<Option<(&'static str, u64, u64)>> = const { std::cell::Cell::new(None) };
 }
 
 /// One step that changes a file. Fails when an armed countdown reaches it.
@@ -22,12 +22,12 @@ pub(crate) fn point(step: &'static str) -> io::Result<()> {
     #[cfg(test)]
     {
         STEPS.set(STEPS.get() + 1);
-        if let Some((name, skip)) = FULL_AT.get().filter(|(name, _)| *name == step) {
+        if let Some((name, skip, count)) = FULL_AT.get().filter(|(name, _, _)| *name == step) {
             if skip == 0 {
-                FULL_AT.set(None);
+                FULL_AT.set((count > 1).then_some((name, 0, count - 1)));
                 return Err(io::Error::from(io::ErrorKind::StorageFull));
             }
-            FULL_AT.set(Some((name, skip - 1)));
+            FULL_AT.set(Some((name, skip - 1, count)));
         }
         match COUNTDOWN.get() {
             Some(0) => {
@@ -45,7 +45,13 @@ pub(crate) fn point(step: &'static str) -> io::Result<()> {
 
 #[cfg(test)]
 pub(crate) fn disk_full_at(step: &'static str, skip: u64) {
-    FULL_AT.set(Some((step, skip)));
+    FULL_AT.set(Some((step, skip, 1)));
+}
+
+#[cfg(test)]
+pub(crate) fn disk_full_times(step: &'static str, count: u64) {
+    assert!(count > 0);
+    FULL_AT.set(Some((step, 0, count)));
 }
 
 #[cfg(test)]

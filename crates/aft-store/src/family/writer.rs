@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::lease::{self, LeaseScan};
@@ -27,7 +27,7 @@ pub struct WriteSession<'f> {
     incarnation: WriterIncarnation,
     base: Manifest,
     next_generation: Generation,
-    next_horizon: u64,
+    spare_horizon: Option<u64>,
     next_segment: u64,
     next_state: HashMap<CheckoutId, u64>,
     /// Segments created in `tmp/` and not finished yet.
@@ -764,6 +764,9 @@ pub struct ReclaimReport {
 pub enum ReclaimOutcome {
     /// Everything nothing can read was removed.
     Complete,
+    /// There was not enough space to update the reader fence, even after
+    /// removing files that no lease can protect. Leased data was not touched.
+    WaitingForSpace,
     /// A reader leased a generation below the new horizon while it was being
     /// written. Nothing was removed; a later reclamation will retry.
     Raced,
@@ -816,7 +819,7 @@ impl<'f> WriteSession<'f> {
                 crate::fs::remove_file(path).map_err(FamilyError::io(path))?;
             }
         }
-        let next_horizon = prepare_horizon_slot(family)?;
+        let spare_horizon = optional_horizon_slot(family);
         Ok(Self {
             family,
             _lock: lock,
@@ -826,7 +829,7 @@ impl<'f> WriteSession<'f> {
             ))),
             base,
             next_generation: Generation::new(next_generation),
-            next_horizon,
+            spare_horizon,
             next_segment,
             next_state: HashMap::new(),
             open_segments: BTreeSet::new(),
@@ -1197,14 +1200,30 @@ impl<'f> WriteSession<'f> {
                 report.outcome = ReclaimOutcome::Raced;
                 return Ok(report);
             }
-            let path = layout.horizon(self.next_horizon);
-            if let Err(error) = write_horizon(&path, family, self.next_horizon, horizon) {
-                // A retry must not overwrite a now-visible record or a
-                // torn slot that we can no longer recognize as reserved.
-                self.next_horizon = self.next_horizon.saturating_add(1);
+            let spare = self.spare_horizon.take();
+            let number = match spare {
+                Some(number) => number,
+                None => next_horizon_number(&layout)?,
+            };
+            let path = layout.horizon(number);
+            let write = || write_horizon(&path, family, number, horizon, spare.is_some());
+            let mut result = write();
+            if result.as_ref().is_err_and(crate::is_disk_full_io) {
+                // A copy-on-write filesystem can need new blocks even for
+                // an overwrite. These files are not named by any manifest
+                // and need no reader fence. Never delete retired segments
+                // to make the fence writable.
+                self.reclaim_dead_build_workspaces();
+                self.reclaim_tmp_leftovers(&mut report);
+                result = write();
+            }
+            if let Err(error) = result {
+                if crate::is_disk_full_io(&error) {
+                    report.outcome = ReclaimOutcome::WaitingForSpace;
+                    return Ok(report);
+                }
                 return Err(FamilyError::io(&path)(error));
             }
-            self.next_horizon += 1;
         } else if let Some((number, _)) = current {
             // A previous writer may have written the whole record but failed
             // to sync it. Re-establish durability before using it for deletion.
@@ -1294,15 +1313,27 @@ impl<'f> WriteSession<'f> {
         let newest_horizon = self.family.newest_horizon()?.map(|(number, _)| number);
         for (number, path) in numbered_desc(&layout.dir, HORIZON_PREFIX)? {
             if Some(number) != newest_horizon
-                && number != self.next_horizon
+                && Some(number) != self.spare_horizon
                 && remove(&path, &mut report)
             {
                 report.removed_horizons += 1;
             }
         }
         remove_dead(&mut rescan, &mut report);
-        self.next_horizon = prepare_horizon_slot(self.family)?;
+        self.spare_horizon = optional_horizon_slot(self.family);
         Ok(report)
+    }
+
+    fn reclaim_tmp_leftovers(&self, report: &mut ReclaimReport) {
+        for path in read_dir(&self.family.layout.tmp_dir()).unwrap_or_default() {
+            let active_segment = segment_id_of(&path).is_some_and(|id| {
+                let id = SegmentId::new(id);
+                self.open_segments.contains(&id) || self.staged_segments.contains_key(&id)
+            });
+            if !active_segment && self.temporary_manifest.as_ref() != Some(&path) {
+                remove(&path, report);
+            }
+        }
     }
 }
 
@@ -1312,6 +1343,33 @@ fn is_spare_horizon(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| meta.is_file())
         && crate::fs::read_at_most(path, SPARE_HORIZON.len() as u64)
             .is_ok_and(|bytes| bytes.as_deref() == Some(&SPARE_HORIZON))
+}
+
+fn next_horizon_number(layout: &super::Layout) -> Result<u64, FamilyError> {
+    Ok(numbered_desc(&layout.dir, HORIZON_PREFIX)?
+        .first()
+        .map_or(1, |(number, _)| number + 1))
+}
+
+fn optional_horizon_slot(family: &Family) -> Option<u64> {
+    static REPORTED: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+    let result = prepare_horizon_slot(family);
+    let mut reported = REPORTED.get_or_init(Default::default).lock().unwrap();
+    match result {
+        Ok(number) => {
+            reported.remove(family.dir());
+            Some(number)
+        }
+        Err(error) => {
+            if reported.insert(family.dir().to_path_buf()) {
+                log::warn!(
+                    "could not prepare a spare index horizon for {}: {error}",
+                    family.dir().display()
+                );
+            }
+            None
+        }
+    }
 }
 
 /// Allocate the next record's bytes while writes can still succeed. The
@@ -1329,7 +1387,7 @@ fn prepare_horizon_slot(family: &Family) -> Result<u64, FamilyError> {
     if !path.exists() {
         // Legacy families may have no spare yet and already be full. That
         // must not stop the writer from cleaning up anything it can.
-        let _ = crate::fs::write_new_durable(&path, &SPARE_HORIZON);
+        crate::fs::write_new_durable(&path, &SPARE_HORIZON).map_err(FamilyError::io(&path))?;
     }
     for (number, path) in found {
         if number > current && number != next {
@@ -1346,9 +1404,10 @@ fn write_horizon(
     family: crate::ids::FamilyId,
     number: u64,
     horizon: Generation,
+    overwrite: bool,
 ) -> io::Result<()> {
     let payload = horizon.get().to_le_bytes();
-    if !is_spare_horizon(path) {
+    if !overwrite {
         return record::write(path, Kind::Horizon, family, number, &payload);
     }
     // Overwrite without truncation or growth. Keep the preceding valid

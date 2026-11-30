@@ -678,6 +678,70 @@ fn blank_spare_horizon_uses_the_existing_invalid_record_fallback() {
 }
 
 #[test]
+fn disk_full_horizon_overwrite_retries_once_after_unfenced_cleanup() {
+    for failures in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let family = open(dir.path());
+        publish(&family, b"old", b"old state");
+        let old = family.snapshot().unwrap().manifest().segments()[0].id;
+        let generation = publish(&family, b"new", b"new state");
+        let mut session = family.try_write().unwrap().unwrap();
+        let pending = session.create_segment().unwrap();
+        let active = family.layout.tmp_segment(pending.id());
+        let leftover = family.layout.tmp_dir().join("manifest-crashed");
+        std::fs::write(&leftover, b"unpublished").unwrap();
+        crate::fault::disk_full_times("write", failures);
+        let report = session.reclaim().unwrap();
+        assert!(
+            !leftover.exists(),
+            "unfenced scraps are removed before retry"
+        );
+        assert!(
+            active.exists(),
+            "the current session's staged file is not a leftover"
+        );
+        if failures == 1 {
+            assert_eq!(report.outcome, ReclaimOutcome::Complete);
+            assert!(!family.layout.segment(old).exists());
+        } else {
+            assert_eq!(report.outcome, ReclaimOutcome::WaitingForSpace);
+            assert!(family.layout.segment(old).exists());
+        }
+        assert_eq!(family.snapshot().unwrap().generation(), generation);
+    }
+}
+
+#[test]
+fn disk_full_or_unreadable_spare_preparation_does_not_refuse_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    crate::fault::disk_full_at("create", 0);
+    drop(family.try_write().unwrap().unwrap());
+    let spare = family.layout.horizon(1);
+    assert!(!spare.exists());
+    drop(family.try_write().unwrap().unwrap());
+    assert!(
+        spare.exists(),
+        "a later session provisions the missing spare"
+    );
+
+    std::fs::remove_file(&spare).unwrap();
+    record::write(
+        &spare,
+        record::Kind::Horizon,
+        FamilyId::from_digest(Digest128::of(b"wrong family")),
+        1,
+        &0u64.to_le_bytes(),
+    )
+    .unwrap();
+    let mut session = family.try_write().unwrap().unwrap();
+    assert!(
+        session.reclaim().is_err(),
+        "an unsafe horizon still prevents reclamation"
+    );
+}
+
+#[test]
 fn disk_full_sync_after_install_is_reported_as_published() {
     let dir = tempfile::tempdir().unwrap();
     let family = open(dir.path());
