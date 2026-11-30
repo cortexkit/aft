@@ -4457,10 +4457,14 @@ fn main() {
         assert!(generated.status.success(), "{generated:?}");
         let ctx = configured_rust_context_with_lsp(&root, lsp);
         enable_automatic_rust_checks(&ctx);
+        let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
         let clean = poll_lsp_diagnostics(&ctx, &source, Duration::from_secs(90), |r| {
             r["complete"] == true
         });
-        assert_eq!(clean["complete"], true, "{mode}: {clean:#}");
+        assert_eq!(
+            clean["complete"], true,
+            "{mode}: {clean:#}\nRust check timeline:\n{trace}"
+        );
         fs::write(root.join("armed"), "").unwrap();
         let write: RawRequest = serde_json::from_value(serde_json::json!({
             "id": "save-lock-fixture", "command": "write",

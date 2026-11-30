@@ -51,6 +51,11 @@ impl LspClient {
         pending.insert(id.clone(), PendingResponse::RustCheckBarrier);
         drop(pending);
         if self.writer.send_best_effort(payload) {
+            #[cfg(feature = "test-hooks")]
+            super::super::completed_rust_check::trace::record(
+                &self.root,
+                format_args!("flycheck barrier queued id={id:?}"),
+            );
             self.rust_check_barrier = Some(RustCheckBarrier::Pending {
                 id,
                 deadline: Instant::now() + INTERACTIVE_REQUEST_TIMEOUT,
@@ -76,6 +81,14 @@ impl LspClient {
         if expected != id {
             return;
         }
+        #[cfg(feature = "test-hooks")]
+        super::super::completed_rust_check::trace::record(
+            &self.root,
+            format_args!(
+                "flycheck barrier reply id={id:?} success={success} timely={}",
+                received_at <= *deadline
+            ),
+        );
         if success && received_at <= *deadline {
             self.rust_check_barrier = None;
             self.rust_flycheck_finished_at = Some(Instant::now());
@@ -102,12 +115,17 @@ impl LspClient {
             .rust_check_barrier_deadline()
             .is_some_and(|deadline| now >= deadline)
         {
+            #[cfg(feature = "test-hooks")]
+            super::super::completed_rust_check::trace::record(
+                &self.root,
+                format_args!("flycheck barrier expired"),
+            );
             self.discard_rust_check_barrier();
             self.rust_check_barrier = Some(RustCheckBarrier::Failed);
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(unix, feature = "test-support")))]
     pub(in crate::lsp) fn complete_rust_check_barrier_for_test(&mut self) {
         self.discard_rust_check_barrier();
         self.rust_flycheck_finished_at = Some(Instant::now());
