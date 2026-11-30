@@ -449,3 +449,111 @@ fn review_finding_backtick_in_unquoted_body() {
 fn review_finding_backtick_closes_inside_heredoc_body() {
     never_hidden("echo `cat <<E\n`\ngit stash show\nE\n`\n");
 }
+
+// Bypasses found in a second review. Inside `$(…)`, `<(…)` or backticks,
+// bash 5.2 ends a heredoc at a line that starts with the delimiter and holds
+// a `)`, then runs the rest as shell code. Each command runs `git stash show`.
+const SUBSTITUTION_PREFIX_LINES: [&str; 10] = [
+    "x=$(cat <<EOF\nEOF) && git stash show\nEOF\n)\n",
+    "echo $(cat <<E\nE)\ngit stash show\nE\n)\n",
+    "echo $(cat <<E\n$(:\nE)\ngit stash show\nE\n)\n",
+    "echo $(cat <<E\nE )\ngit stash show\nE\n)\n",
+    "echo $(cat <<E\nE a b ) c\ngit stash show\nE\n)\n",
+    "echo $(cat <<'E'\nE)\ngit stash show\nE\n)\n",
+    "echo $(cat <<-E\n\tE)\ngit stash show\nE\n)\n",
+    "echo \"$(cat <<E\nE)\"\ngit stash show\nE\n)\"\n",
+    "cat <(cat <<E\nE)\ngit stash show\nE\n)\n",
+    "echo $(cat <<E\nEx; git stash show)\nE\n)\n",
+];
+
+#[test]
+fn heredoc_in_a_substitution_with_a_delimiter_prefix_line_fails_closed() {
+    for command in SUBSTITUTION_PREFIX_LINES {
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+}
+
+#[test]
+fn heredoc_in_a_substitution_ending_only_at_its_terminator_still_splits() {
+    let commit = "git commit -m \"$(cat <<'EOF'\nfix: thing\n\nbody text\nEOF\n)\"";
+    let found = patterns(commit);
+    assert!(
+        found.iter().any(|p| p.starts_with("git commit -m")),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|p| p == "cat <<'EOF'\nfix: thing\n\nbody text\nEOF"),
+        "{found:?}"
+    );
+    let process = "diff <(cat <<'E'\na\nE\n) b; git stash show";
+    assert!(
+        reaches(process, "git stash show"),
+        "{:?}",
+        patterns(process)
+    );
+}
+
+// Masking one letter of a keyword (`else` to `xlse`) inside a `$(…)` in an
+// unquoted body changes the parse, so an unquoted body with any expansion
+// syntax is never masked. Each command runs `git stash show`.
+const KEYWORD_DELIMITER_BODIES: [&str; 8] = [
+    "cat <<else\nelsex\n$(if false; then :\nelse git stash show\nfi)\nelse\n",
+    "cat <<while\nwhilex\n$(\nwhile git stash show; do break; done\n)\nwhile\n",
+    "cat <<elif\nelifx\n$(if false; then :\nelif git stash show; then :\nfi)\nelif\n",
+    "cat <<until\nuntilx\n$(\nuntil git stash show; do break; done\n)\nuntil\n",
+    "cat <<function\nfunctionx\n$(\nfunction f { git stash show; }; f\n)\nfunction\n",
+    "cat <<else\nelsex\n${x:-$(if false; then :\nelse git stash show\nfi)}\nelse\n",
+    "cat <<else\nelsex\n$(( $(if false; then :\nelse git stash show\nfi) ))\nelse\n",
+    "cat <<else\nelsex\n$(echo $(if false; then :\nelse git stash show\nfi))\nelse\n",
+];
+
+#[test]
+fn unquoted_body_with_expansion_syntax_is_never_masked() {
+    for command in KEYWORD_DELIMITER_BODIES {
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+    for command in [
+        "cat <<E\nEffect $HOME\nE\ngit stash show",
+        "cat <<E\nEffect\nfoo\\\\\nE\ngit stash show",
+    ] {
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+    // A literal unquoted body (no `$`, backtick or backslash) is still
+    // repaired.
+    let literal = "cat <<E\nEffect.forkScoped(x)\nE\ngit stash show";
+    assert!(reaches(literal, "git stash show"), "{:?}", patterns(literal));
+}
+
+#[test]
+fn review2_comsub_heredoc_paren_line_closes_substitution() {
+    never_hidden("x=$(cat <<EOF\nEOF) && git stash show\nEOF\n)\n");
+}
+#[test]
+fn review2_comsub_heredoc_paren_line_then_command() {
+    never_hidden("echo $(cat <<E\nE)\ngit stash show\nE\n)\n");
+}
+#[test]
+fn review2_comsub_heredoc_paren_line_direct_parse() {
+    never_hidden("echo $(cat <<E\n$(:\nE)\ngit stash show\nE\n)\n");
+}
+#[test]
+fn review2_masking_rewrites_else_in_body_substitution() {
+    never_hidden("cat <<else\nelsex\n$(if false; then :\nelse git stash show\nfi)\nelse\n");
+}
+#[test]
+fn review2_masking_rewrites_while_in_body_substitution() {
+    never_hidden("cat <<while\nwhilex\n$(\nwhile git stash show; do break; done\n)\nwhile\n");
