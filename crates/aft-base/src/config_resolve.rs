@@ -157,8 +157,9 @@ pub struct RawAftConfig {
     )]
     pub validate_on_edit: Option<RawValidateOnEdit>,
     #[schemars(
-        description = "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go')."
+        description = "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go'). nixfmt is valid only under the 'nix' key."
     )]
+    #[schemars(schema_with = "formatter_map_schema")]
     pub formatter: Option<HashMap<String, RawFormatter>>,
     #[schemars(
         description = "Per-language type checker overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go')."
@@ -322,6 +323,7 @@ pub enum RawFormatter {
     Rustfmt,
     Goimports,
     Gofmt,
+    Nixfmt,
     None,
 }
 
@@ -337,6 +339,7 @@ impl RawFormatter {
             Self::Rustfmt => "rustfmt",
             Self::Goimports => "goimports",
             Self::Gofmt => "gofmt",
+            Self::Nixfmt => "nixfmt",
             Self::None => "none",
         }
     }
@@ -1128,6 +1131,11 @@ pub(crate) fn resolve_parsed_config_for_harness<'a>(
         } else {
             crate::bash_env::BashEnvTier::Project
         };
+        // Refuse a bad nixfmt pair in this file's own map before the active
+        // harness block can replace that map, so the file that wrote the pair
+        // still gets the warning. The post-merge call below covers whatever
+        // map survives the override.
+        sanitize_formatter_map(&mut raw, "formatter", &tier.tier, &mut warnings);
         let harness_refusal = apply_harness_override(
             &mut raw,
             harness,
@@ -1157,6 +1165,12 @@ pub(crate) fn resolve_parsed_config_for_harness<'a>(
                 message: format!("Unknown edit_mode value {value:?}; falling back to \"default\""),
             });
         }
+
+        // Refuse a bad nixfmt pair per config file, before this tier merges
+        // into the accumulated map: dropping the entry here keeps the file's
+        // other formatter keys alive and lets a lower file's value for that
+        // language survive (a post-merge removal would erase both).
+        sanitize_formatter_map(&mut raw, "formatter", &tier.tier, &mut warnings);
 
         if is_user {
             merge_trusted_config(&mut merged, raw);
@@ -2024,6 +2038,32 @@ fn apply_harness_override(
             // A project harness block, like the project base, may only turn an
             // index off; a user harness block overrides the user base.
             let override_indexes = override_config.indexes.take();
+            // Refuse bad nixfmt pairs inside the block before it folds into
+            // this file's map, so the block's other formatter entries (and
+            // the rest of the block) survive and the warning names where the
+            // pair was actually written.
+            let block_had_formatter_entries = override_config
+                .formatter
+                .as_ref()
+                .is_some_and(|formatter| !formatter.is_empty());
+            sanitize_formatter_map(
+                &mut override_config,
+                &format!("harnesses.{key}.formatter"),
+                &tier.tier,
+                warnings,
+            );
+            // A block whose formatter map was emptied only by refusals said
+            // "override these entries", not "clear the file's formatters":
+            // fold it as absent so the file's own map survives. An explicitly
+            // empty {} still replaces, as written.
+            if block_had_formatter_entries
+                && override_config
+                    .formatter
+                    .as_ref()
+                    .is_some_and(HashMap::is_empty)
+            {
+                override_config.formatter = None;
+            }
             merge_trusted_config(raw, override_config);
             raw.indexes = merge_indexes(raw.indexes, override_indexes, !trusted);
         }
@@ -2326,6 +2366,69 @@ fn merge_project_sandbox(
     }
     (sandbox.profile.is_some() || sandbox.write_allow.is_some() || sandbox.read_deny.is_some())
         .then_some(sandbox)
+}
+
+/// Formatter map schema: the shared value enum plus a `patternProperties`
+/// rule so editors flag `nixfmt` under any language key other than `nix` —
+/// the same rule the resolver enforces when the config is read. Pattern keys
+/// no longer fall under `additionalProperties` (a matched property is
+/// excluded from it), so the pattern entry carries the value schema itself
+/// in `allOf`, keeping every key's value check alive; `additionalProperties`
+/// still covers the exempt `nix` key.
+fn formatter_map_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut schema =
+        <HashMap<String, RawFormatter> as schemars::JsonSchema>::json_schema(generator);
+    let value_schema = schema
+        .get("additionalProperties")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({ "type": "string" }));
+    // A pattern-matched key is excluded from additionalProperties, so the
+    // pattern entry carries the full value schema plus the pair refusal;
+    // additionalProperties (kept) still checks the sole unmatched key, `nix`.
+    // [\s\S] (not `.`) so keys containing line breaks — which the loaders
+    // refuse as unknown languages — are flagged too. The end-of-input check
+    // is `(?![\s\S])`, not `$`, so engines that let `$` match before a final
+    // line terminator still flag `nix\n`, while `nix` itself stays outside
+    // the pattern.
+    schema.insert(
+        "patternProperties".to_string(),
+        serde_json::json!({
+            "^(?!nix(?![\\s\\S]))[\\s\\S]*$": { "allOf": [value_schema, { "not": { "const": "nixfmt" } }] }
+        }),
+    );
+    schema
+}
+
+/// Drops `formatter.<language> = "nixfmt"` pairs where the key is not `nix`,
+/// per config file (and per harness block, before it folds into the file's
+/// map) and before files merge, warning once per dropped pair. The other
+/// entries of the map survive, and a lower-precedence file's value for the
+/// same language is not erased by a post-merge removal. `source` names where
+/// the pair was written (top-level `formatter` or `harnesses.<name>.formatter`).
+fn sanitize_formatter_map(
+    raw: &mut RawAftConfig,
+    source: &str,
+    tier: &str,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    let Some(formatter) = raw.formatter.as_mut() else {
+        return;
+    };
+    for (language, tool) in formatter.clone() {
+        if tool != RawFormatter::Nixfmt || language == "nix" {
+            continue;
+        }
+        formatter.remove(&language);
+        warnings.push(ConfigWarning {
+            code: "nixfmt_wrong_language",
+            key: "formatter",
+            tier: tier.to_string(),
+            value: format!("{language}=nixfmt"),
+            message: format!(
+                "nixfmt formats Nix files only; {source}.{language} = \"nixfmt\" is dropped and {language} keeps its configured formatter or detection"
+            ),
+        });
+    }
 }
 
 fn merge_formatter_map(
@@ -3193,10 +3296,18 @@ fn apply_resolved_config(
         config.validate_on_edit = Some(value.as_str().to_string());
     }
     if let Some(formatter) = &raw.formatter {
-        config.formatter = formatter
-            .iter()
-            .map(|(language, formatter)| (language.clone(), formatter.as_str().to_string()))
-            .collect();
+        let mut kept = HashMap::with_capacity(formatter.len());
+        for (language, tool) in formatter {
+            // Defense in depth: sanitize_formatter_map already dropped these
+            // pairs per config file (with the tier warning), so nothing
+            // reaches here; a silent skip keeps a resolver bug from ever
+            // wiring nixfmt to a foreign language.
+            if *tool == RawFormatter::Nixfmt && language != "nix" {
+                continue;
+            }
+            kept.insert(language.clone(), tool.as_str().to_string());
+        }
+        config.formatter = kept;
     }
     if let Some(checker) = &raw.checker {
         config.checker = checker
@@ -4094,6 +4205,213 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nixfmt_is_a_recognized_formatter_and_reaches_the_resolved_map() {
+        let raw = serde_json::from_str::<super::RawAftConfig>(r#"{"formatter":{"nix":"nixfmt"}}"#);
+        assert!(raw.is_ok(), "formatter.nix must accept nixfmt: {raw:?}");
+
+        let result = super::resolve_config_for_harness(
+            &[tier("user", r#"{"formatter":{"nix":"nixfmt"}}"#)],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.formatter.get("nix").map(String::as_str),
+            Some("nixfmt")
+        );
+        assert!(
+            !result
+                .dropped
+                .iter()
+                .any(|dropped| dropped.key.starts_with("formatter")),
+            "formatter.nix must not be dropped: {:?}",
+            result.dropped
+        );
+    }
+
+    #[test]
+    fn nixfmt_under_a_foreign_language_key_is_refused_at_config_read() {
+        // A raw config pairing nixfmt with another language must not survive
+        // into the resolved map: keeping it would silently disable that
+        // language's own formatter detection (here: rustfmt).
+        let result = super::resolve_config_for_harness(
+            &[tier(
+                "user",
+                r#"{"formatter":{"rust":"nixfmt","nix":"nixfmt"}}"#,
+            )],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.formatter.get("nix").map(String::as_str),
+            Some("nixfmt"),
+            "the nix key must keep nixfmt"
+        );
+        assert!(
+            !result.config.formatter.contains_key("rust"),
+            "formatter.rust = nixfmt must be refused, not kept: {:?}",
+            result.config.formatter
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains("formatter.rust")),
+            "the refusal must be reported as a warning: {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn nixfmt_refusal_drops_only_the_bad_entry_of_a_mixed_map() {
+        // The bad pair must not take its healthy siblings down with it:
+        // formatter.nix and formatter.go are valid and keep working even
+        // though formatter.rust is dropped.
+        let result = super::resolve_config_for_harness(
+            &[tier(
+                "user",
+                r#"{"formatter":{"rust":"nixfmt","nix":"nixfmt","go":"gofmt"}}"#,
+            )],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.formatter.get("nix").map(String::as_str),
+            Some("nixfmt")
+        );
+        assert_eq!(
+            result.config.formatter.get("go").map(String::as_str),
+            Some("gofmt")
+        );
+        assert!(!result.config.formatter.contains_key("rust"));
+    }
+
+    #[test]
+    fn nixfmt_refusal_keeps_the_lower_files_value_for_that_language() {
+        // A project's bad pair must not erase the user's valid setting:
+        // the refusal happens per file before the tiers merge, so the
+        // user's formatter.rust = "none" survives and detection stays off.
+        let result = super::resolve_config_for_harness(
+            &[
+                tier("user", r#"{"formatter":{"rust":"none"}}"#),
+                tier("project", r#"{"formatter":{"rust":"nixfmt"}}"#),
+            ],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.formatter.get("rust").map(String::as_str),
+            Some("none"),
+            "the user's rust = none must survive the project's bad pair: {:?}",
+            result.config.formatter
+        );
+        let refusal = result
+            .warnings
+            .iter()
+            .find(|warning| warning.message.contains("formatter.rust"));
+        assert!(
+            refusal.is_some_and(|warning| warning.tier == "project"),
+            "the refusal must be reported against the file that set it: {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn nixfmt_refusal_at_the_top_level_is_reported_when_a_block_replaces_the_map() {
+        // The active harness block's formatter map replaces this file's own
+        // map. The top-level bad pair is still written in this file, so the
+        // refusal must warn even though the replacement discards the entry.
+        let result = super::resolve_config_for_harness(
+            &[tier(
+                "user",
+                r#"{"formatter":{"rust":"nixfmt"},"harnesses":{"opencode":{"formatter":{"nix":"nixfmt"}}}}"#,
+            )],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.formatter.get("nix").map(String::as_str),
+            Some("nixfmt")
+        );
+        assert!(!result.config.formatter.contains_key("rust"));
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains("formatter.rust")),
+            "the shadowed top-level refusal must still warn: {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn nixfmt_refusal_in_a_harness_block_names_the_block_and_keeps_its_rest() {
+        // A pair written under harnesses.opencode.formatter is dropped from
+        // the block (the block's other formatter entries survive) and the
+        // warning points at the block, not at a top-level key nobody wrote.
+        let result = super::resolve_config_for_harness(
+            &[tier(
+                "user",
+                r#"{"formatter":{"rust":"none"},"harnesses":{"opencode":{"formatter":{"rust":"nixfmt","go":"gofmt"}}}}"#,
+            )],
+            Some(&Harness::Opencode),
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.config.formatter.get("go").map(String::as_str),
+            Some("gofmt"),
+            "the block's valid entry must survive its bad sibling: {:?}",
+            result.config.formatter
+        );
+        let refusal = result.warnings.iter().find(|warning| {
+            warning
+                .message
+                .contains("harnesses.opencode.formatter.rust")
+        });
+        assert!(
+            refusal.is_some_and(|warning| warning.tier == "user"),
+            "the refusal must name the block that set it: {:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
+    fn a_harness_block_emptied_by_refusal_leaves_the_files_formatters_intact() {
+        // "Override these entries" must not become "clear the map" when every
+        // entry was refused; an explicit {} still clears, as written.
+        let emptied = super::resolve_config_for_harness(
+            &[tier(
+                "user",
+                r#"{"formatter":{"rust":"none","python":"ruff"},"harnesses":{"opencode":{"formatter":{"rust":"nixfmt"}}}}"#,
+            )],
+            Some(&Harness::Opencode),
+        );
+        assert!(emptied.errors.is_empty(), "{:?}", emptied.errors);
+        assert_eq!(
+            emptied
+                .config
+                .formatter
+                .get("rust")
+                .map(String::as_str)
+                .zip(emptied.config.formatter.get("python").map(String::as_str)),
+            Some(("none", "ruff")),
+            "refusal must not clear the file's own map: {:?}",
+            emptied.config.formatter
+        );
+        let explicit_empty = super::resolve_config_for_harness(
+            &[tier(
+                "user",
+                r#"{"formatter":{"rust":"none"},"harnesses":{"opencode":{"formatter":{}}}}"#,
+            )],
+            Some(&Harness::Opencode),
+        );
+        assert!(
+            explicit_empty.errors.is_empty() && explicit_empty.config.formatter.is_empty(),
+            "an explicit empty block must still clear: {:?}",
+            explicit_empty.config.formatter
+        );
+    }
+
     #[test]
     fn storage_cache_dir_is_a_recognized_user_setting() {
         let raw = serde_json::from_str::<super::RawAftConfig>(

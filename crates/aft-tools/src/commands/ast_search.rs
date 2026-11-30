@@ -5,7 +5,7 @@ use std::path::Path;
 
 use ast_grep_core::tree_sitter::LanguageExt;
 
-use crate::ast_grep_hints::detect_pattern_hint;
+use crate::ast_grep_hints::{detect_compile_error_hint, detect_pattern_hint};
 use crate::ast_grep_lang::AstGrepLang;
 use crate::commands::ast_scope::collect_ast_files;
 use crate::context::AppContext;
@@ -15,7 +15,7 @@ use crate::protocol::{RawRequest, Response};
 ///
 /// Params:
 ///   - `pattern` (string, required) — ast-grep pattern (e.g. `console.log($MSG)`)
-///   - `lang` (string, required) — selects which language parser ast-grep should use for matching; accepted values are typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, vue, pascal, r, groovy, objc
+///   - `lang` (string, required) — selects which language parser ast-grep should use for matching; accepted values are typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix
 ///   - `paths` (string[], optional) — directories/files to search (default: project root)
 ///   - `globs` (string[], optional) — include/exclude glob filters; prefix `!` to exclude
 ///   - `context` (integer, optional) — lines of context around each match (default: 0)
@@ -53,7 +53,7 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
                 &req.id,
                 "invalid_request",
                 format!(
-                    "ast_search: unsupported language '{lang_str}'. Supported: typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, vue, pascal, r, groovy, objc"
+                    "ast_search: unsupported language '{lang_str}'. Supported: typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix"
                 ),
             );
         }
@@ -101,7 +101,7 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
             // hint helps less-capable agents recover from regex-shaped patterns
             // and language-specific shape gotchas.
             let mut message = format!("invalid AST pattern: {}", err);
-            if let Some(hint) = detect_pattern_hint(&pattern, &lang) {
+            if let Some(hint) = detect_compile_error_hint(&pattern, &lang) {
                 message.push_str("\n\n");
                 message.push_str(&hint);
             }

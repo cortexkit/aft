@@ -103,6 +103,7 @@ const FormatterEnum = z.enum([
   "rustfmt",
   "goimports",
   "gofmt",
+  "nixfmt",
   "none",
 ]);
 
@@ -677,8 +678,33 @@ const AftConfigFieldsSchema = z.object({
   formatter_timeout_secs: z.number().int().min(1).max(600).optional(),
   /** Auto-validate after edits: "syntax" (tree-sitter) or "full" (runs type checker). */
   validate_on_edit: z.enum(["syntax", "full"]).optional(),
-  /** Per-language formatter overrides. Keys: "typescript", "python", "rust", "go". */
-  formatter: z.record(z.string(), FormatterEnum).optional(),
+  /**
+   * Per-language formatter overrides. Keys: "typescript", "python", "rust",
+   * "go", "nix". `nixfmt` is accepted only under the "nix" key; paired with
+   * any other language it is refused (removing it restores that language's
+   * formatter detection). `nixfmt` is never auto-detected — configuring it
+   * under "nix" is the only way to run it.
+   */
+  formatter: z
+    .record(z.string(), FormatterEnum)
+    .optional()
+    .superRefine((formatter, ctx) => {
+      // nixfmt only ever formats Nix files. Under another language key it
+      // would suppress that language's own formatter detection, so the pair
+      // is refused at the config boundary (same rule the Rust resolver
+      // applies); removing it restores detection for that language.
+      for (const [language, value] of Object.entries(formatter ?? {})) {
+        if (value === "nixfmt" && language !== "nix") {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            // Relative to the field: zod prefixes "formatter", so the
+            // rendered issue path stays `formatter.<language>`.
+            path: [language],
+            message: `nixfmt formats Nix files only; formatter.${language} = "nixfmt" is refused (remove it to restore ${language} formatter detection)`,
+          });
+        }
+      }
+    }),
   /** Per-language type checker overrides. Keys: "typescript", "python", "rust", "go". */
   checker: z.record(z.string(), CheckerEnum).optional(),
   /**
@@ -1343,6 +1369,125 @@ function parseConfigPartially(rawConfig: Record<string, unknown>): AftConfig | n
       const parsed = sectionResult.data as Record<string, unknown>;
       if (parsed[key] !== undefined) {
         partialConfig[key] = parsed[key];
+      }
+    } else if (key === "formatter" && isConfigRecord(configForParsing.formatter)) {
+      // A formatter map fails as a whole when a refused nixfmt pair is in it,
+      // but the other languages' settings are valid and must survive: drop
+      // only the refused pairs and re-validate. Any other invalid value keeps
+      // the pre-existing whole-section drop, matching the Rust resolver.
+      // A non-object value (number, array) falls through to the generic
+      // section drop: its entries are not recoverable language settings.
+      const dropped: string[] = [];
+      const attempted: Record<string, unknown> = {};
+      for (const [language, value] of Object.entries(configForParsing.formatter)) {
+        if (value === "nixfmt" && language !== "nix") {
+          dropped.push(language);
+          continue;
+        }
+        attempted[language] = value;
+      }
+      const retried = AftConfigSchema.safeParse({ formatter: attempted });
+      if (dropped.length > 0 && retried.success) {
+        if (Object.keys(attempted).length > 0) {
+          partialConfig.formatter = (
+            retried.data as { formatter: Record<string, string> }
+          ).formatter;
+        }
+        invalidSections.push(
+          `formatter: dropped ${dropped.map((l) => `formatter.${l}`).join(", ")} — ${sectionResult.error.issues
+            .filter((i) => i.path[0] === "formatter")
+            .map((i) => `${i.path.join(".")}: ${i.message}`)
+            .join(", ")}`,
+        );
+      } else {
+        // Not (only) a refusal we may recover: drop the section as before,
+        // with the same per-issue detail the generic branch reports.
+        warn(`Discarded invalid configuration section: ${key}`);
+        const sectionErrors = sectionResult.error.issues
+          .filter((i) => i.path[0] === key)
+          .map((i) => `${i.path.join(".")}: ${i.message}`)
+          .join(", ");
+        if (sectionErrors) {
+          invalidSections.push(`${key}: ${sectionErrors}`);
+        }
+      }
+    } else if (key === "harnesses" && isConfigRecord(configForParsing.harnesses)) {
+      // A harness block that fails only on refused formatter pairs keeps the
+      // rest of the block (and its sibling blocks): drop the bad pairs and
+      // re-validate. A block invalid for any other reason is dropped whole,
+      // as before — mirroring the resolver, which drops the entry, not the block.
+      const keptBlocks: Record<string, unknown> = {};
+      const droppedBlocks: string[] = [];
+      const droppedDetails: string[] = [];
+      const recovered: string[] = [];
+      for (const [name, block] of Object.entries(configForParsing.harnesses)) {
+        const direct = AftConfigSchema.safeParse({ harnesses: { [name]: block } });
+        if (direct.success) {
+          const parsed = (direct.data as { harnesses: Record<string, unknown> }).harnesses;
+          if (parsed[name] !== undefined) {
+            keptBlocks[name] = parsed[name];
+          }
+          continue;
+        }
+        if (!isConfigRecord(block) || !isConfigRecord(block.formatter)) {
+          droppedBlocks.push(name);
+          const issues = direct.error.issues
+            .filter((issue) => issue.path[0] === "harnesses" && issue.path[1] === name)
+            .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+            .join(", ");
+          if (issues) droppedDetails.push(`${name}: ${issues}`);
+          continue;
+        }
+        const recoveredFormatter: Record<string, unknown> = {};
+        for (const [language, value] of Object.entries(block.formatter)) {
+          if (value === "nixfmt" && language !== "nix") continue;
+          recoveredFormatter[language] = value;
+        }
+        const recoveredBlock: Record<string, unknown> = { ...block };
+        if (Object.keys(recoveredFormatter).length > 0) {
+          recoveredBlock.formatter = recoveredFormatter;
+        } else {
+          // Every entry was refused (or the map was empty): the block did not
+          // ask to clear the file's formatters, so fold it without a formatter
+          // key rather than as an empty override map.
+          delete recoveredBlock.formatter;
+        }
+        const retried = AftConfigSchema.safeParse({
+          harnesses: { [name]: recoveredBlock },
+        });
+        if (retried.success) {
+          const parsed = (retried.data as { harnesses: Record<string, unknown> }).harnesses;
+          if (parsed[name] !== undefined) {
+            keptBlocks[name] = parsed[name];
+            recovered.push(name);
+          }
+        } else {
+          droppedBlocks.push(name);
+          const issues = retried.error.issues
+            .filter((issue) => issue.path[0] === "harnesses" && issue.path[1] === name)
+            .map((issue) => `${issue.path.join(".")}: ${issue.message}`)
+            .join(", ");
+          if (issues) droppedDetails.push(`${name}: ${issues}`);
+        }
+      }
+      if (Object.keys(keptBlocks).length > 0) {
+        partialConfig.harnesses = keptBlocks;
+      }
+      if (recovered.length > 0) {
+        warn(
+          `Recovered harness blocks after dropping refused formatter pairs: ${recovered.join(", ")}`,
+        );
+      }
+      if (droppedBlocks.length > 0) {
+        // Nothing was recovered from the section: keep the whole-section
+        // notice the generic branch emits, then name each block's reason.
+        if (Object.keys(keptBlocks).length === 0) {
+          warn("Discarded invalid configuration section: harnesses");
+        }
+        const detail = droppedDetails.length > 0 ? ` (${droppedDetails.join("; ")})` : "";
+        invalidSections.push(
+          `harnesses: dropped ${droppedBlocks.join(", ")} — refused or invalid block${detail}`,
+        );
       }
     } else {
       warn(`Discarded invalid configuration section: ${key}`);
@@ -2159,7 +2304,16 @@ function mergeConfigs(base: AftConfig, override: AftConfig): AftConfig {
   );
   // A project may switch an index off, never back on.
   const indexes = mergeIndexes(base.indexes, override.indexes, true);
-  const formatter = { ...base.formatter, ...override.formatter };
+  // Defense in depth for in-memory shorthand callers: file-loaded configs
+  // cannot carry a foreign nixfmt pair past the schema (and the partial
+  // loader recovers around it), but a programmatic caller merging raw maps
+  // still gets the drop-the-entry rule, so the base tier's value survives.
+  const harnessFormatter = Object.fromEntries(
+    Object.entries(override.formatter ?? {}).filter(
+      ([language, value]) => !(value === "nixfmt" && language !== "nix"),
+    ),
+  );
+  const formatter = { ...base.formatter, ...harnessFormatter };
   const checker = { ...base.checker, ...override.checker };
   const semantic = mergeSemanticConfig(base.semantic, override.semantic);
   const search = mergeProjectSearchConfig(base.search, override.search);

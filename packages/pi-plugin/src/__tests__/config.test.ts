@@ -2008,3 +2008,156 @@ describe("pi.external_access_ask", () => {
     expect(config.pi?.external_access_ask).toBe(true);
   });
 });
+
+// nixfmt language-key refusal: dropping the bad pair must keep the map's
+// valid entries and a lower-precedence file's value for the same language.
+test("formatter refusal drops only the bad entry of a mixed map", () => {
+  const fixture = createConfigFixture();
+  writeFileSync(
+    fixture.userConfigPath,
+    JSON.stringify({ formatter: { rust: "nixfmt", nix: "nixfmt", go: "gofmt" } }),
+  );
+  const loaded = runConfigLoader(fixture.projectDirectory, {
+    HOME: join(fixture.root, "home"),
+    XDG_CONFIG_HOME: fixture.xdgConfigHome,
+  });
+  const config = JSON.parse(loaded.stdout);
+  expect(config.formatter).toEqual({ nix: "nixfmt", go: "gofmt" });
+  expect(loaded.stderr).toContain("formatter.rust");
+});
+
+test("formatter refusal keeps the lower file's value for that language", () => {
+  const fixture = createConfigFixture();
+  writeFileSync(fixture.userConfigPath, JSON.stringify({ formatter: { rust: "none" } }));
+  writeFileSync(fixture.projectConfigPath, JSON.stringify({ formatter: { rust: "nixfmt" } }));
+  const loaded = runConfigLoader(fixture.projectDirectory, {
+    HOME: join(fixture.root, "home"),
+    XDG_CONFIG_HOME: fixture.xdgConfigHome,
+  });
+  const config = JSON.parse(loaded.stdout);
+  expect(config.formatter).toEqual({ rust: "none" });
+  expect(loaded.stderr).toContain("formatter.rust");
+});
+
+test("harness block keeps its rest when a formatter pair is refused", () => {
+  const fixture = createConfigFixture();
+  writeFileSync(
+    fixture.userConfigPath,
+    JSON.stringify({
+      formatter: { rust: "none" },
+      harnesses: {
+        pi: { formatter: { rust: "nixfmt", go: "gofmt" } },
+        other: { formatter: { python: "ruff" } },
+      },
+    }),
+  );
+  const loaded = runConfigLoader(fixture.projectDirectory, {
+    HOME: join(fixture.root, "home"),
+    XDG_CONFIG_HOME: fixture.xdgConfigHome,
+  });
+  const config = JSON.parse(loaded.stdout);
+  expect(config.formatter).toEqual({ go: "gofmt" });
+  expect(loaded.stderr).toContain("formatter.rust");
+});
+
+test("non-object formatter value keeps the section-drop notice", () => {
+  const fixture = createConfigFixture();
+  writeFileSync(fixture.userConfigPath, JSON.stringify({ formatter: 42, checker: { go: "go" } }));
+  const loaded = runConfigLoader(fixture.projectDirectory, {
+    HOME: join(fixture.root, "home"),
+    XDG_CONFIG_HOME: fixture.xdgConfigHome,
+  });
+  const config = JSON.parse(loaded.stdout);
+  expect(config.formatter).toBeUndefined();
+  expect(config.checker).toEqual({ go: "go" });
+  expect(loaded.stderr).toContain("Discarded invalid configuration section: formatter");
+});
+
+test("harness block emptied by refusal does not clear the file's formatters", () => {
+  const fixture = createConfigFixture();
+  writeFileSync(
+    fixture.userConfigPath,
+    JSON.stringify({
+      formatter: { rust: "none", python: "ruff" },
+      harnesses: { pi: { formatter: { rust: "nixfmt" }, validate_on_edit: "syntax" } },
+    }),
+  );
+  const loaded = runConfigLoader(fixture.projectDirectory, {
+    HOME: join(fixture.root, "home"),
+    XDG_CONFIG_HOME: fixture.xdgConfigHome,
+  });
+  const config = JSON.parse(loaded.stdout);
+  expect(config.formatter).toEqual({ rust: "none", python: "ruff" });
+  expect(config.validate_on_edit).toBe("syntax");
+  expect(loaded.stderr).toContain("formatter.rust");
+  expect(loaded.stderr).toContain("Recovered harness blocks");
+});
+
+test("explicitly empty harness formatter block still clears", () => {
+  // No project file in this fixture: with one present, a cleared {} is
+  // omitted from the loader output rather than serialized, which behaves the
+  // same downstream (no pairs) — the guarantee pinned here is the fold.
+  const fixture = createConfigFixture();
+  writeFileSync(
+    fixture.userConfigPath,
+    JSON.stringify({
+      formatter: { rust: "none" },
+      harnesses: { pi: { formatter: {} } },
+    }),
+  );
+  const loaded = runConfigLoader(fixture.projectDirectory, {
+    HOME: join(fixture.root, "home"),
+    XDG_CONFIG_HOME: fixture.xdgConfigHome,
+  });
+  const config = JSON.parse(loaded.stdout);
+  expect(config.formatter).toEqual({});
+});
+
+test("harness block with a non-refusal invalid formatter value is dropped whole", () => {
+  const fixture = createConfigFixture();
+  writeFileSync(
+    fixture.userConfigPath,
+    JSON.stringify({
+      formatter: { go: "gofmt" },
+      harnesses: {
+        pi: { formatter: { rust: "not-a-tool", go: "nixfmt" }, validate_on_edit: "syntax" },
+      },
+    }),
+  );
+  const loaded = runConfigLoader(fixture.projectDirectory, {
+    HOME: join(fixture.root, "home"),
+    XDG_CONFIG_HOME: fixture.xdgConfigHome,
+  });
+  const config = JSON.parse(loaded.stdout);
+  expect(config.formatter).toEqual({ go: "gofmt" });
+  expect(config.validate_on_edit).toBeUndefined();
+  // The dropped block must still say why, like the generic branch does. The
+  // summary line itself must carry the issue, not just the earlier file-level
+  // validation warning.
+  expect(loaded.stderr).toContain("Discarded invalid configuration section: harnesses");
+  expect(loaded.stderr).toMatch(
+    /invalid sections skipped: harnesses: dropped pi — refused or invalid block \(pi: harnesses\.pi\.formatter\.rust: /,
+  );
+});
+
+test("top-level formatter map with a non-refusal invalid value keeps the whole-section drop", () => {
+  // Parity with the Rust resolver: recovery is only for refused nixfmt pairs.
+  // A refused pair plus an enum-invalid value (or garbage alone) drops the
+  // whole section with the standard notice instead of rescuing valid entries.
+  for (const formatter of [
+    { rust: "nixfmt", go: "not-a-tool" },
+    { go: "gofmt", other: "garbage" },
+  ]) {
+    const fixture = createConfigFixture();
+    writeFileSync(fixture.userConfigPath, JSON.stringify({ formatter }));
+    const loaded = runConfigLoader(fixture.projectDirectory, {
+      HOME: join(fixture.root, "home"),
+      XDG_CONFIG_HOME: fixture.xdgConfigHome,
+    });
+    const config = JSON.parse(loaded.stdout);
+    expect(config.formatter).toBeUndefined();
+    expect(loaded.stderr).toContain("Discarded invalid configuration section: formatter");
+    // The summary must name the offending keys, like the generic branch does.
+    expect(loaded.stderr).toContain("formatter: formatter.");
+  }
+});

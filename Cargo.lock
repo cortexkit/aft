@@ -188,6 +188,7 @@ dependencies = [
  "crossbeam-channel",
  "dekobon-tree-sitter-groovy",
  "env_logger",
+ "fancy-regex 0.14.0",
  "filetime",
  "flate2",
  "fsevent-sys",
@@ -487,6 +488,7 @@ dependencies = [
  "tree-sitter-kotlin-sg",
  "tree-sitter-lua",
  "tree-sitter-md",
+ "tree-sitter-nix",
  "tree-sitter-objc",
  "tree-sitter-pascal",
  "tree-sitter-php",
@@ -6782,6 +6784,16 @@ name = "tree-sitter-md"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2efd398be546456c814598ee56c0f51769a77241511b4a58077815d120afa882"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-nix"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4952a9733f3a98f6683a0ccd1035d84ab7a52f7e84eeed58548d86765ad92de3"
 dependencies = [
  "cc",
  "tree-sitter-language",

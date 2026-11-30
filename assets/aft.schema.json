@@ -115,7 +115,7 @@
       ]
     },
     "formatter": {
-      "description": "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go').",
+      "description": "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go'). nixfmt is valid only under the 'nix' key.",
       "type": "object",
       "additionalProperties": {
         "type": "string",
@@ -129,8 +129,36 @@
           "rustfmt",
           "goimports",
           "gofmt",
+          "nixfmt",
           "none"
         ]
+      },
+      "patternProperties": {
+        "^(?!nix(?![\\s\\S]))[\\s\\S]*$": {
+          "allOf": [
+            {
+              "type": "string",
+              "enum": [
+                "biome",
+                "oxfmt",
+                "prettier",
+                "deno",
+                "ruff",
+                "black",
+                "rustfmt",
+                "goimports",
+                "gofmt",
+                "nixfmt",
+                "none"
+              ]
+            },
+            {
+              "not": {
+                "const": "nixfmt"
+              }
+            }
+          ]
+        }
       }
     },
     "checker": {
@@ -996,7 +1024,7 @@
             ]
           },
           "formatter": {
-            "description": "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go').",
+            "description": "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go'). nixfmt is valid only under the 'nix' key.",
             "type": "object",
             "additionalProperties": {
               "type": "string",
@@ -1010,8 +1038,36 @@
                 "rustfmt",
                 "goimports",
                 "gofmt",
+                "nixfmt",
                 "none"
               ]
+            },
+            "patternProperties": {
+              "^(?!nix(?![\\s\\S]))[\\s\\S]*$": {
+                "allOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "biome",
+                      "oxfmt",
+                      "prettier",
+                      "deno",
+                      "ruff",
+                      "black",
+                      "rustfmt",
+                      "goimports",
+                      "gofmt",
+                      "nixfmt",
+                      "none"
+                    ]
+                  },
+                  {
+                    "not": {
+                      "const": "nixfmt"
+                    }
+                  }
+                ]
+              }
             }
           },
           "checker": {

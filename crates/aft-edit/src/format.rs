@@ -799,6 +799,7 @@ fn lang_key(lang: LangId) -> &'static str {
         LangId::Groovy => "groovy",
         LangId::ObjC => "objc",
         LangId::Toml => "toml",
+        LangId::Nix => "nix",
     }
 }
 
@@ -811,6 +812,7 @@ fn has_formatter_support(lang: LangId) -> bool {
             | LangId::Python
             | LangId::Rust
             | LangId::Go
+            | LangId::Nix
     )
 }
 
@@ -932,7 +934,7 @@ fn formatter_candidates(
     path: &Path,
 ) -> Vec<ToolCandidate> {
     if let Some(preferred) = overrides.get(lang_key(lang)) {
-        return explicit_formatter_candidate(preferred, &path.to_string_lossy());
+        return explicit_formatter_candidate(preferred, &path.to_string_lossy(), lang);
     }
 
     match search {
@@ -1102,7 +1104,8 @@ fn detected_formatter_candidates(
         | LangId::Groovy
         | LangId::ObjC
         | LangId::Toml
-        | LangId::Luau => Vec::new(),
+        | LangId::Luau
+        | LangId::Nix => Vec::new(),
         LangId::Html => Vec::new(),
         LangId::Markdown => Vec::new(),
         LangId::Yaml => Vec::new(),
@@ -1226,14 +1229,15 @@ fn checker_candidates(lang: LangId, config: &Config, file_str: &str) -> Vec<Tool
         | LangId::Groovy
         | LangId::ObjC
         | LangId::Toml
-        | LangId::Luau => Vec::new(),
+        | LangId::Luau
+        | LangId::Nix => Vec::new(),
         LangId::Html => Vec::new(),
         LangId::Markdown => Vec::new(),
         LangId::Yaml => Vec::new(),
     }
 }
 
-fn explicit_formatter_candidate(name: &str, file_str: &str) -> Vec<ToolCandidate> {
+fn explicit_formatter_candidate(name: &str, file_str: &str, lang: LangId) -> Vec<ToolCandidate> {
     match name {
         "none" | "off" | "false" => Vec::new(),
         "biome" => vec![ToolCandidate {
@@ -1280,6 +1284,15 @@ fn explicit_formatter_candidate(name: &str, file_str: &str) -> Vec<ToolCandidate
             tool: name.to_string(),
             source: "formatter config".to_string(),
             args: vec!["-w".to_string(), file_str.to_string()],
+            required: true,
+        }],
+        // nixfmt only formats Nix; accepting it under another language's key
+        // would run it over Rust or TypeScript sources, so the arm is gated
+        // on the key the value was configured under.
+        "nixfmt" if lang == LangId::Nix => vec![ToolCandidate {
+            tool: name.to_string(),
+            source: "formatter config".to_string(),
+            args: vec![file_str.to_string()],
             required: true,
         }],
         _ => Vec::new(),
@@ -1483,6 +1496,7 @@ fn placeholder_file_for_language(project_root: &Path, lang: LangId) -> PathBuf {
         LangId::Groovy => "aft-tool-detection.groovy",
         LangId::ObjC => "aft-tool-detection.m",
         LangId::Toml => "aft-tool-detection.toml",
+        LangId::Nix => "aft-tool-detection.nix",
     };
     project_root.join(filename)
 }
@@ -2984,6 +2998,51 @@ pub fn validate_full(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nixfmt_is_a_configured_formatter_candidate() {
+        use super::{formatter_candidates, FormatterConfigSearch};
+        use crate::parser::LangId;
+
+        assert!(super::has_formatter_support(LangId::Nix));
+        assert!(!super::has_checker_support(LangId::Nix));
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("flake.nix");
+        let nix = HashMap::from([("nix".to_string(), "nixfmt".to_string())]);
+        for search in [
+            FormatterConfigSearch::Project(Some(root.path())),
+            FormatterConfigSearch::OutsideAncestors,
+        ] {
+            assert!(
+                formatter_candidates(LangId::Nix, &HashMap::new(), search, &path).is_empty(),
+                "Nix has no auto-detected formatter"
+            );
+        }
+        for search in [
+            FormatterConfigSearch::Project(Some(root.path())),
+            FormatterConfigSearch::OutsideAncestors,
+        ] {
+            let candidates = formatter_candidates(LangId::Nix, &nix, search, &path);
+            assert_eq!(candidates.len(), 1, "{candidates:?}");
+            assert_eq!(candidates[0].tool, "nixfmt");
+            assert_eq!(candidates[0].args, [path.to_string_lossy().into_owned()]);
+        }
+
+        // Cargo.toml makes rustfmt detectable so the test catches a fallback.
+        std::fs::write(root.path().join("Cargo.toml"), "[package]\nname = \"t\"\n").unwrap();
+        let cross = HashMap::from([("rust".to_string(), "nixfmt".to_string())]);
+        assert!(
+            formatter_candidates(
+                LangId::Rust,
+                &cross,
+                FormatterConfigSearch::Project(Some(root.path())),
+                &root.path().join("lib.rs"),
+            )
+            .is_empty(),
+            "nixfmt must be refused for Rust, without falling back to rustfmt"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn cached_ruff_version_still_checks_policy_without_running() {

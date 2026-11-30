@@ -35,7 +35,8 @@ use crate::parser::{SharedSymbolCache, SymbolCache};
 #[doc(hidden)]
 pub struct StoredOutline {
     /// The content the symbols were extracted from.
-    pub(crate) content: ContentKey,
+    #[doc(hidden)]
+    pub content: ContentKey,
     #[doc(hidden)]
     pub symbols: Vec<OutlineSymbol>,
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use ast_grep_core::tree_sitter::LanguageExt;
 use rayon::prelude::*;
 
-use crate::ast_grep_hints::detect_pattern_hint;
+use crate::ast_grep_hints::{detect_compile_error_hint, detect_pattern_hint};
 use crate::ast_grep_lang::AstGrepLang;
 use crate::commands::ast_scope::collect_ast_files;
 use crate::context::AppContext;
@@ -60,7 +60,7 @@ fn dry_run_diff(original: &str, proposed: &str, path: &Path) -> DryRunResult {
 /// Params:
 ///   - `pattern` (string, required) — ast-grep pattern, e.g. `console.log($MSG)`
 ///   - `rewrite` (string, required) — replacement template, e.g. `logger.info($MSG)`
-///   - `lang` (string, required) — selects the source language that ast-grep should parse; accepted values are typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, vue, pascal, r, groovy, objc
+///   - `lang` (string, required) — selects the source language that ast-grep should parse; accepted values are typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix
 ///   - `paths` (array of strings, optional) — restrict to these paths
 ///   - `globs` (array of strings, optional) — include/exclude glob patterns
 ///   - `dry_run` (bool, optional, default true) — preview without writing
@@ -170,7 +170,7 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                 &req.id,
                 "invalid_request",
                 format!(
-                    "ast_replace: unsupported language '{}'. Supported: typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, vue, pascal, r, groovy, objc",
+                    "ast_replace: unsupported language '{}'. Supported: typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix",
                     lang_str
                 ),
             );
@@ -224,7 +224,7 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                 "ast_replace: invalid pattern '{}': {}. Patterns must be complete AST nodes.",
                 pattern, e
             );
-            if let Some(hint) = detect_pattern_hint(&pattern, &lang) {
+            if let Some(hint) = detect_compile_error_hint(&pattern, &lang) {
                 message.push_str("\n\n");
                 message.push_str(&hint);
             }

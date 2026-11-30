@@ -1277,6 +1277,17 @@ fn language_label(language: u8) -> &'static str {
         30 => "Groovy",
         31 => "Objective-C",
         32 => "TOML",
+        33 => "Luau",
+        34 => "Nix",
         other => panic!("unknown cached language code {other}"),
     }
+}
+
+#[test]
+// NOTE: the registered `[[test]]` target compiles this file only under
+// `semantic-chunk-census`, so this guard is live whenever the feature is
+// enabled and absent when it is off (openspec design D5: the arm itself is
+// verified by grep + compile-when-enabled).
+fn language_label_covers_nix() {
+    assert_eq!(language_label(language_code(LangId::Nix)), "Nix");
 }

@@ -1,0 +1,19 @@
+{
+  "slice_class": "ranking",
+  "kind": "paging",
+  "targeted_mechanism": "none",
+  "fixtures": ["real-query-paged-108"],
+  "unreachable_split_rows": [
+    {
+      "episode_id": "followup-census:910001",
+      "predicate": "split_rank1_required",
+      "reason": "The frozen reference already misses: the prose does not place commands/ast_search.rs in the top ten, and the stale name ast_grep_search does not occur in the answer file."
+    },
+    {
+      "episode_id": "followup-census:910002",
+      "predicate": "split_rank1_required",
+      "reason": "The frozen reference already ranks bash_background/registry.rs tenth: the stale name subagent_type does not occur in the answer file and cannot improve the prose-only rank."
+    }
+  ],
+  "note": "Search can now index chunks of .nix files, and AFT can outline them and match Nix AST patterns. The gate has no separate kind for a ranking-fenced change with identical results, so paging selects the strict equality check without claiming a paging change. The offline replay at c8a5ff97786c (job 01a2284d-a97a-7616-bf5a-8977b32331de) matched all 108 real-query rows and every family and fixture-group aggregate exactly."
+}

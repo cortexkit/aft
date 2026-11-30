@@ -217,6 +217,11 @@ impl StoredOutline {
     pub fn symbols(&self) -> &[aft_store::content::OutlineSymbol] {
         &self.0.symbols
     }
+    /// The content the outline was extracted from, for tests that pin a
+    /// record to the file bytes it claims to carry.
+    pub fn content(&self) -> aft_store::ids::ContentKey {
+        self.0.content
+    }
 }
 
 pub struct PendingDatabaseOpen<'a>(&'a crate::database_open::DatabaseOpenRequest);
