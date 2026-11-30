@@ -1517,9 +1517,8 @@ impl WriteTarget {
     }
 }
 
-/// Same gate as the governance level (rung) `gh --status` reports: the shim is
-/// on only in a shell AFT launched as governed or with `github.shim: true` set
-/// in the user settings.
+/// Same gate as the rung `gh --status` reports: the shim is on only in a shell
+/// AFT launched as governed, or with `github.shim: true` in user settings.
 fn shim_disabled_by_operator() -> bool {
     enable_gate::shim_switched_off(read_user_config_doc().as_deref())
 }
