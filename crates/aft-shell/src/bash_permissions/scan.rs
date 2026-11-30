@@ -274,6 +274,15 @@ pub(super) fn parse_tree(command: &str) -> Option<Tree> {
     super::heredoc::parse_checked(command)
 }
 
+/// [`parse_tree`] for best-effort guards (the runon directory and write
+/// checks, the synthetic load refusal). When the heredoc check refuses the
+/// input they fall back to the grammar's own parse, so they keep refusing
+/// what they refused before the check existed instead of skipping the
+/// command. Never use it for permission decisions.
+pub(super) fn parse_tree_best_effort(command: &str) -> Option<Tree> {
+    parse_tree(command).or_else(|| super::heredoc::parse_unchecked(command))
+}
+
 pub(super) fn collect_commands<'tree>(node: Node<'tree>, out: &mut Vec<Node<'tree>>) {
     if node.kind() == "command" {
         out.push(node);
@@ -1259,7 +1268,7 @@ pub(super) fn walk_shell_commands(
         // override HOME through its env argument.
         inherited_home: std::env::home_dir().filter(|path| path.is_absolute()),
     };
-    if let Some(tree) = parse_tree(command) {
+    if let Some(tree) = parse_tree_best_effort(command) {
         let _ = evaluate(
             tree.root_node(),
             command,
