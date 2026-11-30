@@ -3032,8 +3032,10 @@ impl<'a> Resolver<'a> {
     pub fn resolve_nonstatic(&self, file: &str, site: &SiteHint) -> Resolution {
         let ordinary = self.resolve_nonstatic_legacy(file, site);
         if !ordinary.targets.is_empty()
-            || self.known_file(file).language() != "rust"
             || site.dynamic
+            || !self
+                .lookup(file)
+                .is_some_and(|parse| parse.language == "rust")
         {
             return ordinary;
         }

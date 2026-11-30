@@ -352,8 +352,8 @@ pub(super) fn bind(
     let target = target.filter(|(file, symbol)| index.node_for_symbol(file, symbol).is_some());
     if let (Some(old), Some(new)) = (&legacy, &target) {
         // A function- or block-local named import can shadow a declaration in
-        // its enclosing module. The scope surface doesn't model those blocks;
-        // keep the old answer if a visible named binding agrees with it.
+        // its enclosing module. The stored scope data doesn't model blocks;
+        // keep the old answer when a named import can account for it.
         if old != new
             && data.import_block.imports.iter().any(|import| {
                 let path = super::rust_use_body(&import.raw_text).unwrap_or(&import.module_path);
