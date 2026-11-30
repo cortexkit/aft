@@ -19,8 +19,9 @@
 //!   wrapped whole in one kind of quote, or after one backslash (no `$`,
 //!   backtick, brace, bracket or other expansion syntax);
 //! - an unquoted body with a backtick (bash runs it as a command, the grammar
-//!   reads it as text) or a line ending in a backslash (bash joins it to the
-//!   next line before looking for the terminator);
+//!   reads it as text), or with a backslash-newline that changes which line
+//!   ends the body (bash joins the lines before looking for the terminator)
+//!   or that follows a `$`;
 //! - a heredoc inside a backtick substitution (bash ends the substitution at
 //!   the next backtick, even one inside the body);
 //! - a heredoc inside `$(…)`, `<(…)` or `>(…)` with any body line that
@@ -587,9 +588,15 @@ fn operator_strips_tabs(source: &str, word: usize) -> Option<bool> {
 
 /// The first line from `body_start` that the shell accepts as the terminator:
 /// exactly the delimiter, after leading tabs for `<<-`. `None` when no line
-/// ends the body, or when an unquoted body line before the terminator has a
-/// backtick (a command bash runs) or ends in a backslash (bash joins it to
-/// the next line before comparing, which this model does not follow).
+/// ends the body, or when an unquoted body before the terminator has a
+/// backtick (a command bash runs).
+///
+/// In an unquoted body bash removes each backslash-newline before comparing,
+/// so it compares logical lines, while the grammar compares physical lines.
+/// The end is accepted only when both comparisons pick the same line; when
+/// they disagree, or a join would put a `$` right before the next line's
+/// text (`$\` then `(cmd)` is `$(cmd)` to bash but plain text to the
+/// grammar), the answer is `None`.
 fn shell_end(
     source: &str,
     body_start: usize,
@@ -597,27 +604,63 @@ fn shell_end(
     dash: bool,
     quoted: bool,
 ) -> Option<ShellHeredoc> {
+    let physical = terminator_line(source, body_start, &delimiter, dash, false)?;
+    let (end_line_start, end_word_start, end_line_end) = physical;
+    if !quoted
+        && (source[body_start..end_line_start].contains('`')
+            || terminator_line(source, body_start, &delimiter, dash, true)? != physical)
+    {
+        return None;
+    }
+    Some(ShellHeredoc {
+        delimiter,
+        quoted,
+        body_start,
+        end_line_start,
+        end_word_start,
+        end_line_end,
+    })
+}
+
+/// Start of the first line from `body_start` equal to the delimiter (after
+/// leading tabs for `<<-`), where the delimiter starts on it, and where the
+/// line ends. With `join`, a line ending in an odd run of backslashes
+/// continues on the next line without the last backslash, as bash reads an
+/// unquoted body (an even run is escaped backslashes and joins nothing);
+/// such a join right after a `$` answers `None`.
+fn terminator_line(
+    source: &str,
+    body_start: usize,
+    delimiter: &str,
+    dash: bool,
+    join: bool,
+) -> Option<(usize, usize, usize)> {
     let mut at = body_start;
     while at < source.len() {
-        let line_end = source[at..].find('\n').map_or(source.len(), |o| at + o);
-        let line = &source[at..line_end];
+        let start = at;
+        let mut logical = String::new();
+        let line_end = loop {
+            let end = source[at..].find('\n').map_or(source.len(), |o| at + o);
+            let line = &source[at..end];
+            let kept = line.trim_end_matches('\\');
+            if join && end < source.len() && (line.len() - kept.len()) % 2 == 1 {
+                if kept.ends_with('$') {
+                    return None;
+                }
+                logical.push_str(&line[..line.len() - 1]);
+                at = end + 1;
+                continue;
+            }
+            logical.push_str(line);
+            break end;
+        };
         let tabs = if dash {
-            line.len() - line.trim_start_matches('\t').len()
+            logical.len() - logical.trim_start_matches('\t').len()
         } else {
             0
         };
-        if line[tabs..] == delimiter {
-            return Some(ShellHeredoc {
-                delimiter,
-                quoted,
-                body_start,
-                end_line_start: at,
-                end_word_start: at + tabs,
-                end_line_end: line_end,
-            });
-        }
-        if !quoted && (line.contains('`') || line.ends_with('\\')) {
-            return None;
+        if logical[tabs..] == *delimiter {
+            return Some((start, start + tabs, line_end));
         }
         at = line_end + 1;
     }
