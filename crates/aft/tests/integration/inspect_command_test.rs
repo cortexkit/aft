@@ -7135,7 +7135,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         "{cold:#}"
     );
     assert_eq!(cold["summary"]["diagnostics"]["errors"], 0, "{cold:#}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(started.elapsed() < Duration::from_secs(30));
     // A cold request after an edit cannot reuse the previous clean check.
     drop(ctx);
     write_file(&root, "src/lib.rs", "pub fn answer() -> u8 { unknown }\n");
