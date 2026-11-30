@@ -42,7 +42,7 @@
       // surface, two harness SDKs). Their mirrored files are architecture,
       // not accidental duplication — keep them out of the headline count.
       "expected_mirrors": [
-        ["packages/opencode-plugin/**", "packages/pi-plugin/**"]
+        { "source": "packages/opencode-plugin/**", "mirror": "packages/pi-plugin/**" }
       ]
     }
   }
