@@ -142,7 +142,11 @@ impl Samples {
 ///
 /// When the checkout cannot be scanned, extracted or resolved, or the
 /// segment cannot be written or read.
-pub fn run(root: &Path, threads: usize, sample: usize) -> Result<Value, String> {
+pub fn run(
+    root: &Path,
+    threads: usize,
+    sample: usize,
+) -> Result<Value, Box<dyn std::error::Error>> {
     use aft_store::cache::BlockCache;
     use aft_store::ids::{FamilyId, SegmentId, WriterIncarnation};
     use aft_store::segment::{Segment, SegmentMeta};
@@ -174,8 +178,7 @@ pub fn run(root: &Path, threads: usize, sample: usize) -> Result<Value, String> 
         &inputs,
         &resolved,
         &records,
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
     let segment = Arc::new(
         Segment::open(
             &segment_path,
@@ -277,5 +280,6 @@ pub fn run(root: &Path, threads: usize, sample: usize) -> Result<Value, String> 
 #[test]
 fn trace_measure_run_keeps_the_public_path() {
     use crate as aft;
-    let _: fn(&Path, usize, usize) -> Result<Value, String> = aft::data_layer::trace_measure::run;
+    let _: fn(&Path, usize, usize) -> Result<Value, Box<dyn std::error::Error>> =
+        aft::data_layer::trace_measure::run;
 }

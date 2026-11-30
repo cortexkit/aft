@@ -1928,6 +1928,7 @@ pub fn fill_root(
                 .map_err(|error| error.to_string())?,
             Round::Done => break,
             Round::Idle => return Err("the checkout has nothing published to fill".to_string()),
+            Round::DiskFullWaiting => return Err(crate::view_disk_full::MESSAGE.into()),
             Round::Failed(failure) => return Err(failure.message().to_string()),
         }
     }

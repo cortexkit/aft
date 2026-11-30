@@ -63,6 +63,8 @@ pub enum FillFailure {
     Unreachable(String),
     /// ONNX Runtime is missing while the plugin is still downloading it.
     WaitingForRuntime,
+    /// A write exhausted the shared index family's available space.
+    DiskFull,
     /// Anything else, with the message today's index status would carry.
     Failed(String),
 }
@@ -73,6 +75,7 @@ impl FillFailure {
         match self {
             Self::Unreachable(reason) | Self::Failed(reason) => reason,
             Self::WaitingForRuntime => "waiting for the ONNX Runtime download to finish",
+            Self::DiskFull => crate::view_disk_full::MESSAGE,
         }
     }
 }
@@ -81,7 +84,7 @@ impl aft_store::heap::HeapBytes for FillFailure {
     fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
         match self {
             Self::Unreachable(reason) | Self::Failed(reason) => reason.heap_bytes(seen),
-            Self::WaitingForRuntime => 0,
+            Self::WaitingForRuntime | Self::DiskFull => 0,
         }
     }
 }
@@ -107,6 +110,24 @@ pub enum MeaningState {
     },
 }
 
+impl MeaningState {
+    pub(super) fn with_disk_pause(self, paused: bool) -> Self {
+        match self {
+            Self::Serving { snapshot, failure } => Self::Serving {
+                snapshot,
+                failure: if paused {
+                    Some(FillFailure::DiskFull)
+                } else {
+                    failure.filter(|failure| !matches!(failure, FillFailure::DiskFull))
+                },
+            },
+            Self::Starting | Self::Blocked(_) if paused => Self::Blocked(FillFailure::DiskFull),
+            Self::Blocked(FillFailure::DiskFull) => Self::Starting,
+            state => state,
+        }
+    }
+}
+
 /// What one fill round left to do.
 #[derive(Debug)]
 pub(crate) enum Round {
@@ -120,8 +141,21 @@ pub(crate) enum Round {
     /// stopped before reading any file; the fill starts again once that
     /// lock is free.
     Waiting,
+    /// The family is already paused; no new write was attempted.
+    DiskFullWaiting,
     /// The round failed; the fill is tried again later.
     Failed(FillFailure),
+}
+
+impl Round {
+    fn from_write_error(error: DataError) -> Self {
+        match error {
+            DataError::Cancelled => Self::Idle,
+            DataError::DiskFull => Self::Failed(FillFailure::DiskFull),
+            DataError::DiskFullWaiting => Self::DiskFullWaiting,
+            error => Self::Failed(FillFailure::Failed(error.to_string())),
+        }
+    }
 }
 
 /// The configuration a plane was made for, and the plane.
@@ -567,6 +601,7 @@ impl Meaning {
                 *model = None;
                 *lock(&self.failure) = Some(failure.clone());
             }
+            Round::DiskFullWaiting => {}
         }
         self.note_round_ended(&outcome);
         self.memory_epoch
@@ -632,8 +667,7 @@ impl Meaning {
                 match plane.fill_waiting() {
                     Ok(false) => return Round::Done,
                     Ok(true) => {}
-                    Err(DataError::Cancelled) => return Round::Idle,
-                    Err(error) => return Round::Failed(FillFailure::Failed(error.to_string())),
+                    Err(error) => return Round::from_write_error(error),
                 }
             }
             *model = None;
@@ -691,8 +725,7 @@ impl Meaning {
             totals.chunks_embedded += report.chunks_embedded;
         }
         match filled {
-            Err(DataError::Cancelled) => Round::Idle,
-            Err(error) => Round::Failed(FillFailure::Failed(error.to_string())),
+            Err(error) => Round::from_write_error(error),
             Ok(report) => match report.error {
                 Some(error) => Round::Failed(self.failure(checkout.root(), error, false)),
                 None if report.blocked_by_other_fill => Round::Waiting,
@@ -780,7 +813,7 @@ impl Meaning {
             Ok(report) if report.error.is_none() && report.files_left == 0 => Round::Done,
             Ok(report) if report.error.is_none() => Round::More,
             Ok(report) => Round::Failed(FillFailure::Failed(format!("{report:?}"))),
-            Err(error) => Round::Failed(FillFailure::Failed(error.to_string())),
+            Err(error) => Round::from_write_error(error),
         }
     }
 
@@ -815,7 +848,7 @@ impl Meaning {
         ) {
             Ok(report) if report.error.is_none() && report.files_left == 0 => Round::Done,
             Ok(report) => Round::Failed(FillFailure::Failed(format!("{report:?}"))),
-            Err(error) => Round::Failed(FillFailure::Failed(error.to_string())),
+            Err(error) => Round::from_write_error(error),
         }
     }
 }

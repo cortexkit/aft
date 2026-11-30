@@ -470,6 +470,7 @@ struct BuildRetry {
     at: Option<Instant>,
     in_a_row: u32,
     timer: Option<crate::shared_timer::Timer>,
+    only_bound: bool,
 }
 
 /// A scheduled lane pause has one clock and one wakeup, regardless of how
@@ -1014,7 +1015,10 @@ impl Work {
                 );
                 self.after_publish(&report);
             }
-            Ok(None) | Err(DataError::Cancelled) => {}
+            Ok(None) => self
+                .publish_waiting_for_space
+                .store(false, Ordering::Release),
+            Err(DataError::Cancelled) => {}
             Err(DataError::DiskFullWaiting) => {
                 self.defer_full_publication();
                 return false;
@@ -1053,6 +1057,10 @@ impl Work {
     }
 
     fn publication_retry_ready(&self) -> bool {
+        if !self.checkout.disk_paused() {
+            self.publish_waiting_for_space
+                .store(false, Ordering::Release);
+        }
         if self.publish_waiting_for_space.load(Ordering::Acquire) && !self.settle.due() {
             self.settle.arm();
             return false;
@@ -1500,6 +1508,10 @@ impl Work {
                 return;
             }
         }
+        if !self.checkout.disk_retry_ready() {
+            self.defer_fill_retry(None);
+            return;
+        }
         if self.filling.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1522,7 +1534,9 @@ impl Work {
             let round = work.meaning.round(&work.checkout);
             let more = matches!(round, Round::More);
             drop(flag);
-            work.notify_status_change();
+            if !matches!(round, Round::DiskFullWaiting) {
+                work.notify_status_change();
+            }
             match round {
                 Round::More => {},
                 Round::Done => {
@@ -1541,6 +1555,7 @@ impl Work {
                 }
                 Round::Idle => {}
                 Round::Waiting => work.wake_fill_when_family_free(),
+                Round::DiskFullWaiting => work.defer_fill_retry(None),
                 Round::Failed(failure) => work.retry_fill_later(failure.message()),
             }
             if more || work.fill_requested.load(Ordering::Acquire) != requested {
@@ -1598,37 +1613,62 @@ impl Work {
             }
             return;
         }
-        let (wait, at) = {
+        self.defer_fill_retry(Some(error));
+    }
+
+    fn defer_fill_retry(self: &Arc<Self>, error: Option<&str>) {
+        let wait = {
             let mut retry = self
                 .fill_retry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            retry.in_a_row += 1;
-            let wait = backoff(BUILD_RETRY, BUILD_RETRY_MAX, retry.in_a_row);
-            let at = Instant::now() + wait;
-            retry.at = Some(at);
-            (wait, at)
-        };
-        crate::slog_warn!(
-            "data layer meaning fill failed for {} (trying again in {} s): {error}",
-            self.checkout.root().display(),
-            wait.as_secs()
-        );
-        let weak = Arc::downgrade(self);
-        let timer = crate::shared_timer::Timer::at(at, move || {
-            if let Some(work) = weak.upgrade() {
-                work.start_fill();
+            if error.is_some() {
+                retry.in_a_row += 1;
             }
-            None
-        })
-        .ok();
+            let wait = backoff(BUILD_RETRY, BUILD_RETRY_MAX, retry.in_a_row);
+            retry.at = Some(Instant::now() + wait);
+            retry.only_bound = error.is_none_or(crate::view_disk_full::is_message);
+            retry.timer.take();
+            wait
+        };
+        if let Some(error) = error {
+            crate::slog_warn!(
+                "data layer meaning fill failed for {} (checking again in {} s): {error}",
+                self.checkout.root().display(),
+                wait.as_secs()
+            );
+        }
+        self.arm_fill_retry();
+    }
+
+    fn arm_fill_retry(self: &Arc<Self>) {
         let mut retry = self
             .fill_retry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.stopped.load(Ordering::Acquire) {
-            retry.timer = timer;
+        let Some(at) = retry.at else { return };
+        if retry.timer.is_some()
+            || self.stopped.load(Ordering::Acquire)
+            || (retry.only_bound && !self.maintains_folds())
+        {
+            return;
         }
+        let weak = Arc::downgrade(self);
+        retry.timer = crate::shared_timer::Timer::at(at, move || {
+            if let Some(work) = weak.upgrade() {
+                let mut retry = work
+                    .fill_retry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                retry.timer.take();
+                if !retry.only_bound || work.maintains_folds() {
+                    drop(retry);
+                    work.start_fill();
+                }
+            }
+            None
+        })
+        .ok();
     }
 
     fn park_for_lane_pause(self: &Arc<Self>) -> bool {
@@ -2068,9 +2108,18 @@ impl DataCheckout {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .timer
                 .take();
+            let mut fill = self
+                .work
+                .fill_retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if fill.only_bound {
+                fill.timer.take();
+            }
         }
         if allowed {
             self.work.arm_build_retry();
+            self.work.arm_fill_retry();
             if self.work.publish_waiting_for_space.load(Ordering::Acquire) {
                 self.work.settle.arm();
             }
@@ -2643,13 +2692,17 @@ impl DataCheckout {
     /// starts nothing.
     #[doc(hidden)]
     pub fn meaning_status(&self) -> MeaningState {
-        self.work.meaning.state(self.view().as_ref())
+        self.work
+            .meaning
+            .state(self.view().as_ref())
+            .with_disk_pause(self.work.checkout.disk_paused())
     }
 
     pub(crate) fn cached_meaning_status(&self, view: Option<&CheckoutView>) -> MeaningState {
         self.work
             .meaning
             .cached_state(view, |plane| self.work.rebuild_meaning_coverage(plane))
+            .with_disk_pause(self.work.checkout.disk_paused())
     }
 
     #[cfg(any(test, feature = "test-support"))]
