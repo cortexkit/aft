@@ -4,10 +4,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
 
 use super::Scratch;
 use super::{
@@ -58,8 +54,8 @@ struct Placed {
 }
 
 /// Writes into one folder of the build's shared workspace. Dropping the spill,
-/// even on an error or a disk-floor pause, deletes nothing: the build deletes
-/// the workspace after publication, and the family writer's sweep deletes
+/// even on an error, deletes nothing: the build owns workspace cleanup,
+/// and the family writer's sweep deletes
 /// those of builds that are no longer live.
 #[derive(Debug)]
 pub struct GraphSectionsSpill {
@@ -70,18 +66,8 @@ pub struct GraphSectionsSpill {
     range_files: usize,
     terms: Option<Sorter>,
     units: BTreeMap<FragmentKey, Placed>,
-    len: u64,
     guard: WriteGuard,
     workspace: Box<dyn Scratch>,
-    space: Option<SpaceEstimate>,
-    term_count: u64,
-}
-
-#[derive(Debug)]
-struct SpaceEstimate {
-    files: u64,
-    baseline: u64,
-    remaining: Arc<AtomicU64>,
 }
 
 impl GraphSectionsSpill {
@@ -101,38 +87,9 @@ impl GraphSectionsSpill {
             range_files: 0,
             terms: Some(terms),
             units: BTreeMap::new(),
-            len: 0,
             guard,
             workspace,
-            space: None,
-            term_count: 0,
         })
-    }
-
-    /// Reserve both scratch and the final segment while both coexist. The
-    /// initial source-size estimate is refined from completed files as output
-    /// arrives; every run write checks the caller's updated disk policy.
-    pub fn estimate_space(&mut self, files: usize, baseline: u64, remaining: Arc<AtomicU64>) {
-        self.space = Some(SpaceEstimate {
-            files: files as u64,
-            baseline,
-            remaining,
-        });
-    }
-
-    pub fn prepare_finish(&self) -> io::Result<()> {
-        if let Some(space) = &self.space {
-            // Packed units plus a conservative allowance for postings, lookup
-            // tables and a temporary posting section: the lookup section must
-            // precede its postings to preserve the existing segment bytes.
-            space.remaining.store(
-                self.len
-                    .saturating_add(self.term_count.saturating_mul(25))
-                    .saturating_mul(2),
-                Ordering::Relaxed,
-            );
-        }
-        self.guard.check()
     }
 
     pub fn len(&self) -> usize {
@@ -168,32 +125,6 @@ impl GraphSectionsSpill {
         }
         let (dc, du, data) = fragment.data.parts();
         let (sc, su, slice) = fragment.slice.parts();
-        self.term_count = self.term_count.saturating_add(fragment.terms.len() as u64);
-        if let Some(space) = &self.space {
-            let completed = self.units.len() as u64 + 1;
-            let output = self
-                .len
-                .saturating_add((data.len() + slice.len()) as u64)
-                .saturating_add(self.term_count.saturating_mul(25));
-            // Early completion order is parallel and can start with one
-            // unusually large file. Use the source estimate until there is
-            // a representative batch, rather than extrapolating that outlier.
-            let projected = if completed >= (space.files / 32).max(32) {
-                output
-                    .saturating_mul(space.files)
-                    .div_ceil(completed)
-                    .saturating_mul(3)
-            } else {
-                0
-            };
-            let written = self
-                .len
-                .saturating_add(self.terms.as_ref().expect("sorter").stats().disk_bytes);
-            space.remaining.store(
-                space.baseline.max(projected).saturating_sub(written),
-                Ordering::Relaxed,
-            );
-        }
         self.guard.check()?;
         if self.data.is_none() {
             self.data = Some(BufWriter::new(crate::fs::create_new_private(
@@ -224,7 +155,6 @@ impl GraphSectionsSpill {
                 ),
             },
         );
-        self.len += (data.len() + slice.len()) as u64;
         self.range_bytes += (data.len() + slice.len()) as u64;
         self.terms
             .as_mut()

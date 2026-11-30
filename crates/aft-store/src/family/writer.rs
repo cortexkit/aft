@@ -33,9 +33,29 @@ pub struct WriteSession<'f> {
     open_segments: BTreeSet<SegmentId>,
     /// Finished segments in `tmp/`, with their lengths, waiting to publish.
     staged_segments: BTreeMap<SegmentId, u64>,
+    /// Segments moved out of tmp/, but not yet named by a manifest.
+    moved_segments: BTreeSet<SegmentId>,
     /// State files written and not published yet.
     staged_states: BTreeMap<(CheckoutId, u64), StateRef>,
     poisoned: bool,
+}
+
+impl Drop for WriteSession<'_> {
+    fn drop(&mut self) {
+        let layout = &self.family.layout;
+        for &id in self.open_segments.iter().chain(self.staged_segments.keys()) {
+            let _ = crate::fs::remove_file(&layout.tmp_segment(id));
+        }
+        for &id in &self.moved_segments {
+            let _ = crate::fs::remove_file(&layout.segment(id));
+        }
+        for &(checkout, number) in self.staged_states.keys() {
+            let _ = crate::fs::remove_file(&layout.state(checkout, number));
+        }
+        if self.poisoned {
+            let _ = crate::fs::remove_file(&layout.tmp_dir().join("manifest"));
+        }
+    }
 }
 
 /// A segment being written in `tmp/`. Finish it with
@@ -148,18 +168,6 @@ impl<E> BuildScratch<E> {
             workspace: Arc::clone(self),
             path,
         })
-    }
-
-    /// Records that the build stopped because the disk was short, so the
-    /// workspace outlives other dead ones when disk is reclaimed (see
-    /// [`WriteSession::reclaim_dead_workspaces`]). Adopting it clears the
-    /// mark.
-    ///
-    /// # Errors
-    ///
-    /// When the mark cannot be written.
-    pub fn mark_paused(&self) -> std::io::Result<()> {
-        std::fs::File::create(self.path.join(crate::family::workspace::PAUSED)).map(drop)
     }
 
     /// Asks the caller's storage admission policy before writing a run.
@@ -399,7 +407,6 @@ mod build_scratch_tests {
         )
         .unwrap();
         std::fs::write(kept.join("staged"), b"work").unwrap();
-        scratch.mark_paused().unwrap();
         drop(scratch);
         drop(family.try_write().unwrap().unwrap());
         assert!(kept.join("staged").exists(), "the sweep keeps it");
@@ -425,7 +432,6 @@ mod build_scratch_tests {
         let adopted = claim.adopt(&kept, |_| Ok::<_, ()>(())).unwrap();
         assert_eq!(adopted.path(), kept);
         assert!(!torn.exists(), "adoption deletes the other leftovers");
-        assert!(!crate::family::workspace::is_paused(&kept));
         assert!(kept.join(crate::family::workspace::ADOPTED).exists());
         let again = Arc::new(adopted);
         let records = again.subdir_existing("records").unwrap();
@@ -438,218 +444,6 @@ mod build_scratch_tests {
         drop(family.try_write().unwrap().unwrap());
         assert!(!kept.exists());
     }
-
-    #[test]
-    fn disk_reclaim_deletes_other_dead_workspaces_oldest_first_and_paused_last() {
-        let dir = tempfile::tempdir().unwrap();
-        let family =
-            Family::open(dir.path(), FamilyId::from_digest(Digest128::of(b"reclaim"))).unwrap();
-        let root = dir.path().join("checkout-root");
-        std::fs::create_dir(&root).unwrap();
-        let mut made = Vec::new();
-        for (name, paused) in [
-            (b"old".as_slice(), false),
-            (b"paused", true),
-            (b"new", false),
-        ] {
-            let scratch = family
-                .try_write()
-                .unwrap()
-                .unwrap()
-                .create_scratch(checkout(name), |_| Ok::<_, ()>(()))
-                .unwrap();
-            crate::family::workspace::write_identity(
-                scratch.path(),
-                &crate::family::workspace::WorkspaceIdentity {
-                    root: root.clone(),
-                    payload: Vec::new(),
-                },
-            )
-            .unwrap();
-            if paused {
-                scratch.mark_paused().unwrap();
-            }
-            made.push(scratch.path().to_path_buf());
-            // Distinct modification times, oldest first.
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let own = family
-            .try_write()
-            .unwrap()
-            .unwrap()
-            .create_scratch(checkout(b"own"), |_| Ok::<_, ()>(()))
-            .unwrap();
-        let mut asked = 0;
-        let removed = family
-            .try_write()
-            .unwrap()
-            .unwrap()
-            .reclaim_dead_workspaces(
-                Some(checkout(b"own")),
-                || {
-                    asked += 1;
-                    Ok::<_, ()>(asked <= 1)
-                },
-                || Ok(false),
-            )
-            .removed;
-        assert_eq!(removed, 1);
-        assert!(!made[0].exists(), "the oldest dead one goes first");
-        assert!(made[1].exists() && made[2].exists());
-        let removed = family
-            .try_write()
-            .unwrap()
-            .unwrap()
-            .reclaim_dead_workspaces(Some(checkout(b"own")), || Ok::<_, ()>(true), || Ok(false))
-            .removed;
-        assert_eq!(removed, 1);
-        assert!(made[1].exists(), "a paused one stays above the floor");
-        assert!(!made[2].exists());
-        let removed = family
-            .try_write()
-            .unwrap()
-            .unwrap()
-            .reclaim_dead_workspaces(Some(checkout(b"own")), || Ok::<_, ()>(true), || Ok(true))
-            .removed;
-        assert_eq!(removed, 1);
-        assert!(!made[1].exists(), "below the floor a paused one goes too");
-        assert!(
-            own.path().exists(),
-            "a live build's workspace is never reclaimed"
-        );
-    }
-
-    #[test]
-    fn disk_reclaim_passes_over_a_live_build_and_an_undeletable_workspace() {
-        let dir = tempfile::tempdir().unwrap();
-        let family =
-            Family::open(dir.path(), FamilyId::from_digest(Digest128::of(b"past"))).unwrap();
-        let mut made = Vec::new();
-        for name in [b"stuck".as_slice(), b"free"] {
-            let scratch = family
-                .try_write()
-                .unwrap()
-                .unwrap()
-                .create_scratch(checkout(name), |_| Ok::<_, ()>(()))
-                .unwrap();
-            // Resumable, so no writer's sweep deletes it meanwhile.
-            crate::family::workspace::write_identity(
-                scratch.path(),
-                &crate::family::workspace::WorkspaceIdentity {
-                    root: dir.path().to_path_buf(),
-                    payload: Vec::new(),
-                },
-            )
-            .unwrap();
-            made.push(scratch.path().to_path_buf());
-            // Distinct modification times, oldest first.
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        // The newest, held by a live build of a third checkout.
-        let live = family
-            .try_write()
-            .unwrap()
-            .unwrap()
-            .create_scratch(checkout(b"live"), |_| Ok::<_, ()>(()))
-            .unwrap();
-        UNDELETABLE_FOR_TEST.lock().unwrap().push(made[0].clone());
-        let removed = reclaim_dead_workspaces(
-            dir.path(),
-            None,
-            || Ok::<_, ()>(made[1].exists()),
-            || Ok(false),
-        )
-        .removed;
-        UNDELETABLE_FOR_TEST
-            .lock()
-            .unwrap()
-            .retain(|stuck| stuck != &made[0]);
-        assert_eq!(removed, 1);
-        assert!(made[0].exists(), "the undeletable one stays");
-        assert!(!made[1].exists(), "the next one is deleted all the same");
-        let removed =
-            reclaim_dead_workspaces(dir.path(), None, || Ok::<_, ()>(true), || Ok(true)).removed;
-        assert_eq!(removed, 1);
-        assert!(!made[0].exists());
-        assert!(
-            live.path().exists(),
-            "a live build's workspace is never reclaimed"
-        );
-    }
-
-    /// A workspace that a build of its checkout adopts and leaves paused
-    /// between the listing and the deletion is judged as paused: while the
-    /// disk is not below the free-space floor itself, it stays.
-    #[test]
-    fn disk_reclaim_reads_a_workspace_again_once_it_holds_the_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let family =
-            Family::open(dir.path(), FamilyId::from_digest(Digest128::of(b"stale"))).unwrap();
-        let scratch = family
-            .try_write()
-            .unwrap()
-            .unwrap()
-            .create_scratch(checkout(b"victim"), |_| Ok::<_, ()>(()))
-            .unwrap();
-        // Resumable, so no writer's sweep deletes it meanwhile.
-        crate::family::workspace::write_identity(
-            scratch.path(),
-            &crate::family::workspace::WorkspaceIdentity {
-                root: dir.path().to_path_buf(),
-                payload: Vec::new(),
-            },
-        )
-        .unwrap();
-        let victim = scratch.path().to_path_buf();
-        drop(scratch);
-        assert!(!crate::family::workspace::is_paused(&victim));
-        PAUSE_BEFORE_DELETION_FOR_TEST
-            .lock()
-            .unwrap()
-            .push(victim.clone());
-        let reclaimed =
-            reclaim_dead_workspaces(dir.path(), None, || Ok::<_, ()>(true), || Ok(false));
-        PAUSE_BEFORE_DELETION_FOR_TEST
-            .lock()
-            .unwrap()
-            .retain(|path| path != &victim);
-        assert_eq!(reclaimed.removed, 0);
-        assert!(victim.exists(), "a workspace paused meanwhile stays");
-        let reclaimed =
-            reclaim_dead_workspaces(dir.path(), None, || Ok::<_, ()>(true), || Ok(true));
-        assert_eq!(reclaimed.removed, 1, "below the floor it goes");
-    }
-
-    /// Free space that cannot be measured stops reclamation before it
-    /// deletes anything.
-    #[test]
-    fn disk_reclaim_stops_when_the_free_space_cannot_be_measured() {
-        let dir = tempfile::tempdir().unwrap();
-        let family =
-            Family::open(dir.path(), FamilyId::from_digest(Digest128::of(b"probe"))).unwrap();
-        let scratch = family
-            .try_write()
-            .unwrap()
-            .unwrap()
-            .create_scratch(checkout(b"victim"), |_| Ok::<_, ()>(()))
-            .unwrap();
-        crate::family::workspace::write_identity(
-            scratch.path(),
-            &crate::family::workspace::WorkspaceIdentity {
-                root: dir.path().to_path_buf(),
-                payload: Vec::new(),
-            },
-        )
-        .unwrap();
-        let victim = scratch.path().to_path_buf();
-        drop(scratch);
-        let reclaimed =
-            reclaim_dead_workspaces(dir.path(), None, || Err("unknown"), || Err("unknown"));
-        assert_eq!(reclaimed.removed, 0);
-        assert_eq!(reclaimed.stopped, Some("unknown"));
-        assert!(victim.exists());
-    }
-
     #[test]
     fn a_workspace_the_sweep_cannot_delete_does_not_block_the_writer() {
         let dir = tempfile::tempdir().unwrap();
@@ -772,129 +566,6 @@ fn remove_workspace_dir(workspace: &Path) -> Result<(), FamilyError> {
     }
 }
 
-/// Deletes dead workspaces of every checkout but `keep` in the family stored
-/// in `family_dir`, oldest first, while `short` says the disk is still short
-/// of what the next build needs. A workspace a build left when it stopped
-/// for lack of disk goes only after every other one, and only while
-/// `below_floor` says the disk is below the free-space floor itself.
-/// Either probe failing stops it: free space that cannot be measured never
-/// justifies deleting anything.
-///
-/// Needs no write session: each deletion holds the workspace's checkout
-/// lock, which a live build of that checkout holds for as long as it runs.
-/// Best effort: a checkout that cannot be listed or locked, or a workspace
-/// that cannot be deleted now (on Windows, a file another process still has
-/// open), is passed over for the next one.
-pub fn reclaim_dead_workspaces<E>(
-    family_dir: &Path,
-    keep: Option<CheckoutId>,
-    mut short: impl FnMut() -> Result<bool, E>,
-    mut below_floor: impl FnMut() -> Result<bool, E>,
-) -> Reclaimed<E> {
-    let builds = family_dir.join("builds");
-    let Ok(checkouts) = read_dir(&builds) else {
-        return Reclaimed {
-            removed: 0,
-            stopped: None,
-        };
-    };
-    let keep = keep.map(|checkout| checkout.to_string());
-    let mut dead = Vec::new();
-    for checkout in checkouts {
-        if !checkout.is_dir()
-            || (keep.is_some()
-                && checkout.file_name().and_then(|name| name.to_str()) == keep.as_deref())
-        {
-            continue;
-        }
-        // Held only while listing: a build of that checkout that starts
-        // meanwhile is noticed again before each deletion.
-        let Ok(Some(_listing)) = try_checkout_lock(&checkout) else {
-            continue;
-        };
-        let Ok(workspaces) = read_dir(&checkout) else {
-            continue;
-        };
-        for workspace in workspaces {
-            if workspace.is_dir() {
-                // For the order only; read again before deleting.
-                let paused = crate::family::workspace::is_paused(&workspace);
-                dead.push((
-                    paused,
-                    crate::family::workspace::last_used(&workspace),
-                    checkout.clone(),
-                    workspace,
-                ));
-            }
-        }
-    }
-    dead.sort();
-    let mut removed = 0;
-    for (_, _, checkout, workspace) in dead {
-        #[cfg(test)]
-        pause_before_deletion_for_test(&workspace);
-        let Ok(Some(_lock)) = try_checkout_lock(&checkout) else {
-            continue;
-        };
-        // What the listing saw may be stale: since the listing lock was
-        // let go, a build of that checkout may have adopted the workspace,
-        // stopped for lack of disk and marked it paused, or deleted it. With
-        // the lock held again no build of it runs, so what is read now holds
-        // until the deletion.
-        if !workspace.is_dir() {
-            continue;
-        }
-        let paused = crate::family::workspace::is_paused(&workspace);
-        match if paused { below_floor() } else { short() } {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(error) => {
-                return Reclaimed {
-                    removed,
-                    stopped: Some(error),
-                };
-            }
-        }
-        if remove_workspace_dir(&workspace).is_ok() {
-            removed += 1;
-        }
-    }
-    Reclaimed {
-        removed,
-        stopped: None,
-    }
-}
-
-/// What [`reclaim_dead_workspaces`] did.
-#[derive(Debug)]
-pub struct Reclaimed<E> {
-    /// How many workspaces it deleted. A workspace whose deletion failed
-    /// partway is not counted, though it may have freed most of its space.
-    pub removed: usize,
-    /// The error that stopped it: the free space could not be measured, so
-    /// nothing more was deleted.
-    pub stopped: Option<E>,
-}
-
-/// Workspaces a test marks paused between the listing and the deletion, as
-/// a build of their checkout that adopted one and stopped for lack of disk
-/// would.
-#[cfg(test)]
-static PAUSE_BEFORE_DELETION_FOR_TEST: std::sync::Mutex<Vec<PathBuf>> =
-    std::sync::Mutex::new(Vec::new());
-
-#[cfg(test)]
-fn pause_before_deletion_for_test(workspace: &Path) {
-    if PAUSE_BEFORE_DELETION_FOR_TEST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|path| path == workspace)
-    {
-        std::fs::File::create(workspace.join(crate::family::workspace::PAUSED)).unwrap();
-    }
-}
-
 /// A checkout's build folder, `builds/<checkout>/`, with its
 /// `checkout.lock` held: no other build of the checkout runs while the claim
 /// or the workspace made from it lives. The claimant looks at the
@@ -942,7 +613,7 @@ impl ScratchClaim {
     }
 
     /// Continues in `workspace`, one of [`Self::leftovers`], deleting every
-    /// other one. Marks it adopted now and clears its pause mark.
+    /// other one and marks this one adopted now.
     ///
     /// # Errors
     ///
@@ -962,13 +633,6 @@ impl ScratchClaim {
             }
         }
         crate::family::workspace::mark_adopted(workspace).map_err(FamilyError::io(workspace))?;
-        let paused = workspace.join(crate::family::workspace::PAUSED);
-        match std::fs::remove_file(&paused) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(FamilyError::io(&paused)(error));
-            }
-            _ => {}
-        }
         Ok(BuildScratch {
             path: workspace.to_path_buf(),
             _lock: Some(self.lock),
@@ -1123,6 +787,7 @@ impl<'f> WriteSession<'f> {
             next_state: HashMap::new(),
             open_segments: BTreeSet::new(),
             staged_segments: BTreeMap::new(),
+            moved_segments: BTreeSet::new(),
             staged_states: BTreeMap::new(),
             poisoned: false,
         })
@@ -1212,16 +877,6 @@ impl<'f> WriteSession<'f> {
         Ok(ScratchClaim { dir: parent, lock })
     }
 
-    /// [`reclaim_dead_workspaces`] in this session's family.
-    pub fn reclaim_dead_workspaces<E>(
-        &mut self,
-        keep: Option<CheckoutId>,
-        short: impl FnMut() -> Result<bool, E>,
-        below_floor: impl FnMut() -> Result<bool, E>,
-    ) -> Reclaimed<E> {
-        reclaim_dead_workspaces(&self.family.layout.dir, keep, short, below_floor)
-    }
-
     /// Finishes a segment and stages it for publication.
     ///
     /// # Errors
@@ -1229,7 +884,7 @@ impl<'f> WriteSession<'f> {
     /// When the segment cannot be finished or was not created by this
     /// session.
     pub fn finish_segment(&mut self, pending: PendingSegment) -> Result<SegmentId, FamilyError> {
-        if !self.open_segments.remove(&pending.id) {
+        if !self.open_segments.contains(&pending.id) {
             return Err(FamilyError::Misuse(
                 "the segment was not created by this session",
             ));
@@ -1237,6 +892,7 @@ impl<'f> WriteSession<'f> {
         crate::fault::point("segment.finish")
             .map_err(FamilyError::io(&self.family.layout.tmp_segment(pending.id)))?;
         let summary = pending.writer.finish()?;
+        self.open_segments.remove(&pending.id);
         self.staged_segments.insert(pending.id, summary.len);
         Ok(pending.id)
     }
@@ -1358,8 +1014,9 @@ impl<'f> WriteSession<'f> {
         for id in &change.add_segments {
             let from = layout.tmp_segment(*id);
             let to = layout.segment(*id);
-            crate::fs::rename_new_durable(&from, &to).map_err(FamilyError::io(&to))?;
-            self.staged_segments.remove(id);
+            crate::fs::rename_new(&from, &to).map_err(FamilyError::io(&to))?;
+            self.moved_segments.insert(*id);
+            crate::fs::sync_parent(&to).map_err(FamilyError::io(&to))?;
         }
         let generation = self.next_generation;
         let manifest = Manifest::new(
@@ -1387,6 +1044,10 @@ impl<'f> WriteSession<'f> {
         crate::fs::rename_new(&temporary, &path).map_err(FamilyError::io(&path))?;
         // The rename commits the generation, even if the subsequent sync
         // fails. A reader may have already opened it.
+        for id in &change.add_segments {
+            self.staged_segments.remove(id);
+            self.moved_segments.remove(id);
+        }
         for state in &change.states {
             self.staged_states.remove(&(state.checkout, state.number));
         }

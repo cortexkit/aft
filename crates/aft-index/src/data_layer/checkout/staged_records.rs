@@ -42,7 +42,6 @@ const SEGMENT_BYTES: u64 = 4 << 30;
 
 /// Disk admission is asked for this many bytes at a time, before the
 /// appends that use them.
-const ADMIT_BYTES: u64 = 64 << 20;
 
 /// The name of the workspace's folder for staged records.
 pub(crate) const FOLDER: &str = "records";
@@ -242,7 +241,6 @@ struct StageOut {
     finished: Vec<[(String, FileSum); 2]>,
     /// Bytes appended, and bytes disk admission allowed so far.
     written: u64,
-    admitted: u64,
 }
 
 impl RecordStage {
@@ -265,7 +263,6 @@ impl RecordStage {
                 members: Vec::new(),
                 finished: Vec::new(),
                 written: 0,
-                admitted: 0,
             }),
         }
     }
@@ -283,12 +280,11 @@ impl RecordStage {
     }
 
     /// Appends `record`, encoded and packed on the calling thread, with
-    /// `key` and `kind`, and returns where it lies. Disk admission is asked
-    /// before the bytes it has not yet allowed are written.
+    /// `key` and `kind`, and returns where it lies.
     ///
     /// # Errors
     ///
-    /// When admission refuses, or the write fails.
+    /// When the write fails.
     pub(crate) fn append(
         &self,
         key: RecordKey,
@@ -297,11 +293,6 @@ impl RecordStage {
     ) -> Result<StagedAt, DataError> {
         let packed = PackedRecord::of(record);
         let mut out = self.out.lock().expect("no panics while holding it");
-        if out.written + packed.len() > out.admitted {
-            let more = packed.len().max(ADMIT_BYTES);
-            self.dir.workspace().check_space(more)?;
-            out.admitted += more;
-        }
         let full = out.writer.as_ref().is_some_and(|writer| {
             !writer.is_empty() && writer.len() + packed.len() > SEGMENT_BYTES
         });
@@ -344,9 +335,7 @@ impl RecordStage {
             .map(|(key, _, _)| *key.digest().as_bytes())
             .collect::<Vec<_>>();
         let name = resume::member_name(FOLDER, keys.iter().map(<[u8; Digest128::LEN]>::as_slice));
-        let failed = |error: std::io::Error| {
-            DataError::Store(format!("the staged records' checkpoint: {error}"))
-        };
+        let failed = DataError::store;
         let segment = self.dir.path().join(format!("{name}.seg"));
         std::fs::rename(self.part_path(out.finished.len()), &segment).map_err(failed)?;
         let segment_sum = resume::sum_file(&segment).map_err(failed)?;
@@ -361,9 +350,6 @@ impl RecordStage {
             body.extend_from_slice(&unit.to_bytes());
             kind.encode(&mut body).map_err(failed)?;
         }
-        self.dir
-            .workspace()
-            .check_space(resume::framed_len(&header, body.len()))?;
         let table = self.dir.path().join(format!("{name}.keys"));
         let table_sum = resume::write_framed(&table, &header, &body).map_err(failed)?;
         out.finished.push([
@@ -508,12 +494,11 @@ impl StagedRecords {
         &self,
         writer: &mut aft_store::segment::SegmentWriter,
         units: impl Iterator<Item = (RecordKey, StagedAt)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), DataError> {
         let units = units
             .map(|(key, at)| (key, at.stage as usize, at.unit))
             .collect::<Vec<_>>();
-        aft_store::content::write_staged(writer, &self.stages, &units)
-            .map_err(|error| error.to_string())
+        aft_store::content::write_staged(writer, &self.stages, &units).map_err(DataError::store)
     }
 }
 
@@ -557,19 +542,10 @@ mod tests {
     }
 
     #[test]
-    fn staged_records_read_back_and_a_refused_admission_writes_nothing() {
+    fn staged_records_read_back_and_report_missing_records() {
         let root = tempfile::tempdir().unwrap();
         let family = FamilyId::from_digest(aft_store::ids::Digest128::of(b"staging"));
-        let workspace = Arc::new(
-            BuildScratch::create_unattached(root.path(), |bytes| {
-                if bytes <= ADMIT_BYTES {
-                    Ok(())
-                } else {
-                    Err(DataError::DiskFloor("below the floor".to_string()))
-                }
-            })
-            .unwrap(),
-        );
+        let workspace = Arc::new(BuildScratch::create_unattached(root.path(), |_| Ok(())).unwrap());
         let stage = RecordStage::new(
             workspace.subdir("records").unwrap(),
             family,
@@ -595,35 +571,7 @@ mod tests {
         assert!(staged.encoded(missing, "c").is_none());
         let failure = staged.check().unwrap_err();
         assert!(failure.contains("the staged record of c"), "{failure}");
-        drop(staged);
-
-        // Under a workspace whose admission refuses everything, nothing is
-        // written.
-        let refused = Arc::new(
-            BuildScratch::create_unattached(&root.path().join("refused"), |_| {
-                Err(DataError::DiskFloor("below the floor".to_string()))
-            })
-            .unwrap(),
-        );
-        let stage = RecordStage::new(
-            refused.subdir("records").unwrap(),
-            family,
-            [1; 32],
-            AdoptedRecords::default(),
-        );
-        assert!(matches!(
-            append(&stage, b"a", "rust"),
-            Err(DataError::DiskFloor(_))
-        ));
-        assert_eq!(
-            std::fs::read_dir(refused.path().join("records"))
-                .unwrap()
-                .count(),
-            0,
-            "nothing staged after a refusal"
-        );
         workspace.remove().unwrap();
-        refused.remove().unwrap();
     }
 
     #[test]

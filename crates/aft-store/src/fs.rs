@@ -50,12 +50,18 @@ pub(crate) fn open_read(path: &Path) -> io::Result<File> {
 pub(crate) fn write_new_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fault::point("create")?;
     let mut file = create_new_private(path)?;
-    fault::point("write")?;
-    file.write_all(bytes)?;
-    fault::point("sync")?;
-    crate::sync::sync_all(&file, path)?;
+    let result = (|| {
+        fault::point("write")?;
+        file.write_all(bytes)?;
+        fault::point("sync")?;
+        crate::sync::sync_all(&file, path)?;
+        sync_parent(path)
+    })();
     drop(file);
-    sync_parent(path)
+    if result.is_err() {
+        let _ = remove_file(path);
+    }
+    result
 }
 
 /// Reads a whole stored file of at most `limit` bytes, with the same sharing

@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use aft_store::family::ScratchDir;
-use aft_store::spill::{Config, SortedRecords, Sorter, WriteGuard};
+use aft_store::spill::{Config, SortedRecords, Sorter};
 use rayon::prelude::*;
 
 use crate::callgraph_store::join::dispatch::projected::FileRecord;
@@ -131,8 +131,12 @@ impl Default for Budget {
     }
 }
 
-fn sort_error(error: impl std::fmt::Display) -> ManifestJoinError {
-    ManifestJoinError::Parse(format!("pass-4 key order: {error}"))
+fn sort_error(error: impl std::fmt::Display + 'static) -> ManifestJoinError {
+    let message = format!("pass-4 key order: {error}");
+    if matches!(DataError::store(error), DataError::DiskFull) {
+        return ManifestJoinError::DiskFull;
+    }
+    ManifestJoinError::Parse(message)
 }
 
 fn too_many(what: &str) -> ManifestJoinError {
@@ -451,13 +455,6 @@ impl SiteBuffer {
                 })
             }
         };
-        // Checks the build's free-disk policy before each further `cap`
-        // positions are written.
-        if overflow.sites % self.cap as u64 == 0 {
-            runs.workspace()
-                .check_space((self.cap * SITE_BYTES) as u64)
-                .map_err(std::io::Error::other)?;
-        }
         let mut bytes = [0; 8];
         bytes[..4].copy_from_slice(&site.0.to_le_bytes());
         bytes[4..].copy_from_slice(&site.1.to_le_bytes());
@@ -1279,11 +1276,6 @@ pub(super) fn resolve(
     if source.paths() != paths {
         return Err(sort_error("the records are not of the files resolved"));
     }
-    let guard = {
-        let workspace = Arc::clone(runs.workspace());
-        let bytes = budget.sort_bytes as u64;
-        WriteGuard::new(move || workspace.check_space(bytes).map_err(std::io::Error::other))
-    };
     let context = Context {
         projects,
         source,
@@ -1294,11 +1286,9 @@ pub(super) fn resolve(
         counting: memory.is_some(),
     };
     let mut keys = Sorter::new(runs.path(), budget.sort_config()).map_err(sort_error)?;
-    keys.set_write_guard(guard.clone()).map_err(sort_error)?;
     let site_count = collect_keys(&context, &mut keys)?;
     let mut sorted = keys.finish().map_err(sort_error)?;
-    let mut results = Sorter::new(runs.path(), budget.sort_config()).map_err(sort_error)?;
-    results.set_write_guard(guard).map_err(sort_error)?;
+    let results = Sorter::new(runs.path(), budget.sort_config()).map_err(sort_error)?;
     let threads = rayon::current_num_threads().max(1);
     let unit_keys = budget.unit_keys();
     let mut flusher = Flusher {

@@ -1815,7 +1815,7 @@ fn settled_health_root(root: &Value) -> bool {
     root["standing"] != true
         && !root["standing_refusal"].is_string()
         && root["cache_unavailable_reason"].is_null()
-        && root["view_storage_reserve"]
+        && root["view_disk_full"]
             .as_object()
             .is_none_or(serde_json::Map::is_empty)
         && root["state"] == "ready"
@@ -1866,7 +1866,7 @@ fn reduce_health_root_details(root: &mut Value) -> bool {
                         | "/standing"
                         | "/standing_entry"
                         | "/cache_unavailable_reason"
-                        | "/view_storage_reserve"
+                        | "/view_disk_full"
                         | "/suspended_domains"
                         | "/data_store/reason"
                         | "/data_store/skipped_folders"
@@ -4563,11 +4563,11 @@ fn build_health_diagnostic_rollup_from_actors(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .observe(&root_snapshots, cache.now_ms());
-    let disk_reserve_detail = candidates
+    let disk_full_detail = candidates
         .iter()
-        .flat_map(|candidate| candidate.health.view_storage_reserve.values())
-        .next()
-        .map(|reserve| reserve.message.clone());
+        .map(|candidate| &candidate.health)
+        .find_map(index_planes::disk_full_detail)
+        .map(str::to_owned);
     let warming_roots = candidates
         .iter()
         .filter(|candidate| !candidate.busy && !candidate.fully_ready)
@@ -4788,7 +4788,7 @@ fn build_health_diagnostic_rollup_from_actors(
             degraded_busy_roots,
             standing_refusals,
             warming_roots,
-            disk_reserve_detail,
+            disk_full_detail,
         ),
         &data_store_failures,
     );
@@ -12475,7 +12475,7 @@ fn unhosted_standing_health_snapshot(entry: &StandingHealthEntry) -> RootHealthS
         callgraph_pages_or_bytes_written_60s: None,
         view_load_failures: Default::default(),
         view_load_failure_last: None,
-        view_storage_reserve: Default::default(),
+        view_disk_full: Default::default(),
         tier2: None,
         bash: None,
         suspended_domains: Vec::new(),

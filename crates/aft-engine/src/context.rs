@@ -548,7 +548,7 @@ impl SemanticBuildProgress {
 /// refusals are active storage conditions, separate from failure history.
 #[derive(Debug, Default)]
 struct ViewLoadHealth {
-    disk_reserve: BTreeMap<String, crate::view_storage_reserve::DiskReserveCondition>,
+    disk_full: BTreeMap<String, crate::view_disk_full::DiskFullCondition>,
     by_cause: BTreeMap<(String, String), u64>,
     total: u64,
     last: Option<ViewLoadFailure>,
@@ -624,9 +624,9 @@ pub struct RootHealthSnapshot {
     /// The most recent view load failure, if any load has failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view_load_failure_last: Option<ViewLoadFailure>,
-    /// Active measured disk-reserve refusals, separate from view-load bugs.
+    /// Disk-full write failures reported by view loads, separate from view-load bugs.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub view_storage_reserve: BTreeMap<String, crate::view_storage_reserve::DiskReserveCondition>,
+    pub view_disk_full: BTreeMap<String, crate::view_disk_full::DiskFullCondition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tier2: Option<Tier2HealthSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -649,7 +649,7 @@ pub struct RootHealthSummary {
     callgraph_store_status: Option<&'static str>,
     view_load_failures: BTreeMap<String, u64>,
     view_load_failure_last: Option<ViewLoadFailure>,
-    view_storage_reserve: BTreeMap<String, crate::view_storage_reserve::DiskReserveCondition>,
+    view_disk_full: BTreeMap<String, crate::view_disk_full::DiskFullCondition>,
     tier2_status: Option<&'static str>,
     bash: Option<BgTaskHealthCounts>,
     suspended_domains: Vec<SuspendedDomainHealthSnapshot>,
@@ -666,7 +666,7 @@ impl RootHealthSummary {
             callgraph_store_status: None,
             view_load_failures: BTreeMap::new(),
             view_load_failure_last: None,
-            view_storage_reserve: BTreeMap::new(),
+            view_disk_full: BTreeMap::new(),
             tier2_status: None,
             bash: None,
             suspended_domains: Vec::new(),
@@ -683,7 +683,7 @@ impl RootHealthSummary {
         // nothing is built and nothing is pending.
         let component_is_satisfied = |status: &str| matches!(status, "ready" | "disabled" | "off");
         matches!(self.state, RootHealthState::Ready)
-            && self.view_storage_reserve.is_empty()
+            && self.view_disk_full.is_empty()
             && self.search_index_status.is_some_and(component_is_satisfied)
             && self
                 .semantic_index
@@ -716,7 +716,7 @@ impl RootHealthSummary {
             callgraph_pages_or_bytes_written_60s: None,
             view_load_failures: self.view_load_failures,
             view_load_failure_last: self.view_load_failure_last,
-            view_storage_reserve: self.view_storage_reserve,
+            view_disk_full: self.view_disk_full,
             tier2: self
                 .tier2_status
                 .map(|status| Tier2HealthSnapshot { status }),
@@ -742,7 +742,7 @@ impl RootHealthSnapshot {
             callgraph_pages_or_bytes_written_60s: None,
             view_load_failures: BTreeMap::new(),
             view_load_failure_last: None,
-            view_storage_reserve: BTreeMap::new(),
+            view_disk_full: BTreeMap::new(),
             tier2: None,
             bash: None,
             suspended_domains: Vec::new(),
@@ -759,7 +759,7 @@ impl RootHealthSnapshot {
             |tier2: &Tier2HealthSnapshot| matches!(tier2.status, "ready" | "disabled");
 
         matches!(self.state, RootHealthState::Ready)
-            && self.view_storage_reserve.is_empty()
+            && self.view_disk_full.is_empty()
             && self
                 .search_index
                 .as_ref()
@@ -3554,7 +3554,7 @@ impl AppContext {
         // View load failures are recorded on every query that loads a view,
         // independent of the v1 publication runtime above: checkout-routed
         // roots report them even while `views` is `None`.
-        let (view_load_failures, view_load_failure_last, view_storage_reserve): (
+        let (view_load_failures, view_load_failure_last, view_disk_full): (
             BTreeMap<String, u64>,
             _,
             _,
@@ -3566,7 +3566,7 @@ impl AppContext {
                     .map(|((plane, cause), count)| (format!("{plane}:{cause}"), *count))
                     .collect(),
                 health.last.clone(),
-                health.disk_reserve.clone(),
+                health.disk_full.clone(),
             ),
             None => return RootHealthSummary::busy(),
         };
@@ -3745,7 +3745,7 @@ impl AppContext {
             callgraph_store_status: Some(callgraph_store_status),
             view_load_failures,
             view_load_failure_last,
-            view_storage_reserve,
+            view_disk_full,
             tier2_status: Some(tier2_status),
             bash: Some(bash),
             suspended_domains,
@@ -6768,20 +6768,17 @@ impl AppContext {
     /// counts the failure (by plane and cause), keeps the last error and
     /// time, marks the project degraded until the next successful load, and
     /// logs at error level at most once a minute per plane.
-    /// A measured disk-reserve refusal is recorded separately, without adding
+    /// A disk-full write failure is recorded separately, without adding
     /// to the bug count or replacing the most recent genuine failure.
     pub(crate) fn note_view_load_failure(&self, plane: &'static str, error: &str) {
         self.note_classified_view_load_failure(plane, error, false);
     }
 
     fn note_classified_view_load_failure(&self, plane: &'static str, error: &str, planned: bool) {
-        if let Some(condition) = crate::view_storage_reserve::DiskReserveCondition::observed(
-            &self.storage_paths().artifacts,
-            error,
-        ) {
+        if let Some(condition) = crate::view_disk_full::DiskFullCondition::observed(error) {
             self.view_load_health
                 .lock()
-                .disk_reserve
+                .disk_full
                 .insert(plane.to_string(), condition);
             return;
         }
