@@ -450,9 +450,9 @@ fn review_finding_backtick_closes_inside_heredoc_body() {
     never_hidden("echo `cat <<E\n`\ngit stash show\nE\n`\n");
 }
 
-// Bypasses found in a second review. Inside `$(…)`, `<(…)` or backticks,
-// bash 5.2 ends a heredoc at a line that starts with the delimiter and holds
-// a `)`, then runs the rest as shell code. Each command runs `git stash show`.
+// Heredocs inside `$(…)` or `<(…)` with a body line that starts with the
+// delimiter: bash 5.2 ends the body at such a line when it holds a `)`, then
+// runs the rest as shell code. Each command runs `git stash show`.
 const SUBSTITUTION_PREFIX_LINES: [&str; 10] = [
     "x=$(cat <<EOF\nEOF) && git stash show\nEOF\n)\n",
     "echo $(cat <<E\nE)\ngit stash show\nE\n)\n",
