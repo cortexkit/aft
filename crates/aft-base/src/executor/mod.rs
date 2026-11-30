@@ -771,8 +771,7 @@ impl JobCancellation {
             )
             .is_ok();
         if cancelled {
-            let _wait_guard = self.inner.wait_lock.lock();
-            self.inner.wake.notify_all();
+            self.wake_waiters();
         }
         cancelled
     }
@@ -831,10 +830,7 @@ impl JobCancellation {
             }
         };
         if observed != JOB_CANCEL_STATE_COMMITTED {
-            let _wait_guard = self.inner.wait_lock.lock();
-            self.inner.wake.notify_all();
-        }
-        if observed != JOB_CANCEL_STATE_COMMITTED {
+            self.wake_waiters();
             crate::cold_build_limiter::progress::cancel_token(self.progress_key());
         }
         observed
@@ -955,22 +951,40 @@ impl JobCancellation {
     /// Cancellation takes the same lock before notifying, so a waiter cannot
     /// miss a signal between its state check and the condition-variable wait.
     pub fn wait_for_cancellation(&self, timeout: Duration) -> bool {
+        self.wait_for_cancellation_or(timeout, || false)
+    }
+
+    /// Wait for cancellation, another wake condition, or the timeout. Returns
+    /// true only for cancellation. `wake_requested` must not signal this token.
+    pub fn wait_for_cancellation_or(
+        &self,
+        timeout: Duration,
+        wake_requested: impl FnOnce() -> bool,
+    ) -> bool {
         if self.cancel_requested_before_commit() {
             return true;
         }
-        {
-            let mut guard = self.inner.wait_lock.lock();
-            // Only the pure state read may run under `wait_lock`: the full check
-            // can decide the root is deleted or abandoned and signal, and
-            // signalling takes this same lock. Doing that here deadlocked the
-            // waiting job and then every caller that signalled it, including
-            // the health report on the module's frame loop.
-            if self.cancel_already_requested() {
-                return true;
-            }
+        // The full check can itself signal cancellation and take `wait_lock`.
+        self.wait_for_wake(timeout, || {
+            self.cancel_already_requested() || wake_requested()
+        });
+        self.cancel_requested_before_commit()
+    }
+
+    /// Park without checking cancellation state. A caller that needs to wake
+    /// the waiter must set its condition before calling [`Self::wake_waiters`].
+    /// Runs `wake_requested` under the wait lock; it must not signal this token.
+    pub fn wait_for_wake(&self, timeout: Duration, wake_requested: impl FnOnce() -> bool) {
+        let mut guard = self.inner.wait_lock.lock();
+        if !wake_requested() {
             self.inner.wake.wait_for(&mut guard, timeout);
         }
-        self.cancel_requested_before_commit()
+    }
+
+    /// Wake parked callers without changing cancellation state.
+    pub fn wake_waiters(&self) {
+        let _guard = self.inner.wait_lock.lock();
+        self.inner.wake.notify_all();
     }
 
     fn same_token(&self, other: &JobCancellation) -> bool {

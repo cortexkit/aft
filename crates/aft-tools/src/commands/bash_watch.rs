@@ -343,13 +343,20 @@ pub fn handle_deferred_with_observation_only(
 #[derive(Default)]
 pub struct YieldSignal {
     requested: AtomicBool,
+    waiter: OnceLock<crate::executor::JobCancellation>,
     restart: std::sync::Mutex<restart::WatchRestart>,
 }
 
 impl YieldSignal {
     /// Ask the watch to end. False when it was already asked.
     pub fn request(&self) -> bool {
-        !self.requested.swap(true, Ordering::SeqCst)
+        if self.requested.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(waiter) = self.waiter.get() {
+            waiter.wake_waiters();
+        }
+        true
     }
 
     pub(crate) fn requested(&self) -> bool {
@@ -634,6 +641,11 @@ impl WatchJob {
         cancellation: &crate::executor::JobCancellation,
         timing: &mut WatchReplyTiming,
     ) -> Option<Waited> {
+        if let Some(signal) = &self.yield_signal {
+            // A request may arrive before the waiter is registered. The
+            // request flag is also checked before parking.
+            signal.waiter.get_or_init(|| cancellation.clone());
+        }
         let started = self.budget.received_at;
         let deadline = self
             .budget
@@ -739,18 +751,36 @@ impl WatchJob {
             if stdout.has_more || stderr.has_more {
                 continue;
             }
+            // The wait timer might not count time spent suspended. Keep the
+            // longest interval to one second so the reply deadline is checked
+            // within a second of resuming.
+            // A pattern keeps the shorter cadence because new output does not
+            // wake the watch.
+            let delay = if self.pattern.is_some() {
+                Duration::from_millis(100)
+            } else {
+                poll_delay(now.saturating_duration_since(started))
+            };
             let pause = if now >= deadline {
                 // The command is about to be killed; keep polling until the
                 // terminal timeout result is visible instead of handing it off.
-                poll_delay(self.budget.elapsed())
+                delay
             } else {
-                poll_delay(self.budget.elapsed()).min(deadline - now)
+                delay.min(deadline - now)
             }
-            .min(self.budget.deadline - now)
-            .min(Duration::from_millis(100));
+            .min(self.budget.deadline - now);
+            let yielded = || {
+                let requested = self
+                    .yield_signal
+                    .as_ref()
+                    .is_some_and(|signal| signal.requested());
+                #[cfg(all(test, unix))]
+                let requested = poll_tests::before_park(pause, requested);
+                requested
+            };
             if held {
-                std::thread::sleep(pause);
-            } else if cancellation.wait_for_cancellation(pause)
+                cancellation.wait_for_wake(pause, yielded);
+            } else if cancellation.wait_for_cancellation_or(pause, yielded)
                 && !self
                     .yield_signal
                     .as_ref()
@@ -1080,6 +1110,10 @@ fn output_tail(output: &str) -> String {
 #[cfg(all(test, unix))]
 #[path = "bash_watch_keepalive_tests.rs"]
 mod keepalive_tests;
+
+#[cfg(all(test, unix))]
+#[path = "bash_watch_poll_tests.rs"]
+mod poll_tests;
 
 #[cfg(test)]
 mod tests {
