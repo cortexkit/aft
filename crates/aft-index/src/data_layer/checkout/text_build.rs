@@ -14,6 +14,20 @@ use aft_store::segment::{SegmentMeta, SegmentWriter};
 const BATCH_BYTES: usize = 256 * 1024 * 1024;
 const UNIT_BYTES: usize = 128;
 
+impl Checkout {
+    pub(super) fn build_scratch(&self) -> Result<Arc<BuildScratch<DataError>>, DataError> {
+        #[cfg(test)]
+        super::tests::note_before_build_scratch();
+        #[cfg(any(test, feature = "test-support"))]
+        crate::disk_full::inject_for_test(self.family.dir(), "scratch")
+            .map_err(DataError::store)?;
+        self.writer()?
+            .create_scratch(self.checkout, |_| Ok(()))
+            .map(Arc::new)
+            .map_err(DataError::store)
+    }
+}
+
 pub(super) struct TextBuild {
     scratch: Arc<BuildScratch<DataError>>,
     /// The build workspace's `text/` folder, made when the first run is
