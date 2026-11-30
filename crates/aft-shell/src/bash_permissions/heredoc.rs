@@ -84,8 +84,9 @@ fn parse_heredocs_checked(command: &str) -> Option<Tree> {
 }
 
 /// The grammar's own parse with no heredoc check: any tree without syntax
-/// errors. Only for best-effort guards that would otherwise skip a command
-/// the checked parse refuses; the permission scanner must not use it.
+/// errors and no deeper than [`MAX_TREE_DEPTH`]. Only for best-effort guards
+/// that would otherwise skip a command the checked parse refuses; the
+/// permission scanner must not use it.
 pub(super) fn parse_unchecked(command: &str) -> Option<Tree> {
     let tree = parse(command)?;
     (!tree.root_node().has_error()).then_some(tree)
@@ -96,7 +97,40 @@ fn parse(source: &str) -> Option<Tree> {
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
         .ok()?;
-    parser.parse(source, None)
+    let tree = parser.parse(source, None)?;
+    within_depth(&tree).then_some(tree)
+}
+
+/// Deepest node, counted in levels below the root, that a parse may have.
+/// The permission scanner and the runon walker read the tree recursively,
+/// and nesting a few hundred substitutions or subshells overflows a 2 MiB
+/// thread stack. A deeper tree is refused like a syntax error: the scanner
+/// fails closed and the best-effort guards skip the command.
+pub(super) const MAX_TREE_DEPTH: usize = 128;
+
+/// Whether no node of `tree` sits more than [`MAX_TREE_DEPTH`] levels below
+/// the root, measured without recursion.
+fn within_depth(tree: &Tree) -> bool {
+    let mut cursor = tree.walk();
+    let mut depth = 0usize;
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            if depth > MAX_TREE_DEPTH {
+                return false;
+            }
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return true;
+            }
+            depth -= 1;
+        }
+    }
 }
 
 /// Every node of the tree under `root`, parents before children, walked
@@ -232,37 +266,32 @@ impl ShellHeredoc {
     }
 }
 
-fn collect(node: Node<'_>, out: &mut Vec<TreeHeredoc>) {
-    if node.kind() == "heredoc_start" {
-        let (in_backticks, in_substitution) = enclosing_substitutions(node);
-        let mut heredoc = TreeHeredoc {
-            word: (node.start_byte(), node.end_byte()),
-            body_hint: None,
-            end: None,
-            in_backticks,
-            in_substitution,
-        };
-        if let Some(parent) = node.parent().filter(|p| p.kind() == "heredoc_redirect") {
-            let mut cursor = parent.walk();
-            for sibling in parent.children(&mut cursor) {
-                match sibling.kind() {
-                    "heredoc_body" if heredoc.body_hint.is_none() => {
-                        heredoc.body_hint = Some(sibling.start_byte());
-                    }
-                    "heredoc_end" => {
-                        heredoc.end = Some((sibling.start_byte(), sibling.end_byte()));
-                        heredoc.body_hint.get_or_insert(sibling.start_byte());
-                    }
-                    _ => {}
+/// The grammar's reading of one `heredoc_start` node.
+fn tree_heredoc(node: Node<'_>) -> TreeHeredoc {
+    let (in_backticks, in_substitution) = enclosing_substitutions(node);
+    let mut heredoc = TreeHeredoc {
+        word: (node.start_byte(), node.end_byte()),
+        body_hint: None,
+        end: None,
+        in_backticks,
+        in_substitution,
+    };
+    if let Some(parent) = node.parent().filter(|p| p.kind() == "heredoc_redirect") {
+        let mut cursor = parent.walk();
+        for sibling in parent.children(&mut cursor) {
+            match sibling.kind() {
+                "heredoc_body" if heredoc.body_hint.is_none() => {
+                    heredoc.body_hint = Some(sibling.start_byte());
                 }
+                "heredoc_end" => {
+                    heredoc.end = Some((sibling.start_byte(), sibling.end_byte()));
+                    heredoc.body_hint.get_or_insert(sibling.start_byte());
+                }
+                _ => {}
             }
         }
-        out.push(heredoc);
     }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect(child, out);
-    }
+    heredoc
 }
 
 /// Whether `node` sits inside a backtick command substitution, and whether it
@@ -272,9 +301,7 @@ fn enclosing_substitutions(node: Node<'_>) -> (bool, bool) {
     let mut ancestor = node.parent();
     while let Some(current) = ancestor {
         match current.kind() {
-            "command_substitution"
-                if current.child(0).is_some_and(|open| open.kind() == "`") =>
-            {
+            "command_substitution" if current.child(0).is_some_and(|open| open.kind() == "`") => {
                 backticks = true;
             }
             "command_substitution" | "process_substitution" => other = true,
@@ -286,8 +313,11 @@ fn enclosing_substitutions(node: Node<'_>) -> (bool, bool) {
 }
 
 fn tree_heredocs(tree: &Tree) -> Vec<TreeHeredoc> {
-    let mut heredocs = Vec::new();
-    collect(tree.root_node(), &mut heredocs);
+    let mut heredocs: Vec<TreeHeredoc> = preorder(tree.root_node())
+        .into_iter()
+        .filter(|node| node.kind() == "heredoc_start")
+        .map(tree_heredoc)
+        .collect();
     heredocs.sort_by_key(|heredoc| heredoc.word.0);
     heredocs
 }
