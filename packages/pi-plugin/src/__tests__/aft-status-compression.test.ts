@@ -16,9 +16,9 @@ const theme = {
 test("disk-floor Pi status overlay and text fallback label both blocked planes and warn once", () => {
   const paused = {
     status: "unavailable",
-    reason: "disk_reserve",
+    reason: "disk_full",
     error:
-      "Index storage is paused: 3.7 GiB is free on this disk and AFT keeps 4.0 GiB free. Unused index data is being cleaned up; retry later.",
+      "Index storage is paused: the disk is full. AFT keeps serving the last complete index, if one exists, and retries only after more space is available. The index may not include the newest changes.",
   };
   const snapshot = coerceAftStatus({
     search_index: paused,
@@ -27,7 +27,7 @@ test("disk-floor Pi status overlay and text fallback label both blocked planes a
   });
   const overlay = renderStatusDialogInnerForTest(snapshot, null, theme, 80);
   for (const text of [overlay.join(" "), formatStatusDialogMessage(snapshot)]) {
-    expect(text.match(/paused \(low disk space\)/g)).toHaveLength(2);
+    expect(text.match(/paused \(disk full\)/g)).toHaveLength(2);
     expect(text.replace(/\s+/g, " ")).toContain(`⚠ ${paused.error}`);
     expect(text.match(/Index storage is paused:/g)).toHaveLength(1);
   }
