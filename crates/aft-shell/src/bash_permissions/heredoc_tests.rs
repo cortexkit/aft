@@ -125,7 +125,15 @@ fn quoted_and_escaped_delimiters_end_at_the_unquoted_word() {
 
 #[test]
 fn delimiter_later_in_a_body_line_does_not_end_the_heredoc() {
-    for line in ["foo END", "END foo", "END;", "END\r"] {
+    // A carriage return makes the input too irregular to repair, so that
+    // line may only fail closed.
+    let cr = "cat <<'END'\nEND\r\nEND\ngit stash show";
+    assert!(
+        fails_closed(cr) || reaches(cr, "git stash show"),
+        "{:?}",
+        patterns(cr)
+    );
+    for line in ["foo END", "END foo", "END;"] {
         let command = format!("cat <<'END'\n{line}\nEND\ngit stash show");
         assert!(
             reaches(&command, "git stash show"),
@@ -137,15 +145,12 @@ fn delimiter_later_in_a_body_line_does_not_end_the_heredoc() {
 }
 
 #[test]
-fn backslash_newline_in_an_unquoted_body_joins_the_next_line() {
+fn backslash_newline_in_an_unquoted_body_is_never_followed() {
     // The shell reads `foo\` + `E` as the body line `fooE`, so the heredoc
-    // ends at the later `E` and `cat <<X` is body text.
+    // ends at the later `E` and `cat <<X` is body text. The scanner does not
+    // model the join, so it refuses the parse instead.
     let command = "cat <<E\nfoo\\\nE\ncat <<X\nE\ngit stash show\nX\n";
-    assert!(
-        reaches(command, "git stash show"),
-        "{:?}",
-        patterns(command)
-    );
+    assert!(fails_closed(command), "{:?}", patterns(command));
     // A quoted body has no line joining, so the first `E` ends it.
     let quoted = "cat <<'E'\nfoo\\\nE\ngit stash show";
     assert!(reaches(quoted, "git stash show"), "{:?}", patterns(quoted));
@@ -199,4 +204,235 @@ fn runon_directory_walker_sees_cd_after_a_prefix_body_line() {
             .collect::<Vec<_>>(),
         [target]
     );
+}
+
+/// Bash runs `git stash show` in each command passed here; the scanner must
+/// report it as its own ask or refuse the parse, never leave it in a body.
+fn never_hidden(command: &str) {
+    assert!(
+        reaches(command, "git stash show") || fails_closed(command),
+        "{command:?}: {:?}",
+        patterns(command)
+    );
+}
+
+#[test]
+fn carriage_return_and_other_blanks_after_the_delimiter_belong_to_the_word() {
+    // Bash ends a word only at space, tab, newline or an operator, so the
+    // delimiter here is `END` plus the control byte, and the second line ends
+    // the body.
+    for blank in ['\r', '\x0b', '\x0c'] {
+        never_hidden(&format!(
+            "cat <<END{blank}\nEND{blank}\ngit stash show\nEND\n"
+        ));
+        never_hidden(&format!(
+            "cat <<'END'{blank}\nEND{blank}\ngit stash show\nEND\n"
+        ));
+    }
+}
+
+#[test]
+fn backslash_newline_in_an_unquoted_body_fails_closed() {
+    // Bash joins `EN\` + `D` into the terminator `END`.
+    for command in [
+        "cat <<END\nEN\\\nD\ngit stash show\nEND\n",
+        "cat <<E\nE\\\n\ngit stash show\nE\n",
+        "cat <<-END\n\tEN\\\nD\ngit stash show\nEND\n",
+        "cat <<END\n\\\nEND\ngit stash show\nEND\n",
+    ] {
+        never_hidden(command);
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+}
+
+#[test]
+fn delimiters_with_expansion_characters_fail_closed() {
+    for command in [
+        "cat <<a${x:-b c}\na${x:-b c}\ngit stash show\na${x:-b\n",
+        "cat <<a$[1 + 2]\na$[1 + 2]\ngit stash show\na$[1\n",
+        "cat <<$E\n$E\ngit stash show\n",
+        "cat <<a{b,c}\na{b,c}\ngit stash show\n",
+        "cat <<a[b]\na[b]\ngit stash show\n",
+        "cat <<a`b`\na`b`\ngit stash show\n",
+    ] {
+        never_hidden(command);
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+}
+
+#[test]
+fn backtick_in_an_unquoted_body_fails_closed() {
+    for command in [
+        "cat <<EOF\nversion: `git stash show`\nEOF\n",
+        "cat <<EOF\n${x:-`git stash show`}\nEOF\n",
+    ] {
+        never_hidden(command);
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+    // A quoted body is plain text to bash, so Markdown code fences are fine.
+    let quoted = "cat <<'EOF'\n```sh\nls `pwd`\n```\nEOF\ngit stash show";
+    assert!(reaches(quoted, "git stash show"), "{:?}", patterns(quoted));
+}
+
+#[test]
+fn command_substitution_in_an_unquoted_body_is_never_hidden() {
+    for command in [
+        "cat <<EOF\n$(git stash show)\nEOF\n",
+        "cat <<EOF\nx: $(git stash show)\nEOF\n",
+        "cat <<EOF\n${x:-$(git stash show)}\nEOF\n",
+        "cat <<EOF\n$(( $(git stash show) ))\nEOF\n",
+        "cat <<EOF\n$(\ngit stash show\n)\nEOF\n",
+        "cat <<EOF\n\"$(git stash show)\"\nEOF\n",
+    ] {
+        never_hidden(command);
+    }
+}
+
+#[test]
+fn heredoc_inside_backticks_fails_closed() {
+    for command in [
+        "echo `cat <<E\n`\ngit stash show\nE\n`\n",
+        "echo `cat <<'E'\nx\nE\n`; git stash show",
+    ] {
+        never_hidden(command);
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+}
+
+#[test]
+fn rest_of_the_heredoc_line_must_end_at_its_newline() {
+    // Bash reads the body only after the command line ends, so a quote,
+    // substitution or line continuation left open moves the body start.
+    for command in [
+        "cat <<E $(\ngit stash show\n)\nE\n",
+        "cat <<E \"\ngit stash show\n\"\nE\n",
+        "cat <<E \\\ngit stash show\nE\n",
+    ] {
+        never_hidden(command);
+    }
+    let redirect = "cat <<'E' > \"out file.txt\"\nENDING\nE\ngit stash show";
+    assert!(
+        reaches(redirect, "git stash show"),
+        "{:?}",
+        patterns(redirect)
+    );
+}
+
+#[test]
+fn masking_runs_only_for_plainly_safe_input() {
+    // The grammar ends these bodies early, and the input is not plain enough
+    // to repair, so the scanner refuses instead of guessing.
+    for command in [
+        "cat <<'END'\nENDING\r\nEND\ngit stash show",
+        "cat <<'END-X'\nEND-XY\nEND-X\ngit stash show",
+    ] {
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+    // Without a grammar mismatch the same delimiter needs no repair.
+    let direct = "cat <<'END-X'\nbody\nEND-X\ngit stash show";
+    assert!(reaches(direct, "git stash show"), "{:?}", patterns(direct));
+}
+
+/// Inputs the checked parse refuses but tree-sitter parses cleanly: the
+/// best-effort guards keep reading them as they did before the check.
+/// (Two heredocs on one line, `cat <<A <<B`, fail the grammar's own parse
+/// too, so those guards never saw such input.)
+const UNCHECKED_SHAPES: [&str; 3] = [
+    "cat <<\"$X\"\nx\n$X\n",
+    "cat <<EOF\n`date`\nEOF\n",
+    "cat <<'END-X'\nEND-XY\nEND-X\n",
+];
+
+fn refused_only_by_the_check(command: &str) {
+    assert!(super::parse_checked(command).is_none(), "{command:?}");
+    assert!(super::parse_unchecked(command).is_some(), "{command:?}");
+}
+
+#[test]
+fn synthetic_load_guard_keeps_reading_inputs_the_checked_parse_refuses() {
+    for prefix in UNCHECKED_SHAPES {
+        let command = format!("{prefix}stress --cpu 4");
+        refused_only_by_the_check(&command);
+        assert!(
+            crate::bash_permissions::synthetic_load::is_synthetic_load(&command),
+            "{command:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn runon_guards_keep_reading_inputs_the_checked_parse_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().canonicalize().unwrap();
+    for prefix in UNCHECKED_SHAPES {
+        let command = format!("{prefix}cd '{}'", target.display());
+        refused_only_by_the_check(&command);
+        let targets = top_level_directory_targets(&command, Path::new("/"), &|_| true);
+        assert_eq!(
+            targets
+                .into_iter()
+                .map(|target| target.path)
+                .collect::<Vec<_>>(),
+            [target.clone()],
+            "{command:?}"
+        );
+
+        let file = target.join("out.txt");
+        let command = format!("{prefix}touch '{}'", file.display());
+        let writes =
+            crate::bash_permissions::writes::literal_write_targets(&command, &target, &|_| true);
+        assert_eq!(
+            writes.into_iter().map(|w| w.path).collect::<Vec<_>>(),
+            [file],
+            "{command:?}"
+        );
+    }
+}
+
+// Six bypasses found in review of an earlier version of this check: each
+// command runs `git stash show` under bash 5.2 while that version hid it.
+#[test]
+fn review_finding_cr_after_delimiter() {
+    never_hidden("cat <<END\r\nEND\r\ngit stash show\nEND\n");
+}
+#[test]
+fn review_finding_backslash_join_forms_terminator() {
+    never_hidden("cat <<END\nEN\\\nD\ngit stash show\nEND\n");
+}
+#[test]
+fn review_finding_delimiter_then_backslash_line() {
+    never_hidden("cat <<E\nE\\\n\ngit stash show\nE\n");
+}
+#[test]
+fn review_finding_expansion_with_space_in_delimiter() {
+    never_hidden("cat <<a${x:-b c}\na${x:-b c}\ngit stash show\na${x:-b\n");
+}
+#[test]
+fn review_finding_backtick_in_unquoted_body() {
+    never_hidden("cat <<EOF\nversion: `git stash show`\nEOF\n");
+}
+#[test]
+fn review_finding_backtick_closes_inside_heredoc_body() {
+    never_hidden("echo `cat <<E\n`\ngit stash show\nE\n`\n");
 }
