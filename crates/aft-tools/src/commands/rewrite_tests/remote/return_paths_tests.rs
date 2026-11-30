@@ -1,6 +1,41 @@
 use super::*;
 
 #[tokio::test]
+async fn runon_windows_with_return_paths_submits_and_copies_back() {
+    const REQUESTED: &[&str] = &["dist/app.exe", "dist/absent.txt"];
+    let daemon = aft_engine::test_bridge::bash_remote::remote_wire::daemon_with_capabilities(
+        Script::ReturnVectorReporting {
+            vector: "failed-missing",
+            paths: REQUESTED,
+            changed: REQUESTED,
+            acknowledge_windows: true,
+        },
+        &[
+            "exec-remote/v1",
+            "exec-remote-return/v2",
+            "exec-remote-windows/v1",
+        ],
+        1,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = restarted_context(dir.path());
+    let mut call = return_call(REQUESTED);
+    call["runon"] = serde_json::json!("windows");
+    let (reply, _) = orchestrated_reply(&ctx, &daemon, call).await;
+    assert!(reply.success, "{reply:?}");
+
+    let runs = exec_runs(&daemon);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["platform"], "windows");
+    assert_eq!(runs[0]["return_paths"], serde_json::json!(REQUESTED));
+    assert_eq!(runs[0]["return_chunked"], true);
+    assert_eq!(runs[0]["return_max_bytes"], 10_485_760);
+    assert_eq!(fs::read(dir.path().join("dist/app.exe")).unwrap(), b"hello");
+    assert!(!dir.path().join("dist/absent.txt").exists());
+}
+
+#[tokio::test]
 async fn runon_return_paths_can_copy_back_outside_cwd_but_inside_the_checkout() {
     const CAPTURE: &str = ".cortexkit/internal-docs/research/x/captures/a.png";
     const REQUESTED: &[&str] = &[
@@ -12,6 +47,7 @@ async fn runon_return_paths_can_copy_back_outside_cwd_but_inside_the_checkout() 
             vector: "failed-missing",
             paths: REQUESTED,
             changed: &[CAPTURE, "rune/dist/absent.txt", "rune/other.txt"],
+            acknowledge_windows: false,
         },
         RETURN_CLAIMS,
         1,

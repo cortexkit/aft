@@ -948,14 +948,6 @@ fn attach_return_paths(
                 .into(),
         ));
     };
-    // ck-motor's Windows runners do not copy files back, and the demand
-    // already names the platform, so refuse before anything is submitted.
-    if launch.requested_platform == Some(crate::exec_remote::types::Platform::Windows) {
-        return Err(refused(
-            "return_paths refused: return_paths is not supported on Windows runners; the command did not run"
-                .into(),
-        ));
-    }
     // The runner copies the checkout containing workdir, which may be a linked
     // worktree outside the session's project. Containment still applies even
     // when the session permits other tools to write outside its project.

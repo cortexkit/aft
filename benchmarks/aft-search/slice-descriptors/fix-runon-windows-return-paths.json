@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "bash runon only: a Windows job may now carry return_paths (ck-motor's Windows runners return files since 31 Oct). No search code or ranking input changes."
+}
