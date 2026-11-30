@@ -159,6 +159,11 @@ fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
 /// grammar reads as plain text there: in a `#` or `%` pattern, and inside
 /// single quotes in a default value in a heredoc body or a double-quoted
 /// string. The command in such a substitution would never reach its rules.
+///
+/// A `$((` that closes with an adjacent `))` needs no node: it is
+/// arithmetic, not a command substitution. The bytes inside it are still
+/// checked by the same rule, so a `$(` or backtick nested in the arithmetic
+/// still needs its node.
 fn substitutions_visible(source: &str, tree: &Tree) -> bool {
     let nodes = preorder(tree.root_node());
     let mut opens = HashSet::new();
@@ -182,11 +187,33 @@ fn substitutions_visible(source: &str, tree: &Tree) -> bool {
             let start = node.start_byte();
             let text = &source.as_bytes()[start..node.end_byte()];
             (0..text.len()).all(|at| match &text[at..] {
-                [b'$' | b'<' | b'>', b'(', ..] => opens.contains(&(start + at)),
+                [b'$' | b'<' | b'>', b'(', ..] if opens.contains(&(start + at)) => true,
+                [b'$', b'(', b'(', inside @ ..] => closes_as_arithmetic(inside),
+                [b'$' | b'<' | b'>', b'(', ..] => false,
                 [b'`', ..] => backticks.contains(&(start + at)),
                 _ => true,
             })
         })
+}
+
+/// Whether the text after a `$((` closes it with an adjacent `))` at the
+/// matching depth, which makes it arithmetic for bash rather than a command
+/// substitution holding a subshell. A quote, backslash or backtick before
+/// that point answers no: bash skips quoted and backtick-wrapped parentheses
+/// when matching, and this count does not, so such text is left to the
+/// substitution rule (and fails closed without a node).
+fn closes_as_arithmetic(inside: &[u8]) -> bool {
+    let mut depth = 0usize;
+    for (at, byte) in inside.iter().enumerate() {
+        match byte {
+            b'\'' | b'"' | b'\\' | b'`' => return false,
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b')' => return inside.get(at + 1) == Some(&b')'),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether every byte of `source` is one the shell model handles exactly:

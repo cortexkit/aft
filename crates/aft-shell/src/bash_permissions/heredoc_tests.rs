@@ -718,3 +718,53 @@ fn depth_far_past_cap_never_overflows_the_stack() {
         }
     });
 }
+
+/// Ordinary arithmetic in subscripts, offsets and replacements: bash runs no
+/// command for a `$((` that closes as `))`, so no substitution node is needed.
+const ARITHMETIC_IN_EXPANSIONS: [&str; 6] = [
+    "echo \"${arr[$((i+1))]}\"; git stash show",
+    "echo \"${@:$((OPTIND))}\"; git stash show",
+    "echo ${x:$((n))}; git stash show",
+    "echo ${x:0:$(( (n + 1) * 2 ))}; git stash show",
+    "echo ${x/a/$((n))}; git stash show",
+    "cat <<E\n${arr[$((i+1))]}\nE\ngit stash show",
+];
+
+#[test]
+fn arithmetic_inside_an_expansion_needs_no_substitution_node() {
+    for command in ARITHMETIC_IN_EXPANSIONS {
+        assert!(
+            reaches(command, "git stash show"),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+}
+
+#[test]
+fn substitution_nested_in_expansion_arithmetic_is_never_hidden() {
+    // Bash runs `git stash show` in each of these commands. Inside arithmetic that closes as `))`
+    // the nested `$(` or backtick still needs its own node; a `$((` that
+    // does not close as `))` is a command substitution holding a subshell.
+    for command in [
+        "echo ${x:$((1+$(git stash show)))}",
+        "echo \"${x:$((1+$(git stash show)))}\"",
+        "echo ${PATH#$((1+$(git stash show)))}",
+        "echo ${x:$((1+`git stash show`))}",
+        "echo ${PATH#$((git stash show) )}",
+        "echo ${PATH#$((git stash show); (true))}",
+        "echo ${PATH#$((git stash show)\n)}",
+    ] {
+        never_hidden(command);
+    }
+    for command in [
+        "echo ${PATH#$((1+$(git stash show)))}",
+        "echo ${PATH#$((git stash show) )}",
+    ] {
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+}
