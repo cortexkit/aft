@@ -14,7 +14,8 @@ pub use remote::{handle_with_policy, rendered_status};
 
 pub use crate::commands::configure::{
     configure_unit_records_for_root, gate_configure_commit_for_test,
-    gate_configure_tail_stage_for_test, ConfigureTailStageGateGuard, ConfigureUnitRecord,
+    gate_configure_tail_stage_for_test, gate_configure_tail_stage_until_released_for_test,
+    ConfigureTailStageGateGuard, ConfigureUnitRecord,
 };
 pub use crate::commands::delete_file::install_delete_gate_for_test;
 pub use crate::commands::inspect::{

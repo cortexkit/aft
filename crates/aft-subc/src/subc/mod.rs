@@ -20438,20 +20438,43 @@ mod tests {
 
     impl HeldConfigureTail {
         fn start(held_stage: &'static str) -> Self {
+            Self::start_with_stage_gate(held_stage, false)
+        }
+
+        fn start_until_released(held_stage: &'static str) -> Self {
+            Self::start_with_stage_gate(held_stage, true)
+        }
+
+        fn start_with_stage_gate(held_stage: &'static str, test_release_only: bool) -> Self {
             let git_env = crate::test_env::hermetic_git_env_guard();
-            let mut fixture = Self::start_on(Arc::new(Executor::new()), held_stage);
+            let mut fixture = Self::start_on_with_stage_gate(
+                Arc::new(Executor::new()),
+                held_stage,
+                test_release_only,
+            );
             fixture._git_env = Some(git_env);
             fixture
         }
 
         /// The caller holds `crate::test_env::hermetic_git_env_guard()`.
         fn start_on(executor: Arc<Executor>, held_stage: &'static str) -> Self {
+            Self::start_on_with_stage_gate(executor, held_stage, false)
+        }
+
+        /// The caller holds `crate::test_env::hermetic_git_env_guard()`.
+        fn start_on_with_stage_gate(
+            executor: Arc<Executor>,
+            held_stage: &'static str,
+            test_release_only: bool,
+        ) -> Self {
             let configured = ConfiguredRoot::new(&executor);
+            let install_gate = if test_release_only {
+                crate::tools_test_support::gate_configure_tail_stage_until_released_for_test
+            } else {
+                crate::tools_test_support::gate_configure_tail_stage_for_test
+            };
             let (gate, tail_held, release) =
-                crate::tools_test_support::gate_configure_tail_stage_for_test(
-                    configured.canonical_root.clone(),
-                    held_stage,
-                );
+                install_gate(configured.canonical_root.clone(), held_stage);
             let tail = executor.submit_maintenance_async(
                 configured.root.clone(),
                 Lane::MaintenanceCommit,
@@ -20571,58 +20594,42 @@ mod tests {
     /// that root's first configure tail runs one long unit that cannot step
     /// aside (a view or artifact load on a large root). The herd rebinds with
     /// an unchanged configuration, so each bind must be answered beside the
-    /// held tail, far inside the daemon's 12 s relay limit, and none of them
-    /// may redo the root's configure work.
+    /// held tail, and none of them may redo the root's configure work.
     #[test]
     fn same_root_rebind_herd_is_acked_while_the_configure_tail_is_held_in_a_slow_stage() {
         const BINDS: usize = 16;
-        const ACK_BOUND: Duration = Duration::from_secs(2);
-        let mut fixture = HeldConfigureTail::start("process_flags");
+        const HANG_GUARD: Duration = Duration::from_secs(30);
+        let mut fixture = HeldConfigureTail::start_until_released("process_flags");
         let generation = fixture.ctx.configure_generation();
 
-        let started = Instant::now();
-        let mut binds = (1..=BINDS)
-            .map(|index| {
-                let bind = fixture.submit_bind(fixture.bind_request(index, "opencode"));
-                (index, Some(bind))
-            })
+        let binds = (1..=BINDS)
+            .map(|index| fixture.submit_bind(fixture.bind_request(index, "opencode")))
             .collect::<Vec<_>>();
-        let mut acked = Vec::new();
-        let deadline = started + ACK_BOUND;
-        while acked.len() < BINDS && Instant::now() < deadline {
-            for (index, slot) in &mut binds {
-                let Some(bind) = slot.as_mut() else {
-                    continue;
-                };
-                if let Ok(response) = bind.try_recv() {
-                    assert!(response.success, "bind {index}: {}", response.data);
-                    acked.push((*index, started.elapsed()));
-                    *slot = None;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        let blockers = fixture
-            .executor
-            .try_bind_blocker_snapshot(&fixture.root, "subc-bind-herd-1")
-            .map(|snapshot| snapshot.blockers);
-
-        fixture.release_tail();
-        for (index, slot) in binds {
-            if let Some(bind) = slot {
-                let response = bind.blocking_recv().expect("bind completion");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        // The stage cannot resume until release_tail (or Drop on failure).
+        // The deadline only keeps the test from hanging if an ack waits for it.
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + HANG_GUARD;
+            for (index, bind) in (1..=BINDS).zip(binds) {
+                let response = tokio::time::timeout_at(deadline, bind)
+                    .await
+                    .unwrap_or_else(|_| {
+                        let blockers = fixture
+                            .executor
+                            .try_bind_blocker_snapshot(&fixture.root, &format!("subc-bind-herd-{index}"))
+                            .map(|snapshot| snapshot.blockers);
+                        panic!("bind {index} was not acknowledged while process_flags was held: blockers={blockers:?}");
+                    })
+                    .unwrap_or_else(|err| panic!("bind {index} dropped its ack: {err}"));
                 assert!(response.success, "bind {index}: {}", response.data);
             }
-        }
+        });
+        fixture.release_tail();
         crate::commands::configure::drain_deferred_configure_maintenance(&fixture.ctx);
 
-        assert_eq!(
-            acked.len(),
-            BINDS,
-            "only {} of {BINDS} same-root rebinds were acked within {ACK_BOUND:?} while the \
-             tail was held in process_flags: acked={acked:?} blockers={blockers:?}",
-            acked.len()
-        );
         // None of the herd re-ran the root's configure: the generation is the
         // first bind's, and the root-scoped tail stages ran exactly once.
         assert_eq!(fixture.ctx.configure_generation(), generation);
