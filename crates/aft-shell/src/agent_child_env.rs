@@ -2601,7 +2601,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn configure_maintenance_refreshes_stale_gh_links_and_removes_disabled_entries() {
+    fn configure_maintenance_keeps_the_gh_entry_for_workers_when_main_opts_out() {
         let temp = tempfile::tempdir().unwrap();
         let first = temp.path().join("aft-first");
         let second = temp.path().join("aft-second");
@@ -2625,7 +2625,32 @@ mod tests {
 
         config.github.shim = false;
         maintain(&config, temp.path()).unwrap();
-        assert!(fs::symlink_metadata(entry).is_err());
+        assert_eq!(
+            fs::read_link(&entry).unwrap(),
+            *config.gh_shim.binary_path.as_ref().unwrap()
+        );
+
+        let mut worker = HashMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        let mut main = worker.clone();
+        crate::sandbox_spawn::with_worker_jail(true, || {
+            inject(&config, temp.path(), &mut worker, Some("main-only-ticket"))
+        })
+        .unwrap();
+        let output = Command::new("/bin/sh")
+            .args(["-c", "command -v gh"])
+            .env("PATH", &worker["PATH"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            entry.to_str().unwrap()
+        );
+        assert!(!worker.contains_key(crate::gh_shim_paths::GH_SHIM_TICKET_ENV));
+
+        inject(&config, temp.path(), &mut main, None).unwrap();
+        assert_eq!(main["PATH"], "/usr/bin:/bin");
+        assert!(!main.contains_key(crate::gh_shim_paths::GH_SHIM_ENABLED_ENV));
     }
 
     #[cfg(unix)]

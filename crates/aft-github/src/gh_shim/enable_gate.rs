@@ -116,4 +116,63 @@ mod tests {
         ));
         assert!(!switched_off(Some(r#"{"github":{"shim":true}}"#), None));
     }
+
+    #[test]
+    fn worker_native_gh_is_refused_regardless_of_the_user_setting() {
+        use std::{fs, process::Command};
+
+        use crate::gh_shim::{native_guard, run_with_native, REFUSAL_EXIT_STATUS};
+
+        const CHILD: &str = "AFT_TEST_WORKER_SHIM_CONFIG_CASE";
+        if let Ok(case) = std::env::var(CHILD) {
+            let path = crate::subc_config::cortexkit_user_config_path().unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            match case.as_str() {
+                "off" => fs::write(path, r#"{"github":{"shim":false}}"#).unwrap(),
+                "missing-key" => fs::write(path, "{}").unwrap(),
+                "missing-file" => assert!(!path.exists()),
+                "unreadable" => fs::create_dir(path).unwrap(),
+                "on" => fs::write(path, r#"{"github":{"shim":true}}"#).unwrap(),
+                _ => unreachable!(),
+            }
+
+            let status = run_with_native(
+                &["version".into()],
+                |guard, args| {
+                    assert!(guard.is_some(), "worker took the operator opt-out path");
+                    native_guard::delegate(guard, args)
+                },
+                |_, _, _, _| panic!("version cannot use the worker read broker"),
+            );
+            assert_eq!(status, REFUSAL_EXIT_STATUS);
+            return;
+        }
+
+        for case in ["off", "missing-key", "missing-file", "unreadable", "on"] {
+            let home = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gh_shim::enable_gate::tests::worker_native_gh_is_refused_regardless_of_the_user_setting",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join("config"))
+                .env(crate::gh_shim::GH_SHIM_STATE_DIR_ENV, home.path().join("state"))
+                .env(crate::gh_shim_paths::GH_SHIM_WORKER_ENV, "1")
+                .env(CHILD, case)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{case}: {stdout}\n{stderr}");
+            assert!(stdout.contains("1 passed"), "{case}: {stdout}");
+            assert!(
+                stderr.contains("gh_shim_worker_native_gh"),
+                "{case}: {stderr}"
+            );
+        }
+    }
 }
