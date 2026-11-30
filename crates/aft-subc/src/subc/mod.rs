@@ -14651,6 +14651,9 @@ mod tests {
 
     #[test]
     fn subc_startup_takes_storage_lease_before_connecting() {
+        use aft_base::cache_location::with_legacy_daemon_processes_for_test;
+        use aft_engine::test_bridge::search_misc::root_cache::acquire_cache_cleanup_lease;
+
         let temp = tempfile::tempdir().unwrap();
         let storage = temp.path().join("storage");
         crate::private_storage::create_dir_all(&storage).unwrap();
@@ -14661,9 +14664,13 @@ mod tests {
                 ..Default::default()
             },
         ));
-        let cleanup =
-            aft_engine::test_bridge::search_misc::root_cache::acquire_cache_cleanup_lease(&storage)
-                .unwrap();
+        // Only the exclusive cleanup lease scans for older daemons. Startup takes the shared lease.
+        let acquire_cleanup_lease = || {
+            with_legacy_daemon_processes_for_test(String::new(), || {
+                acquire_cache_cleanup_lease(&storage).unwrap()
+            })
+        };
+        let cleanup = acquire_cleanup_lease();
         let result = run_subc_mode(
             &temp.path().join("missing-connection.json"),
             Arc::clone(&ctx),
@@ -14688,8 +14695,7 @@ mod tests {
             "{result:?}"
         );
         // Failed attachment must release the daemon lease too.
-        aft_engine::test_bridge::search_misc::root_cache::acquire_cache_cleanup_lease(&storage)
-            .unwrap();
+        drop(acquire_cleanup_lease());
     }
 
     #[test]
