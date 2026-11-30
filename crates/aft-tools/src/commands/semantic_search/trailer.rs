@@ -4,6 +4,23 @@ use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
 use super::paging::{SearchPage, StopState};
 
+/// Distinguish a backend warming up from other pauses in the semantic footer.
+pub(super) fn paused_backend_detail(
+    backend: &crate::context::EmbeddingBackendHealthSnapshot,
+) -> String {
+    if backend.pause_cause == Some(crate::synapse_embed::PauseCause::WarmingUp) {
+        let now = crate::semantic_index::unix_millis_now();
+        super::warming_up_embedding_detail(
+            backend
+                .paused_until_ms
+                .filter(|until| *until > now)
+                .map(|until| until - now),
+        )
+    } else {
+        super::PAUSED_EMBEDDING_DETAIL.to_string()
+    }
+}
+
 pub const SEARCH_NARROW_FIELDS: &[&str] = &["offset", "topK", "path", "includeTests"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

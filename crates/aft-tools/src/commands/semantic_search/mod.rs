@@ -1744,8 +1744,15 @@ impl SearchLaneStatus {
                 {
                     let backend = ctx.semantic_backend_health_snapshot();
                     if !backend.available && backend.paused_until_ms.is_some() {
-                        return paused_backend_detail(&backend);
+                        return trailer::paused_backend_detail(&backend);
                     }
+                }
+                if name == "semantic"
+                    && lane.effective == IndexEffective::Unavailable
+                    && lane.unavailable_reason.as_deref()
+                        == Some(crate::feature_status::cause::RUNTIME_NOT_OBSERVED)
+                {
+                    return "semantic: no index ready or building for this project; open it in a main session or use grep".into();
                 }
                 let state = lane.readiness_label();
                 let state = if name == "semantic" {
@@ -8385,23 +8392,6 @@ fn warming_up_embedding_detail(ready_in_ms: Option<u64>) -> String {
     }
 }
 
-/// The detail for a backend health snapshot that records a pause: a warm-up
-/// names itself and when it should end, every other pause keeps the paused
-/// sentence.
-fn paused_backend_detail(backend: &crate::context::EmbeddingBackendHealthSnapshot) -> String {
-    if backend.pause_cause == Some(crate::synapse_embed::PauseCause::WarmingUp) {
-        let now = crate::semantic_index::unix_millis_now();
-        warming_up_embedding_detail(
-            backend
-                .paused_until_ms
-                .filter(|until| *until > now)
-                .map(|until| until - now),
-        )
-    } else {
-        PAUSED_EMBEDDING_DETAIL.to_string()
-    }
-}
-
 fn classify_embed_query_error(error: &str) -> ClassifiedEmbedQueryError {
     if let Some(pause) = crate::synapse_embed::LanePause::from_error(error) {
         if pause.cause == crate::synapse_embed::PauseCause::WarmingUp {
@@ -8922,7 +8912,7 @@ fn semantic_lane_state(
     // embedding refused by the same pause, and no backend probe is started.
     let backend = ctx.semantic_backend_health_snapshot();
     if !backend.available && backend.paused_until_ms.is_some() {
-        let detail = paused_backend_detail(&backend);
+        let detail = trailer::paused_backend_detail(&backend);
         return SemanticLaneState {
             semantic_status: "unavailable",
             backend_unavailable: None,
@@ -13111,6 +13101,25 @@ mod tests {
         let response = lanes.refusal("loading-text", &ctx).unwrap();
         let rendered = crate::subc_format::format_response("search", &response, false);
         assert!(rendered.contains("semantic: loading"), "{rendered}");
+    }
+
+    #[test]
+    fn ckdesk_search_runtime_not_observed_keeps_reason_but_explains_it_in_text() {
+        let project = tempfile::tempdir().unwrap();
+        let ctx = test_context(project.path());
+        let lanes = SearchLaneStatus {
+            trigram: IndexObservation::building(),
+            semantic: IndexObservation::unavailable("runtime_not_observed"),
+            semantic_reload_started: false,
+        };
+        let response = lanes.refusal("lane-text", &ctx).unwrap();
+        assert_eq!(
+            response.data["lanes"]["semantic"]["reason"],
+            "runtime_not_observed"
+        );
+        let rendered = crate::subc_format::format_response("search", &response, false);
+        let footer = rendered.lines().find(|line| line.starts_with("semantic: "));
+        assert_eq!(footer, Some("semantic: no index ready or building for this project; open it in a main session or use grep"));
     }
 
     #[test]
