@@ -884,6 +884,7 @@ fn conservative_powershell_permission_asks(
         patterns: vec![command.to_string()],
         always: Vec::new(),
         reason: None,
+        unreadable: false,
         targets: Vec::new(),
     }]
 }
@@ -1787,6 +1788,7 @@ mod tests {
             patterns: vec![folder.clone()],
             always: vec![folder.clone()],
             reason: None,
+            unreadable: false,
             targets: vec![target],
         };
         let serialized = serde_json::to_value(&ask).unwrap();
