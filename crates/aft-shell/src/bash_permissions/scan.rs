@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::PermissionScanHost;
 
@@ -267,13 +267,11 @@ fn parse_failed_ask() -> PermissionAsk {
 
 /// The permission scanner and worker load guard share the same bash grammar
 /// and definition of a successful parse, but choose their own failure policy.
+/// A parse succeeds only when every heredoc ends where the shell ends it; see
+/// [`super::heredoc`]. The returned tree may come from a same-length copy of
+/// `command`, so read node text from `command`, never from the tree.
 pub(super) fn parse_tree(command: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .ok()?;
-    let tree = parser.parse(command, None)?;
-    (!tree.root_node().has_error()).then_some(tree)
+    super::heredoc::parse_checked(command)
 }
 
 pub(super) fn collect_commands<'tree>(node: Node<'tree>, out: &mut Vec<Node<'tree>>) {
