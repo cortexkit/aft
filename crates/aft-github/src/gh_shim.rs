@@ -839,8 +839,7 @@ fn run_with_native(
         print_self_report(&paths, status_audit_requested(args));
         return 0;
     }
-    // Opting out skips shim governance, not the native-gh restriction on workers.
-    if shim_disabled_by_operator() {
+    if enable_gate::operator_disabled() {
         return native_dispatch(None, args);
     }
     let manifest_guard = manifest_guard::ManifestGuard::new(&paths);
@@ -1515,12 +1514,6 @@ impl WriteTarget {
             Self::Undetermined(_) => None,
         }
     }
-}
-
-/// Same gate as the rung `gh --status` reports: the shim is on only in a shell
-/// AFT launched as governed, or with `github.shim: true` in user settings.
-fn shim_disabled_by_operator() -> bool {
-    enable_gate::shim_switched_off(read_user_config_doc().as_deref())
 }
 
 /// The write in `args` when no signed binding covers what it targets.
@@ -7526,7 +7519,7 @@ fn build_self_report(paths: &StatePaths, full_audit: bool) -> SelfReport {
     // When the operator hard-off is set, the shim is byte-transparent passthrough
     // and never probes the daemon or catalog, so the status report reflects that
     // disabled determination instead of whatever stale rung/manifest cache exists.
-    let disabled = enable_gate::shim_switched_off(read_user_config_doc().as_deref());
+    let disabled = enable_gate::operator_disabled();
     let (cached_manifest, last_rung) = if disabled {
         (disabled_manifest_report(), disabled_last_rung_report())
     } else {

@@ -641,11 +641,31 @@ fn managed_git_hook_contents(hook_name: &str) -> String {
         .replace("@PRE_DISPATCH@", pre_dispatch)
 }
 
-/// Refresh files selected by the resolved configuration. This runs during
-/// configure and is also cheap enough to repair a stale entry immediately
-/// before a child spawn.
+/// Refresh managed files during configure or immediately before a child spawn.
+/// Opting out only affects main-agent PATH; never unlink the shared `gh` entry
+/// because workers depend on it regardless of the main-agent setting.
 pub fn maintain(config: &Config, storage_root: &Path) -> Result<(), String> {
     maintain_with_probe(config, storage_root, probe_gh_shim_binary)
+}
+
+#[cfg(unix)]
+pub(crate) fn managed_sandbox_paths(
+    config: &Config,
+    storage_root: &Path,
+    worker: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    let use_shim = config.github.shim || worker;
+    if use_shim {
+        paths.push(crate::pinned_executable::shims_dir(storage_root));
+    }
+    if config.git.co_author != "off" {
+        paths.push(managed_git_hooks_dir(storage_root));
+    }
+    if use_shim || config.git.co_author == "auto" {
+        paths.push(shim_binary(config)?);
+    }
+    Ok(paths)
 }
 
 fn maintain_with_probe(
@@ -654,7 +674,7 @@ fn maintain_with_probe(
     probe: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let shims_dir = crate::pinned_executable::shims_dir(storage_root);
-    if config.github.shim {
+    if config.github.shim || crate::sandbox_spawn::worker_jail_active() {
         let binary = shim_binary(config)?;
         match reject_self_referential_pin(&binary, &shims_dir).and_then(|()| probe(&binary)) {
             Ok(()) => ensure_gh_entry(&shims_dir, &binary)?,
@@ -668,8 +688,6 @@ fn maintain_with_probe(
                 }
             }
         }
-    } else {
-        remove_gh_entry(&shims_dir)?;
     }
 
     if config.git.co_author != "off" {
@@ -867,6 +885,8 @@ pub fn inject(
     }
 
     let gh_enabled = config.github.shim;
+    let worker = crate::sandbox_spawn::worker_jail_active();
+    let use_shim = gh_enabled || worker;
     scrub_shim_launch_environment(environment, cfg!(windows));
     if gh_enabled {
         crate::gh_shim::manifest_sync::activate_for_launch();
@@ -875,14 +895,14 @@ pub fn inject(
         }
     }
     environment.remove(crate::gh_shim_paths::GH_SHIM_WORKER_ENV);
-    if crate::sandbox_spawn::worker_jail_active() {
+    if worker {
         environment.insert(
             crate::gh_shim_paths::GH_SHIM_WORKER_ENV.to_string(),
             "1".to_string(),
         );
     }
     environment.remove(crate::gh_shim_paths::GH_SHIM_TICKET_ENV);
-    if gh_enabled && !crate::sandbox_spawn::worker_jail_active() {
+    if gh_enabled && !worker {
         if let Some(ticket) = gh_shim_ticket {
             environment.insert(
                 crate::gh_shim_paths::GH_SHIM_TICKET_ENV.to_string(),
@@ -895,16 +915,14 @@ pub fn inject(
     environment.remove(GH_SHIM_BINARY_ENV);
 
     // The inherited environment may already carry governance markers injected
-    // by an OUTER daemon (agents spawn daemons in tests and tooling). Each
-    // feature owns its markers in both directions: when disabled here, strip
-    // what a parent injected so this process's children reflect THIS gate.
+    // by an outer daemon. Strip those markers unless this launch itself needs
+    // them, so a main-agent opt-out keeps the managed shim off its PATH.
     // Only self-identifying values are removed - user-owned GIT_CONFIG_* is
     // untouched unless it provably points at an AFT-generated hooks dir.
     // The enable marker must describe this daemon's resolved config, never an
-    // outer daemon's, so it is dropped here and set again below only when this
-    // child gets the shim on its PATH.
+    // outer daemon's. Workers use their own marker and jail canary instead.
     environment.remove(crate::gh_shim_paths::GH_SHIM_ENABLED_ENV);
-    if !gh_enabled {
+    if !use_shim {
         if let Some(stale_shims) = environment.remove(GH_SHIMS_DIR_ENV) {
             if let Some(inherited) = environment.get("PATH").map(OsString::from) {
                 let stale = PathBuf::from(&stale_shims);
@@ -921,7 +939,7 @@ pub fn inject(
         environment.remove(GIT_CO_AUTHOR_ENV);
         remove_managed_git_config(environment, storage_root);
     }
-    if !gh_enabled && !co_author_enabled {
+    if !use_shim && !co_author_enabled {
         return Ok(());
     }
 
@@ -948,15 +966,13 @@ pub fn inject(
             explicit.to_string_lossy().into_owned(),
         );
     }
-    if gh_enabled {
+    if use_shim {
         maintain(config, storage_root)?;
     } else {
-        // A live switch-off controls future children. Do not remove the shared
-        // shim entry from the PATH of a child launched while it was enabled.
         ensure_git_hooks(storage_root)?;
     }
 
-    if gh_enabled {
+    if use_shim {
         let shims_dir = crate::pinned_executable::shims_dir(storage_root);
         let inherited = environment
             .get("PATH")
@@ -971,10 +987,12 @@ pub fn inject(
             GH_SHIMS_DIR_ENV.to_string(),
             shims_dir.to_string_lossy().into_owned(),
         );
-        environment.insert(
-            crate::gh_shim_paths::GH_SHIM_ENABLED_ENV.to_string(),
-            "1".to_string(),
-        );
+        if gh_enabled {
+            environment.insert(
+                crate::gh_shim_paths::GH_SHIM_ENABLED_ENV.to_string(),
+                "1".to_string(),
+            );
+        }
     }
 
     if co_author_enabled {
@@ -1995,37 +2013,6 @@ fn ensure_refusing_gh_entry(shims_dir: &Path) -> Result<(), String> {
     ensure_refusing_windows_gh_entries(shims_dir)
 }
 
-fn remove_gh_entry(shims_dir: &Path) -> Result<(), String> {
-    for name in ["gh", "gh.cmd"] {
-        let entry = shims_dir.join(name);
-        match fs::remove_file(&entry) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "failed to remove disabled gh shim entry {}: {error}",
-                    entry.display()
-                ));
-            }
-        }
-    }
-    match fs::remove_dir(shims_dir) {
-        Ok(()) => Ok(()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-            ) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(format!(
-            "failed to remove empty gh shim directory {}: {error}",
-            shims_dir.display()
-        )),
-    }
-}
-
 /// Repair one dispatcher in an existing hook set. An intact hook is left
 /// completely untouched (no write, no chmod), so a verified set never looks
 /// like new content to a platform scanner. A replacement is made executable
@@ -2608,6 +2595,7 @@ mod tests {
         write_self_reporting_shim(&first);
         write_self_reporting_shim(&second);
         let mut config = Config::default();
+        config.github.shim = true;
         config.gh_shim.binary_path = Some(first);
         maintain(&config, temp.path()).unwrap();
         let entry = temp.path().join("shims/gh");

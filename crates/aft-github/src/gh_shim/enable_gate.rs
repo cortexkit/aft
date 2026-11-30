@@ -1,13 +1,14 @@
 //! The shim's operator on/off gate.
 //!
-//! Two sources can say whether the shim is on. The daemon resolves the full
-//! configuration for the harness that launched the child, including any
+//! For main-agent shells, two sources can say whether the shim is on. The daemon
+//! resolves the full configuration for the harness that launched the child, including any
 //! `harnesses.<name>.github.shim` override, and puts the shim on the child's
 //! `PATH` only when that resolved value is on; it then marks the child with
 //! `AFT_GH_SHIM_ENABLED=1`. Without that marker (a shim started outside an AFT
 //! child), the shim falls back to reading the raw user file, which only knows
 //! the top-level keys. With neither a marker nor a setting that enables it,
-//! the shim is off.
+//! the shim is off. Worker shells never honor that opt-out: they must not
+//! fall back to the operator's `gh`.
 //!
 //! The marker can only turn the shim on. The child's own shell can set any
 //! variable, so a value other than `1` is ignored rather than treated as "off":
@@ -17,10 +18,23 @@ use std::ffi::OsStr;
 
 use serde_json::Value;
 
+pub(super) fn operator_disabled() -> bool {
+    !worker_shell()
+        && !launched_enabled()
+        && !super::read_user_config_doc()
+            .as_deref()
+            .is_some_and(gh_shim_enabled_from_config_doc)
+}
+
 /// True when the shim must behave as operator-disabled (byte-transparent
 /// pass-through to the real `gh`).
 pub(super) fn shim_switched_off(config_doc: Option<&str>) -> bool {
-    switched_off(config_doc, launch_marker().as_deref())
+    !worker_shell() && switched_off(config_doc, launch_marker().as_deref())
+}
+
+fn worker_shell() -> bool {
+    let signals = super::native_guard::ShellSignals::from_process();
+    signals.sandboxed || signals.worker_marked
 }
 
 fn launch_marker() -> Option<std::ffi::OsString> {
