@@ -43,6 +43,18 @@ fn configure_background_for_harness(
     session: &str,
     harness: &str,
 ) {
+    configure_background_with_config(aft, project, storage, session, harness, json!({}));
+}
+
+fn configure_background_with_config(
+    aft: &mut AftProcess,
+    project: &Path,
+    storage: &Path,
+    session: &str,
+    harness: &str,
+    mut config: Value,
+) {
+    config["bash"] = json!({ "rewrite": false, "compress": false, "background": true });
     let response = aft.send(
         &json!({
             "id": format!("cfg-{session}"),
@@ -51,14 +63,23 @@ fn configure_background_for_harness(
             "harness": harness,
             "project_root": project,
             "storage_dir": storage,
-            "config": user_config(serde_json::json!({
-                "bash": { "rewrite": false, "compress": false, "background": true }
-            })),
+            "config": user_config(config),
             "max_background_bash_tasks": 32,
         })
         .to_string(),
     );
     assert_eq!(response["success"], true, "configure failed: {response:?}");
+}
+
+fn configure_background_with_ticket(aft: &mut AftProcess, project: &Path, storage: &Path) {
+    configure_background_with_config(
+        aft,
+        project,
+        storage,
+        SESSION,
+        "opencode",
+        json!({ "github": { "shim": true } }),
+    );
 }
 
 fn configure_background_without_storage(aft: &mut AftProcess, project: &Path, session: &str) {
@@ -4122,7 +4143,7 @@ fn redaction_replay_shows_ticket_only_output_without_exposing_ticket() {
         crate::test_helpers::test_gate::gate_exists(&shell_quote_path(&release), "sleep 0.05"),
     );
     let mut owner = AftProcess::spawn();
-    configure_background(&mut owner, project.path(), storage.path(), SESSION);
+    configure_background_with_ticket(&mut owner, project.path(), storage.path());
     let id = spawn_redaction_task(&mut owner, &command, json!({}));
     wait_for_status(&mut owner, SESSION, &id, "running");
     wait_for_path(&ticket_path);
@@ -4140,7 +4161,7 @@ fn redaction_replay_shows_ticket_only_output_without_exposing_ticket() {
     sigkill_aft(owner);
 
     let mut restored = AftProcess::spawn();
-    configure_background(&mut restored, project.path(), storage.path(), SESSION);
+    configure_background_with_ticket(&mut restored, project.path(), storage.path());
     drop(release_guard);
     wait_for_status(&mut restored, SESSION, &id, "completed");
     let drained = drain(&mut restored, SESSION);
@@ -4171,7 +4192,7 @@ fn redaction_replay_rebuilds_long_classifier_secret_after_preview_cut() {
         crate::test_helpers::test_gate::gate_exists(&shell_quote_path(&release), "sleep 0.05"),
     );
     let mut owner = AftProcess::spawn();
-    configure_background(&mut owner, project.path(), storage.path(), SESSION);
+    configure_background_with_ticket(&mut owner, project.path(), storage.path());
     let id = spawn_redaction_task(
         &mut owner,
         &command,
@@ -4187,7 +4208,7 @@ fn redaction_replay_rebuilds_long_classifier_secret_after_preview_cut() {
     sigkill_aft(owner);
 
     let mut restored = AftProcess::spawn();
-    configure_background(&mut restored, project.path(), storage.path(), SESSION);
+    configure_background_with_ticket(&mut restored, project.path(), storage.path());
     drop(release_guard);
     wait_for_status(&mut restored, SESSION, &id, "completed");
     let drained = drain(&mut restored, SESSION);
@@ -4321,7 +4342,7 @@ fn redaction_replay_shows_new_output_with_only_revoked_ticket() {
     let release = project.path().join("release-ordinary");
     let release_guard = ReleaseOnDrop::new(release.clone());
     let mut owner = AftProcess::spawn();
-    configure_background(&mut owner, project.path(), storage.path(), SESSION);
+    configure_background_with_ticket(&mut owner, project.path(), storage.path());
     let command = format!(
         "{}; printf 'ordinary post-restart output\\n'",
         crate::test_helpers::test_gate::gate_exists(&shell_quote_path(&release), "sleep 0.05"),
@@ -4339,7 +4360,7 @@ fn redaction_replay_shows_new_output_with_only_revoked_ticket() {
     );
     sigkill_aft(owner);
     let mut restored = AftProcess::spawn();
-    configure_background(&mut restored, project.path(), storage.path(), SESSION);
+    configure_background_with_ticket(&mut restored, project.path(), storage.path());
     drop(release_guard);
     wait_for_status(&mut restored, SESSION, &id, "completed");
     let drained = drain(&mut restored, SESSION);
