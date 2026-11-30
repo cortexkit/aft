@@ -42,12 +42,25 @@
 //! second tree still disagrees, or a heredoc's end cannot be settled at all
 //! (no terminator line, a delimiter the grammar reads differently), parsing
 //! reports failure and the permission scanner fails closed.
+//!
+//! [`parse_checked`] also refuses a `${…}` expansion holding a substitution
+//! the grammar did not parse (see `substitutions_visible`).
+
+use std::collections::HashSet;
 
 use tree_sitter::{Node, Parser, Tree};
 
 /// Parse `command` with tree-sitter-bash and return the tree only when it has
-/// no syntax errors and every heredoc ends where the shell ends it.
+/// no syntax errors, every heredoc ends where the shell ends it, and no
+/// `${…}` holds a substitution the grammar did not parse.
 pub(super) fn parse_checked(command: &str) -> Option<Tree> {
+    let tree = parse_heredocs_checked(command)?;
+    substitutions_visible(command, &tree).then_some(tree)
+}
+
+/// The tree when it has no syntax errors and every heredoc ends where the
+/// shell ends it.
+fn parse_heredocs_checked(command: &str) -> Option<Tree> {
     let tree = parse(command)?;
     if !command.contains("<<") {
         return (!tree.root_node().has_error()).then_some(tree);
@@ -84,6 +97,62 @@ fn parse(source: &str) -> Option<Tree> {
         .set_language(&tree_sitter_bash::LANGUAGE.into())
         .ok()?;
     parser.parse(source, None)
+}
+
+/// Every node of the tree under `root`, parents before children, walked
+/// without recursion.
+fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
+    let mut nodes = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        nodes.push(cursor.node());
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return nodes;
+            }
+        }
+    }
+}
+
+/// Whether every `$(`, `<(`, `>(` and backtick inside a `${…}` expansion is
+/// where the grammar placed a substitution node. Bash runs substitutions the
+/// grammar reads as plain text there: in a `#` or `%` pattern, and inside
+/// single quotes in a default value in a heredoc body or a double-quoted
+/// string. The command in such a substitution would never reach its rules.
+fn substitutions_visible(source: &str, tree: &Tree) -> bool {
+    let nodes = preorder(tree.root_node());
+    let mut opens = HashSet::new();
+    let mut backticks = HashSet::new();
+    for node in &nodes {
+        match node.kind() {
+            "command_substitution" if node.child(0).is_some_and(|open| open.kind() == "`") => {
+                backticks.insert(node.start_byte());
+                backticks.insert(node.end_byte().saturating_sub(1));
+            }
+            "command_substitution" | "process_substitution" => {
+                opens.insert(node.start_byte());
+            }
+            _ => {}
+        }
+    }
+    nodes
+        .iter()
+        .filter(|node| node.kind() == "expansion")
+        .all(|node| {
+            let start = node.start_byte();
+            let text = &source.as_bytes()[start..node.end_byte()];
+            (0..text.len()).all(|at| match &text[at..] {
+                [b'$' | b'<' | b'>', b'(', ..] => opens.contains(&(start + at)),
+                [b'`', ..] => backticks.contains(&(start + at)),
+                _ => true,
+            })
+        })
 }
 
 /// Whether every byte of `source` is one the shell model handles exactly:
