@@ -42,7 +42,7 @@ test("disk-floor OpenCode TUI status dialog labels both blocked planes and warns
   const compact = frame.replace(/\s+/g, " ");
   expect(compact.match(/paused \(disk full\)/g)).toHaveLength(2);
   expect(compact).toContain(
-    "Index store 4.0 KB ⚠ Index storage is paused: the disk is full. AFT keeps serving the last complete index, if one exists, and retries only after more space is available. The index may not include the newest changes.",
+    "Index store 4.0 KB ⚠ Index storage is paused: the disk is full. AFT keeps serving the last complete index, if one exists, and tries again when more space frees up, or after a wait. The index may not include the newest changes.",
   );
   expect(compact.match(/Index storage is paused:/g)).toHaveLength(1);
 }, 30_000);

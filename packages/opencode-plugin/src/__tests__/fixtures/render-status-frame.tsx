@@ -17,7 +17,7 @@ const paused = {
   status: "unavailable",
   reason: "disk_full",
   error:
-    "Index storage is paused: the disk is full. AFT keeps serving the last complete index, if one exists, and retries only after more space is available. The index may not include the newest changes.",
+    "Index storage is paused: the disk is full. AFT keeps serving the last complete index, if one exists, and tries again when more space frees up, or after a wait. The index may not include the newest changes.",
 };
 const status = coerceAftStatus({
   cache_role: "main",
