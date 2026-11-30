@@ -287,7 +287,9 @@ fn backtick_in_an_unquoted_body_fails_closed() {
 }
 
 #[test]
-fn command_substitution_in_an_unquoted_body_is_never_hidden() {
+fn command_substitution_in_an_unquoted_body_reaches_its_rules() {
+    // The grammar parses `$(…)` inside an unquoted body, and the scanner
+    // reports the command in it as its own ask.
     for command in [
         "cat <<EOF\n$(git stash show)\nEOF\n",
         "cat <<EOF\nx: $(git stash show)\nEOF\n",
@@ -296,7 +298,11 @@ fn command_substitution_in_an_unquoted_body_is_never_hidden() {
         "cat <<EOF\n$(\ngit stash show\n)\nEOF\n",
         "cat <<EOF\n\"$(git stash show)\"\nEOF\n",
     ] {
-        never_hidden(command);
+        assert!(
+            reaches(command, "git stash show"),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
     }
 }
 
