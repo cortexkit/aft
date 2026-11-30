@@ -143,6 +143,17 @@ impl LspWriter {
         }
     }
 
+    /// Queue a frame only if the writer's one slot is free, without waiting.
+    /// A taken slot is not evidence of a silent server, so this never marks
+    /// it unresponsive. Returns the payload when the slot is taken or the
+    /// writer thread has stopped.
+    pub(crate) fn try_enqueue(&self, payload: String) -> Result<(), String> {
+        let (done, _) = bounded(1);
+        self.tx
+            .try_send(WriteJob { payload, done })
+            .map_err(|error| error.into_inner().payload)
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn poison_for_test(&self) {
         let raw = Arc::clone(&self.raw);

@@ -4332,6 +4332,112 @@ with open(sys.argv[1], 'w') as output:
         assert!(client.rust_check_completed_current(Instant::now(), Duration::ZERO));
     }
 
+    /// Every event drain advances the barrier; a request already queued must
+    /// stay pending until its reply, not read as current.
+    #[cfg(unix)]
+    #[test]
+    fn advancing_a_queued_check_barrier_keeps_it_pending() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = spawn_long_lived_client(
+            "exec sleep 60",
+            tx,
+            LspChildRegistry::new(),
+            tmp.path().to_path_buf(),
+        );
+        client.kind = ServerKind::Rust;
+        client.rust_analyzer_quiescent = true;
+        client.rust_check_begins_read.store(1, Ordering::SeqCst);
+        client.record_rust_progress(
+            "rust-analyzer/flycheck/0",
+            "begin",
+            Some("cargo check"),
+            None,
+        );
+        client.record_rust_progress("rust-analyzer/flycheck/0", "end", None, None);
+        assert!(matches!(
+            client.rust_check_barrier,
+            Some(RustCheckBarrier::Pending { .. })
+        ));
+        client.advance_rust_check_barrier(Instant::now());
+        assert!(matches!(
+            client.rust_check_barrier,
+            Some(RustCheckBarrier::Pending { .. })
+        ));
+        assert_eq!(
+            client.rust_check_state(Instant::now(), Duration::ZERO),
+            RustCheckState::Running
+        );
+    }
+
+    /// The status request after END is offered to the writer without
+    /// waiting. While the writer's one slot is taken (here by a frame queued
+    /// behind a write to a server that is not reading), handling END must not
+    /// block for the bounded enqueue, fail the barrier, or mark the server
+    /// unresponsive; the request stays unsent until its reply deadline.
+    #[cfg(unix)]
+    #[test]
+    fn full_writer_slot_leaves_the_check_barrier_unsent_without_marking_the_server() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = spawn_long_lived_client(
+            "exec sleep 60",
+            tx,
+            LspChildRegistry::new(),
+            tmp.path().to_path_buf(),
+        );
+        client.kind = ServerKind::Rust;
+        client.rust_analyzer_quiescent = true;
+        // The child never reads stdin: the writer thread blocks on a frame
+        // larger than the pipe buffer, and the next frame takes the slot.
+        client
+            .writer
+            .try_enqueue("x".repeat(1 << 20))
+            .expect("the writer slot starts free");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.writer.try_enqueue("{}".into()).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "the writer never took the large frame"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client.rust_check_begins_read.store(1, Ordering::SeqCst);
+        client.record_rust_progress(
+            "rust-analyzer/flycheck/0",
+            "begin",
+            Some("cargo check"),
+            None,
+        );
+        let started = Instant::now();
+        assert!(client.record_rust_progress("rust-analyzer/flycheck/0", "end", None, None));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "END waited {:?} for the writer",
+            started.elapsed()
+        );
+        assert!(matches!(
+            client.rust_check_barrier,
+            Some(RustCheckBarrier::Unsent { .. })
+        ));
+        assert!(
+            !client.is_unresponsive(),
+            "a taken writer slot is not a silent server"
+        );
+        client.advance_rust_check_barrier(Instant::now());
+        assert_eq!(
+            client.rust_check_state(Instant::now(), Duration::ZERO),
+            RustCheckState::Running
+        );
+        let after_deadline = Instant::now() + INTERACTIVE_REQUEST_TIMEOUT;
+        client.advance_rust_check_barrier(after_deadline);
+        assert_eq!(
+            client.rust_check_state(after_deadline, Duration::ZERO),
+            RustCheckState::Unreported
+        );
+        assert!(!client.is_unresponsive());
+    }
+
     /// rust-analyzer sends the same unlabelled END when a save or
     /// `runFlycheck` restarts (and so cancels) the running check as when the
     /// check finishes, and sends no BEGIN if the replacement fails to start.

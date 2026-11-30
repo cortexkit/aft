@@ -195,7 +195,7 @@ impl LspManager {
         // check that still lacks authority needs a new server event instead.
         self.rust_publish_settle_at = None;
         for (key, client) in &mut self.clients {
-            client.expire_rust_check_barrier(now);
+            client.advance_rust_check_barrier(now);
             self.rust_publish_settle_at = earliest_settle(
                 self.rust_publish_settle_at,
                 client.rust_check_barrier_deadline(),
