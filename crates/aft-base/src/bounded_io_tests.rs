@@ -997,3 +997,17 @@ fn audit1432_walk_gap_precedes_the_entire_skipped_files_block() {
         );
     });
 }
+#[cfg(all(test, unix))]
+#[test]
+fn opened_floor_receives_the_explicit_regular_read_deadline() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("regular.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    let at = Instant::now() + Duration::from_secs(1);
+    crate::opened_floor::LAST_OPEN_DEADLINE.with(|slot| slot.set(None));
+    assert_eq!(regular_read(&file, false, Some(at)).unwrap(), b"fixture");
+    assert_eq!(
+        crate::opened_floor::LAST_OPEN_DEADLINE.with(|slot| slot.replace(None)),
+        Some(at),
+    );
+}

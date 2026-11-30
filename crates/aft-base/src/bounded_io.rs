@@ -959,14 +959,22 @@ fn deadline(at: Option<Instant>) -> Instant {
 
 #[cfg(unix)]
 pub(crate) fn content_open_deadline(at: Option<Instant>) -> Instant {
+    // Give a helper time to return the file-local refusal before its owner
+    // treats the filesystem call as blocked and fails the request.
+    const HELPER_REPLY_MARGIN: Duration = Duration::from_millis(100);
+    let end = deadline(at);
     HELPER_DEADLINE.with(|helper| {
-        helper
-            .get()
-            .map_or(deadline(at), |end| end.min(deadline(at)))
+        helper.get().map_or(end, |hard_end| {
+            end.min(
+                hard_end
+                    .checked_sub(HELPER_REPLY_MARGIN)
+                    .unwrap_or(hard_end),
+            )
+        })
     })
 }
 
-pub(crate) fn content_open_timed_out(path: &Path) -> io::Error {
+fn content_open_timed_out(path: &Path) -> io::Error {
     failure(
         path,
         "read_deadline_exceeded",

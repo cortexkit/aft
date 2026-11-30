@@ -143,6 +143,8 @@ pub(crate) fn check(
     metadata: &Metadata,
     _at: Option<Instant>,
 ) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    LAST_OPEN_DEADLINE.with(|slot| slot.set(_at));
     #[cfg(unix)]
     {
         let _ = file;
@@ -161,6 +163,13 @@ pub(crate) fn check(
         let _ = (path, file, metadata);
         Ok(())
     }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    // Observe the explicit file deadline at the floor boundary, not the
+    // helper's implicit deadline (which could hide a dropped argument).
+    pub(crate) static LAST_OPEN_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether `path` itself names a protected location. A caller that opened a
