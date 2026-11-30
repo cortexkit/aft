@@ -656,16 +656,32 @@ pub(crate) fn main() -> io::Result<()> {
     };
     let mut check_begins_at: Option<std::time::Instant> = None;
     let mut check_completed = false;
+    // AFT_FAKE_LSP_CHECK_BARRIER chooses how this fixture answers
+    // `rust-analyzer/analyzerStatus`, the request AFT sends after a check's
+    // END. The schedules below are this fixture's own; rust-analyzer promises
+    // none of them.
+    // - "late-publish" and "overtake": the first check sends END, then
+    //   `workspace/diagnostic/refresh` (rust-analyzer sends one after END),
+    //   then holds that check's publishes until the file named by
+    //   AFT_FAKE_LSP_CHECK_RELEASE_FILE exists, like a Worker stalled before
+    //   sending them. "late-publish" answers a status request only after the
+    //   held publishes; "overtake" answers it at once, as a second Worker can
+    //   while the first is still stalled.
+    // - "fail": every status request gets an error reply.
+    // AFT_FAKE_LSP_BARRIER_LOG appends a line per status request, and
+    // AFT_FAKE_LSP_CHECK_REFRESH_ACK is written when AFT answers the refresh.
     let check_barrier_mode = std::env::var("AFT_FAKE_LSP_CHECK_BARRIER").ok();
-    // An overloaded worker can have diagnostics queued after the main loop
-    // sends END. The barrier reply queues behind that work; a native pull can
-    // complete on another worker before an earlier publish has sent its reply.
-    enum CheckWorkerOutput {
+    let holds_first_check = matches!(
+        check_barrier_mode.as_deref(),
+        Some("late-publish" | "overtake")
+    );
+    let check_release_file = std::env::var_os("AFT_FAKE_LSP_CHECK_RELEASE_FILE");
+    enum HeldCheckOutput {
         Publish(Value, Value, Value),
         Barrier(RequestId),
     }
-    let mut check_worker = std::collections::VecDeque::new();
-    let mut check_worker_ready_at: Option<std::time::Instant> = None;
+    let mut held_check: Option<std::collections::VecDeque<HeldCheckOutput>> = None;
+    let mut held_check_poll_at: Option<std::time::Instant> = None;
     // Open documents with their latest version and the diagnostics the fake
     // last published for them from its own analysis, for the emulated check.
     let mut analysis_opens = 0usize;
@@ -703,7 +719,7 @@ pub(crate) fn main() -> io::Result<()> {
         == Some("1");
 
     loop {
-        let next_timer = [reload_finishes_at, check_begins_at, check_worker_ready_at]
+        let next_timer = [reload_finishes_at, check_begins_at, held_check_poll_at]
             .into_iter()
             .flatten()
             .min();
@@ -722,8 +738,8 @@ pub(crate) fn main() -> io::Result<()> {
                     if check_begins_at.is_some_and(|at| at <= now) {
                         check_begins_at = None;
                         write_flycheck_progress(&mut writer, "begin")?;
-                        let hold = !check_completed
-                            && check_barrier_mode.as_deref() == Some("late-publish");
+                        let hold = !check_completed && holds_first_check;
+                        let mut held = std::collections::VecDeque::new();
                         // Like `cargo check`, read every Rust file from disk
                         // and publish for each file it reported on before
                         // or reports on now, and for every open document.
@@ -763,31 +779,40 @@ pub(crate) fn main() -> io::Result<()> {
                             }
                             let uri = Value::String(uri.clone());
                             if hold {
-                                check_worker.push_back(CheckWorkerOutput::Publish(uri, checked, version));
+                                held.push_back(HeldCheckOutput::Publish(uri, checked, version));
                             } else {
                                 write_publish_diagnostics_versioned(&mut writer, uri, checked, version)?;
                             }
                         }
                         write_flycheck_progress(&mut writer, "end")?;
                         if hold {
-                            check_worker_ready_at = Some(now + std::time::Duration::from_secs(2));
+                            write_request(&mut writer, 23_000, "workspace/diagnostic/refresh", json!(null))?;
+                            held_check = Some(held);
+                            held_check_poll_at = Some(now);
                         }
                         check_completed = true;
                         if let Some(path) = std::env::var_os("AFT_FAKE_LSP_CHECK_COMPLETED_SIGNAL") {
                             std::fs::write(path, b"completed")?;
                         }
                     }
-                    if check_worker_ready_at.is_some_and(|at| at <= now) {
-                        check_worker_ready_at = None;
-                        while let Some(message) = check_worker.pop_front() {
-                            match message {
-                                CheckWorkerOutput::Publish(uri, diagnostics, version) => {
-                                    write_publish_diagnostics_versioned(&mut writer, uri, diagnostics, version)?;
-                                }
-                                CheckWorkerOutput::Barrier(id) => {
-                                    write_response(&mut writer, id, json!("No workspaces"))?;
+                    if held_check_poll_at.is_some_and(|at| at <= now) {
+                        let released = check_release_file
+                            .as_ref()
+                            .is_some_and(|path| std::path::Path::new(path).exists());
+                        if released {
+                            held_check_poll_at = None;
+                            for message in held_check.take().into_iter().flatten() {
+                                match message {
+                                    HeldCheckOutput::Publish(uri, diagnostics, version) => {
+                                        write_publish_diagnostics_versioned(&mut writer, uri, diagnostics, version)?;
+                                    }
+                                    HeldCheckOutput::Barrier(id) => {
+                                        write_response(&mut writer, id, json!("No workspaces"))?;
+                                    }
                                 }
                             }
+                        } else {
+                            held_check_poll_at = Some(now + std::time::Duration::from_millis(20));
                         }
                     }
                     continue;
@@ -1519,8 +1544,15 @@ pub(crate) fn main() -> io::Result<()> {
                     write_response(&mut writer, id, json!({ "items": items }))?;
                 }
                 "rust-analyzer/analyzerStatus" => {
-                    if check_worker_ready_at.is_some() {
-                        check_worker.push_back(CheckWorkerOutput::Barrier(id));
+                    if let Some(path) = std::env::var_os("AFT_FAKE_LSP_BARRIER_LOG") {
+                        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                        writeln!(log, "status held={}", held_check.is_some())?;
+                    }
+                    if let Some(held) = held_check
+                        .as_mut()
+                        .filter(|_| check_barrier_mode.as_deref() == Some("late-publish"))
+                    {
+                        held.push_back(HeldCheckOutput::Barrier(id));
                     } else if check_barrier_mode.as_deref() == Some("fail") {
                         write_json_message(&mut writer, &json!({
                             "jsonrpc": "2.0", "id": id,
@@ -1813,7 +1845,7 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                     if push_diagnostics_enabled() {
                         let mut diagnostics = opened_diagnostics();
-                        if check_worker_ready_at.is_none()
+                        if held_check.is_none()
                             && uri.as_str().is_some_and(|uri| check_errors.contains(uri))
                         {
                             diagnostics
@@ -2027,6 +2059,11 @@ pub(crate) fn main() -> io::Result<()> {
                 _ => {}
             },
             ServerMessage::Response(response) => {
+                if response.id == RequestId::Int(23_000) {
+                    if let Some(path) = std::env::var_os("AFT_FAKE_LSP_CHECK_REFRESH_ACK") {
+                        std::fs::write(path, b"answered")?;
+                    }
+                }
                 if dynamic_pull && response.id == RequestId::Int(22_000) && response.error.is_none() {
                     diagnostic_registered = true;
                     record_pull_event("register-accepted")?;

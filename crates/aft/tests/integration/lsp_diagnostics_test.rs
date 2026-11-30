@@ -3220,19 +3220,148 @@ fn diagnostics_with_fake_check_barrier(mode: &str, source: &str) -> serde_json::
     lsp_diagnostics_for(&ctx, "diag-check-barrier", &file)
 }
 
-#[test]
-fn rust_check_barrier_keeps_late_closed_file_report_from_reading_clean() {
-    let after = diagnostics_with_fake_check_barrier("late-publish", "// fake_compile_error\n");
-    assert_eq!(after["success"], true, "{after:#}");
-    let rustc = after["diagnostics"]
+/// A project whose fake rust-analyzer holds its first check's publishes
+/// after END until the test releases them (see the fake's
+/// AFT_FAKE_LSP_CHECK_BARRIER modes). The only Rust file has a compiler error.
+struct HeldRustCheck {
+    _temp: tempfile::TempDir,
+    file: PathBuf,
+    ctx: AppContext,
+    release: PathBuf,
+    barrier_log: PathBuf,
+}
+
+impl HeldRustCheck {
+    /// Start the fake in `mode` and return once AFT has applied the first
+    /// check's END, with that check's publishes still held.
+    fn start(mode: &str) -> Self {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("project");
+        let file = root.join("src/lib.rs");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"check-barrier\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(&file, "// fake_compile_error\n").unwrap();
+        let release = temp.path().join("release-publishes");
+        let refresh_answered = temp.path().join("refresh-answered");
+        let barrier_log = temp.path().join("status-requests");
+        let ctx = configured_rust_context(&root);
+        enable_automatic_rust_checks(&ctx);
+        {
+            let mut lsp = ctx.lsp();
+            lsp.override_binary(ServerKind::Rust, fake_server_path());
+            lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+            lsp.set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "10");
+            lsp.set_extra_env("AFT_FAKE_LSP_CHECK_BARRIER", mode);
+            lsp.set_extra_env("AFT_FAKE_LSP_CHECK_RELEASE_FILE", release.to_str().unwrap());
+            lsp.set_extra_env(
+                "AFT_FAKE_LSP_CHECK_REFRESH_ACK",
+                refresh_answered.to_str().unwrap(),
+            );
+            lsp.set_extra_env("AFT_FAKE_LSP_BARRIER_LOG", barrier_log.to_str().unwrap());
+        }
+        let config = ctx.config();
+        crate::test_helpers::settled_lsp(&mut ctx.lsp(), |manager| {
+            manager.ensure_server_for_file(&file, &config)
+        });
+        drop(config);
+        // The fake sends its refresh request right after END, and AFT's reader
+        // queues END before it reads (and answers) that request. Draining once
+        // the answer arrived therefore applies END, whatever the timing.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !refresh_answered.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the fake's first check never ended"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        ctx.lsp().drain_events();
+        Self {
+            _temp: temp,
+            file,
+            ctx,
+            release,
+            barrier_log,
+        }
+    }
+
+    fn status_requests(&self) -> usize {
+        fs::read_to_string(&self.barrier_log).map_or(0, |log| log.lines().count())
+    }
+
+    fn release_publishes(&self) {
+        fs::write(&self.release, "").unwrap();
+    }
+}
+
+fn has_rustc_row(response: &serde_json::Value) -> bool {
+    response["diagnostics"]
         .as_array()
         .into_iter()
         .flatten()
-        .any(|row| row["source"] == "rustc");
+        .any(|row| row["source"] == "rustc")
+}
+
+/// The fake queues its status reply behind the check's held publishes. The
+/// query reaches its readiness decision well past 300 ms after END and while
+/// the publishes are still held, so it must wait for the reply instead of
+/// reporting the check complete without the compiler error.
+#[test]
+fn rust_check_barrier_keeps_late_closed_file_report_from_reading_clean() {
+    let check = HeldRustCheck::start("late-publish");
+    // Past the 300 ms settle that once followed END on its own.
+    thread::sleep(Duration::from_millis(600));
+    let (decided_while_held, requests_while_held, after) = thread::scope(|scope| {
+        let query = scope.spawn(|| lsp_diagnostics_for(&check.ctx, "diag-held-check", &check.file));
+        // The query may wait up to 5 s; the publishes stay held for 1 s of it.
+        thread::sleep(Duration::from_secs(1));
+        let decided = query.is_finished();
+        let requests = check.status_requests();
+        check.release_publishes();
+        (decided, requests, query.join().unwrap())
+    });
+    assert_eq!(after["success"], true, "{after:#}");
     assert!(
-        rustc || after["complete"] == false,
-        "complete reply lost the compiler report: {after:#}"
+        !decided_while_held || after["complete"] == false,
+        "complete reply while the compiler publishes were held: {after:#}"
     );
+    assert_eq!(
+        requests_while_held, 1,
+        "AFT must ask for one status reply after END, before the publishes are released"
+    );
+    assert!(
+        !decided_while_held,
+        "the query must wait for the status reply instead of deciding without it: {after:#}"
+    );
+    assert!(
+        has_rustc_row(&after) && after["complete"] == true,
+        "once released, the reply must be complete and carry the compiler error: {after:#}"
+    );
+}
+
+/// The known limit of the status barrier: rust-analyzer offers no request
+/// that proves earlier publishes were sent, and a second Worker can answer
+/// the status request while the first is still stalled before sending a
+/// publish. If that stall outlasts the reply plus 300 ms, the reply reads as
+/// complete without the compiler error. This test pins that residual so it
+/// stays explicit; it is not a guarantee AFT wants to keep.
+#[test]
+fn rust_check_barrier_reply_overtaking_a_held_publish_is_a_known_residual() {
+    let check = HeldRustCheck::start("overtake");
+    thread::sleep(Duration::from_millis(600));
+    let during = lsp_diagnostics_for(&check.ctx, "diag-overtaken", &check.file);
+    assert_eq!(check.status_requests(), 1, "{during:#}");
+    assert_eq!(during["complete"], true, "{during:#}");
+    assert!(!has_rustc_row(&during), "{during:#}");
+    check.release_publishes();
+    let after = poll_lsp_diagnostics(&check.ctx, &check.file, Duration::from_secs(30), |r| {
+        r["complete"] == true && has_rustc_row(r)
+    });
+    assert!(has_rustc_row(&after), "{after:#}");
 }
 
 #[test]
