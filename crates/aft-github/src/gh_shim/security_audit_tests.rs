@@ -25,7 +25,6 @@ struct Fixture {
     home: tempfile::TempDir,
     _env: Vec<Env>,
     _guard: crate::test_env::GhShimStateGuard,
-    _config: crate::gh_shim::user_config::fixture::OptIn,
 }
 impl Fixture {
     fn new(version: u64) -> Self {
@@ -37,6 +36,8 @@ impl Fixture {
             Env::set("XDG_CONFIG_HOME", Some(home.path().as_os_str())),
             Env::set("GH_REPO", Some(OsStr::new("cortexkit/aft"))),
         ];
+        #[cfg(windows)]
+        env.push(Env::set("APPDATA", Some(home.path().as_os_str())));
         for key in [
             "GH_SHIM_BYPASS",
             "GH_TOKEN",
@@ -55,12 +56,14 @@ impl Fixture {
         };
         let manifest: Manifest = serde_json::from_str(name).unwrap();
         tests::write_signed_manifest(&paths, manifest, unix_seconds());
+        let config = home.path().join("cortexkit/aft.jsonc");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(config, br#"{"github":{"shim":true}}"#).unwrap();
         Self {
             paths,
             home,
             _env: env,
             _guard: guard,
-            _config: crate::gh_shim::user_config::fixture::OptIn::new(),
         }
     }
     fn regress(&self) {
@@ -414,7 +417,7 @@ fn review_stamped_worker_reaches_governed_read_instead_of_native_gh() {
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(
         &config,
-        json!({"subc":{"connection_file":file}}).to_string(),
+        json!({"github":{"shim":true},"subc":{"connection_file":file}}).to_string(),
     )
     .unwrap();
     let _ticket = Env::set(
@@ -987,7 +990,7 @@ fn audit_worker_write_is_refused_before_any_broker_or_relay_traffic() {
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(
         &config,
-        json!({"subc":{"connection_file":connection}}).to_string(),
+        json!({"github":{"shim":true},"subc":{"connection_file":connection}}).to_string(),
     )
     .unwrap();
     // The worker shell: read-broker env present, no ticket.
@@ -1331,7 +1334,7 @@ fn audit_head_write_still_routes_through_the_relay() {
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     fs::write(
         &config,
-        json!({"subc":{"connection_file":connection}}).to_string(),
+        json!({"github":{"shim":true},"subc":{"connection_file":connection}}).to_string(),
     )
     .unwrap();
     let _no_worker = Env::set(crate::gh_shim_paths::GH_SHIM_WORKER_ENV, None);
