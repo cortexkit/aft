@@ -8787,6 +8787,40 @@ pub fn other() { callee(); }
     }
 
     #[test]
+    fn disk_full_small_failure_does_not_starve_due_large_retry() {
+        let (store, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        prepare_disk_retry_delta(&checkout);
+        let _space = crate::disk_full::free_bytes_for_test(store.path(), Some(100 << 30));
+        let _full = crate::disk_full::fail_write_for_test(store.path(), "publish");
+        let start = Instant::now();
+        checkout.set_disk_retry_time_for_test(start);
+        assert!(matches!(
+            checkout.publish_changes(),
+            Err(DataError::DiskFull)
+        ));
+
+        let mut observed = Vec::new();
+        for round in 1..=3 {
+            let window = std::time::Duration::from_secs(30 * 60 * round);
+            checkout.set_disk_retry_time_for_test(start + window);
+            let before_small_failure = checkout.disk_retry_ready(WriteClass::Large);
+            assert!(matches!(
+                checkout.publish_changes(),
+                Err(DataError::DiskFull)
+            ));
+            let after_small_failure = checkout.disk_retry_ready(WriteClass::Large);
+            observed.push((before_small_failure, after_small_failure));
+        }
+        assert_eq!(
+            observed,
+            [(true, true); 3],
+            "a pending Large retry must not lose every opportunity to a Small failure"
+        );
+    }
+
+    #[test]
     fn disk_full_small_failure_pauses_both_but_success_clears_only_small() {
         let (store, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let checkout = disk_retry_checkout(store.path(), root.path(), family());
