@@ -1,9 +1,12 @@
 //! Heredoc boundary cases for the shared bash parse, checked end to end
 //! through the permission scanner and the runon directory walker.
 
+#[cfg(unix)]
 use std::path::Path;
 
-use crate::bash_permissions::scan::{scan_with_project_root, top_level_directory_targets};
+use crate::bash_permissions::scan::scan_with_project_root;
+#[cfg(unix)]
+use crate::bash_permissions::scan::top_level_directory_targets;
 use crate::bash_permissions::PermissionAsk;
 
 fn asks(command: &str) -> Vec<PermissionAsk> {
@@ -181,6 +184,8 @@ fn delimiters_the_grammar_reads_differently_fail_closed() {
     assert!(fails_closed("cat <<'E'X\nE\nEX\ngit stash show"));
 }
 
+// The runon directory walker only runs on Unix hosts.
+#[cfg(unix)]
 #[test]
 fn runon_directory_walker_sees_cd_after_a_prefix_body_line() {
     let dir = tempfile::tempdir().unwrap();
