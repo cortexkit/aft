@@ -557,3 +557,60 @@ fn review2_masking_rewrites_else_in_body_substitution() {
 #[test]
 fn review2_masking_rewrites_while_in_body_substitution() {
     never_hidden("cat <<while\nwhilex\n$(\nwhile git stash show; do break; done\n)\nwhile\n");
+}
+
+// `${…}` forms whose substitution the grammar does not parse: bash runs the
+// command, so the scanner must refuse unless the grammar shows the command.
+#[test]
+fn review2_pattern_substitution_in_body() {
+    never_hidden("cat <<E\n${PATH#$(git stash show)}\nE\n");
+}
+#[test]
+fn review2_single_quoted_default_substitution_in_body() {
+    never_hidden("cat <<E\n${x-'$(git stash show)'}\nE\n");
+}
+
+#[test]
+fn expansion_hiding_a_substitution_fails_closed() {
+    for command in [
+        "cat <<E\n${PATH#$(git stash show)}\nE\n",
+        "cat <<E\n${x-'$(git stash show)'}\nE\n",
+        "cat <<E\n${x:='$(git stash show)'}\nE\n",
+        "cat <<E\n${x:-'$(git stash show)'}\nE\n",
+        "cat <<E\n${PATH:+'$(git stash show)'}\nE\n",
+        "echo ${PATH#$(git stash show)}",
+        "echo \"${x:-'$(git stash show)'}\"",
+        "echo ${PATH%<(git stash show)}",
+        "echo ${PATH#`git stash show`}",
+    ] {
+        never_hidden(command);
+    }
+    for command in [
+        "echo ${PATH#$(git stash show)}",
+        "echo \"${x:-'$(git stash show)'}\"",
+    ] {
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+}
+
+#[test]
+fn expansions_without_hidden_substitutions_are_unaffected() {
+    for command in [
+        "echo ${x:-default}; git stash show",
+        "echo \"${x}\"; git stash show",
+        "cat <<E\n${HOME}\nE\ngit stash show",
+        "echo ${x:-$(git stash show)}",
+        "echo \"${x:-$(git stash show)}\"",
+        "cat <<EOF\n${x:-$(git stash show)}\nEOF\n",
+    ] {
+        assert!(
+            reaches(command, "git stash show"),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+}
