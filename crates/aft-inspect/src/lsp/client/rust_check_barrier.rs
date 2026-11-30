@@ -50,7 +50,7 @@ impl LspClient {
         };
         pending.insert(id.clone(), PendingResponse::RustCheckBarrier);
         drop(pending);
-        if self.writer.send_best_effort(payload) {
+        if self.writer.enqueue_bounded(payload) {
             #[cfg(feature = "test-hooks")]
             super::super::completed_rust_check::trace::record(
                 &self.root,
@@ -61,6 +61,11 @@ impl LspClient {
                 deadline: Instant::now() + INTERACTIVE_REQUEST_TIMEOUT,
             });
         } else {
+            #[cfg(feature = "test-hooks")]
+            super::super::completed_rust_check::trace::record(
+                &self.root,
+                format_args!("flycheck barrier enqueue timed out id={id:?}"),
+            );
             self.remove_pending(&id);
         }
     }

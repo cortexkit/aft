@@ -120,19 +120,16 @@ impl LspWriter {
 
     /// Reader responses and cancellation are best-effort, without a wait that
     /// could strand the reader or extend an already-expired request deadline.
-    pub(crate) fn send_best_effort(&self, payload: String) -> bool {
+    pub(crate) fn send_best_effort(&self, payload: String) {
         let (done, _) = bounded(1);
         if self.tx.try_send(WriteJob { payload, done }).is_err() {
             self.mark_unresponsive_if_silent(self.received_count());
-            false
-        } else {
-            true
         }
     }
 
-    /// Give a healthy writer time to drain a burst of server requests, but
-    /// never park the stdout reader indefinitely behind a blocked stdin pipe.
-    pub(crate) fn send_response(&self, payload: String) -> bool {
+    /// Wait briefly for space in the writer queue, not for the wire write.
+    /// A burst of server requests can occupy the slot even when stdin is healthy.
+    pub(crate) fn enqueue_bounded(&self, payload: String) -> bool {
         let (done, _) = bounded(1);
         if self
             .tx

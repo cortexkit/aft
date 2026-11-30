@@ -1600,7 +1600,7 @@ impl LspClient {
                         if let Ok(payload) = serde_json::to_string(&response) {
                             // The FIFO writer must queue registration acknowledgement
                             // before any caller can queue a diagnostic pull.
-                            if reader_writer.send_response(payload)
+                            if reader_writer.enqueue_bounded(payload)
                                 && reader_allow_diagnostic_registration.load(Ordering::SeqCst)
                                 && method == "client/registerCapability"
                             {
