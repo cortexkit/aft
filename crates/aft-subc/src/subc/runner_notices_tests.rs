@@ -2422,9 +2422,12 @@ fn runner_notices_waiting_retries_do_not_occupy_workers() {
     let task = Completion::new("bash-00000000000b0005", 0);
     let capture = test_endpoint::capture(&task.task, false);
     assert!(enqueue(task.registry.clone(), task.frame()));
+    // Waiting retries are due 50 s or more out (see the test above), so a
+    // worker held by one would not free up inside this wait. 10 s leaves a
+    // slow hosted runner room to send without hiding that regression.
     capture
         .receiver
-        .recv_timeout(Duration::from_millis(500))
+        .recv_timeout(Duration::from_secs(10))
         .unwrap();
     wait_for(scheduler, &task.task, true);
     assert!(task.delivered());
