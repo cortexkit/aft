@@ -163,10 +163,12 @@ fn bash_watch_matches_new_output_on_the_next_100ms_poll_even_after_two_minutes()
     assert_eq!(result.matched, Some(("ready".into(), 0, Some("stdout"))));
 }
 
-fn interrupt_grown_pause(interrupt: impl FnOnce(&YieldSignal, &JobCancellation)) -> Option<Waited> {
-    let mut watch = RunningWatch::new();
+fn interrupt_grown_pause(
+    mut watch: RunningWatch,
+    signal: Arc<YieldSignal>,
+    interrupt: impl FnOnce(&YieldSignal, &JobCancellation),
+) -> Option<Waited> {
     watch.start_at_grown_interval();
-    let signal = Arc::new(YieldSignal::default());
     watch.job.yield_signal = Some(signal.clone());
     let token = JobCancellation::new();
     let worker_token = token.clone();
@@ -200,13 +202,37 @@ fn interrupt_grown_pause(interrupt: impl FnOnce(&YieldSignal, &JobCancellation))
 
 #[test]
 fn bash_watch_yield_wakes_a_thirty_minute_watch_within_200ms() {
-    let result = interrupt_grown_pause(|signal, _| assert!(signal.request())).unwrap();
+    let result = interrupt_grown_pause(RunningWatch::new(), Arc::default(), |signal, _| {
+        assert!(signal.request());
+    })
+    .unwrap();
     assert_eq!(result.reason, WaitReason::Timeout);
     assert_eq!(result.limit_ms, MAX_WATCH_TIMEOUT_MS);
 }
 
 #[test]
+fn bash_watch_yield_wakes_the_new_waiter_when_a_signal_is_reused() {
+    let mut watch = RunningWatch::new();
+    let signal = Arc::new(YieldSignal::default());
+    watch.job.yield_signal = Some(signal.clone());
+    let now = Instant::now();
+    watch.job.budget = ReplyBudget::with_deadline(now, now);
+    let first_token = JobCancellation::new();
+    let first = watch.job.wait(&first_token).unwrap();
+    assert_eq!(first.reason, WaitReason::Timeout);
+
+    let second = interrupt_grown_pause(watch, signal, |signal, _| {
+        assert!(signal.request());
+    })
+    .unwrap();
+    assert_eq!(second.reason, WaitReason::Timeout);
+    assert!(!first_token.cancel_already_requested());
+}
+
+#[test]
 fn bash_watch_cancellation_wakes_a_grown_pause_within_200ms() {
-    let result = interrupt_grown_pause(|_, token| token.request_cancel());
+    let result = interrupt_grown_pause(RunningWatch::new(), Arc::default(), |_, token| {
+        token.request_cancel();
+    });
     assert!(result.is_none());
 }

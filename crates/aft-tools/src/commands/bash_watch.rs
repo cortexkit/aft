@@ -343,8 +343,29 @@ pub fn handle_deferred_with_observation_only(
 #[derive(Default)]
 pub struct YieldSignal {
     requested: AtomicBool,
-    waiter: OnceLock<crate::executor::JobCancellation>,
+    waiter: std::sync::Mutex<YieldWaiter>,
     restart: std::sync::Mutex<restart::WatchRestart>,
+}
+
+#[derive(Default)]
+struct YieldWaiter {
+    generation: u64,
+    cancellation: Option<crate::executor::JobCancellation>,
+}
+
+struct YieldWaitRegistration<'a> {
+    signal: &'a YieldSignal,
+    generation: u64,
+}
+
+impl Drop for YieldWaitRegistration<'_> {
+    fn drop(&mut self) {
+        let mut waiter = self.signal.waiter.lock().unwrap();
+        // A replaced waiter must not unregister its successor.
+        if waiter.generation == self.generation {
+            waiter.cancellation = None;
+        }
+    }
 }
 
 impl YieldSignal {
@@ -353,14 +374,28 @@ impl YieldSignal {
         if self.requested.swap(true, Ordering::SeqCst) {
             return false;
         }
-        if let Some(waiter) = self.waiter.get() {
-            waiter.wake_waiters();
+        let waiter = self.waiter.lock().unwrap();
+        if let Some(cancellation) = &waiter.cancellation {
+            cancellation.wake_waiters();
         }
         true
     }
 
     pub(crate) fn requested(&self) -> bool {
         self.requested.load(Ordering::SeqCst)
+    }
+
+    fn register_waiter(
+        &self,
+        cancellation: &crate::executor::JobCancellation,
+    ) -> YieldWaitRegistration<'_> {
+        let mut waiter = self.waiter.lock().unwrap();
+        waiter.generation = waiter.generation.wrapping_add(1);
+        waiter.cancellation = Some(cancellation.clone());
+        YieldWaitRegistration {
+            signal: self,
+            generation: waiter.generation,
+        }
     }
 }
 
@@ -641,11 +676,12 @@ impl WatchJob {
         cancellation: &crate::executor::JobCancellation,
         timing: &mut WatchReplyTiming,
     ) -> Option<Waited> {
-        if let Some(signal) = &self.yield_signal {
-            // A request may arrive before the waiter is registered. The
-            // request flag is also checked before parking.
-            signal.waiter.get_or_init(|| cancellation.clone());
-        }
+        // A request may arrive before the waiter is registered. The request
+        // flag is also checked before parking, without taking the waiter lock.
+        let _waiter = self
+            .yield_signal
+            .as_ref()
+            .map(|signal| signal.register_waiter(cancellation));
         let started = self.budget.received_at;
         let deadline = self
             .budget
