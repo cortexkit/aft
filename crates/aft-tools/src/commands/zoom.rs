@@ -306,7 +306,15 @@ fn resolve_zoom_file(
 
     #[cfg(test)]
     ZOOM_FILE_READS.with(|count| count.set(count.get() + 1));
-    let source = crate::bounded_io::read_to_string(&path).map_err(|error| {
+    crate::parser::downloaded::check_file_size(&path).map_err(|error| {
+        crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path)
+    })?;
+    let read = if crate::grammar::manifest_for_path(&path).is_some() {
+        crate::parser::read_source(&path)
+    } else {
+        crate::bounded_io::read_to_string(&path)
+    };
+    let source = read.map_err(|error| {
         Response::error(
             &req.id,
             "file_not_found",

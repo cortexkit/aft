@@ -9608,23 +9608,7 @@ fn build_embed_text_with_lines_and_caps(
         .unwrap_or(file)
         .to_string_lossy();
 
-    let kind_label = match &symbol.kind {
-        SymbolKind::Function => "function",
-        SymbolKind::Kernel => "kernel",
-        SymbolKind::Class => "class",
-        SymbolKind::Method => "method",
-        SymbolKind::Struct => "struct",
-        SymbolKind::Interface => "interface",
-        SymbolKind::Enum => "enum",
-        SymbolKind::TypeAlias => "type",
-        SymbolKind::Variable => "variable",
-        SymbolKind::Heading => "heading",
-        SymbolKind::FileSummary => "file-summary",
-        SymbolKind::Macro => "macro",
-        SymbolKind::Module => "module",
-        SymbolKind::Package => "package",
-        SymbolKind::Task => "task",
-    };
+    let kind_label = symbol_encoding::embedding_kind_label(&symbol.kind);
 
     // Build: "file:relative/path kind:function name:validateAuth signature:fn validateAuth(token: &str) -> bool"
     let name = &symbol.name;

@@ -4246,18 +4246,6 @@ fn is_unparsed(record: &PathRecord) -> bool {
         && super::content::is_parsed_language(&record.language)
 }
 
-/// The language a changed file is parsed as: the one its path and bytes
-/// choose, for a text file.
-fn changed_language(record: &PathRecord, bytes: &[u8]) -> String {
-    if !matches!(record.kind, PathKind::Text | PathKind::Large) {
-        return String::new();
-    }
-    std::str::from_utf8(&record.path)
-        .ok()
-        .and_then(|path| language_for(path, bytes))
-        .unwrap_or_default()
-}
-
 /// The index of the newest segment `find` locates a key in.
 /// What [`Checkout::segments_read_by`] found in one generation.
 struct SegmentsRead {
@@ -4636,12 +4624,14 @@ impl ContentSink for BuildSink {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(record)
             }
-            None => super::grammar::extract(bytes, &language).map(|mut record| {
-                // Without them a configuration file's TODOs are reported
-                // unread; the resolver still reads its bytes.
-                let _ = super::content::add_config_markers(&mut record, path_text, bytes);
-                record
-            }),
+            None => {
+                super::grammar::extract(bytes, &language, Path::new(path_text)).map(|mut record| {
+                    // Without them a configuration file's TODOs are reported
+                    // unread; the resolver still reads its bytes.
+                    let _ = super::content::add_config_markers(&mut record, path_text, bytes);
+                    record
+                })
+            }
         };
         match extracted {
             Ok(record) if self.stage.is_some() => {

@@ -15,6 +15,14 @@ pub fn parse_with_parser(
     lang: LangId,
     old_tree: Option<&Tree>,
 ) -> Result<Tree, AftError> {
+    if crate::grammar::extractor_name(lang).is_some()
+        && source.len() > super::downloaded::MAX_SOURCE_BYTES
+    {
+        return Err(AftError::SourceTooLarge {
+            path: path.display().to_string(),
+            limit_bytes: super::downloaded::MAX_SOURCE_BYTES as u64,
+        });
+    }
     let no_tree = || AftError::ParseError {
         message: format!("tree-sitter parse returned None for {}", path.display()),
     };

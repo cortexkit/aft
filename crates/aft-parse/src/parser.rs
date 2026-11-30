@@ -888,6 +888,9 @@ fn cached_query_for(lang: LangId) -> Result<Option<&'static Query>, AftError> {
 pub fn read_source(path: &Path) -> std::io::Result<String> {
     #[cfg(any(test, feature = "test-support"))]
     work_counters::SOURCE_READS.with(|count| count.set(count.get() + 1));
+    if crate::grammar::manifest_for_path(path).is_some() {
+        return downloaded::read_source(path);
+    }
     if !crate::bounded_io::skip_disclosure_active() {
         return crate::bounded_io::read_to_string(path);
     }
@@ -923,6 +926,7 @@ pub fn parse_source_with_cached_parser(
     parse_resolved_source(path, source, lang).map(|(tree, _)| tree)
 }
 
+pub mod downloaded;
 mod header_cache;
 #[cfg(any(test, feature = "test-support"))]
 pub use header_cache::HEADER_PARSE_ON_MISS;
@@ -7618,20 +7622,8 @@ fn lua_scope_chain(node: &Node, source: &str) -> Vec<String> {
     chain
 }
 
-pub fn luau_symbol(source: &str, declaration: crate::luau::Declaration<'_>) -> Symbol {
-    let mut symbols = Vec::new();
-    push_captured_symbol(
-        &mut symbols,
-        source,
-        LangId::Luau,
-        declaration.name,
-        declaration.definition,
-        declaration.kind,
-        declaration.parent.into_iter().collect(),
-        declaration.exported,
-    );
-    symbols.remove(0)
-}
+mod luau_symbols;
+pub use luau_symbols::luau_symbol;
 
 fn extract_lua_symbols(source: &str, root: &Node, query: &Query) -> Result<Vec<Symbol>, AftError> {
     let lang = LangId::Lua;

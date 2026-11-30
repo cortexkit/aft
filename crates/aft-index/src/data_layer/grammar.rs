@@ -11,6 +11,7 @@ pub(crate) fn meaning_callgraph_off_reason(language: &str) -> String {
 
 #[doc(hidden)]
 pub fn prepare(ctx: &dyn super::host::IndexHost, path: &std::path::Path) -> Result<(), AftError> {
+    crate::parser::downloaded::check_file_size(path)?;
     if let Some(entry) = crate::grammar::manifest_for_path(path) {
         crate::grammar::configure(&ctx.config());
         if let Some(registry) = crate::grammar::registry(&entry.language) {
@@ -161,8 +162,20 @@ impl GapReply {
 pub(super) fn extract(
     source: &[u8],
     language: &str,
+    path: &std::path::Path,
 ) -> Result<aft_store::content::ContentRecord, ManifestJoinError> {
     request(language)?;
+    if language == "systemverilog" {
+        let text =
+            std::str::from_utf8(source).map_err(|_| ManifestJoinError::InvalidSourceEncoding)?;
+        if !crate::parser::downloaded::confirm_hdl_source(path, text)
+            .map_err(crate::callgraph_store::join::extraction_error)?
+        {
+            return Err(ManifestJoinError::UnsupportedLanguage(
+                "unconfirmed SystemVerilog".into(),
+            ));
+        }
+    }
     #[cfg(any(test, feature = "test-support"))]
     if extraction_for_test(source) == Some(TestExtraction::Failure) {
         return Err(ManifestJoinError::UnsupportedLanguage(language.into()));

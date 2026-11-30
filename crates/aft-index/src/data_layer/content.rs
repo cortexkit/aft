@@ -240,6 +240,18 @@ pub fn language_for(path: &str, source: &[u8]) -> Option<String> {
         }
     } else {
         if let Some(language) = super::grammar::downloaded_language(path) {
+            if language == "systemverilog" && crate::parser::downloaded::ambiguous_hdl_path(path) {
+                // Keep inability to load/parse as a candidate so extraction reports
+                // its typed gap; only a completed negative check rejects HDL.
+                let confirmed = super::grammar::request(language).and_then(|()| {
+                    let text = parsed_text(source)?;
+                    crate::parser::downloaded::confirm_hdl_source(path, text)
+                        .map_err(join::extraction_error)
+                });
+                if matches!(confirmed, Ok(false)) {
+                    return Some(format!("{MARKERS_PREFIX}{}", TodoLanguage::Lexical.name()));
+                }
+            }
             return Some(language.into());
         }
         match crate::callgraph_extractor::source_language(path) {

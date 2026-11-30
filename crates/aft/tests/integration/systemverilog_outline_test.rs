@@ -47,6 +47,18 @@ fn grammar_gap(reply: &Value) -> Option<&Value> {
         .find(|gap| gap["code"] == "grammar_unavailable")
 }
 
+fn refusal(reply: &Value) -> &Value {
+    // Zoom's public batch envelope remains successful; each target owns its
+    // terminal failure. Outline returns the failure directly.
+    let response = reply["targets"]
+        .as_array()
+        .and_then(|targets| targets.first())
+        .map(|target| &target["response"])
+        .unwrap_or(reply);
+    assert_eq!(response["success"], false, "{reply:#}");
+    response
+}
+
 #[test]
 fn systemverilog_reading_reports_unavailable_grammar() {
     let root = tempfile::tempdir().unwrap();
@@ -72,6 +84,43 @@ fn systemverilog_reading_reports_unavailable_grammar() {
             "{reply:#}"
         );
     }
+    // Ambiguous extensions still disclose inability to check, not "not HDL".
+    let ambiguous = root.path().join("example.v");
+    fs::write(&ambiguous, "module example; endmodule\n").unwrap();
+    let reply = request(&mut aft, "outline", json!({"target":ambiguous}), false);
+    assert!(grammar_gap(&reply).is_some(), "{reply:#}");
+}
+
+#[test]
+fn systemverilog_oversized_sources_are_refused_before_grammar_loading() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let limit = aft::parser::downloaded::MAX_SOURCE_BYTES;
+    let mut aft = offline_aft(root.path(), storage.path());
+    for extension in ["sv", "svh", "v", "vh"] {
+        let source = root.path().join(format!("oversized.{extension}"));
+        fs::File::create(&source)
+            .unwrap()
+            .set_len((limit + 1) as u64)
+            .unwrap();
+        for (tool, arguments) in [
+            ("outline", json!({"target":source})),
+            (
+                "zoom",
+                json!({"batch":[{"target":source,"symbols":"oversized"}]}),
+            ),
+        ] {
+            let start = Instant::now();
+            let reply = request(&mut aft, tool, arguments, false);
+            refusal(&reply);
+            assert!(reply.to_string().contains("file_too_large"), "{reply:#}");
+            assert!(
+                !reply.to_string().contains("grammar_unavailable"),
+                "{reply:#}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(5), "{reply:#}");
+        }
+    }
 }
 
 #[test]
@@ -89,6 +138,24 @@ fn systemverilog_cached_grammar_outlines_and_zooms_the_design_offline() {
         let file = file.unwrap();
         fs::copy(file.path(), root.path().join(file.file_name())).unwrap();
     }
+    for (file, text) in [
+        (
+            "proof.v",
+            "Theorem identity : forall P : Prop, P -> P. Proof. intros P H. exact H. Qed.\n",
+        ),
+        (
+            "v_source.v",
+            "module main\nfn main() { println('hello') }\n",
+        ),
+        ("macros.vh", "`define WIDTH 8\n"),
+        ("comment.v", "// module fake; endmodule\n"),
+        (
+            "mixed.v",
+            "module real_module; endmodule\nTheorem identity : True.\n",
+        ),
+    ] {
+        fs::write(root.path().join(file), text).unwrap();
+    }
     // Check all advertised extensions without treating them as built-in languages.
     for extension in ["svh", "v", "vh"] {
         fs::write(
@@ -98,6 +165,22 @@ fn systemverilog_cached_grammar_outlines_and_zooms_the_design_offline() {
         .unwrap();
     }
     let mut aft = offline_aft(root.path(), storage.path());
+    for file in ["proof.v", "v_source.v", "macros.vh", "comment.v", "mixed.v"] {
+        for (tool, args) in [
+            ("outline", json!({"target":root.path().join(file)})),
+            (
+                "zoom",
+                json!({"batch":[{"target":root.path().join(file),"symbols":"fake"}]}),
+            ),
+        ] {
+            let reply = request(&mut aft, tool, args, true);
+            refusal(&reply);
+            assert!(
+                reply.to_string().contains("unsupported file type"),
+                "{reply:#}"
+            );
+        }
+    }
     for (file, expected) in [
         (
             "types_pkg.sv",
@@ -183,4 +266,103 @@ fn systemverilog_cached_grammar_outlines_and_zooms_the_design_offline() {
         text.contains("typedef struct packed { logic first; logic second; } pair_t;"),
         "{text}"
     );
+}
+
+#[test]
+#[ignore = "requires AFT_TEST_SYSTEMVERILOG_WASM pointing to the published artifact"]
+fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
+    use aft::parser::{downloaded, LangId};
+    let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let entry = aft::grammar::manifest("systemverilog").unwrap();
+    fs::create_dir(storage.path().join("grammars")).unwrap();
+    fs::copy(
+        artifact,
+        storage
+            .path()
+            .join("grammars")
+            .join(format!("{}.wasm", entry.sha256)),
+    )
+    .unwrap();
+    let registry = aft::grammar::registry("systemverilog").unwrap();
+    registry.set_storage_root(storage.path().into());
+    registry.stored().unwrap();
+    for (path, source, expected) in [
+        (
+            "actual.v",
+            "module actual; endmodule",
+            Some("systemverilog"),
+        ),
+        (
+            "proof.v",
+            "Theorem identity : True. Proof. exact I. Qed.",
+            Some("markers-lexical"),
+        ),
+        (
+            "v_source.v",
+            "module main\nfn main() { println('hello') }",
+            Some("markers-lexical"),
+        ),
+        ("macro.vh", "`define WIDTH 8\n", Some("markers-lexical")),
+        ("macro.svh", "`define WIDTH 8\n", Some("systemverilog")),
+        ("partial.v", "module partial;", Some("markers-lexical")),
+        ("partial.sv", "module partial;", Some("systemverilog")),
+    ] {
+        let classified = aft::data_layer::content::language_for(path, source.as_bytes());
+        assert_eq!(classified.as_deref(), expected, "{path}: {classified:?}");
+    }
+    let source = "module reuse_tree; function int f(); return 1; endfunction endmodule";
+    assert_eq!(
+        aft::data_layer::content::language_for("reuse.v", source.as_bytes()).as_deref(),
+        Some("systemverilog")
+    );
+    let detected = downloaded::cached_hdl_tree(source).unwrap();
+    let indexed =
+        aft::callgraph_store::join::single_walk::parse_source(source, LangId::SystemVerilog)
+            .unwrap();
+    assert_eq!(
+        detected.root_node().named_child(0).unwrap().id(),
+        indexed.root_node().named_child(0).unwrap().id(),
+        "index extraction must reuse the detection tree"
+    );
+    let design = tempfile::tempdir().unwrap();
+    fs::write(design.path().join("valid.v"), "module valid; endmodule").unwrap();
+    fs::write(
+        design.path().join("proof.v"),
+        "Theorem identity : True. Proof. exact I. Qed.",
+    )
+    .unwrap();
+    fs::write(design.path().join("macro.vh"), "`define WIDTH 8\n").unwrap();
+    let indexed = aft::data_layer::trace_measure::build_for_test(design.path(), 2).unwrap();
+    assert!(indexed.resolved.contains_key("valid.v"));
+    assert!(!indexed.resolved.contains_key("proof.v"));
+    assert!(!indexed.resolved.contains_key("macro.vh"));
+    downloaded::check_source_size(
+        Path::new("boundary.sv"),
+        downloaded::MAX_SOURCE_BYTES as u64,
+    )
+    .unwrap();
+    let source = "module deadline_test;\n".to_owned() + &"wire a;\n".repeat(10000) + "endmodule\n";
+    let error = downloaded::with_hdl_parse_deadline_for_test(Duration::from_millis(1), || {
+        aft::parser::parse_source_with_cached_parser(
+            Path::new("deadline.sv"),
+            &source,
+            LangId::SystemVerilog,
+        )
+    })
+    .unwrap_err();
+    assert_eq!(error.code(), "grammar_parse_timeout");
+    assert_eq!(error.to_error_json()["language"], "systemverilog");
+    assert!(
+        error.to_string().contains("SystemVerilog parsing exceeded"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("Luau"));
+    let recovered = aft::parser::parse_source_with_cached_parser(
+        Path::new("retry.sv"),
+        "module retry; endmodule",
+        LangId::SystemVerilog,
+    )
+    .unwrap();
+    assert!(!recovered.root_node().has_error());
 }
