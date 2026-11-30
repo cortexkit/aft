@@ -768,3 +768,28 @@ fn substitution_nested_in_expansion_arithmetic_is_never_hidden() {
         );
     }
 }
+
+#[test]
+fn escaped_backtick_inside_an_expansion_is_a_literal_character() {
+    for command in [
+        "echo \"${x//\\`/}\"; git stash show",
+        "echo ${x//\\`/}; git stash show",
+        "echo \"${x//\\\\\\`/}\"; git stash show",
+    ] {
+        assert!(
+            reaches(command, "git stash show"),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+    // An even run of backslashes leaves the backtick live, and inside a
+    // backtick substitution bash strips one level of backslashes first, so
+    // the escaped backtick opens a nested command there. Bash runs
+    // `git stash show` in each.
+    for command in [
+        "echo ${PATH#\\\\`git stash show`}",
+        "echo `echo ${PATH#\\`git stash show\\`}`",
+    ] {
+        never_hidden(command);
+    }
+}

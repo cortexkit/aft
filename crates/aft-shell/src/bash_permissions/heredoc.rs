@@ -164,6 +164,11 @@ fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
 /// arithmetic, not a command substitution. The bytes inside it are still
 /// checked by the same rule, so a `$(` or backtick nested in the arithmetic
 /// still needs its node.
+///
+/// A backtick after an odd number of backslashes needs no node either: it is
+/// a literal character. Inside a backtick substitution that does not hold,
+/// because bash removes one level of backslashes there before parsing, and
+/// the escaped backtick then opens a nested command.
 fn substitutions_visible(source: &str, tree: &Tree) -> bool {
     let nodes = preorder(tree.root_node());
     let mut opens = HashSet::new();
@@ -186,11 +191,15 @@ fn substitutions_visible(source: &str, tree: &Tree) -> bool {
         .all(|node| {
             let start = node.start_byte();
             let text = &source.as_bytes()[start..node.end_byte()];
+            let in_backticks = enclosing_substitutions(*node).0;
             (0..text.len()).all(|at| match &text[at..] {
                 [b'$' | b'<' | b'>', b'(', ..] if opens.contains(&(start + at)) => true,
                 [b'$', b'(', b'(', inside @ ..] => closes_as_arithmetic(inside),
                 [b'$' | b'<' | b'>', b'(', ..] => false,
-                [b'`', ..] => backticks.contains(&(start + at)),
+                [b'`', ..] => {
+                    backticks.contains(&(start + at))
+                        || (!in_backticks && odd_backslashes_before(text, at))
+                }
                 _ => true,
             })
         })
@@ -214,6 +223,18 @@ fn closes_as_arithmetic(inside: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Whether the byte at `at` follows an odd run of backslashes, so the last
+/// of them escapes it.
+fn odd_backslashes_before(text: &[u8], at: usize) -> bool {
+    text[..at]
+        .iter()
+        .rev()
+        .take_while(|byte| **byte == b'\\')
+        .count()
+        % 2
+        == 1
 }
 
 /// Whether every byte of `source` is one the shell model handles exactly:
