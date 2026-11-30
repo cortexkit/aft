@@ -32,7 +32,7 @@ use crate::callgraph_store::{
     MAX_DELTA_BYTES,
 };
 use crate::cold_build_limiter;
-use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal};
+use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal, DeferredReuseWaiter};
 
 mod shared_flight;
 
@@ -84,6 +84,7 @@ struct InFlightRegistration {
     identity: Arc<()>,
     waiters: Vec<Waiter>,
     cancelling: bool,
+    deferred_reuse_waiters: Vec<DeferredReuseWaiter>,
 }
 
 impl InFlightRegistration {
@@ -92,6 +93,7 @@ impl InFlightRegistration {
             identity: Arc::new(()),
             waiters,
             cancelling: false,
+            deferred_reuse_waiters: Vec::new(),
         }
     }
 }
@@ -537,7 +539,7 @@ pub struct InspectManager {
     result_rx: Receiver<InspectResult>,
     #[allow(dead_code)]
     pool: Arc<rayon::ThreadPool>,
-    in_flight: Mutex<HashMap<JobKey, InFlightRegistration>>,
+    in_flight: Arc<Mutex<HashMap<JobKey, InFlightRegistration>>>,
     in_flight_changed: Condvar,
     caches: Arc<Mutex<HashMap<InspectCacheIdentity, Arc<InspectCache>>>>,
     cache_writer_waits: Arc<Mutex<HashMap<InspectCacheIdentity, (Instant, String)>>>,
@@ -729,7 +731,7 @@ impl InspectManager {
             result_rx: dispatcher.result_rx.clone(),
             pool: Arc::clone(&dispatcher.pool),
             dispatcher,
-            in_flight: Mutex::new(HashMap::new()),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             in_flight_changed: Condvar::new(),
             caches,
             cache_writer_waits,
@@ -1000,43 +1002,6 @@ impl InspectManager {
 
     fn take_waiters(&self, key: &JobKey, identity: Option<&Arc<()>>) -> Option<Vec<Waiter>> {
         self.take_waiters_after(key, identity, || {})
-    }
-
-    fn take_waiters_after(
-        &self,
-        key: &JobKey,
-        identity: Option<&Arc<()>>,
-        publish: impl FnOnce(),
-    ) -> Option<Vec<Waiter>> {
-        let mut in_flight = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Publication removes the key before the worker exits. Match its retained
-        // token under the removal lock so late cleanup cannot consume a new flight.
-        if let Some(identity) = identity {
-            if !in_flight
-                .get(key)
-                .is_some_and(|registration| Arc::ptr_eq(&registration.identity, identity))
-            {
-                return None;
-            }
-        }
-        if !in_flight.contains_key(key) {
-            return None;
-        }
-        // Idle must imply that the terminal state (including the retry pause)
-        // is visible. Otherwise an automatic refresh can rerun a failed build
-        // between flight removal and publication of its failure.
-        publish();
-        let waiters = in_flight
-            .remove(key)
-            .map(|registration| registration.waiters);
-        drop(in_flight);
-        if waiters.is_some() {
-            self.in_flight_changed.notify_all();
-        }
-        waiters
     }
 
     fn deliver_waiters(waiters: Vec<Waiter>, outcome: JobOutcome) {
@@ -2199,7 +2164,10 @@ impl InspectManager {
         };
 
         if claimed {
-            let _flight = self.tier2_flight_exit_guard(key.clone());
+            let flight = self.tier2_flight_exit_guard(key.clone());
+            let _cancellation =
+                shared_flight::fresh_cancellation().map(crate::executor::install_job_cancellation);
+            let _callers = shared_flight::enter(self, key.clone(), flight.identity.clone());
             let result = self.tier2_run_with_reuse_job_result_catching(
                 job,
                 Tier2ReuseOptions::default(),
@@ -2320,7 +2288,7 @@ impl InspectManager {
         // The flight serves every caller that joins it, so it runs under its
         // own token (the root's lifecycle, not this caller's request) and
         // stops only when all joined callers are cancelled.
-        let cancellation = crate::executor::current_job_cancellation().map(|token| token.fresh());
+        let cancellation = shared_flight::fresh_cancellation();
         pool.spawn_fifo(move || {
             let _cancellation = cancellation.map(crate::executor::install_job_cancellation);
             let flight = manager.tier2_flight_exit_guard(job.key.clone());
@@ -10523,10 +10491,10 @@ mod shared_flight_cancellation_tests {
         manager.route_tier2_reuse_completion(stopped);
     }
 
-    fn spawn_registration_paused_after_wake(
+    fn spawn_registration_paused_after_wake<T: Send + 'static>(
         clock_after_wake: Option<Instant>,
-        register: impl FnOnce() -> JobOutcome + Send + 'static,
-    ) -> (Receiver<()>, Sender<()>, Receiver<JobOutcome>) {
+        register: impl FnOnce() -> T + Send + 'static,
+    ) -> (Receiver<()>, Sender<()>, Receiver<T>) {
         let (attempt_tx, attempt_rx) = bounded(1);
         let (gate_tx, gate_rx) = bounded(1);
         let (outcome_tx, outcome_rx) = bounded(1);
@@ -10633,5 +10601,66 @@ mod shared_flight_cancellation_tests {
             before,
             "no replacement job was constructed"
         );
+    }
+
+    #[test]
+    fn a_cancelled_synchronous_starter_does_not_stop_its_replacement_flight() {
+        let (_dir, manager, snapshot) = fixture();
+        manager.set_cold_build_limiter(test_limiter(1));
+        let (_exit, stopped, _starter_rx) = cancelled_unpublished_flight(&manager, &snapshot);
+        let key = stopped.key.clone();
+        let cancelled = JobCancellation::new();
+        let (cancelled_woke, cancelled_resume, cancelled_outcome) =
+            spawn_registration_paused_after_wake(None, {
+                let (manager, snapshot, cancellation) =
+                    (Arc::clone(&manager), snapshot.clone(), cancelled.clone());
+                move || {
+                    let _cancellation = install_job_cancellation(cancellation);
+                    let scope = JobScope::for_project(snapshot.project_root.clone());
+                    manager.tier2_run_with_reuse_blocking(
+                        snapshot,
+                        InspectCategory::Duplicates,
+                        scope,
+                    )
+                }
+            });
+        cancelled.request_cancel();
+
+        let elected = JobCancellation::new();
+        let (elected_woke, elected_resume, elected_outcome) =
+            spawn_registration_paused_after_wake(None, {
+                let (manager, cancellation) = (Arc::clone(&manager), elected.clone());
+                move || {
+                    let _cancellation = install_job_cancellation(cancellation);
+                    let scope = JobScope::for_project(snapshot.project_root.clone());
+                    manager.tier2_run_with_reuse(snapshot, InspectCategory::Duplicates, scope, None)
+                }
+            });
+        let (peer_tx, peer_rx) = bounded(1);
+        let (peer_woke, peer_resume, peer_admission) =
+            spawn_registration_paused_after_wake(None, {
+                let (manager, key) = (Arc::clone(&manager), key.clone());
+                move || manager.register_tier2_reuse_waiter(&key, peer_tx).unwrap()
+            });
+        manager.route_tier2_reuse_completion(stopped);
+        cancelled_woke.recv_timeout(WAIT).unwrap();
+        cancelled_resume.send(()).unwrap();
+        assert!(
+            matches!(cancelled_outcome.recv_timeout(WAIT).unwrap(), JobOutcome::Failed { ref message } if message.contains("cancelled while waiting"))
+        );
+        elected_woke.recv_timeout(WAIT).unwrap();
+        peer_woke.recv_timeout(WAIT).unwrap();
+        assert_eq!(manager.in_flight.lock().unwrap()[&key].waiters.len(), 2);
+        peer_resume.send(()).unwrap();
+        assert!(!peer_admission.recv_timeout(WAIT).unwrap());
+        elected.request_cancel();
+        elected_resume.send(()).unwrap();
+        let peer = peer_rx
+            .recv_timeout(WAIT)
+            .expect("the elected starter runs for its peer");
+        assert!(matches!(peer, JobOutcome::Fresh { .. }), "{peer:?}");
+        let elected = elected_outcome.recv_timeout(WAIT).unwrap();
+        assert!(matches!(elected, JobOutcome::Fresh { .. }), "{elected:?}");
+        assert_eq!(manager.reuse_completion_count(), 2);
     }
 }

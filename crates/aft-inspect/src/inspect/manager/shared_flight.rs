@@ -7,8 +7,10 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
+
+use crossbeam_channel::{bounded, Sender};
 
 use super::{
     builder_failure_terminal, callgraph_unavailable_payload, CallgraphSnapshot,
@@ -18,7 +20,21 @@ use crate::executor::JobCancellation;
 use crate::inspect::job::{InspectSnapshot, JobKey, JobOutcome, JobScope};
 
 type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
-type FlightMapGuard<'a> = MutexGuard<'a, HashMap<JobKey, InFlightRegistration>>;
+type FlightMap = HashMap<JobKey, InFlightRegistration>;
+type FlightMapGuard<'a> = MutexGuard<'a, FlightMap>;
+
+const MAP_LOCK_POISONED: &str = "inspect in-flight map lock poisoned";
+
+pub(super) struct DeferredReuseWaiter {
+    waiter: Waiter,
+    handoff: Sender<Handoff>,
+}
+
+enum Handoff {
+    Start,
+    Join,
+    Cancelled,
+}
 
 fn registration_now() -> Instant {
     #[cfg(test)]
@@ -45,36 +61,37 @@ impl Waiter {
 }
 
 impl InspectManager {
-    /// Once every waiter is cancelled, a late caller must wait for publication
-    /// rather than join a worker that is already stopping.
-    fn lock_joinable_flight(
-        &self,
-        key: &JobKey,
-        deadline: Option<Instant>,
-    ) -> Result<Option<FlightMapGuard<'_>>, String> {
-        let lock_error = || "inspect in-flight map lock poisoned".to_string();
-        let mut in_flight = self.in_flight.lock().map_err(|_| lock_error())?;
+    fn lock_flights_for_registration(&self) -> Result<FlightMapGuard<'_>, String> {
+        let in_flight = self
+            .in_flight
+            .lock()
+            .map_err(|_| MAP_LOCK_POISONED.to_string())?;
         #[cfg(test)]
         super::shared_flight_cancellation_tests::notify_registration_attempt();
+        Ok(in_flight)
+    }
+
+    /// Once every waiter is cancelled, a late caller must wait for publication
+    /// rather than join a worker that is already stopping.
+    fn lock_joinable_flight_until(
+        &self,
+        key: &JobKey,
+        deadline: Instant,
+    ) -> Result<Option<FlightMapGuard<'_>>, String> {
+        let mut in_flight = self.lock_flights_for_registration()?;
         while in_flight.get(key).is_some_and(|flight| flight.cancelling) {
-            in_flight = if let Some(deadline) = deadline {
-                let remaining = deadline.saturating_duration_since(registration_now());
-                if remaining.is_zero() {
-                    return Ok(None);
-                }
-                let (guard, waited) = self
-                    .in_flight_changed
-                    .wait_timeout(in_flight, remaining)
-                    .map_err(|_| lock_error())?;
-                if waited.timed_out() {
-                    return Ok(None);
-                }
-                guard
-            } else {
-                self.in_flight_changed
-                    .wait(in_flight)
-                    .map_err(|_| lock_error())?
-            };
+            let remaining = deadline.saturating_duration_since(registration_now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let (guard, waited) = self
+                .in_flight_changed
+                .wait_timeout(in_flight, remaining)
+                .map_err(|_| MAP_LOCK_POISONED.to_string())?;
+            if waited.timed_out() {
+                return Ok(None);
+            }
+            in_flight = guard;
             #[cfg(test)]
             {
                 if !in_flight.get(key).is_some_and(|flight| flight.cancelling) {
@@ -85,9 +102,16 @@ impl InspectManager {
                         // inspect the registration, as in a delayed reacquisition.
                         drop(in_flight);
                         pause();
-                        in_flight = self.in_flight.lock().map_err(|_| lock_error())?;
+                        in_flight = self
+                            .in_flight
+                            .lock()
+                            .map_err(|_| MAP_LOCK_POISONED.to_string())?;
                     }
                 }
+            }
+            // A notification can beat the timer while reacquiring the lock does not.
+            if registration_now() >= deadline {
+                return Ok(None);
             }
         }
         Ok(Some(in_flight))
@@ -98,16 +122,39 @@ impl InspectManager {
         key: &JobKey,
         waiter_tx: WaiterTx,
     ) -> Result<bool, String> {
-        let mut in_flight = self.lock_joinable_flight(key, None)?.expect("no deadline");
+        let mut in_flight = self.lock_flights_for_registration()?;
+        let waiter = Waiter::new(waiter_tx);
         if let Some(registration) = in_flight.get_mut(key) {
-            registration.waiters.push(Waiter::new(waiter_tx));
-            return Ok(false);
+            if !registration.cancelling {
+                registration.waiters.push(waiter);
+                return Ok(false);
+            }
+            let (handoff, ready) = bounded(1);
+            registration
+                .deferred_reuse_waiters
+                .push(DeferredReuseWaiter { waiter, handoff });
+            drop(in_flight);
+            let admission = ready
+                .recv()
+                .map_err(|_| "inspect Tier-2 handoff disconnected".to_string())?;
+            #[cfg(test)]
+            if let Some(pause) = super::shared_flight_cancellation_tests::take_registration_wake() {
+                pause();
+            }
+            return match admission {
+                Handoff::Start => {
+                    self.record_flight_start(key);
+                    Ok(true)
+                }
+                Handoff::Join => Ok(false),
+                Handoff::Cancelled => Err(
+                    "inspect Tier-2 request was cancelled while waiting for the next flight"
+                        .to_string(),
+                ),
+            };
         }
 
-        in_flight.insert(
-            key.clone(),
-            InFlightRegistration::new(vec![Waiter::new(waiter_tx)]),
-        );
+        in_flight.insert(key.clone(), InFlightRegistration::new(vec![waiter]));
         drop(in_flight);
         self.record_flight_start(key);
         Ok(true)
@@ -123,7 +170,7 @@ impl InspectManager {
         callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
         deadline: Instant,
     ) -> Result<bool, String> {
-        let Some(mut in_flight) = self.lock_joinable_flight(&key, Some(deadline))? else {
+        let Some(mut in_flight) = self.lock_joinable_flight_until(&key, deadline)? else {
             return Ok(false);
         };
         if let Some(registration) = in_flight.get_mut(&key) {
@@ -154,9 +201,67 @@ impl InspectManager {
         Ok(true)
     }
 
-    fn flight_callers_cancelled(&self, key: &JobKey, identity: &Arc<()>) -> bool {
+    pub(super) fn take_waiters_after(
+        &self,
+        key: &JobKey,
+        identity: Option<&Arc<()>>,
+        publish: impl FnOnce(),
+    ) -> Option<Vec<Waiter>> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let registration = in_flight.get(key)?;
+        // A worker exiting after publication must not consume its replacement.
+        if identity.is_some_and(|identity| !Arc::ptr_eq(&registration.identity, identity)) {
+            return None;
+        }
+        // Idle must imply that the terminal state (including the retry pause)
+        // is visible. Otherwise an automatic refresh can rerun a failed build
+        // between flight removal and publication of its failure.
+        publish();
+        let registration = in_flight.remove(key).expect("flight still registered");
+        let mut next_waiters = Vec::new();
+        let mut replies = Vec::new();
+        for DeferredReuseWaiter { waiter, handoff } in registration.deferred_reuse_waiters {
+            // Do not probe the root or signal cancellation while holding the map lock.
+            let admission = if waiter
+                .cancellation
+                .as_ref()
+                .is_some_and(JobCancellation::cancel_already_requested)
+            {
+                Handoff::Cancelled
+            } else {
+                let admission = if next_waiters.is_empty() {
+                    Handoff::Start
+                } else {
+                    Handoff::Join
+                };
+                next_waiters.push(waiter);
+                admission
+            };
+            replies.push((handoff, admission));
+        }
+        if !next_waiters.is_empty() {
+            // Reserve the successor before waking anyone so newcomers cannot
+            // claim the key ahead of callers waiting on the sealed flight.
+            in_flight.insert(key.clone(), InFlightRegistration::new(next_waiters));
+        }
+        drop(in_flight);
+        self.in_flight_changed.notify_all();
+        for (handoff, admission) in replies {
+            let _ = handoff.send(admission);
+        }
+        Some(registration.waiters)
+    }
+
+    fn flight_callers_cancelled(
+        in_flight: &Mutex<FlightMap>,
+        key: &JobKey,
+        identity: &Arc<()>,
+    ) -> bool {
         let tokens = {
-            let Ok(in_flight) = self.in_flight.lock() else {
+            let Ok(in_flight) = in_flight.lock() else {
                 return false;
             };
             let Some(registration) = in_flight
@@ -186,7 +291,7 @@ impl InspectManager {
         {
             return false;
         }
-        let Ok(mut in_flight) = self.in_flight.lock() else {
+        let Ok(mut in_flight) = in_flight.lock() else {
             return false;
         };
         // Waiters only append until publication. Reject a stale snapshot and
@@ -203,18 +308,23 @@ impl InspectManager {
     }
 }
 
+/// A shared worker inherits the root lifecycle, not its starter's request.
+pub(super) fn fresh_cancellation() -> Option<JobCancellation> {
+    crate::executor::current_job_cancellation().map(|token| token.fresh())
+}
+
 /// Mark this thread as running the shared flight for `key` until the guard
 /// drops.
 pub(super) fn enter(
-    manager: &Arc<InspectManager>,
+    manager: &InspectManager,
     key: JobKey,
     identity: Option<Arc<()>>,
 ) -> FlightGuard {
-    let manager = Arc::clone(manager);
+    let in_flight = Arc::clone(&manager.in_flight);
     let check: CancelCheck = Arc::new(move || {
-        identity
-            .as_ref()
-            .is_some_and(|identity| manager.flight_callers_cancelled(&key, identity))
+        identity.as_ref().is_some_and(|identity| {
+            InspectManager::flight_callers_cancelled(&in_flight, &key, identity)
+        })
     });
     FlightGuard(FLIGHT_CALLERS_CANCELLED.with(|slot| slot.replace(Some(check))))
 }
