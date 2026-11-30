@@ -74,7 +74,8 @@ pub fn inspect_reasking_tier1_deadline(
 }
 
 /// For fixtures starting a language server, re-ask inspect once on an explicit
-/// request-budget exhaustion reason or Rust's cold, unauthoritative producer gap.
+/// request-budget exhaustion reason, Rust's cold, unauthoritative producer gap,
+/// or a TypeScript server that timed out on its sync request.
 /// Keep all other partial answers visible to the caller's assertions, and require
 /// the retry to be complete without extending the product's deadline.
 #[allow(dead_code)] // Shared with watcher_integration, which has no inspect tests.
@@ -99,7 +100,17 @@ pub fn inspect_retrying_cold_deadline(
                     let rust_indexing = gap["kind"] == "failed_producer"
                         && gap["producer"] == "rust"
                         && response["summary"]["diagnostics"]["coverage"]["authoritative"] == 0;
-                    rust_reverification || analysis_deadline || stat_deadline || rust_indexing
+                    // A cold TypeScript server can miss its sync request on a slow
+                    // runner; the gap names that cause explicitly.
+                    let typescript_sync = gap["kind"] == "uncovered_file"
+                        && gap["cause"]["reason"]
+                            .as_str()
+                            .is_some_and(|reason| reason.starts_with("typescript_sync_timeout:"));
+                    rust_reverification
+                        || analysis_deadline
+                        || stat_deadline
+                        || rust_indexing
+                        || typescript_sync
                 })
             }));
     if deadline {
@@ -222,6 +233,54 @@ mod cold_inspect_retry_tests {
             "a second partial must fail, not pass or retry forever"
         );
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn cold_inspect_retries_a_typescript_sync_timeout_once() {
+        let uncovered = |cause: &str| {
+            json!({
+                "complete": false,
+                "gaps": [{
+                    "kind": "uncovered_file", "file": "lib/use.ts",
+                    "reason": "the reporting LSP server has not answered the diagnostics request for this file",
+                    "cause": {"producer": "typescript", "root": ".", "reason": cause}
+                }]
+            })
+        };
+        let partial = uncovered(
+            "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"5.9.3\")); retry aft_inspect",
+        );
+        let mut calls = 0;
+        let response = inspect_retrying_cold_deadline(|| {
+            calls += 1;
+            if calls == 1 {
+                partial.clone()
+            } else {
+                json!({"complete": true})
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(response["complete"], true);
+        calls = 0;
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inspect_retrying_cold_deadline(|| {
+                calls += 1;
+                partial.clone()
+            })
+        }));
+        assert!(failed.is_err(), "a second partial must fail");
+        assert_eq!(calls, 2);
+        // Any other TypeScript cause stays visible to the caller, unretried.
+        let other = uncovered("server not responding");
+        let mut calls = 0;
+        assert_eq!(
+            inspect_retrying_cold_deadline(|| {
+                calls += 1;
+                other.clone()
+            }),
+            other
+        );
+        assert_eq!(calls, 1);
     }
 
     #[test]
