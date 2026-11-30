@@ -2365,10 +2365,17 @@ impl LspClient {
             .insert(order, (ordinal, began));
     }
 
+    /// When a finished check whose fingerprint capture is ready may be saved.
+    /// Only a successful, timely status reply after the check's END sets
+    /// `rust_flycheck_finished_at` (see `finish_rust_check_barrier`), so a
+    /// check whose barrier is pending, failed or never sent is never saved.
     pub(super) fn rust_publish_settle_deadline(&self) -> Option<Instant> {
         self.completed_rust_check
             .as_ref()
             .filter(|cache| cache.finished)?;
+        if self.rust_check_barrier.is_some() {
+            return None;
+        }
         self.rust_flycheck_finished_at
             .map(|finished| finished + FLYCHECK_PUBLISH_SETTLE)
     }
