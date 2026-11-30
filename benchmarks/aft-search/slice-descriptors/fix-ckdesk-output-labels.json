@@ -1,0 +1,279 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft-tools/src/commands/semantic_search/split_query.rs::summary_line_counts_files_overlap_and_definition_sites",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs::pattern_alone_runs_the_ranked_regex_route_and_never_escalates",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs::ckdesk_search_runtime_not_observed_keeps_reason_but_explains_it_in_text",
+    "crates/aft/tests/list_envelope_search.rs",
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Only the rendered regex count, search cap unit, and semantic availability label change. Candidate selection, counts, scores, paging, and result order are unchanged. The real-query replay (score SHA-256 b338384afc8238d4993c3d117f606117d2d333118cfe9fea4c6ef2f8cc06524c) has byte-identical ranked paths and row order across all 108 rows; only the listed summary text differs from the frozen reference.",
+  "presentation_rows": {
+    "followup-census:910001": {
+      "before": [
+        "[pattern `ast_grep_search`: 23 files matched, 19 also found by the query; no definition found]",
+        "",
+        "crates/aft/src/search_index.rs [lexical match]",
+        "  ingest_paths_parallel [method] lines 1241-1288",
+        "          fn ingest_paths_parallel(&mut self, paths: &[PathBuf]) -> usize {",
+        "              let max_file_size = self.max_file_size;",
+        "              let pool_size = search_index_build_pool_size();",
+        "              let chunk_size = pool_size.saturating_mul(4).clamp(1, 32);"
+      ],
+      "after": [
+        "[pattern `ast_grep_search`: 23 files matched the regex, 19 also found by the query; no definition found]",
+        "",
+        "crates/aft/src/search_index.rs [lexical match]",
+        "  ingest_paths_parallel [method] lines 1241-1288",
+        "          fn ingest_paths_parallel(&mut self, paths: &[PathBuf]) -> usize {",
+        "              let max_file_size = self.max_file_size;",
+        "              let pool_size = search_index_build_pool_size();",
+        "              let chunk_size = pool_size.saturating_mul(4).clamp(1, 32);"
+      ]
+    },
+    "followup-census:910002": {
+      "before": [
+        "[pattern `subagent_type`: 1 file matched, 1 also found by the query; no definition found]",
+        "",
+        "benchmarks/codegraph-replication/corpora/codegraph.json:115 [exact]",
+        "            \"query\": \"How are background bash tasks persisted and restored after restart?\",",
+        "",
+        "benchmarks/codegraph-replication/results/aft-grep-codegraph-2026-05-26T09-41-35-269Z.json:629 [exact]",
+        "                \"text\": \"      \\\"query\\\": \\\"How are background bash tasks persisted and restored after restart?\\\",\"",
+        ""
+      ],
+      "after": [
+        "[pattern `subagent_type`: 1 file matched the regex, 1 also found by the query; no definition found]",
+        "",
+        "benchmarks/codegraph-replication/corpora/codegraph.json:115 [exact]",
+        "            \"query\": \"How are background bash tasks persisted and restored after restart?\",",
+        "",
+        "benchmarks/codegraph-replication/results/aft-grep-codegraph-2026-05-26T09-41-35-269Z.json:629 [exact]",
+        "                \"text\": \"      \\\"query\\\": \\\"How are background bash tasks persisted and restored after restart?\\\",\"",
+        ""
+      ]
+    },
+    "followup-census:910003": {
+      "before": [
+        "[pattern `Error|Result`: 569 files matched, 143 also found by the query; defined in crates/aft/src/callgraph_store/mod.rs:939, crates/aft/src/backup.rs:269, crates/aft/src/views/mod.rs:101]",
+        "",
+        "packages/aft-bridge/src/error-contract.ts [lexical match]",
+        "  SUBC_MODULE_RESTART_DISPOSITION [variable] lines 76-77",
+        "      export const SUBC_MODULE_RESTART_DISPOSITION =",
+        "        \"The AFT daemon module restarted while this call was in flight, so its outcome is UNKNOWN: it may or may not have executed. Verify actual state before re-running, and never blind-retry a mutation.\";",
+        "",
+        "crates/aft/src/runtime_drain.rs [lexical match]"
+      ],
+      "after": [
+        "[pattern `Error|Result`: 569 files matched the regex, 143 also found by the query; defined in crates/aft/src/callgraph_store/mod.rs:939, crates/aft/src/backup.rs:269, crates/aft/src/views/mod.rs:101]",
+        "",
+        "packages/aft-bridge/src/error-contract.ts [lexical match]",
+        "  SUBC_MODULE_RESTART_DISPOSITION [variable] lines 76-77",
+        "      export const SUBC_MODULE_RESTART_DISPOSITION =",
+        "        \"The AFT daemon module restarted while this call was in flight, so its outcome is UNKNOWN: it may or may not have executed. Verify actual state before re-running, and never blind-retry a mutation.\";",
+        "",
+        "crates/aft/src/runtime_drain.rs [lexical match]"
+      ]
+    },
+    "followup-census:910004": {
+      "before": [
+        "[pattern `Error|Result`: 569 files matched, 292 also found by the query; defined in crates/aft/src/callgraph_store/mod.rs:939, crates/aft/src/backup.rs:269, crates/aft/src/views/mod.rs:101]",
+        "",
+        ".cortexkit/alfonso/drafts/2026-08-09-hashline-edit-surface-refire4.md:59 [exact]",
+        "      …llback mechanism. It performs no externally visible mutation. Phase 2 processes files sequentially through backup, write, formatting, validation, durability, authoritative final-byte observation, and LSP notification under one patch-level undo identity. Baseline bytes are rechecked immediately before each write. A stopping execution failure produces an ordered mutation-result envelope with an explicit per-file classification and marks later files skipped; it is not converted back into a Phase-1… [line truncated]",
+        "",
+        "crates/aft/src/hashline/transaction/mod.rs [lexical match]",
+        "  mixed_patch_keeps_distinct_file_independent_and_same_path_pair_atomic [function] lines 1984-2067",
+        "          #[test]"
+      ],
+      "after": [
+        "[pattern `Error|Result`: 569 files matched the regex, 292 also found by the query; defined in crates/aft/src/callgraph_store/mod.rs:939, crates/aft/src/backup.rs:269, crates/aft/src/views/mod.rs:101]",
+        "",
+        ".cortexkit/alfonso/drafts/2026-08-09-hashline-edit-surface-refire4.md:59 [exact]",
+        "      …llback mechanism. It performs no externally visible mutation. Phase 2 processes files sequentially through backup, write, formatting, validation, durability, authoritative final-byte observation, and LSP notification under one patch-level undo identity. Baseline bytes are rechecked immediately before each write. A stopping execution failure produces an ordered mutation-result envelope with an explicit per-file classification and marks later files skipped; it is not converted back into a Phase-1… [line truncated]",
+        "",
+        "crates/aft/src/hashline/transaction/mod.rs [lexical match]",
+        "  mixed_patch_keeps_distinct_file_independent_and_same_path_pair_atomic [function] lines 1984-2067",
+        "          #[test]"
+      ]
+    },
+    "followup-census:910005": {
+      "before": [
+        "[pattern `^pub struct (FormatContext|HostEscalationAttempt|PinOwner|ServerKey|LspManager|LspChildRegistry|FileId|InspectSnapshot|DispatchHandles|SwiftSyntax|PhpSyntax|KotlinSyntax|CSharpSyntax|CSyntax|ExternalToolResult|WriteResult|FileFreshness|AlertEngine|SemanticIndexFingerprint|SearchIndex|ShapeWeights|ListEnvelope|LockGuard|AppContext|Config|TomlFilter|PytestCompressor|CargoCompressor|BunCompressor|OutputProbe)\\b`: 30 files matched, 19 also found by the query; defined in crates/aft/src/alert_render.rs:157, crates/aft/src/cache_freshness.rs:65, crates/aft/src/compress/bun.rs:5]",
+        "",
+        "packages/pi-plugin/src/tools/bash.ts [lexical match]",
+        "  BashCompressionParam [variable] lines 150-157",
+        "      const BashCompressionParam = {",
+        "        compressed: Type.Optional(",
+        "          Type.Boolean({",
+        "            description:"
+      ],
+      "after": [
+        "[pattern `^pub struct (FormatContext|HostEscalationAttempt|PinOwner|ServerKey|LspManager|LspChildRegistry|FileId|InspectSnapshot|DispatchHandles|SwiftSyntax|PhpSyntax|KotlinSyntax|CSharpSyntax|CSyntax|ExternalToolResult|WriteResult|FileFreshness|AlertEngine|SemanticIndexFingerprint|SearchIndex|ShapeWeights|ListEnvelope|LockGuard|AppContext|Config|TomlFilter|PytestCompressor|CargoCompressor|BunCompressor|OutputProbe)\\b`: 30 files matched the regex, 19 also found by the query; defined in crates/aft/src/alert_render.rs:157, crates/aft/src/cache_freshness.rs:65, crates/aft/src/compress/bun.rs:5]",
+        "",
+        "packages/pi-plugin/src/tools/bash.ts [lexical match]",
+        "  BashCompressionParam [variable] lines 150-157",
+        "      const BashCompressionParam = {",
+        "        compressed: Type.Optional(",
+        "          Type.Boolean({",
+        "            description:"
+      ]
+    },
+    "followup-census:910006": {
+      "before": [
+        "[pattern `shutdown_all`: 5 files matched, 5 also found by the query; defined in crates/aft/src/lsp/manager.rs:2295]",
+        "",
+        "packages/aft-bridge/src/error-contract.ts [lexical match]",
+        "  SUBC_MODULE_RESTART_DISPOSITION [variable] lines 76-77",
+        "      export const SUBC_MODULE_RESTART_DISPOSITION =",
+        "        \"The AFT daemon module restarted while this call was in flight, so its outcome is UNKNOWN: it may or may not have executed. Verify actual state before re-running, and never blind-retry a mutation.\";",
+        "",
+        "crates/aft/src/subc/mod.rs [lexical match]"
+      ],
+      "after": [
+        "[pattern `shutdown_all`: 5 files matched the regex, 5 also found by the query; defined in crates/aft/src/lsp/manager.rs:2295]",
+        "",
+        "packages/aft-bridge/src/error-contract.ts [lexical match]",
+        "  SUBC_MODULE_RESTART_DISPOSITION [variable] lines 76-77",
+        "      export const SUBC_MODULE_RESTART_DISPOSITION =",
+        "        \"The AFT daemon module restarted while this call was in flight, so its outcome is UNKNOWN: it may or may not have executed. Verify actual state before re-running, and never blind-retry a mutation.\";",
+        "",
+        "crates/aft/src/subc/mod.rs [lexical match]"
+      ]
+    },
+    "followup-census:910007": {
+      "before": [
+        "[pattern `shutdown_all`: 5 files matched, 5 also found by the query; defined in crates/aft/src/lsp/manager.rs:2295]",
+        "",
+        "packages/aft-bridge/src/error-contract.ts [lexical match]",
+        "  SUBC_MODULE_RESTART_DISPOSITION [variable] lines 76-77",
+        "      export const SUBC_MODULE_RESTART_DISPOSITION =",
+        "        \"The AFT daemon module restarted while this call was in flight, so its outcome is UNKNOWN: it may or may not have executed. Verify actual state before re-running, and never blind-retry a mutation.\";",
+        "",
+        "crates/aft/src/subc/mod.rs [lexical match]"
+      ],
+      "after": [
+        "[pattern `shutdown_all`: 5 files matched the regex, 5 also found by the query; defined in crates/aft/src/lsp/manager.rs:2295]",
+        "",
+        "packages/aft-bridge/src/error-contract.ts [lexical match]",
+        "  SUBC_MODULE_RESTART_DISPOSITION [variable] lines 76-77",
+        "      export const SUBC_MODULE_RESTART_DISPOSITION =",
+        "        \"The AFT daemon module restarted while this call was in flight, so its outcome is UNKNOWN: it may or may not have executed. Verify actual state before re-running, and never blind-retry a mutation.\";",
+        "",
+        "crates/aft/src/subc/mod.rs [lexical match]"
+      ]
+    },
+    "followup-census:910010": {
+      "before": [
+        "[pattern `handle_ast_search`: 2 files matched, 1 also found by the query; defined in crates/aft/src/commands/ast_search.rs:24]",
+        "Semantic index is building; lexical fallback results follow.",
+        "",
+        ".alfonso/release-notes/v0.37.0.md:3 [lexical match]",
+        "      This release attacks the two complaints we heard most: AFT processes burning CPU in the background, and tool output/descriptions eating more of the agent's context than they should. It also removes a tool, trims several others, and lands a batch of correctness fixes across edits, imports, and search.",
+        "",
+        "crates/aft/src/commands/ast_search.rs:24 [lexical match]",
+        "      pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {"
+      ],
+      "after": [
+        "[pattern `handle_ast_search`: 2 files matched the regex, 1 also found by the query; defined in crates/aft/src/commands/ast_search.rs:24]",
+        "Semantic index is building; lexical fallback results follow.",
+        "",
+        ".alfonso/release-notes/v0.37.0.md:3 [lexical match]",
+        "      This release attacks the two complaints we heard most: AFT processes burning CPU in the background, and tool output/descriptions eating more of the agent's context than they should. It also removes a tool, trims several others, and lands a batch of correctness fixes across edits, imports, and search.",
+        "",
+        "crates/aft/src/commands/ast_search.rs:24 [lexical match]",
+        "      pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {"
+      ]
+    },
+    "followup-census:910011": {
+      "before": [
+        "[pattern `Tier2PhaseTimings|Error`: 439 files matched, 51 also found by the query; defined in crates/aft/src/inspect/manager.rs:2641, crates/aft/src/backup.rs:269]",
+        "",
+        "crates/aft/src/inspect/manager.rs [lexical match]",
+        "  latest_tier2_counts [method] lines 1215-1255",
+        "          /// Latest persisted counts for the three Tier-2 categories, in",
+        "          /// `(dead_code, unused_exports, duplicates)` order. Reads the most recent",
+        "          /// aggregate regardless of contribution-hash freshness (last-known), so the",
+        "          /// agent status bar can refresh after a background scan completes without a"
+      ],
+      "after": [
+        "[pattern `Tier2PhaseTimings|Error`: 439 files matched the regex, 51 also found by the query; defined in crates/aft/src/inspect/manager.rs:2641, crates/aft/src/backup.rs:269]",
+        "",
+        "crates/aft/src/inspect/manager.rs [lexical match]",
+        "  latest_tier2_counts [method] lines 1215-1255",
+        "          /// Latest persisted counts for the three Tier-2 categories, in",
+        "          /// `(dead_code, unused_exports, duplicates)` order. Reads the most recent",
+        "          /// aggregate regardless of contribution-hash freshness (last-known), so the",
+        "          /// agent status bar can refresh after a background scan completes without a"
+      ]
+    },
+    "followup-census:910012": {
+      "before": [
+        "[pattern `tracked_files|Error`: 443 files matched, 176 also found by the query; defined in crates/aft/src/backup.rs:1095]",
+        "",
+        "crates/aft/src/protocol.rs [lexical match]",
+        "  new [method] lines 193-199",
+        "          pub fn new(session_id: Option<String>, snapshot: StatusPayload) -> Self {",
+        "              Self {",
+        "                  frame_type: \"status_changed\",",
+        "                  session_id,"
+      ],
+      "after": [
+        "[pattern `tracked_files|Error`: 443 files matched the regex, 176 also found by the query; defined in crates/aft/src/backup.rs:1095]",
+        "",
+        "crates/aft/src/protocol.rs [lexical match]",
+        "  new [method] lines 193-199",
+        "          pub fn new(session_id: Option<String>, snapshot: StatusPayload) -> Self {",
+        "              Self {",
+        "                  frame_type: \"status_changed\",",
+        "                  session_id,"
+      ]
+    },
+    "followup-census:910013": {
+      "before": [
+        "[pattern `resolveAft|resolve_aft|resolveAftConfig`: 15 files matched, 11 also found by the query; defined in packages/aft-bridge/src/storage-paths.ts:84, packages/opencode-plugin/src/config.ts:1789, packages/pi-plugin/src/config.ts:1764]",
+        "",
+        "packages/pi-plugin/src/config.ts [lexical match]",
+        "  resolveAftConfigPaths [function] lines 1764-1769",
+        "      export function resolveAftConfigPaths(projectDirectory: string): ResolvedAftConfigPaths {",
+        "        const paths = resolveCortexKitConfigPaths(projectDirectory);",
+        "        migrateAftConfigFile(paths.userConfigPath);",
+        "        migrateAftConfigFile(paths.projectConfigPath);"
+      ],
+      "after": [
+        "[pattern `resolveAft|resolve_aft|resolveAftConfig`: 15 files matched the regex, 11 also found by the query; defined in packages/aft-bridge/src/storage-paths.ts:84, packages/opencode-plugin/src/config.ts:1789, packages/pi-plugin/src/config.ts:1764]",
+        "",
+        "packages/pi-plugin/src/config.ts [lexical match]",
+        "  resolveAftConfigPaths [function] lines 1764-1769",
+        "      export function resolveAftConfigPaths(projectDirectory: string): ResolvedAftConfigPaths {",
+        "        const paths = resolveCortexKitConfigPaths(projectDirectory);",
+        "        migrateAftConfigFile(paths.userConfigPath);",
+        "        migrateAftConfigFile(paths.projectConfigPath);"
+      ]
+    },
+    "followup-census:910014": {
+      "before": [
+        "[pattern `resolve_cross_file|resolveCrossFile|crossFileEdge`: 20 files matched, 20 also found by the query; defined in crates/aft/src/callgraph.rs:942]",
+        "",
+        "crates/aft/src/callgraph.rs [lexical match]",
+        "  resolve_cross_file_edge [method] lines 1116-1136",
+        "          /// Resolve a cross-file call edge.",
+        "          ///",
+        "          /// Given a callee expression and the calling file's import block,",
+        "          /// determines which file and symbol the call targets."
+      ],
+      "after": [
+        "[pattern `resolve_cross_file|resolveCrossFile|crossFileEdge`: 20 files matched the regex, 20 also found by the query; defined in crates/aft/src/callgraph.rs:942]",
+        "",
+        "crates/aft/src/callgraph.rs [lexical match]",
+        "  resolve_cross_file_edge [method] lines 1116-1136",
+        "          /// Resolve a cross-file call edge.",
+        "          ///",
+        "          /// Given a callee expression and the calling file's import block,",
+        "          /// determines which file and symbol the call targets."
+      ]
+    }
+  }
+}

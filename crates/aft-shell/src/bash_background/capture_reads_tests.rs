@@ -68,14 +68,17 @@ fn notice_scan_finds_clean_captures_clean_and_every_secret_window() {
         set_scan_chunk_for_test(Some(chunk));
         let secrets = task.completion_secrets.lock().unwrap();
         let secrets = secrets.as_ref().unwrap();
-        assert_eq!(capture_needs_full_mask(&buffer, secrets), Some(false));
+        assert_eq!(
+            capture_needs_full_mask(&buffer, secrets, false),
+            Some(false)
+        );
         // Every placement of the value, including across each read edge.
         for at in (0..clean.len()).step_by(997) {
             let mut text = clean.clone();
             text.insert_str(at, secret);
             std::fs::write(&task.paths.stdout, &text).unwrap();
             assert_eq!(
-                capture_needs_full_mask(&buffer, secrets),
+                capture_needs_full_mask(&buffer, secrets, false),
                 Some(true),
                 "chunk {chunk}, value at {at}"
             );
@@ -112,7 +115,7 @@ fn raw_edges_match_the_whole_normalized_capture() {
         set_scan_chunk_for_test(Some(chunk));
         for width in [1, 33, 500, 8_999, 20_000] {
             let expected = super::super::RawSlices::of(&whole, width);
-            let edges = read_raw_edges(&buffer, width).unwrap();
+            let edges = read_raw_edges(&buffer, width, false).unwrap();
             let actual = match &edges {
                 RawEdges::Whole(text) => super::super::RawSlices::of(text, width),
                 RawEdges::Ends { head, tail } => super::super::RawSlices {

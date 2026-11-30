@@ -81,10 +81,12 @@ use super::{counted_mutex::CountedMutex, BgTaskInfo, BgTaskStatus};
 use crate::db::bash_tasks::BashTaskRow;
 use crate::db::bash_watches::BashPatternWatchRow;
 mod composition;
+mod git_blob;
 mod recovered_output;
 mod saved_delivery;
 mod terminal_preview;
 use saved_delivery::list_delivery_gaps;
+use terminal_preview::append_bash_output_envelope;
 mod live_delivery;
 mod live_process_count;
 use live_delivery::LiveDelivery;
@@ -775,6 +777,7 @@ pub struct ProjectReplayFailureHealth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalOutputKind {
     Compressed,
+    PlainBlob { shown_lines: usize },
     Raw,
     Structured,
 }
@@ -2650,87 +2653,6 @@ impl BgTaskRegistry {
         }
     }
 
-    fn render_terminal_output(
-        &self,
-        metadata: &PersistedTask,
-        buffer: &BgBuffer,
-        disk_truncation: DiskTruncation,
-        paths: Option<&TaskPaths>,
-    ) -> TerminalOutputCache {
-        let output_readable = buffer
-            .output_path()
-            .is_some_and(|path| self.is_session_owned_artifact_path(&metadata.session_id, &path));
-        let stderr_readable = buffer
-            .stderr_path()
-            .map(|path| self.is_session_owned_artifact_path(&metadata.session_id, path))
-            .unwrap_or(true);
-        let artifact_access = ArtifactRecoveryAccess {
-            task_id: metadata.task_id.clone(),
-            readable: output_readable && stderr_readable,
-        };
-
-        if metadata.mode == BgMode::Pty {
-            #[cfg(unix)]
-            self.finish_db_hint(metadata, buffer);
-            return TerminalOutputCache {
-                output_preview: String::new(),
-                output_truncated: false,
-                compression_input_line_count: None,
-                kind: TerminalOutputKind::Raw,
-                output_path: buffer.output_path().map(|path| path.display().to_string()),
-                stderr_path: buffer.stderr_path().map(|path| path.display().to_string()),
-                artifact_access,
-                recovery: None,
-                read_only_note: None,
-            };
-        }
-
-        let mut rendered = if let Some(structured) = render_structured_output(
-            &metadata.command,
-            buffer,
-            disk_truncation,
-            artifact_access.clone(),
-        ) {
-            #[cfg(unix)]
-            self.finish_db_hint(metadata, buffer);
-            structured
-        } else if !metadata.compressed {
-            #[cfg(unix)]
-            self.finish_db_hint(metadata, buffer);
-            render_raw_passthrough(buffer, disk_truncation, artifact_access)
-        } else {
-            let (raw, stdout_end) = buffer.read_combined_head_tail_with_boundary(
-                COMPRESS_INPUT_CAP_BYTES,
-                COMPRESS_INPUT_HEAD_BYTES,
-                COMPRESS_INPUT_TAIL_BYTES,
-            );
-            #[cfg(unix)]
-            if let Some(job) = self.db_hint_job(&metadata.task_id) {
-                job.finish(&raw.text, metadata.exit_code);
-            }
-            let endings = stream_endings([&raw.text[..stdout_end], &raw.text[stdout_end..]]);
-            let mut compressed =
-                self.compress_output(&metadata.command, raw.text, metadata.exit_code);
-            // Repair all compressor tiers here, before either byte cap runs.
-            let final_lines = restore_stream_endings(&mut compressed.text, &endings);
-            let mut cache = render_compressed_with_recovery(
-                buffer,
-                compressed,
-                final_lines,
-                raw.truncated,
-                disk_truncation,
-                artifact_access,
-                matches!(metadata.exit_code, Some(code) if code != 0),
-            );
-            raw_render::disclose_read_gaps(&mut cache, &raw.read_gaps);
-            cache
-        };
-        normalize_piped_display_output(&mut rendered.output_preview);
-        append_pipeline_warning(&mut rendered, metadata, paths);
-        rendered.read_only_note = source_read_only_note_for(metadata, buffer);
-        rendered
-    }
-
     fn snapshot_with_terminal_cache(
         &self,
         task: &Arc<BgTask>,
@@ -3304,7 +3226,7 @@ impl BgTaskRegistry {
         if let Some(render) = render {
             snapshot.output_preview = render.output_preview.clone();
             snapshot.bash_output_list_envelope =
-                append_bash_output_envelope(&render, &mut snapshot.output_preview);
+                append_bash_output_envelope(&render, &mut snapshot.output_preview, None);
             snapshot.output_truncated = render.output_truncated;
         }
         let ledger_key = crate::db::call_ledger::Key {
@@ -10042,7 +9964,7 @@ impl BgTaskRegistry {
             let mut output_preview = cache.output_preview.clone();
             self.append_db_hint(&task.task_id, &mut output_preview);
             push_read_only_note(&mut output_preview, cache.read_only_note.as_deref());
-            let envelope = append_bash_output_envelope(&cache, &mut output_preview);
+            let envelope = append_bash_output_envelope(&cache, &mut output_preview, None);
             snapshot.output_preview = output_preview;
             snapshot.bash_output_list_envelope = envelope;
             snapshot.output_truncated = cache.output_truncated;
@@ -11332,21 +11254,22 @@ impl BgTaskRegistry {
                     saved.bash_output_list_envelope,
                 )
             } else {
-                let (mut output_preview, output_truncated, cache) =
+                let (mut output_preview, output_truncated, blob_lines, cache) =
                     if snapshot.info.mode == BgMode::Pty {
-                        (String::new(), false, None)
+                        (String::new(), false, None, None)
                     } else {
                         let metadata = task.lock_state().ok()?.metadata.clone();
                         self.ensure_terminal_output_cache(task)
                             .map(|cache| {
-                                let (preview, truncated) = self.completion_preview_for_notice(
-                                    &metadata,
-                                    &cache,
-                                    Some(&task.paths),
-                                );
-                                (preview, truncated, Some(cache))
+                                let (preview, truncated, blob_lines) = self
+                                    .completion_preview_for_notice(
+                                        &metadata,
+                                        &cache,
+                                        Some(&task.paths),
+                                    );
+                                (preview, truncated, blob_lines, Some(cache))
                             })
-                            .unwrap_or_else(|| (String::new(), false, None))
+                            .unwrap_or_else(|| (String::new(), false, None, None))
                     };
                 if let Ok(state) = task.lock_state() {
                     if let Some(note) = rendered_execution_note(&state.metadata) {
@@ -11358,9 +11281,9 @@ impl BgTaskRegistry {
                     .and_then(|cache| cache.read_only_note.as_deref());
                 push_read_only_note(&mut output_preview, note);
                 self.append_db_hint(&task.task_id, &mut output_preview);
-                let bash_output_list_envelope = cache
-                    .as_ref()
-                    .and_then(|cache| append_bash_output_envelope(cache, &mut output_preview));
+                let bash_output_list_envelope = cache.as_ref().and_then(|cache| {
+                    append_bash_output_envelope(cache, &mut output_preview, blob_lines)
+                });
                 self.mask_completion_text(&task.task_id, &mut output_preview);
                 let saved = self.save_completion_preview(
                     &task.task_id,
@@ -15260,15 +15183,6 @@ fn is_plain_truncation_marker(line: &str) -> bool {
         return false;
     };
     !bytes.is_empty() && bytes.chars().all(|ch| ch.is_ascii_digit())
-}
-
-fn append_bash_output_envelope(
-    cache: &TerminalOutputCache,
-    output: &mut String,
-) -> Option<ListEnvelope> {
-    cache
-        .compression_input_line_count
-        .and_then(|total| crate::list_surfaces::bash::append_envelope_trailer(output, total))
 }
 
 /// The completion preview of `cache`, with the cache byte range every copied

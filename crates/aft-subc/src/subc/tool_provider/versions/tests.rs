@@ -134,7 +134,7 @@ fn bash_admission_accepts_legacy_pins_without_description() {
 fn bash_admission_only_relaxes_the_advertised_description_requirement() {
     let served = head_tool("bash");
     for tool in [&served.catalog, served.with_runon.as_ref().unwrap()] {
-        assert_eq!(tool.version, Some(ToolVersion::new(1, 2, 0)));
+        assert_eq!(tool.version, Some(ToolVersion::new(1, 3, 0)));
         assert_eq!(
             tool.input_schema["required"],
             json!(["command", "description"])
@@ -182,7 +182,7 @@ fn search_minor_bump_keeps_major_one_pins_live() {
         .find(|tool| tool.catalog.name == "search")
         .unwrap()
         .catalog;
-    assert_eq!(tool.version, Some(ToolVersion::new(1, 1, 0)));
+    assert_eq!(tool.version, Some(ToolVersion::new(1, 2, 0)));
     let previous = ToolMajorPin::new("search", "0".repeat(64), 1)
         .encode()
         .unwrap();

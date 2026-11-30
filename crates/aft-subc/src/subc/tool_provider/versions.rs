@@ -20,7 +20,7 @@ const INITIAL: ToolVersion = ToolVersion::new(1, 0, 0);
 const VERSIONS: &[(&str, ToolVersion)] = &[
     ("ast_replace", INITIAL),
     ("ast_search", INITIAL),
-    ("bash", ToolVersion::new(1, 2, 0)),
+    ("bash", ToolVersion::new(1, 3, 0)),
     ("bash_kill", INITIAL),
     ("bash_status", INITIAL),
     ("bash_watch", INITIAL),
@@ -39,7 +39,7 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("powershell", INITIAL),
     ("read", INITIAL),
     ("safety", INITIAL),
-    ("search", ToolVersion::new(1, 1, 0)),
+    ("search", ToolVersion::new(1, 2, 0)),
     ("write", INITIAL),
     ("zoom", INITIAL),
 ];

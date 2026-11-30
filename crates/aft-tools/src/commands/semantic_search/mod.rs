@@ -1744,8 +1744,15 @@ impl SearchLaneStatus {
                 {
                     let backend = ctx.semantic_backend_health_snapshot();
                     if !backend.available && backend.paused_until_ms.is_some() {
-                        return paused_backend_detail(&backend);
+                        return trailer::paused_backend_detail(&backend);
                     }
+                }
+                if name == "semantic"
+                    && lane.effective == IndexEffective::Unavailable
+                    && lane.unavailable_reason.as_deref()
+                        == Some(crate::feature_status::cause::RUNTIME_NOT_OBSERVED)
+                {
+                    return "semantic: no index ready or building for this project; open it in a main session or use grep".into();
                 }
                 let state = lane.readiness_label();
                 let state = if name == "semantic" {
@@ -2945,7 +2952,12 @@ fn handle_grep_search(
                 *total,
             )
         }
-        _ => search_cut_envelope(result_values.len(), interval_has_more, result.engine_capped),
+        _ => fallback_search_envelope(
+            result_values.len(),
+            interval_has_more,
+            result.engine_capped,
+            false,
+        ),
     } {
         crate::list_surfaces::search::attach_projected_search_envelope(&mut extras, &envelope);
     }
@@ -6754,6 +6766,7 @@ fn search_response(req: &RawRequest, mut parts: SearchResponseParts<'_>) -> Resp
             .sort_by_key(|reason| std::cmp::Reverse(reason.precedence()));
         envelope.causes.dedup();
         envelope.reason = envelope.causes.first().copied();
+        envelope.unit = Unit::Results;
         parts.extras.insert(
             key.to_owned(),
             serde_json::to_value(envelope).expect("list envelope"),
@@ -7158,19 +7171,6 @@ fn semantic_unavailable_grep_fallback_response(
             warnings,
             extras,
         },
-    )
-}
-
-fn search_cut_envelope(
-    shown: usize,
-    more_available: bool,
-    engine_capped: bool,
-) -> Option<ListEnvelope> {
-    crate::list_surfaces::search::build_fallback_search_envelope(
-        shown,
-        false,
-        more_available,
-        engine_capped,
     )
 }
 
@@ -8385,23 +8385,6 @@ fn warming_up_embedding_detail(ready_in_ms: Option<u64>) -> String {
     }
 }
 
-/// The detail for a backend health snapshot that records a pause: a warm-up
-/// names itself and when it should end, every other pause keeps the paused
-/// sentence.
-fn paused_backend_detail(backend: &crate::context::EmbeddingBackendHealthSnapshot) -> String {
-    if backend.pause_cause == Some(crate::synapse_embed::PauseCause::WarmingUp) {
-        let now = crate::semantic_index::unix_millis_now();
-        warming_up_embedding_detail(
-            backend
-                .paused_until_ms
-                .filter(|until| *until > now)
-                .map(|until| until - now),
-        )
-    } else {
-        PAUSED_EMBEDDING_DETAIL.to_string()
-    }
-}
-
 fn classify_embed_query_error(error: &str) -> ClassifiedEmbedQueryError {
     if let Some(pause) = crate::synapse_embed::LanePause::from_error(error) {
         if pause.cause == crate::synapse_embed::PauseCause::WarmingUp {
@@ -8922,7 +8905,7 @@ fn semantic_lane_state(
     // embedding refused by the same pause, and no backend probe is started.
     let backend = ctx.semantic_backend_health_snapshot();
     if !backend.available && backend.paused_until_ms.is_some() {
-        let detail = paused_backend_detail(&backend);
+        let detail = trailer::paused_backend_detail(&backend);
         return SemanticLaneState {
             semantic_status: "unavailable",
             backend_unavailable: None,
@@ -13114,6 +13097,25 @@ mod tests {
     }
 
     #[test]
+    fn ckdesk_search_runtime_not_observed_keeps_reason_but_explains_it_in_text() {
+        let project = tempfile::tempdir().unwrap();
+        let ctx = test_context(project.path());
+        let lanes = SearchLaneStatus {
+            trigram: IndexObservation::building(),
+            semantic: IndexObservation::unavailable("runtime_not_observed"),
+            semantic_reload_started: false,
+        };
+        let response = lanes.refusal("lane-text", &ctx).unwrap();
+        assert_eq!(
+            response.data["lanes"]["semantic"]["reason"],
+            "runtime_not_observed"
+        );
+        let rendered = crate::subc_format::format_response("search", &response, false);
+        let footer = rendered.lines().find(|line| line.starts_with("semantic: "));
+        assert_eq!(footer, Some("semantic: no index ready or building for this project; open it in a main session or use grep"));
+    }
+
+    #[test]
     fn refusal_message_names_onnx_runtime_download_wait() {
         let project = tempfile::tempdir().unwrap();
         let ctx = test_context(project.path());
@@ -16221,7 +16223,7 @@ mod split_request_tests {
             response["text"]
                 .as_str()
                 .unwrap()
-                .starts_with("[pattern `load_config`: 3 files matched"),
+                .starts_with("[pattern `load_config`: 3 files matched the regex"),
             "{response}"
         );
         for result in response["results"].as_array().unwrap() {
@@ -16433,6 +16435,41 @@ mod split_request_tests {
     }
 
     #[test]
+    fn external_unindexed_scan_cap_counts_unranked_results() {
+        let session = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let root = external.path();
+        git_init(root);
+        std::fs::write(root.join("notes.txt"), "load config sentinel\n".repeat(2)).unwrap();
+        let ctx = external_context(session.path(), storage.path(), false);
+        let response = search(
+            &ctx,
+            serde_json::json!({ "query": "load config sentinel", "path": root, "topK": 1 }),
+        );
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(
+            response["semantic_status"], "external_unindexed",
+            "{response}"
+        );
+        assert_eq!(
+            response["results_list_envelope"]["reason"], "cap",
+            "{response}"
+        );
+        let reply = crate::ndjson_text::build_ndjson_text(
+            response["text"].as_str().unwrap(),
+            &response,
+            Some(crate::list_surfaces::search::SEARCH_LIST_ID),
+            false,
+        );
+        let expected = "shown 1 of ≥2 results (cap) · narrow: offset, topK, path, includeTests";
+        assert_eq!(reply.lines().last(), Some(expected));
+        let response = Response::success("scan", response);
+        let reply = crate::subc_format::format_response("search", &response, false);
+        assert_eq!(reply.lines().last(), Some(expected));
+    }
+
+    #[test]
     fn pattern_alone_runs_the_ranked_regex_route_and_never_escalates() {
         let (_dir, root) = project();
         let ctx = context(&root);
@@ -16445,6 +16482,33 @@ mod split_request_tests {
             ["loader.rs", "cli.rs", "main.rs"],
             "the defining file first, one result per file"
         );
+        for (offset, expected) in ["loader.rs", "cli.rs", "main.rs"].into_iter().enumerate() {
+            let page = search(
+                &ctx,
+                serde_json::json!({ "pattern": "load_config", "topK": 1, "offset": offset }),
+            );
+            assert_eq!(file_names(&page), [expected]);
+            if offset == 2 {
+                assert!(page["results_list_envelope"].is_null(), "{page}");
+                continue;
+            }
+            assert_eq!(
+                page["results_list_envelope"]["unit"], "ranked results",
+                "{page}"
+            );
+            let rendered = crate::ndjson_text::build_ndjson_text(
+                page["text"].as_str().unwrap(),
+                &page,
+                Some(crate::list_surfaces::search::SEARCH_LIST_ID),
+                false,
+            );
+            assert_eq!(
+                rendered.lines().last(),
+                Some(
+                    "shown 1 of 3 ranked results (cap) · narrow: offset, topK, path, includeTests"
+                )
+            );
+        }
 
         // A pattern that matches nothing is reported as such; it is not re-run
         // as prose the way an auto-routed regex query is.
@@ -16501,7 +16565,7 @@ mod split_request_tests {
         let site = Path::new("src").join("loader.rs");
         assert!(
             text.starts_with(&format!(
-                "[pattern `load_config`: 3 files matched, 0 also found by the query; defined in {}:1]",
+                "[pattern `load_config`: 3 files matched the regex, 0 also found by the query; defined in {}:1]",
                 site.display()
             )),
             "{text}"

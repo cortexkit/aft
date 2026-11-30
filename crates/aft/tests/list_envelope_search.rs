@@ -26,7 +26,11 @@ fn fixture_search_envelope(
     Some(ListEnvelope::new(
         shown,
         Total::AtLeast(if more_available { shown + 1 } else { shown }),
-        Unit::Results,
+        if engine_capped {
+            Unit::Results
+        } else {
+            Unit::RankedResults
+        },
         causes,
         &["offset", "topK", "path", "includeTests"],
     ))
@@ -126,12 +130,12 @@ fn surface_registry_search_entry() {
 fn search_envelope_more_available_only_shown_10() {
     // Acceptance criteria:
     // `more_available` only, shown 10:
-    // `shown 10 of ≥11 results (cap) · narrow: offset, topK, path, includeTests`,
+    // `shown 10 of ≥11 ranked results (cap) · narrow: offset, topK, path, includeTests`,
     // `total = {"kind":"at_least","value":11}`, `causes: ["cap"]`.
     let envelope = fixture_search_envelope(10, true, false).expect("envelope produced");
     assert_eq!(envelope.shown, 10);
     assert_eq!(envelope.total, Total::AtLeast(11));
-    assert_eq!(envelope.unit, Unit::Results);
+    assert_eq!(envelope.unit, Unit::RankedResults);
     assert_eq!(envelope.reason, Some(Reason::Cap));
     assert_eq!(envelope.causes, vec![Reason::Cap]);
     assert_eq!(
@@ -142,7 +146,7 @@ fn search_envelope_more_available_only_shown_10() {
     let rendered = render_trailer(&envelope).expect("trailer rendered");
     assert_eq!(
         rendered,
-        "shown 10 of ≥11 results (cap) · narrow: offset, topK, path, includeTests"
+        "shown 10 of ≥11 ranked results (cap) · narrow: offset, topK, path, includeTests"
     );
 
     let serialized = serde_json::to_value(&envelope).expect("serialize envelope");
@@ -152,7 +156,7 @@ fn search_envelope_more_available_only_shown_10() {
     );
     assert_eq!(serialized["reason"], "cap");
     assert_eq!(serialized["causes"], json!(["cap"]));
-    assert_eq!(serialized["unit"], "results");
+    assert_eq!(serialized["unit"], "ranked results");
     assert_eq!(
         serialized["narrow"],
         json!(["offset", "topK", "path", "includeTests"])
@@ -280,8 +284,9 @@ fn subc_format_search_more_available_only_suppresses_legacy_and_renders_trailer(
     let formatted = format_response_with_context(SEARCH_COMMAND, &resp, &ctx);
 
     assert!(
-        formatted
-            .contains("shown 10 of ≥11 results (cap) · narrow: offset, topK, path, includeTests"),
+        formatted.contains(
+            "shown 10 of ≥11 ranked results (cap) · narrow: offset, topK, path, includeTests"
+        ),
         "expected trailer in formatted output: {formatted}"
     );
     // Legacy honesty notes must be suppressed
@@ -459,13 +464,13 @@ fn transport_parity_search_fixtures() {
 
 #[test]
 fn envelope_schema_test_search_fixtures() {
-    let fixture_names = [
-        "more_available_only",
-        "engine_capped_only",
-        "both_flags_mixed",
+    let fixtures = [
+        ("more_available_only", Unit::RankedResults, "ranked results"),
+        ("engine_capped_only", Unit::Results, "results"),
+        ("both_flags_mixed", Unit::Results, "results"),
     ];
 
-    for name in fixture_names {
+    for (name, unit, label) in fixtures {
         let val = load_fixture(name);
         let data = &val["data"];
         let env_val = &data[SEARCH_WIRE_KEY];
@@ -496,19 +501,17 @@ fn envelope_schema_test_search_fixtures() {
             "fixture '{name}': narrow order mismatch"
         );
 
-        // 5. Unit matches registered unit
-        assert_eq!(
-            env.unit,
-            Unit::Results,
-            "fixture '{name}': unit must be Results"
-        );
-        assert_eq!(env.unit.as_str(), "results");
+        // 5. The wire envelope preserves the fixture's unit.
+        assert_eq!(env.unit, unit, "fixture '{name}': wrong unit");
+        assert_eq!(env_val["unit"], label);
 
         // 6. Trailer text unit word equals envelope.unit
         let trailer = render_trailer(&env).expect("trailer renders");
-        assert!(
-            trailer.contains(" results ("),
-            "fixture '{name}': trailer must contain unit 'results': {trailer}"
+        let (prefix, _) = trailer.split_once(" (").expect("trailer reason");
+        assert_eq!(
+            prefix.splitn(5, ' ').nth(4),
+            Some(label),
+            "fixture '{name}': wrong trailer unit: {trailer}"
         );
 
         // 7. No top-level or nested bare 'list_envelope' key

@@ -181,9 +181,9 @@ impl BgTaskRegistry {
                     saved.bash_output_list_envelope,
                 )
             } else {
-                let (mut output_preview, output_truncated) = render
+                let (mut output_preview, output_truncated, blob_lines) = render
                     .map(|cache| self.completion_preview_for_notice(metadata, cache, paths))
-                    .unwrap_or_else(|| (String::new(), false));
+                    .unwrap_or_else(|| (String::new(), false, None));
                 if let Some(note) = rendered_execution_note(metadata) {
                     output_preview = format!("{note}\n{output_preview}");
                 }
@@ -202,8 +202,9 @@ impl BgTaskRegistry {
                     }
                 }
                 self.append_db_hint(&metadata.task_id, &mut output_preview);
-                let bash_output_list_envelope = render
-                    .and_then(|cache| append_bash_output_envelope(cache, &mut output_preview));
+                let bash_output_list_envelope = render.and_then(|cache| {
+                    append_bash_output_envelope(cache, &mut output_preview, blob_lines)
+                });
 
                 self.mask_completion_text(&metadata.task_id, &mut output_preview);
                 let saved = self.save_completion_preview(

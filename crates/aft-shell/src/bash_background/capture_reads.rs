@@ -246,11 +246,13 @@ impl<'a> Combined<'a> {
     }
 }
 
-/// Decode and normalize whole lines exactly as the preview normalizes the
-/// whole capture. Normalization keeps no state across a newline.
-fn window_text(bytes: &[u8]) -> String {
+/// Decode whole lines as the terminal cache does. Display normalization
+/// keeps no state across a newline, and plain file text skips it entirely.
+fn window_text(bytes: &[u8], plain_blob: bool) -> String {
     let mut text = String::from_utf8_lossy(bytes).into_owned();
-    super::super::normalize_piped_display_output(&mut text);
+    if !plain_blob {
+        super::super::normalize_piped_display_output(&mut text);
+    }
     text
 }
 
@@ -263,7 +265,7 @@ fn window_needs_mask(text: &str, secrets: &SecretValues) -> bool {
         || crate::log_redact::json_secret_label_open_at_end(text)
 }
 
-/// Whether masking the whole normalized capture with `secrets` could change it,
+/// Whether masking the whole displayed capture with `secrets` could change it,
 /// read one window of whole lines at a time. A window ends after a newline, so
 /// a match that cannot contain a newline lies inside one window. A match that
 /// can (a JSON secret field, a private-key block) is caught whenever it touches
@@ -272,7 +274,11 @@ fn window_needs_mask(text: &str, secrets: &SecretValues) -> bool {
 /// caller masks the whole capture as before.
 ///
 /// `None` when the capture is unreadable or over the disk cap.
-pub(crate) fn capture_needs_full_mask(buffer: &BgBuffer, secrets: &SecretValues) -> Option<bool> {
+pub(crate) fn capture_needs_full_mask(
+    buffer: &BgBuffer,
+    secrets: &SecretValues,
+    plain_blob: bool,
+) -> Option<bool> {
     let capture = Combined::open(buffer)?;
     if secrets.has_multiline_value() {
         return Some(true);
@@ -292,7 +298,7 @@ pub(crate) fn capture_needs_full_mask(buffer: &BgBuffer, secrets: &SecretValues)
                 None => continue,
             }
         };
-        if window_needs_mask(&window_text(&pending[..end]), secrets) {
+        if window_needs_mask(&window_text(&pending[..end], plain_blob), secrets) {
             return Some(true);
         }
         pending.drain(..end);
@@ -300,20 +306,23 @@ pub(crate) fn capture_needs_full_mask(buffer: &BgBuffer, secrets: &SecretValues)
     Some(false)
 }
 
-/// The start and end of the normalized capture that ticket masking compares
-/// with a rendered preview.
+/// The start and end of the capture in the same display form as the cache.
 pub(crate) enum RawEdges {
-    /// The whole normalized capture, which was short enough to keep.
+    /// The whole capture, which was short enough to keep.
     Whole(String),
     /// At least `width` bytes from each end, each a whole run of lines with
     /// more of the capture beyond it.
     Ends { head: String, tail: String },
 }
 
-/// Read only the first and last `width`-plus bytes of the normalized capture.
+/// Read only the first and last `width`-plus bytes of the displayed capture.
 /// `None` when a line over [`MAX_WINDOW_LINE_BYTES`] is in the way or the
 /// capture is unreadable; the caller then reads it whole.
-pub(crate) fn read_raw_edges(buffer: &BgBuffer, width: usize) -> Option<RawEdges> {
+pub(crate) fn read_raw_edges(
+    buffer: &BgBuffer,
+    width: usize,
+    plain_blob: bool,
+) -> Option<RawEdges> {
     // A char is at most four bytes, so a slice cut at `width` on a char
     // boundary from text this long always leaves text beyond the cut.
     let enough = width + 4;
@@ -324,7 +333,7 @@ pub(crate) fn read_raw_edges(buffer: &BgBuffer, width: usize) -> Option<RawEdges
     let mut pending: Vec<u8> = Vec::new();
     while head.len() <= enough {
         if offset >= capture.len() {
-            head.push_str(&window_text(&pending));
+            head.push_str(&window_text(&pending, plain_blob));
             return Some(RawEdges::Whole(head));
         }
         let block = capture.read(offset, chunk)?;
@@ -337,12 +346,14 @@ pub(crate) fn read_raw_edges(buffer: &BgBuffer, width: usize) -> Option<RawEdges
                 }
                 continue;
             };
-            head.push_str(&window_text(&pending[..=newline]));
+            head.push_str(&window_text(&pending[..=newline], plain_blob));
             pending.drain(..=newline);
         }
     }
     let (mut tail, complete) =
-        read_normalized_tail(capture.len(), enough, |start, len| capture.read(start, len))?;
+        read_display_tail(capture.len(), enough, plain_blob, |start, len| {
+            capture.read(start, len)
+        })?;
     if complete {
         return Some(RawEdges::Whole(tail));
     }
@@ -365,7 +376,7 @@ pub(super) fn read_notice_stream_end(
     if len > DISK_LIMIT_BYTES {
         return None;
     }
-    let (mut tail, _) = read_normalized_tail(len, width, |start, len| {
+    let (mut tail, _) = read_display_tail(len, width, false, |start, len| {
         let bytes = buffer.read_stream_bytes(stream, start, len).ok()?;
         (bytes.len() as u64 == len).then_some(bytes)
     })?;
@@ -375,11 +386,12 @@ pub(super) fn read_notice_stream_end(
     Some(tail)
 }
 
-/// Read backwards to a newline before normalizing so carriage returns have
-/// the same effect as they do in the whole capture.
-fn read_normalized_tail(
+/// Read backwards to a newline before decoding so any normalization has the
+/// same effect as it does in the whole capture.
+fn read_display_tail(
     mut cursor: u64,
     width: usize,
+    plain_blob: bool,
     read: impl Fn(u64, u64) -> Option<Vec<u8>>,
 ) -> Option<(String, bool)> {
     let chunk = scan_chunk_bytes();
@@ -401,7 +413,7 @@ fn read_normalized_tail(
             }
         };
         let lines = pending.split_off(line_start);
-        tail.insert_str(0, &window_text(&lines));
+        tail.insert_str(0, &window_text(&lines, plain_blob));
         if cursor == 0 {
             return Some((tail, true));
         }
