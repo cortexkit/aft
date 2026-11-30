@@ -1200,7 +1200,7 @@ impl DiagnosticsCollection {
         let mut tsconfig_membership = TsconfigMembershipCache::new();
         for file in candidates {
             // A saved compiler check can cover a file the sweep skipped, but
-            // it does not answer a native document pull that failed.
+            // it does not answer a failed language-server diagnostics pull for that file.
             if self.saved_files.contains(file) && !failed_pulls.contains(file) {
                 continue;
             }
@@ -1449,7 +1449,7 @@ impl DiagnosticsCollection {
     }
 
     fn into_payload(mut self, snapshot: &InspectSnapshot) -> Value {
-        // Warming rows explain a timed-out wait. Saved compiler rows still
+        // Provisional rows, collected while the server was still warming up, explain a timed-out wait. Saved compiler rows still
         // explain the compiler result when a native pull left the file unknown.
         // Neither certifies the totals for an uncovered file.
         self.diagnostics.retain(|diagnostic| {
