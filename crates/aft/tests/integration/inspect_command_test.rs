@@ -2197,8 +2197,9 @@ fn failed_producers(response: &Value) -> Vec<String> {
 fn tool_call_aft_inspect_text_is_the_rendered_inspect_text() {
     let (_temp_dir, root) = fixture_project();
     write_file(&root, "src/main.rs", "fn main() {}\n// TODO: tidy\n");
-    // The TODO count reads the call-graph index's records.
     let ctx = configured_context_with_callgraph_store(&root, true);
+    // The TODO count reads the published call-graph records.
+    crate::helpers::wait_for_published_call_graph_in(&ctx);
 
     let response = serde_json::to_value(handle_with_dispatch(
         &request(json!({
@@ -2217,8 +2218,7 @@ fn tool_call_aft_inspect_text_is_the_rendered_inspect_text() {
         !text.trim_start().starts_with('{'),
         "text is serialized JSON: {text}"
     );
-    // `src/main.rs` has no Cargo.toml, so Rust diagnostics are unknown and the
-    // rendered text opens with the partial header that names rust.
+    // With no Cargo.toml, the partial header should name only Rust diagnostics.
     let mut lines = text.lines();
     assert!(
         lines.next().is_some_and(|line| line
