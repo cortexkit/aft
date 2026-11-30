@@ -3321,6 +3321,14 @@ fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyze
         Vec::<u64>::new(),
         "control: the use site compiles before the removal: {clean:#}"
     );
+    // Keep the use site open so rust-analyzer assigns a document version to
+    // its compiler publish. The separate closed-file test covers unproven
+    // pushes without a version; this test isolates the check started by write.
+    let config = ctx.config();
+    crate::test_helpers::settled_lsp(&mut ctx.lsp(), |manager| {
+        manager.ensure_file_open(&user, &config)
+    })
+    .expect("open use site before the write");
     let clean_check = wait_for_rust_check_end(&ctx, &user, 0, &trace);
 
     let req: RawRequest = serde_json::from_value(serde_json::json!({
