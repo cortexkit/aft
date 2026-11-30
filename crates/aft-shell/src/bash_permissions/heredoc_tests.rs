@@ -858,3 +858,18 @@ fn comment_after_the_heredoc_operator_ends_the_line() {
         never_hidden(command);
     }
 }
+
+#[test]
+fn long_and_lists_stay_under_the_depth_cap() {
+    // Each `&&` nests one tree level, so a generated list of 200 steps is
+    // about 200 levels deep.
+    on_two_mib_stack(|| {
+        let command = format!("{}git stash show", "true && ".repeat(200));
+        assert!(super::parse_checked(&command).is_some());
+        assert!(
+            reaches(&command, "git stash show"),
+            "{:?}",
+            patterns(&command)
+        );
+    });
+}

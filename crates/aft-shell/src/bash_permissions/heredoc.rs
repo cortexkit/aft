@@ -107,7 +107,13 @@ fn parse(source: &str) -> Option<Tree> {
 /// and nesting a few hundred substitutions or subshells overflows a 2 MiB
 /// thread stack. A deeper tree is refused like a syntax error: the scanner
 /// fails closed and the best-effort guards skip the command.
-pub(super) const MAX_TREE_DEPTH: usize = 128;
+///
+/// Measured on a 2 MiB thread in a debug build with no cap, the runon
+/// directory walker and write guard are the first to overflow: at a tree
+/// depth of 462 (459 nested subshells; nested `$(` add three levels each
+/// and overflow later, near a depth of 670). The cap keeps about twice that margin while
+/// still accepting long `&&` lists, which nest one level per operator.
+pub(super) const MAX_TREE_DEPTH: usize = 224;
 
 /// Whether no node of `tree` sits more than [`MAX_TREE_DEPTH`] levels below
 /// the root, measured without recursion.
