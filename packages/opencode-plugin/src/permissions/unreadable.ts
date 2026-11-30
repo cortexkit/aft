@@ -1,0 +1,80 @@
+/**
+ * Commands AFT's bash scanner could not parse, kept asking on OpenCode 2.
+ *
+ * When the scanner cannot read a command it fails closed with one bash ask
+ * for `*`, marked `unreadable`. On OpenCode 2 a rule such as `"*": allow`
+ * matches that `*` and would run the command without a prompt, while a deny
+ * rule such as `git stash *` can never match it, because nobody knows which
+ * commands are inside. The plugin therefore tags the permission request for
+ * such an ask, records its tool call while OpenCode evaluates it, and turns
+ * an `allow` into `ask` in OpenCode's `permission.evaluate` hook.
+ *
+ * OpenCode checks configured deny rules before plugin hooks, so a deny that
+ * matches `*` still denies. In a session with an unattended ruleset (work
+ * nobody is present to answer, such as a schedule's check), OpenCode settles
+ * an `ask` with those rules after the hooks run, so an unattended allow still
+ * allows the command there; that stays as OpenCode decides it.
+ */
+
+/** Tags a permission request for an unreadable command. A symbol key, so it
+ * is copied by object spread but never reaches the host or any JSON. */
+export const UNREADABLE_COMMAND: unique symbol = Symbol("aft.unreadableCommand");
+
+export interface UnreadableCommandTag {
+  [UNREADABLE_COMMAND]?: true;
+}
+
+/** Tag `request` as asking for a command the scanner could not parse. */
+export function tagUnreadableCommand<T extends object>(request: T): T & UnreadableCommandTag {
+  return Object.assign(request, { [UNREADABLE_COMMAND]: true as const });
+}
+
+export function isUnreadableCommandRequest(request: object): boolean {
+  return (request as UnreadableCommandTag)[UNREADABLE_COMMAND] === true;
+}
+
+/** Tool calls whose unreadable-command request OpenCode is evaluating now. */
+const evaluating = new Map<string, number>();
+
+function callKey(messageID: string, callID: string): string {
+  return `${messageID}\u0000${callID}`;
+}
+
+/** Record the tool call for the duration of `evaluate`. */
+export async function whileUnreadableCommandIsAsked<T>(
+  messageID: string,
+  callID: string,
+  evaluate: () => Promise<T>,
+): Promise<T> {
+  const key = callKey(messageID, callID);
+  evaluating.set(key, (evaluating.get(key) ?? 0) + 1);
+  try {
+    return await evaluate();
+  } finally {
+    const left = (evaluating.get(key) ?? 1) - 1;
+    if (left > 0) evaluating.set(key, left);
+    else evaluating.delete(key);
+  }
+}
+
+/** The fields of OpenCode 2's `permission.evaluate` event this hook reads and writes. */
+export interface PermissionEvaluationEvent {
+  readonly action: string;
+  readonly resources: ReadonlyArray<string>;
+  readonly source?: { readonly type?: string; readonly messageID?: string; readonly id?: string };
+  effect: string;
+}
+
+/**
+ * The `permission.evaluate` hook body: ask instead of allowing the shell
+ * request of a recorded tool call whose only resource is the scanner's `*`.
+ * Every other request keeps the host's decision.
+ */
+export function keepAskingForUnreadableCommand(event: PermissionEvaluationEvent): void {
+  if (event.effect !== "allow" || event.action !== "shell") return;
+  if (event.resources.length !== 1 || event.resources[0] !== "*") return;
+  const source = event.source;
+  if (source?.type !== "tool" || !source.messageID || !source.id) return;
+  if (!evaluating.has(callKey(source.messageID, source.id))) return;
+  event.effect = "ask";
+}

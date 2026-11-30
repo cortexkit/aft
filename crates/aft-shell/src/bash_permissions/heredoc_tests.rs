@@ -873,3 +873,26 @@ fn long_and_lists_stay_under_the_depth_cap() {
         );
     });
 }
+
+#[test]
+fn only_a_command_the_scanner_cannot_parse_is_marked_unreadable() {
+    // A carriage return on the heredoc body line is input the scanner refuses
+    // to repair, yet bash still runs `git stash show` after the terminator.
+    let unreadable = asks("cat <<'END'\nENDING\r\nEND\ngit stash show; echo after");
+    assert_eq!(unreadable.len(), 1);
+    assert_eq!(unreadable[0].patterns, ["*"]);
+    assert!(unreadable[0].unreadable);
+    let json = serde_json::to_value(&unreadable[0]).unwrap();
+    assert_eq!(json["unreadable"], true, "{json}");
+
+    // A readable command, and a parsed command with no command word, keep
+    // their asks without the mark, and the JSON carries no such key.
+    for command in ["git stash show; echo after", "> out.txt"] {
+        for ask in asks(command) {
+            assert!(!ask.unreadable, "{command:?}");
+            let json = serde_json::to_value(&ask).unwrap();
+            assert!(json.get("unreadable").is_none(), "{command:?}: {json}");
+        }
+    }
+    assert_eq!(patterns("> out.txt"), ["*"]);
+}
