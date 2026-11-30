@@ -3074,7 +3074,8 @@ impl<'a> Resolver<'a> {
         let associated = self.associated_site(file, site.ordinal);
         let mut inherent = BTreeMap::new();
         let mut traits = BTreeMap::new();
-        for (candidate, facts, method) in self.methods_named(member).iter() {
+        let methods = self.methods_named(member);
+        for (candidate, facts, method) in methods.iter() {
             if facts.language() != "rust"
                 || !method.has_body
                 || rust_receiver_shape(&method.shape) != Some(!associated)
