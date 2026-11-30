@@ -14,14 +14,30 @@
 //! fails. Either way the permission rules for those commands never see them.
 //!
 //! [`parse_checked`] therefore checks every heredoc in the tree against the
-//! shell's rule. On a mismatch it makes a same-length copy of the command in
-//! which each body line the grammar would wrongly take as the end has its
-//! first delimiter byte replaced by a different letter, and parses that copy
-//! once. Node byte ranges are identical in both strings, so callers keep
-//! reading text from the original command. If the second tree still disagrees,
-//! or a heredoc's end cannot be settled at all (no terminator line, a
-//! delimiter the grammar reads differently, a body whose first delimiter byte
-//! cannot be replaced safely), parsing reports failure and callers fail closed.
+//! shell's rule, and refuses input whose heredocs it cannot read exactly:
+//! - a delimiter word other than letters, digits, `_`, `-` and `.`, bare,
+//!   wrapped whole in one kind of quote, or after one backslash (no `$`,
+//!   backtick, brace, bracket or other expansion syntax);
+//! - an unquoted body with a backtick (bash runs it as a command, the grammar
+//!   reads it as text) or a line ending in a backslash (bash joins it to the
+//!   next line before looking for the terminator);
+//! - a heredoc inside a backtick substitution (bash ends the substitution at
+//!   the next backtick, even one inside the body);
+//! - a heredoc line whose text after the delimiter leaves a quote, a
+//!   substitution or a line continuation open, so the body would start
+//!   later than the next line.
+//!
+//! When the tree still disagrees with the shell, and only when the input is
+//! plain (every delimiter is letters, digits and `_`, and the command has no
+//! carriage return, vertical tab, form feed or non-ASCII whitespace), it
+//! makes a same-length copy of the command in which each body line the
+//! grammar would wrongly take as the end has its first delimiter byte
+//! replaced by a different letter, and parses that copy once. Node byte
+//! ranges are identical in both strings, so callers keep reading text from
+//! the original command. If the second tree still disagrees, or a heredoc's
+//! end cannot be settled at all (no terminator line, a delimiter the grammar
+//! reads differently), parsing reports failure and the permission scanner
+//! fails closed.
 
 use tree_sitter::{Node, Parser, Tree};
 
@@ -37,10 +53,25 @@ pub(super) fn parse_checked(command: &str) -> Option<Tree> {
     }
     // The grammar's mistakes can also break the parse (a false end leaves the
     // rest of the body as shell syntax), so repair from the first tree even
-    // when it has errors. One repaired parse only; anything still wrong fails.
+    // when it has errors. Repair only input whose every byte the shell model
+    // reads exactly; one repaired parse only, and anything still wrong fails.
+    if !plain_source(command) || !plain_delimiters(command, &tree) {
+        return None;
+    }
     let masked = masked_source(command, &tree)?;
     let tree = parse(&masked)?;
-    (!tree.root_node().has_error() && heredocs_match_shell(command, &tree)).then_some(tree)
+    (!tree.root_node().has_error()
+        && plain_delimiters(command, &tree)
+        && heredocs_match_shell(command, &tree))
+    .then_some(tree)
+}
+
+/// The grammar's own parse with no heredoc check: any tree without syntax
+/// errors. Only for best-effort guards that would otherwise skip a command
+/// the checked parse refuses; the permission scanner must not use it.
+pub(super) fn parse_unchecked(command: &str) -> Option<Tree> {
+    let tree = parse(command)?;
+    (!tree.root_node().has_error()).then_some(tree)
 }
 
 fn parse(source: &str) -> Option<Tree> {
@@ -51,6 +82,45 @@ fn parse(source: &str) -> Option<Tree> {
     parser.parse(source, None)
 }
 
+/// Whether every byte of `source` is one the shell model handles exactly:
+/// no carriage return, vertical tab, form feed or non-ASCII whitespace.
+fn plain_source(source: &str) -> bool {
+    !source
+        .chars()
+        .any(|ch| matches!(ch, '\r' | '\x0b' | '\x0c') || (!ch.is_ascii() && ch.is_whitespace()))
+}
+
+/// Whether every heredoc in `tree` has a delimiter of only letters, digits
+/// and `_`, the only delimiters masking may rewrite.
+fn plain_delimiters(source: &str, tree: &Tree) -> bool {
+    tree_heredocs(tree).iter().all(|heredoc| {
+        delimiter_shape(&source[heredoc.word.0..heredoc.word.1], |byte| {
+            byte.is_ascii_alphanumeric() || byte == b'_'
+        })
+    })
+}
+
+/// Whether the raw delimiter word is `W`, `'W'`, `"W"` or `\W`, where `W` is
+/// not empty, starts with a letter, digit or `_`, and has only bytes `inner`
+/// accepts. These are the shapes in which the shell's delimiter is exactly
+/// `W` with no expansion syntax at all.
+fn delimiter_shape(raw: &str, inner: impl Fn(u8) -> bool) -> bool {
+    let word = if let Some(rest) = raw.strip_prefix('\\') {
+        rest
+    } else if raw.len() >= 2
+        && ((raw.starts_with('\'') && raw.ends_with('\''))
+            || (raw.starts_with('"') && raw.ends_with('"')))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    word.bytes()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric() || first == b'_')
+        && word.bytes().all(inner)
+}
+
 /// One `heredoc_start` node as the grammar placed it.
 struct TreeHeredoc {
     /// Byte range of the delimiter word.
@@ -59,6 +129,8 @@ struct TreeHeredoc {
     body_hint: Option<usize>,
     /// Byte range of the grammar's `heredoc_end` node.
     end: Option<(usize, usize)>,
+    /// Whether the heredoc sits inside a backtick command substitution.
+    in_backticks: bool,
 }
 
 /// Where the shell finds one heredoc's body and terminator.
@@ -88,6 +160,7 @@ fn collect(node: Node<'_>, out: &mut Vec<TreeHeredoc>) {
             word: (node.start_byte(), node.end_byte()),
             body_hint: None,
             end: None,
+            in_backticks: inside_backticks(node),
         };
         if let Some(parent) = node.parent().filter(|p| p.kind() == "heredoc_redirect") {
             let mut cursor = parent.walk();
@@ -112,6 +185,19 @@ fn collect(node: Node<'_>, out: &mut Vec<TreeHeredoc>) {
     }
 }
 
+fn inside_backticks(node: Node<'_>) -> bool {
+    let mut ancestor = node.parent();
+    while let Some(current) = ancestor {
+        if current.kind() == "command_substitution"
+            && current.child(0).is_some_and(|open| open.kind() == "`")
+        {
+            return true;
+        }
+        ancestor = current.parent();
+    }
+    false
+}
+
 fn tree_heredocs(tree: &Tree) -> Vec<TreeHeredoc> {
     let mut heredocs = Vec::new();
     collect(tree.root_node(), &mut heredocs);
@@ -131,21 +217,28 @@ fn pair<'a>(
     let mut paired: Vec<(&TreeHeredoc, ShellHeredoc)> = Vec::new();
     for heredoc in heredocs {
         let previous = paired.last().map(|(_, shell)| shell);
-        let nested = previous.is_some_and(|previous| {
-            heredoc.word.0 >= previous.body_start && heredoc.word.0 < previous.after(source)
-        });
+        // Paired bodies are disjoint and in source order, so the only body
+        // that can contain this operator is the last one starting before it.
+        let containing = paired.partition_point(|(_, shell)| shell.body_start <= heredoc.word.0);
+        let nested = containing > 0 && heredoc.word.0 < paired[containing - 1].1.after(source);
         if nested {
             if keep_nested {
                 continue;
             }
             return None;
         }
+        if heredoc.in_backticks {
+            return None;
+        }
         let dash = operator_strips_tabs(source, heredoc.word.0)?;
         let (delimiter, quoted, word_end) = shell_word(source, heredoc.word.0)?;
-        // The grammar must read the same delimiter word the shell reads.
-        if delimiter.is_empty()
-            || word_end != heredoc.word.1
+        // The grammar must read the same delimiter word the shell reads, and
+        // that word must have no expansion syntax the model could misread.
+        if word_end != heredoc.word.1
             || grammar_word(&source[heredoc.word.0..heredoc.word.1]) != delimiter
+            || !delimiter_shape(&source[heredoc.word.0..word_end], |byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+            })
         {
             return None;
         }
@@ -153,10 +246,15 @@ fn pair<'a>(
             // A later heredoc on the same command line reads its body after
             // the previous heredoc's terminator.
             Some(previous) if heredoc.word.0 < previous.body_start => previous.after(source),
-            _ => match heredoc.body_hint {
-                Some(hint) => line_start(source, hint),
-                None => source[word_end..].find('\n').map(|at| word_end + at + 1)?,
-            },
+            // Otherwise the body starts on the next line, provided the rest
+            // of this line ends there for the shell.
+            _ => {
+                let newline = word_end + source[word_end..].find('\n')?;
+                if !line_rest_closes(&source[word_end..newline]) {
+                    return None;
+                }
+                newline + 1
+            }
         };
         if body_start <= heredoc.word.0 {
             return None;
@@ -231,8 +329,54 @@ fn masked_source(source: &str, tree: &Tree) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn line_start(source: &str, at: usize) -> usize {
-    source[..at].rfind('\n').map_or(0, |newline| newline + 1)
+/// Whether the text after a heredoc's delimiter word, up to the next newline,
+/// leaves nothing open that would carry the command line past that newline:
+/// no unclosed quote and no trailing backslash. Substitutions (`$(`, `$[`,
+/// backticks, `<(`, `>(`), `$'…'` quoting and any `${…}` other than
+/// `${NAME}` are refused outright rather than parsed, so the quote tracking
+/// here stays exact.
+fn line_rest_closes(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let next = bytes.get(at + 1).copied();
+        match (quote, byte) {
+            (Some(b'\''), b'\'') => quote = None,
+            (Some(b'\''), _) => {}
+            // A backslash quotes the next byte; at the end it would join the
+            // next line.
+            (_, b'\\') => {
+                if next.is_none() {
+                    return false;
+                }
+                at += 1;
+            }
+            (_, b'`') => return false,
+            (_, b'$') => match next {
+                Some(b'(' | b'[' | b'\'') => return false,
+                Some(b'{') => {
+                    let name = bytes[at + 2..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                        .count();
+                    if name == 0 || bytes.get(at + 2 + name) != Some(&b'}') {
+                        return false;
+                    }
+                    at += 2 + name;
+                }
+                _ => {}
+            },
+            (Some(b'"'), b'"') => quote = None,
+            (Some(_), _) => {}
+            (None, b'<' | b'>') if next == Some(b'(') => return false,
+            (None, b'\'' | b'"') => quote = Some(byte),
+            (None, _) => {}
+        }
+        at += 1;
+    }
+    quote.is_none()
 }
 
 /// Whether the redirection operator before the delimiter word at `word` is
@@ -249,9 +393,10 @@ fn operator_strips_tabs(source: &str, word: usize) -> Option<bool> {
 }
 
 /// The first line from `body_start` that the shell accepts as the terminator:
-/// exactly the delimiter, after leading tabs for `<<-`. In an unquoted body a
-/// line ending in an odd run of backslashes joins the next line, which then
-/// cannot be the terminator. `None` when no line ends the body.
+/// exactly the delimiter, after leading tabs for `<<-`. `None` when no line
+/// ends the body, or when an unquoted body line before the terminator has a
+/// backtick (a command bash runs) or ends in a backslash (bash joins it to
+/// the next line before comparing, which this model does not follow).
 fn shell_end(
     source: &str,
     body_start: usize,
@@ -260,7 +405,6 @@ fn shell_end(
     quoted: bool,
 ) -> Option<ShellHeredoc> {
     let mut at = body_start;
-    let mut joined = false;
     while at < source.len() {
         let line_end = source[at..].find('\n').map_or(source.len(), |o| at + o);
         let line = &source[at..line_end];
@@ -269,7 +413,7 @@ fn shell_end(
         } else {
             0
         };
-        if !joined && line[tabs..] == delimiter {
+        if line[tabs..] == delimiter {
             return Some(ShellHeredoc {
                 delimiter,
                 body_start,
@@ -278,7 +422,9 @@ fn shell_end(
                 end_line_end: line_end,
             });
         }
-        joined = !quoted && line.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1;
+        if !quoted && (line.contains('`') || line.ends_with('\\')) {
+            return None;
+        }
         at = line_end + 1;
     }
     None
@@ -331,7 +477,9 @@ fn shell_word(source: &str, start: usize) -> Option<(String, bool, usize)> {
                     word.push(next);
                 }
             }
-            ch if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '<' | '>' | '(' | ')') => {
+            // Bash ends a word only at these bytes; a carriage return,
+            // vertical tab or form feed stays part of the delimiter.
+            ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')' => {
                 return Some((word, quoted, start + offset));
             }
             _ => {
