@@ -22,8 +22,10 @@ mod freshness;
 pub use file_language::dynamic_language_for_extension;
 mod grammar_selection;
 mod navigation_symbols;
+mod parse_deadline;
 mod rust_macro_bodies;
 pub use grammar_selection::grammar_for;
+pub use parse_deadline::parse_with_parser;
 use rust_macro_bodies::{parse_rust_macro_body, rust_token_tree_interior};
 pub mod dead_code_facts;
 pub mod outline_facts;
@@ -1030,51 +1032,6 @@ pub fn luau_parse_deadline() -> std::time::Duration {
     #[cfg(not(feature = "test-hooks"))]
     let deadline = LUAU_PARSE_DEADLINE;
     deadline
-}
-
-/// One parsing boundary for fresh and reused dynamic-language parsers.
-pub fn parse_with_parser(
-    parser: &mut tree_sitter::Parser,
-    path: &Path,
-    source: &str,
-    lang: LangId,
-    old_tree: Option<&Tree>,
-) -> Result<Tree, AftError> {
-    let no_tree = || AftError::ParseError {
-        message: format!("tree-sitter parse returned None for {}", path.display()),
-    };
-    let Some(language) = crate::grammar::extractor_name(lang) else {
-        return parser.parse(source, old_tree).ok_or_else(no_tree);
-    };
-    let deadline =
-        crate::grammar::parse_deadline(language).expect("extractor has a parse deadline");
-    let start = std::time::Instant::now();
-    let mut expired = false;
-    // This bounds host parsing, but cannot interrupt one lex or scanner call
-    // that never returns: Tree-sitter exposes no Wasmtime store-budget hook.
-    // Built-in native grammars have the same single-call interruption gap.
-    let mut progress = |_: &tree_sitter::ParseState| {
-        if start.elapsed() >= deadline {
-            expired = true;
-            std::ops::ControlFlow::Break(())
-        } else {
-            std::ops::ControlFlow::Continue(())
-        }
-    };
-    let bytes = source.as_bytes();
-    let tree = parser.parse_with_options(
-        &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
-        old_tree,
-        Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
-    );
-    if expired || start.elapsed() >= deadline {
-        return Err(AftError::GrammarParseTimeout {
-            path: path.display().to_string(),
-            language: language.into(),
-            timeout_ms: deadline.as_millis().min(u64::MAX as u128) as u64,
-        });
-    }
-    tree.ok_or_else(no_tree)
 }
 
 /// A Wasm language must have a store attached before set_language can run it.
@@ -2263,11 +2220,15 @@ impl FileParser {
                 // same file a second time.
                 let (tree, lang) =
                     self.parse_with_source(path, &source, current_mtime, size, content_hash)?;
+                parse_deadline::check_work_deadline()?;
                 let symbols = navigation_symbols::extract(&source, tree, lang)?;
+                parse_deadline::check_work_deadline()?;
+                let modules = (lang == LangId::Rust)
+                    .then(|| Arc::new(rust_modules(tree.root_node(), &source)));
+                parse_deadline::check_work_deadline()?;
                 (
                     Arc::new(symbols),
-                    (lang == LangId::Rust)
-                        .then(|| Arc::new(rust_modules(tree.root_node(), &source))),
+                    modules,
                     Some(tree.root_node().has_error()),
                 )
             };
@@ -4076,6 +4037,7 @@ fn extract_rs_symbols_impl<'tree>(
     // call stack.
     let mut found_macro_symbols = false;
     while let Some(body) = macro_bodies.pop() {
+        parse_deadline::check_work_deadline()?;
         let Some(tree) = parse_rust_macro_body(source, body) else {
             continue;
         };
@@ -8839,6 +8801,7 @@ fn collect_headings(source: &str, node: &Node, headings: &mut Vec<RawHeading>) {
 fn extract_md_symbols(source: &str, root: &Node) -> Result<Vec<Symbol>, AftError> {
     let mut raw_headings = Vec::new();
     collect_headings(source, root, &mut raw_headings);
+    parse_deadline::check_work_deadline()?;
 
     let mut symbols = Vec::new();
     let end_cols = source_line_end_cols(source);
@@ -8847,6 +8810,7 @@ fn extract_md_symbols(source: &str, root: &Node) -> Result<Vec<Symbol>, AftError
     let mut active_headings: Vec<Option<String>> = vec![None; 7];
 
     for i in 0..raw_headings.len() {
+        parse_deadline::check_work_deadline()?;
         let h = &raw_headings[i];
         let level = h.level as usize;
 
