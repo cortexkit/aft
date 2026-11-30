@@ -45,6 +45,7 @@ mod tests {
             config.indexes.callgraph = true;
             config.indexes.semantic = true;
         });
+        let space = aft_base::disk_full::free_bytes_for_test(storage.path(), Some(100));
         let full = aft_base::disk_full::fail_write_for_test(storage.path(), "scratch");
         bind_for_test(&ctx);
         let data = ctx.data_checkout().unwrap();
@@ -94,6 +95,7 @@ mod tests {
         assert_eq!(response.data["enrichment"]["index"]["reason"], "disk_full");
 
         drop(full);
+        space.set(Some(101));
         retry().unwrap();
         let assert_serving = |snapshot: Value| {
             for plane in ["search_index", "callgraph_store"] {

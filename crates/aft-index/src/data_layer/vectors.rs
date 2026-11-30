@@ -1049,13 +1049,11 @@ impl FillLock {
         }
         let file = options
             .open(&path)
-            .map_err(|error| DataError::Store(format!("{}: {error}", path.display())))?;
+            .map_err(|error| fill_lock_error(&path, error))?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => {
-                Err(DataError::Store(format!("{}: {error}", path.display())))
-            }
+            Err(std::fs::TryLockError::Error(error)) => Err(fill_lock_error(&path, error)),
         }
     }
 
@@ -1072,7 +1070,7 @@ impl FillLock {
         }
         let file = options
             .open(&path)
-            .map_err(|error| DataError::Store(format!("{}: {error}", path.display())))?;
+            .map_err(|error| fill_lock_error(&path, error))?;
         let deadline = Instant::now() + FILL_WAIT;
         let mut told = false;
         loop {
@@ -1080,7 +1078,7 @@ impl FillLock {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(error)) => {
-                    return Err(DataError::Store(format!("{}: {error}", path.display())));
+                    return Err(fill_lock_error(&path, error));
                 }
             }
             if !told {
@@ -1120,9 +1118,16 @@ pub(super) fn wait_for_other_fill(dir: &Path) -> Result<(), DataError> {
     }
     let file = options
         .open(&path)
-        .map_err(|error| DataError::Store(format!("{}: {error}", path.display())))?;
-    file.lock()
-        .map_err(|error| DataError::Store(format!("{}: {error}", path.display())))
+        .map_err(|error| fill_lock_error(&path, error))?;
+    file.lock().map_err(|error| fill_lock_error(&path, error))
+}
+
+fn fill_lock_error(path: &Path, error: std::io::Error) -> DataError {
+    if crate::disk_full::is_disk_full(&error) {
+        DataError::DiskFull
+    } else {
+        DataError::Store(format!("{}: {error}", path.display()))
+    }
 }
 
 /// How far a fill has come, reported after each round it publishes, and

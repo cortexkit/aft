@@ -1,8 +1,8 @@
 //! The small files of a family: manifests, horizons, checkout states and
 //! lease records.
 //!
-//! Each is one checksummed record, written once to a new name and never
-//! changed. A file whose bytes do not check (torn by a crash, or damaged) is
+//! Each is one checksummed record, written once to a new name or into a
+//! preallocated horizon slot. A file whose bytes do not check is
 //! not valid, and readers fall back to the newest valid file of its kind.
 //!
 //! Layout, all little-endian:

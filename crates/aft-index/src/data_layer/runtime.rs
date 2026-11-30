@@ -438,8 +438,30 @@ impl Runner {
 /// When a failed build is tried again.
 #[derive(Default)]
 struct FoldRetry {
-    next: Option<(Instant, bool)>,
+    next: Option<Instant>,
+    own: bool,
+    other: bool,
     timer: Option<crate::shared_timer::Timer>,
+}
+
+const FOLD_RETRY: Duration = Duration::from_secs(120);
+
+impl FoldRetry {
+    fn set(&mut self, other: bool, pending: bool) {
+        if other {
+            self.other = pending;
+        } else {
+            self.own = pending;
+        }
+    }
+
+    fn job(&self) -> Option<bool> {
+        if self.own {
+            Some(false)
+        } else {
+            self.other.then_some(true)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -573,6 +595,7 @@ struct Work {
     refresh_hold: Arc<AtomicBool>,
     /// Timer requests survive a refresh already running when they arrive.
     publish_requested: parking_lot::Mutex<Publish>,
+    publish_waiting_for_space: AtomicBool,
     settle: Arc<QuietTimer>,
     many_since: parking_lot::Mutex<Option<Instant>>,
     #[cfg(test)]
@@ -654,6 +677,10 @@ impl Work {
                 return false;
             }
         }
+        if !self.checkout.disk_retry_ready() {
+            self.retry_build_later(&DataError::DiskFullWaiting);
+            return false;
+        }
         if self.building.swap(true, Ordering::AcqRel) {
             return false;
         }
@@ -667,7 +694,9 @@ impl Work {
         self.runner.run(BUILD_REQUEST, Pool::Build, move || {
             #[cfg(any(test, feature = "test-support"))]
             let _build_task = build_task;
-            if work.stopped.load(Ordering::Acquire) {
+            if work.stopped.load(Ordering::Acquire)
+                || (!requested && !work.background_refresh.load(Ordering::Acquire))
+            {
                 return;
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -681,7 +710,10 @@ impl Work {
             let result = work.checkout.build_reserved(false, reservation);
             drop(flag);
             work.checkout.notify_readiness_change();
-            if !matches!(result, Err(DataError::Cancelled)) {
+            if !matches!(
+                result,
+                Err(DataError::Cancelled | DataError::DiskFullWaiting)
+            ) {
                 work.notify_status_change();
             }
             match result {
@@ -718,44 +750,59 @@ impl Work {
                 }
                 // Runs again when the root is bound and asks for it.
                 Err(DataError::Cancelled) => {}
-                Err(error) => work.retry_build_later(&error, requested),
+                Err(error) => work.retry_build_later(&error),
             }
         });
         true
     }
 
-    fn retry_build_later(self: &Arc<Self>, error: &DataError, requested: bool) {
-        let (wait, at) = {
+    fn retry_build_later(self: &Arc<Self>, error: &DataError) {
+        let waiting = matches!(error, DataError::DiskFullWaiting);
+        let wait = {
             let mut retry = self
                 .retry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            retry.in_a_row += 1;
-            let wait = backoff(BUILD_RETRY, BUILD_RETRY_MAX, retry.in_a_row);
-            let at = Instant::now() + wait;
-            retry.at = Some(at);
-            (wait, at)
-        };
-        crate::slog_warn!(
-            "data layer build failed for {} (trying again in {} s): {error}",
-            self.checkout.root().display(),
-            wait.as_secs()
-        );
-        let weak = Arc::downgrade(self);
-        let timer = crate::shared_timer::Timer::at(at, move || {
-            if let Some(work) = weak.upgrade() {
-                work.start_build(requested);
+            if !waiting {
+                retry.in_a_row += 1;
             }
-            None
-        })
-        .ok();
+            let wait = backoff(BUILD_RETRY, BUILD_RETRY_MAX, retry.in_a_row);
+            retry.at = Some(Instant::now() + wait);
+            retry.timer.take();
+            wait
+        };
+        if !waiting {
+            crate::slog_warn!(
+                "data layer build failed for {} (checking again in {} s): {error}",
+                self.checkout.root().display(),
+                wait.as_secs()
+            );
+        }
+        self.arm_build_retry();
+    }
+
+    fn arm_build_retry(self: &Arc<Self>) {
         let mut retry = self
             .retry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.stopped.load(Ordering::Acquire) {
-            retry.timer = timer;
+        let Some(at) = retry.at else { return };
+        if !self.maintains_folds() || retry.timer.is_some() {
+            return;
         }
+        let weak = Arc::downgrade(self);
+        retry.timer = crate::shared_timer::Timer::at(at, move || {
+            if let Some(work) = weak.upgrade() {
+                work.retry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .timer
+                    .take();
+                work.start_build(false);
+            }
+            None
+        })
+        .ok();
     }
 
     /// Resolves the call graph again until no recorded change is pending,
@@ -929,6 +976,9 @@ impl Work {
             *requested = (*requested).max(publish);
             return true;
         }
+        if !self.publication_retry_ready() {
+            return false;
+        }
         #[cfg(any(test, feature = "test-support"))]
         self.publications_started.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
@@ -948,6 +998,8 @@ impl Work {
         );
         match self.checkout.publish_changes() {
             Ok(Some(report)) => {
+                self.publish_waiting_for_space
+                    .store(false, Ordering::Release);
                 *self.many_since.lock() = None;
                 crate::slog_info!(
                     "data layer published changes for {}: {} paths, {} fragments, {} text units, {} segments ({} read in all, {} retired), {:.0} ms",
@@ -963,6 +1015,10 @@ impl Work {
                 self.after_publish(&report);
             }
             Ok(None) | Err(DataError::Cancelled) => {}
+            Err(DataError::DiskFullWaiting) => {
+                self.defer_full_publication();
+                return false;
+            }
             Err(error @ DataError::Damaged(_)) => {
                 if self.start_build(requested) {
                     crate::slog_warn!(
@@ -972,16 +1028,38 @@ impl Work {
                 }
             }
             Err(error) => {
+                if matches!(error, DataError::DiskFull) {
+                    self.defer_full_publication();
+                    self.notify_status_change();
+                } else {
+                    *self.publish_requested.lock() = Publish::Always;
+                    self.settle.changed();
+                }
                 crate::slog_warn!(
                     "data layer could not publish changes for {}: {error}",
                     self.checkout.root().display()
                 );
-                // Keep publication mandatory, but yield to the settle timer
-                // instead of spinning on a full disk or a transient I/O failure.
-                *self.publish_requested.lock() = Publish::Always;
-                self.settle.changed();
                 return false;
             }
+        }
+        true
+    }
+
+    fn defer_full_publication(&self) {
+        self.publish_waiting_for_space
+            .store(true, Ordering::Release);
+        *self.publish_requested.lock() = Publish::Always;
+        self.settle.changed();
+    }
+
+    fn publication_retry_ready(&self) -> bool {
+        if self.publish_waiting_for_space.load(Ordering::Acquire) && !self.settle.due() {
+            self.settle.arm();
+            return false;
+        }
+        if !self.checkout.disk_retry_ready() {
+            self.defer_full_publication();
+            return false;
         }
         true
     }
@@ -1011,20 +1089,22 @@ impl Work {
     /// fold, unless a fold of this root is queued or running already. It
     /// runs in the build pool and takes the store's writer as a fold does.
     fn start_fold_other(self: &Arc<Self>) {
-        if !self.begin_fold() {
-            return;
+        self.start_fold_other_job(false);
+    }
+
+    fn start_fold_other_job(self: &Arc<Self>, from_retry: bool) -> bool {
+        if !self.begin_fold(true, from_retry) {
+            return false;
         }
         let flag = EndOnDrop::new(&self.folding, &self.checkout);
         let work = Arc::clone(self);
         self.runner.run(FOLD_REQUEST, Pool::Build, move || {
-            if !work.maintains_folds() || work.building.load(Ordering::Acquire) {
+            if !work.fold_started(true, from_retry) {
                 return;
             }
             let result = work.checkout.fold_other();
-            if matches!(result, Err(DataError::DiskFull)) {
-                work.retry_fold_later(true);
-            }
             drop(flag);
+            work.fold_finished(true, &result);
             match result {
                 Ok(report) => match (&report.fold, &report.skipped) {
                     (Some(fold), _) => crate::slog_info!(
@@ -1060,13 +1140,14 @@ impl Work {
                         report.examine_ms
                     ),
                 },
-                Err(DataError::Cancelled) => {}
+                Err(DataError::Cancelled | DataError::DiskFullWaiting) => {}
                 Err(error) => crate::slog_warn!(
                     "data layer could not fold another checkout on behalf of {}: {error}",
                     work.checkout.root().display()
                 ),
             }
         });
+        true
     }
 
     /// Folds the segments the checkout reads into one, unless a fold is
@@ -1075,21 +1156,23 @@ impl Work {
     /// nothing (see [`Checkout::fold`]). When the store cannot give what
     /// it needs, the checkout is built again whole instead.
     fn start_fold(self: &Arc<Self>) {
-        if !self.begin_fold() {
-            return;
+        self.start_fold_job(false);
+    }
+
+    fn start_fold_job(self: &Arc<Self>, from_retry: bool) -> bool {
+        if !self.begin_fold(false, from_retry) {
+            return false;
         }
         let flag = EndOnDrop::new(&self.folding, &self.checkout);
         let work = Arc::clone(self);
         self.runner.run(FOLD_REQUEST, Pool::Build, move || {
-            if !work.maintains_folds() || work.building.load(Ordering::Acquire) {
+            if !work.fold_started(false, from_retry) {
                 // A build queued or running writes everything again anyway.
                 return;
             }
             let result = work.checkout.fold();
-            if matches!(result, Err(DataError::DiskFull)) {
-                work.retry_fold_later(false);
-            }
             drop(flag);
+            work.fold_finished(false, &result);
             match result {
                 Ok(Folded::Done(report)) => {
                     crate::slog_info!(
@@ -1123,7 +1206,7 @@ impl Work {
                         );
                     }
                 }
-                Err(DataError::Cancelled) => {}
+                Err(DataError::Cancelled | DataError::DiskFullWaiting) => {}
                 // The next publication that leaves too many segments tries
                 // again.
                 Err(error) => crate::slog_warn!(
@@ -1132,27 +1215,80 @@ impl Work {
                 ),
             }
         });
+        true
     }
 
     fn maintains_folds(&self) -> bool {
         !self.stopped.load(Ordering::Acquire) && self.background_refresh.load(Ordering::Acquire)
     }
 
-    fn begin_fold(&self) -> bool {
-        self.maintains_folds()
-            && self.fold_retry.lock().next.is_none()
-            && !self.folding.swap(true, Ordering::AcqRel)
+    fn begin_fold(self: &Arc<Self>, other: bool, from_retry: bool) -> bool {
+        if !self.maintains_folds() {
+            return false;
+        }
+        let mut retry = self.fold_retry.lock();
+        if !from_retry && retry.next.is_some() {
+            // In particular an own fold following a publication cannot be
+            // lost behind a retry of another checkout's fold.
+            retry.set(other, true);
+            return false;
+        }
+        if !from_retry && !self.checkout.disk_retry_ready() {
+            drop(retry);
+            self.retry_fold_later(other);
+            return false;
+        }
+        !self.folding.swap(true, Ordering::AcqRel)
     }
 
     fn retry_fold_later(self: &Arc<Self>, other: bool) {
-        self.notify_status_change();
-        self.fold_retry.lock().next = Some((Instant::now() + Duration::from_secs(120), other));
+        let mut retry = self.fold_retry.lock();
+        retry.set(other, true);
+        retry.next = Some(Instant::now() + FOLD_RETRY);
+        drop(retry);
         self.arm_fold_retry();
+    }
+
+    fn fold_started(self: &Arc<Self>, other: bool, from_retry: bool) -> bool {
+        let mut retry = self.fold_retry.lock();
+        if !self.maintains_folds() {
+            // A retry remains pending until the job actually starts, so an
+            // unbind between the timer dispatch and work cannot lose it.
+            return false;
+        }
+        if self.building.load(Ordering::Acquire) {
+            drop(retry);
+            if from_retry {
+                self.retry_fold_later(other);
+            }
+            return false;
+        }
+        if from_retry {
+            retry.set(other, false);
+            if retry.job().is_none() {
+                retry.next = None;
+            }
+        }
+        true
+    }
+
+    fn fold_finished<T>(self: &Arc<Self>, other: bool, result: &Result<T, DataError>) {
+        if matches!(
+            result,
+            Err(DataError::DiskFull | DataError::DiskFullWaiting)
+        ) {
+            if matches!(result, Err(DataError::DiskFull)) {
+                self.notify_status_change();
+            }
+            self.retry_fold_later(other);
+        } else {
+            self.arm_fold_retry();
+        }
     }
 
     fn arm_fold_retry(self: &Arc<Self>) {
         let mut retry = self.fold_retry.lock();
-        let Some((at, other)) = retry.next else {
+        let Some(at) = retry.next else {
             return;
         };
         if !self.maintains_folds() || retry.timer.is_some() {
@@ -1166,20 +1302,26 @@ impl Work {
                 if !work.maintains_folds() {
                     return None;
                 }
-                retry.next = None;
+                let other = retry.job();
                 drop(retry);
-                if other {
-                    work.start_fold_other();
-                } else {
-                    work.start_fold();
+                if let Some(other) = other {
+                    if !work.checkout.disk_retry_ready() {
+                        work.retry_fold_later(other);
+                    } else {
+                        let started = if other {
+                            work.start_fold_other_job(true)
+                        } else {
+                            work.start_fold_job(true)
+                        };
+                        if !started && work.maintains_folds() {
+                            work.retry_fold_later(other);
+                        }
+                    }
                 }
             }
             None
         })
         .ok();
-        if retry.timer.is_none() {
-            retry.next = None;
-        }
     }
 
     /// Builds the checkout if it needs it, and refreshes its call graph
@@ -1744,11 +1886,14 @@ impl DataCheckout {
             #[cfg(any(test, feature = "test-support"))]
             refresh_hold: Arc::new(AtomicBool::new(false)),
             publish_requested: parking_lot::Mutex::new(Publish::WhenMany),
+            publish_waiting_for_space: AtomicBool::new(false),
             settle: Arc::new(QuietTimer::new(settle_period, {
                 let work = weak.clone();
                 move || {
                     if let Some(work) = work.upgrade() {
-                        work.start_refresh(Publish::Settled, false);
+                        if work.maintains_folds() && work.publication_retry_ready() {
+                            work.start_refresh(Publish::Settled, false);
+                        }
                     }
                 }
             })),
@@ -1917,8 +2062,18 @@ impl DataCheckout {
         self.work.settle.set_enabled(allowed);
         if !allowed {
             self.work.fold_retry.lock().timer.take();
+            self.work
+                .retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .timer
+                .take();
         }
         if allowed {
+            self.work.arm_build_retry();
+            if self.work.publish_waiting_for_space.load(Ordering::Acquire) {
+                self.work.settle.arm();
+            }
             self.work.arm_fold_retry();
             self.work.ensure_grammar_driver();
             if self.checkout().changed_paths() > 0 || pending(self.checkout()) {
@@ -2725,31 +2880,91 @@ pub(crate) mod tests {
     fn disk_full_fold_backs_off_and_retries_only_with_a_bound_route() {
         let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
         let work = &fixture.handle.work;
+        let space = crate::disk_full::free_bytes_for_test(fixture.storage(), Some(100));
         let full = crate::disk_full::fail_write_for_test(fixture.storage(), "fold");
         work.start_fold();
         wait_until(|| {
             work.fold_retry.lock().timer.is_some() && !work.folding.load(Ordering::Acquire)
         });
-        let (deadline, other) = work.fold_retry.lock().next.unwrap();
-        assert!(!other);
+        let deadline = work.fold_retry.lock().next.unwrap();
         assert!(deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(110));
+        {
+            let mut retry = work.fold_retry.lock();
+            assert_eq!(retry.job(), Some(false));
+            // An own fold requested while an other-fold retry is pending
+            // must be remembered as well, and take priority at dispatch.
+            retry.own = false;
+            retry.other = true;
+        }
         assert!(
-            !work.begin_fold(),
+            !work.begin_fold(false, false),
             "another publication cannot bypass the backoff"
         );
+        assert_eq!(work.fold_retry.lock().job(), Some(false));
+        assert!(work.fold_retry.lock().other);
         assert!(work.checkout.last_failure().is_some());
         fixture.handle.set_background_refresh(false);
         assert!(work.fold_retry.lock().timer.is_none());
         assert!(work.fold_retry.lock().next.is_some());
         assert!(
-            !work.begin_fold(),
+            !work.begin_fold(false, false),
             "unbound routes do not schedule maintenance"
         );
         drop(full);
-        work.fold_retry.lock().next = Some((Instant::now(), false));
+        assert!(
+            !work.fold_started(false, true),
+            "a dispatched job cannot consume its retry while unbound"
+        );
+        work.fold_retry.lock().next = Some(Instant::now());
+        fixture.handle.set_background_refresh(true);
+        wait_until(|| {
+            work.fold_retry
+                .lock()
+                .next
+                .is_some_and(|next| next > deadline)
+        });
+        assert!(
+            work.checkout.last_failure().is_some(),
+            "no fold at the same free space"
+        );
+        fixture.handle.set_background_refresh(false);
+        space.set(Some(101));
+        work.fold_retry.lock().next = Some(Instant::now());
         fixture.handle.set_background_refresh(true);
         wait_until(|| work.checkout.last_failure().is_none());
-        assert!(work.fold_retry.lock().next.is_none());
+        wait_until(|| work.fold_retry.lock().next.is_none());
+    }
+
+    #[test]
+    fn disk_full_delta_timer_polls_without_writing_until_free_space_grows() {
+        let settle = Duration::from_secs(3);
+        let fixture = PublicationFixture::new(settle, Duration::from_secs(60));
+        let work = &fixture.handle.work;
+        work.settle.use_manual_clock_for_test();
+        fixture.handle.quiet.use_manual_clock_for_test();
+        fixture.add("delta", 1);
+        fixture.refresh();
+        let space = crate::disk_full::free_bytes_for_test(fixture.storage(), Some(100));
+        let full = crate::disk_full::fail_write_for_test(fixture.storage(), "publish");
+        assert!(!work.maybe_publish(Publish::Always, true));
+        assert_eq!(fixture.publications(), 1);
+        let failure = work.checkout.last_failure().unwrap();
+        drop(full);
+        for _ in 0..3 {
+            work.settle.advance_for_test(settle);
+            assert!(!work.refreshing.load(Ordering::Acquire));
+            assert_eq!(fixture.publications(), 1);
+            assert_eq!(work.checkout.last_failure().unwrap().at_ms, failure.at_ms);
+        }
+        space.set(Some(101));
+        assert!(
+            !work.maybe_publish(Publish::Always, true),
+            "growth cannot bypass the settle minimum"
+        );
+        work.settle.advance_for_test(settle);
+        wait_until(|| work.checkout.changed_paths() == 0);
+        assert_eq!(fixture.publications(), 2);
+        assert!(work.checkout.last_failure().is_none());
     }
 
     /// A pool job that panics gives its place back. Before, the worker thread

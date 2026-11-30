@@ -174,7 +174,8 @@ pub fn run(root: &Path, threads: usize, sample: usize) -> Result<Value, String> 
         &inputs,
         &resolved,
         &records,
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
     let segment = Arc::new(
         Segment::open(
             &segment_path,

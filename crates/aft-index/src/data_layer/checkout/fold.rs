@@ -181,7 +181,7 @@ impl Checkout {
     /// When the store cannot be written, or a newer build wrote a file it
     /// names. Nothing is published then, and the publication keeps serving.
     pub fn fold(&self) -> Result<Folded, DataError> {
-        let result = self.fold_inner();
+        let result = self.disk_write(|| self.fold_inner());
         self.note_write_pause("fold", &result);
         result
     }
@@ -348,7 +348,7 @@ impl Checkout {
     /// When the store cannot be read or written, or a newer build wrote a
     /// file it names. Nothing is published then.
     pub fn fold_other(&self) -> Result<OtherFoldReport, DataError> {
-        let result = self.fold_other_inner();
+        let result = self.disk_write(|| self.fold_other_inner());
         self.note_write_pause("fold_other", &result);
         result
     }
