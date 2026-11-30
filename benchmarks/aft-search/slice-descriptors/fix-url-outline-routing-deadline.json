@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "URL outline and zoom only: the response content type picks the parser when AFT can read it, and URL processing stops at the call's time limit. Local search, ranking inputs and references are unchanged."
+}
