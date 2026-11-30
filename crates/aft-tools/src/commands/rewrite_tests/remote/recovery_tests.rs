@@ -3038,6 +3038,7 @@ async fn runon_return_paths_copied_files_are_not_listed_as_left_on_the_server() 
             vector: "failed-missing",
             paths: &["dist/hello.txt", "dist/absent.txt"],
             changed: &["sub/dist/hello.txt", "sub/dist/absent.txt", "sub/other.txt"],
+            acknowledge_windows: false,
         },
         RETURN_CLAIMS,
         1,
@@ -3068,8 +3069,7 @@ async fn runon_return_paths_copied_files_are_not_listed_as_left_on_the_server() 
 
 #[tokio::test]
 async fn runon_return_paths_unsupported_by_the_runner_is_final_and_never_runs_locally() {
-    // ck-motor advertises chunked return, but the runner that would take the
-    // job (a Windows runner or an older Linux one) cannot copy files back.
+    // The daemon advertises return-path support, but the selected runner cannot copy files back.
     let daemon = aft_engine::test_bridge::bash_remote::remote_wire::daemon_with_capabilities(
         Script::ReturnPathsUnsupported,
         RETURN_CLAIMS,

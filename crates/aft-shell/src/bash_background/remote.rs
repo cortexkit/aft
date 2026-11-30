@@ -172,11 +172,9 @@ fn remote_refusal_message(reason: &str, detail: Option<&str>, remote: &RemoteTas
     }
 }
 
-/// ck-motor's final refusal of a job with `return_paths` whose runner (any
-/// Windows runner, or an older Linux one) does not copy files back: refused
-/// before start as `request_rejected` with exactly this detail. It decides
-/// this from the runner's Hello before sending the run, and an unchanged
-/// retry gets the same answer.
+/// ck-motor refuses a job with `return_paths` before start if its selected
+/// runner does not support copying files back. This `request_rejected`
+/// detail means an unchanged retry gets the same answer.
 const RETURN_PATHS_UNSUPPORTED_DETAIL: &str = "return_paths_unsupported";
 pub(crate) const RETURN_PATHS_UNSUPPORTED_MESSAGE: &str = "runon refused: return_paths is not supported on the runner that would take this job; the command was not run; an unchanged retry is refused the same way";
 

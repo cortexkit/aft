@@ -291,6 +291,7 @@ pub enum Script {
         vector: &'static str,
         paths: &'static [&'static str],
         changed: &'static [&'static str],
+        acknowledge_windows: bool,
     },
     /// Refuse the run with ck-motor's pinned final refusal for return_paths
     /// on a runner that does not copy files back.
@@ -591,9 +592,6 @@ pub(super) async fn daemon_with_route_restart(
                                 Script::ReturnVector(name) | Script::ReturnVectorReporting { vector: name, .. } | Script::GatedReturnVector(name) => super::return_vector_fixture::return_vector_records(name),
                                 _ => super::return_vector_fixture::motor_expired_replay(4, None),
                             };
-                            if !matches!(records.first(), Some(StreamRecord::Accepted(_))) {
-                                replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap()));
-                            }
                             // A replay vector starts after the records the caller
                             // already had; stand in for them with empty output.
                             let first_seq = records.iter().find_map(|record| match record {
@@ -604,10 +602,16 @@ pub(super) async fn daemon_with_route_restart(
                                 _ => None,
                             }).unwrap_or(0);
                             let mut records = records.into_iter();
-                            if let Some(accepted) = records.as_slice().first().filter(|record| matches!(record, StreamRecord::Accepted(_))).cloned() {
+                            let mut accepted = if let Some(StreamRecord::Accepted(accepted)) = records.as_slice().first().cloned() {
                                 records.next();
-                                replies.push(reply(FrameType::StreamData, serde_json::to_value(accepted).unwrap()));
+                                accepted
+                            } else {
+                                Accepted::new(id(), 1)
+                            };
+                            if matches!(script, Script::ReturnVectorReporting { acknowledge_windows: true, .. }) {
+                                accepted = accepted.with_platform(Platform::Windows);
                             }
+                            replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(accepted)).unwrap()));
                             for seq in 0..first_seq {
                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Output(Output::new(seq, OutputStream::Stdout, BytePayload(Vec::new())))).unwrap()));
                             }

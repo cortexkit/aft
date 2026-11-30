@@ -8,8 +8,13 @@ async fn runon_windows_with_return_paths_submits_and_copies_back() {
             vector: "failed-missing",
             paths: REQUESTED,
             changed: REQUESTED,
+            acknowledge_windows: true,
         },
-        RETURN_CLAIMS,
+        &[
+            "exec-remote/v1",
+            "exec-remote-return/v2",
+            "exec-remote-windows/v1",
+        ],
         1,
     )
     .await;
@@ -42,6 +47,7 @@ async fn runon_return_paths_can_copy_back_outside_cwd_but_inside_the_checkout() 
             vector: "failed-missing",
             paths: REQUESTED,
             changed: &[CAPTURE, "rune/dist/absent.txt", "rune/other.txt"],
+            acknowledge_windows: false,
         },
         RETURN_CLAIMS,
         1,
