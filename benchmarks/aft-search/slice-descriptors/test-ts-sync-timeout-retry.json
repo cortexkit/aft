@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Test helper only: the integration inspect retry also treats an explicit typescript_sync_timeout gap as a cold-server miss. No product or ranking change."
+}

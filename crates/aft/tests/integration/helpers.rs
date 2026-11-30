@@ -74,7 +74,8 @@ pub fn inspect_reasking_tier1_deadline(
 }
 
 /// For fixtures starting a language server, re-ask inspect once on an explicit
-/// request-budget exhaustion reason or Rust's cold, unauthoritative producer gap.
+/// request-budget exhaustion reason, Rust's cold, unauthoritative producer gap,
+/// or a TypeScript server that timed out on its sync request.
 /// Keep all other partial answers visible to the caller's assertions, and require
 /// the retry to be complete without extending the product's deadline.
 #[allow(dead_code)] // Shared with watcher_integration, which has no inspect tests.
@@ -99,7 +100,17 @@ pub fn inspect_retrying_cold_deadline(
                     let rust_indexing = gap["kind"] == "failed_producer"
                         && gap["producer"] == "rust"
                         && response["summary"]["diagnostics"]["coverage"]["authoritative"] == 0;
-                    rust_reverification || analysis_deadline || stat_deadline || rust_indexing
+                    // A cold TypeScript server can miss its sync request on a slow
+                    // runner; the gap names that cause explicitly.
+                    let typescript_sync = gap["kind"] == "uncovered_file"
+                        && gap["cause"]["reason"]
+                            .as_str()
+                            .is_some_and(|reason| reason.starts_with("typescript_sync_timeout:"));
+                    rust_reverification
+                        || analysis_deadline
+                        || stat_deadline
+                        || rust_indexing
+                        || typescript_sync
                 })
             }));
     if deadline {
