@@ -1358,17 +1358,6 @@ pub fn extract_with<'tree>(
     if lang == LangId::Rust {
         let generated = super::super::rust_literal_macros::declarations(source, root);
         parse.rust_scopes = super::super::rust_scope::extract(source, root, &generated);
-        for mut item in generated {
-            item.symbol.ordinal = spans
-                .get(&(item.invocation.start_byte(), item.invocation.end_byte()))
-                .copied()
-                .unwrap_or_default();
-            if item.symbol.exported {
-                parse.exported_symbols.push(item.symbol.scoped_name.clone());
-            }
-            parse.symbols.push(item.symbol);
-            facts.types.push(item.ty);
-        }
     }
     Ok(facts)
 }
@@ -2512,12 +2501,6 @@ impl<'a> Resolver<'a> {
         if depth > 16 {
             return None;
         }
-        if name.starts_with(RUST_SCOPE_TYPE_PREFIX) {
-            self.file(file)?;
-            let (target_file, symbol) = self.type_target(file, name)?;
-            let ty = self.file(&target_file)?.type_named(&symbol)?;
-            return Some((target_file, ty));
-        }
         if let Some(expression) = name.strip_prefix("@method:") {
             let (receiver, member) = expression.rsplit_once('|')?;
             return self.project_field_type(file, receiver, depth, Some(member));
@@ -3052,11 +3035,46 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    fn rust_scope_type(&self, file: &str, name: &str) -> Option<(String, &TypeHint)> {
+    fn rust_scope_type(&self, file: &str, name: &str) -> Option<(String, String, bool)> {
+        if name.starts_with('@') && !name.starts_with("@return:") {
+            return None;
+        }
+        if let Some(projections) = self.projections() {
+            return self.replay_rust_scope_type(projections, file, &rust_scope_type_key(name));
+        }
+        self.compute_rust_scope_type(file, name, 0)
+    }
+
+    fn compute_rust_scope_type(
+        &self,
+        file: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<(String, String, bool)> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some(expr) = name.strip_prefix("@return:") {
+            let (target, symbol) = self
+                .type_target(file, expr)
+                .unwrap_or_else(|| (file.into(), expr.into()));
+            let returned = self.file(&target)?.return_hint(&symbol)?;
+            return self.compute_rust_scope_type(&target, &returned.ty, depth + 1);
+        }
         if name.starts_with('@') {
             return None;
         }
-        self.project_type(file, &rust_scope_type_key(name))
+        let (target, symbol) = self.type_target(file, &rust_scope_type_key(name))?;
+        if let Some(literal) = super::super::rust_scope::literal_symbol(&symbol) {
+            return Some((target, literal.into(), false));
+        }
+        let ty = self.file(&target)?.type_named(&symbol)?;
+        Some((target, ty.name.clone(), ty.interface))
+    }
+
+    fn rust_type_identity(&self, file: &str, name: &str) -> Option<(String, String, bool)> {
+        self.project_type(file, name)
+            .map(|(file, ty)| (file, ty.name.clone(), ty.interface))
     }
 
     fn resolve_rust_scope_exact(&self, file: &str, site: &SiteHint) -> Option<Target> {
@@ -3067,10 +3085,10 @@ impl<'a> Resolver<'a> {
         }
         let projection = receiver_projection("rust", receiver, member);
         let scoped_receiver = self.rust_scope_type(file, &projection);
-        let (type_file, ty) = scoped_receiver
+        let (type_file, ty, interface) = scoped_receiver
             .clone()
-            .or_else(|| self.project_type(file, &projection))?;
-        if ty.interface {
+            .or_else(|| self.rust_type_identity(file, &projection))?;
+        if interface {
             return None;
         }
         let associated = self.associated_site(file, site.ordinal);
@@ -3087,29 +3105,27 @@ impl<'a> Resolver<'a> {
             let scoped_owner = self.rust_scope_type(candidate, &method.owner);
             let owner = scoped_owner
                 .clone()
-                .or_else(|| self.project_type(candidate, &method.owner));
-            if !owner
-                .is_some_and(|(owner_file, owner)| owner_file == type_file && owner.name == ty.name)
-            {
+                .or_else(|| self.rust_type_identity(candidate, &method.owner));
+            if !owner.is_some_and(|(owner_file, owner, _)| owner_file == type_file && owner == ty) {
                 continue;
             }
             let mut scoped = scoped_receiver.is_some() || scoped_owner.is_some();
             let targets = if let Some(trait_name) = &method.trait_name {
                 let scoped_trait = self.rust_scope_type(candidate, trait_name);
-                let Some((trait_file, declaration)) = scoped_trait
+                let Some((trait_file, declaration, interface)) = scoped_trait
                     .clone()
-                    .or_else(|| self.project_type(candidate, trait_name))
+                    .or_else(|| self.rust_type_identity(candidate, trait_name))
                 else {
                     continue;
                 };
                 let local_name = trait_name.rsplit("::").next().unwrap_or(trait_name);
                 let scoped_at_site = self.rust_scope_type(file, local_name);
-                if !declaration.interface
+                if !interface
                     || !scoped_at_site
                         .clone()
-                        .or_else(|| self.project_type(file, local_name))
-                        .is_some_and(|(scope_file, scope_ty)| {
-                            scope_file == trait_file && scope_ty.name == declaration.name
+                        .or_else(|| self.rust_type_identity(file, local_name))
+                        .is_some_and(|(scope_file, scope_ty, _)| {
+                            scope_file == trait_file && scope_ty == declaration
                         })
                 {
                     continue;

@@ -51,6 +51,7 @@ mod scratch_tests {
                 "Base".to_string(),
                 ProjectedType {
                     found: Some(("pkg/base.py".to_string(), 3)),
+                    scope: None,
                     dependencies: vec!["r:pkg/base.py".to_string(), "t:x\ty".to_string()]
                         .into_boxed_slice(),
                 },
@@ -59,6 +60,7 @@ mod scratch_tests {
                 "@field:x".to_string(),
                 ProjectedType {
                     found: None,
+                    scope: None,
                     dependencies: Box::default(),
                 },
             ),

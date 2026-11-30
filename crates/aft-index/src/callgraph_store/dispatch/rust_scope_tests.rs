@@ -424,3 +424,122 @@ fn rust_scope_proofs_do_not_admit_unrelated_static_or_instance_methods() {
         assert_eq!(wrong.total_callers, 0, "{wrong:?}");
     }
 }
+
+#[test]
+fn rust_conditional_named_import_cannot_win_a_parent_scope_proof() {
+    let member = "pub(crate) struct RuntimeCore; impl RuntimeCore { pub fn step_slack(&self) {} }";
+    for guard in ["#[cfg(any())]", "#[cfg_attr(all(), cfg(any()))]"] {
+        let outer = format!("mod leaf; use crate::left::*; {guard} use crate::right::RuntimeCore;");
+        let (_root, _store, checkout) = fixture(&[
+            ("src/lib.rs", "mod left; mod right; mod outer;"),
+            ("src/left.rs", member),
+            ("src/right.rs", member),
+            ("src/outer.rs", &outer),
+            (
+                "src/outer/leaf.rs",
+                "use super::*; impl RuntimeCore { pub fn tick(&self) { self.step_slack(); } }",
+            ),
+        ]);
+        for target in ["src/left.rs", "src/right.rs"] {
+            assert_no_caller(&checkout, target, "src/outer/leaf.rs");
+        }
+    }
+}
+
+#[test]
+fn rust_widened_reexport_does_not_make_a_type_visible_to_the_original_reader() {
+    for visibility in ["pub(super)", "pub(in crate::group)"] {
+        let hidden = format!(
+            "{visibility} struct RuntimeCore; impl RuntimeCore {{ pub fn step_slack(&self) {{}} }}"
+        );
+        let (_root, _store, checkout) = fixture(&[
+            ("src/lib.rs", "mod group; mod actual; mod outer;"),
+            ("src/group.rs", "pub mod hidden; pub mod conduit;"),
+            ("src/group/hidden.rs", &hidden),
+            ("src/group/conduit.rs", "pub(crate) use super::hidden::*;"),
+            (
+                "src/actual.rs",
+                "pub(crate) struct RuntimeCore; impl RuntimeCore { pub fn step_slack(&self) {} }",
+            ),
+            (
+                "src/outer.rs",
+                "use crate::group::conduit::*; use crate::actual::*; mod leaf;",
+            ),
+            (
+                "src/outer/leaf.rs",
+                "use super::*; fn tick(x: RuntimeCore) { x.step_slack(); }",
+            ),
+        ]);
+        assert_caller(&checkout, "src/actual.rs", "src/outer/leaf.rs");
+        let hidden = callers(&checkout, "src/group/hidden.rs");
+        assert_eq!(hidden.total_callers, 0, "{hidden:?}");
+    }
+}
+
+#[test]
+fn rust_scope_edge_budget_rejects_many_globs_to_the_same_module() {
+    for width in [2, 4097] {
+        let outer = format!("mod leaf;\n{}", "use crate::source::*;\n".repeat(width));
+        let (_root, _store, checkout) = fixture(&[
+            ("src/lib.rs", "mod source; mod outer;"),
+            (
+                "src/source.rs",
+                "pub(crate) struct RuntimeCore; impl RuntimeCore { pub fn step_slack(&self) {} }",
+            ),
+            ("src/outer.rs", &outer),
+            (
+                "src/outer/leaf.rs",
+                "use super::*; fn tick(x: RuntimeCore) { x.step_slack(); }",
+            ),
+        ]);
+        if width == 2 {
+            assert_caller(&checkout, "src/source.rs", "src/outer/leaf.rs");
+        } else {
+            assert_no_caller(&checkout, "src/source.rs", "src/outer/leaf.rs");
+        }
+    }
+}
+
+#[test]
+fn rust_inline_modules_out_of_line_path_children_remain_unresolved() {
+    let (_root, _store, checkout) = fixture(&[
+        (
+            "src/lib.rs",
+            "mod outer {
+            #[path = \"../store.rs\"] mod stored;
+            mod leaf { use super::stored::*; fn tick(arg: RuntimeCore) { arg.step_slack(); } }
+        }",
+        ),
+        ("src/outer/.keep", ""),
+        (
+            "src/store.rs",
+            "pub(super) struct RuntimeCore; impl RuntimeCore { pub fn step_slack(&self) {} }",
+        ),
+    ]);
+    // The module table does not identify the declaring inline module of an out-of-line child.
+    assert_no_caller(&checkout, "src/store.rs", "src/lib.rs");
+}
+
+#[test]
+fn rust_macro_type_is_private_evidence_not_a_queryable_graph_symbol() {
+    let root = format!(
+        "mod leaf; {MACRO} impl RuntimeCore {{ fn tick(&mut self) {{ self.step_slack(); }} }}"
+    );
+    let (_root, _store, checkout) = fixture(&[
+        ("src/lib.rs", &root),
+        (
+            "src/leaf.rs",
+            "use super::*; impl RuntimeCore { pub fn step_slack(&mut self) {} }",
+        ),
+    ]);
+    assert_caller(&checkout, "src/leaf.rs", "src/lib.rs");
+    let view = checkout.view().unwrap();
+    let result = callers_result(
+        &view.callgraph(),
+        &view.root().join("src/lib.rs"),
+        "RuntimeCore",
+        1,
+        true,
+    );
+    assert!(result.is_err(), "{result:?}");
+}

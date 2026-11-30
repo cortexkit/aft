@@ -1424,9 +1424,12 @@ pub(super) fn resolve_dispatch_type_names<I: super::ResolverIndex>(
                 byte_end: site.map_or(0, |raw| raw.byte_end),
                 dependencies: BTreeSet::new(),
             };
-            let legacy = super::resolve_rust_target(index, file, &name, short, data, &raw)
-                .map(|(_, target_file, symbol)| (target_file, symbol))
-                .filter(|(file, symbol)| index.node_for_symbol(file, symbol).is_some());
+            let hint = super::resolve_rust_target(index, file, &name, short, data, &raw)
+                .map(|(_, target_file, symbol)| (target_file, symbol));
+            let legacy = hint
+                .as_ref()
+                .filter(|(file, symbol)| index.node_for_symbol(file, symbol).is_some())
+                .cloned();
             let binding = if type_names.contains(&name) {
                 super::rust_scope::bind(
                     index,
@@ -1435,28 +1438,33 @@ pub(super) fn resolve_dispatch_type_names<I: super::ResolverIndex>(
                     &name,
                     data,
                     &raw,
-                    legacy.clone(),
+                    hint.as_ref(),
+                    legacy,
                 )
             } else {
-                legacy.clone()
+                super::rust_scope::Binding {
+                    legacy,
+                    scope: None,
+                }
             };
             // A proven explicit shadow can replace a legacy binding. A new
             // glob proof cannot feed the legacy approximate dispatch rules.
-            if legacy.is_some() {
-                bindings.extend(binding.iter().cloned());
+            if let Some(legacy) = &binding.legacy {
+                bindings.insert(legacy.clone());
             } else {
                 incomplete = true;
             }
-            scope_used |= legacy.is_none() && binding.is_some();
-            if let Some(binding) = binding {
+            scope_used |= binding.scope.is_some();
+            if let Some(binding) = binding.scope.or(binding.legacy) {
                 exact_bindings.insert(binding);
             } else {
                 exact_incomplete = true;
             }
         }
         if !incomplete && bindings.len() == 1 {
-            targets.insert(name, bindings.into_iter().next().unwrap());
-        } else if scope_used && !exact_incomplete && exact_bindings.len() == 1 {
+            targets.insert(name.clone(), bindings.into_iter().next().unwrap());
+        }
+        if scope_used && !exact_incomplete && exact_bindings.len() == 1 {
             targets.insert(
                 dispatch::rust_scope_type_key(&name),
                 exact_bindings.into_iter().next().unwrap(),
@@ -2482,6 +2490,7 @@ pub enum ViewSurfaceQuery {
     GoPackage(String, Option<String>),
     RustScopeName(String, String, String),
     RustScopeGlobs(String, String),
+    RustScopeModule(String, String),
 }
 
 fn surface_value(value: &impl Serialize) -> String {
@@ -2629,6 +2638,7 @@ impl ViewSurfaceQuery {
                 Self::Language(file)
                 | Self::RustScopeName(file, ..)
                 | Self::RustScopeGlobs(file, ..)
+                | Self::RustScopeModule(file, ..)
                 | Self::MacroUse(file)
                 | Self::Reexports(file)
                 | Self::Node(file, _)
@@ -2657,6 +2667,7 @@ impl ViewSurfaceQuery {
                 Self::Language(file)
                 | Self::RustScopeName(file, ..)
                 | Self::RustScopeGlobs(file, ..)
+                | Self::RustScopeModule(file, ..)
                 | Self::MacroUse(file)
                 | Self::Parent(file)
                 | Self::Reexports(file)
@@ -2688,6 +2699,9 @@ impl ViewSurfaceQuery {
             }
             Self::RustScopeGlobs(file, scope) => {
                 surface_value(&index.rust_scope_globs(file, scope))
+            }
+            Self::RustScopeModule(file, scope) => {
+                surface_value(&index.rust_scope_module(file, scope))
             }
             Self::Node(file, symbol) => surface_value(&index.node_for_symbol(file, symbol)),
             Self::Callable(file, node) => surface_value(&index.node_is_callable(file, node)),
@@ -2870,6 +2884,15 @@ impl<I: super::ResolverIndex> super::ResolverIndex for ViewSurfaceIndex<'_, I> {
         let value = self.inner.rust_scope_globs(file, scope);
         self.record(
             ViewSurfaceQuery::RustScopeGlobs(file.into(), scope.into()),
+            &value,
+        );
+        value
+    }
+
+    fn rust_scope_module(&self, file: &str, scope: &str) -> Option<super::rust_scope::ModuleInfo> {
+        let value = self.inner.rust_scope_module(file, scope);
+        self.record(
+            ViewSurfaceQuery::RustScopeModule(file.into(), scope.into()),
             &value,
         );
         value
@@ -3095,6 +3118,7 @@ impl aft_store::heap::HeapBytes for ViewSurfaceQuery {
             | Self::Callable(a, b)
             | Self::Alias(a, b)
             | Self::RustScopeGlobs(a, b)
+            | Self::RustScopeModule(a, b)
             | Self::Export(a, b) => a.heap_bytes(seen) + b.heap_bytes(seen),
             Self::RustScopeName(a, scope, b) => {
                 a.heap_bytes(seen) + scope.heap_bytes(seen) + b.heap_bytes(seen)

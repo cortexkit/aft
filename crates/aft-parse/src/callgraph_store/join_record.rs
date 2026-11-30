@@ -171,6 +171,11 @@ fn query(out: &mut Encoder, value: &ViewSurfaceQuery) {
             out.str(file);
             out.str(module);
         }
+        Q::RustScopeModule(file, module) => {
+            out.byte(17);
+            out.str(file);
+            out.str(module);
+        }
     }
 }
 
@@ -194,6 +199,7 @@ fn read_query(input: &mut Decoder<'_>) -> Result<ViewSurfaceQuery, DecodeError> 
         14 => Q::GoPackage(input.string()?, input.opt_string()?),
         15 => Q::RustScopeName(input.string()?, input.string()?, input.string()?),
         16 => Q::RustScopeGlobs(input.string()?, input.string()?),
+        17 => Q::RustScopeModule(input.string()?, input.string()?),
         _ => return Err(DecodeError("unknown surface query")),
     })
 }

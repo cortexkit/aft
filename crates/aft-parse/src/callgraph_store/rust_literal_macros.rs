@@ -4,8 +4,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use tree_sitter::Node;
 
-use super::join::{dispatch::TypeHint, BlobSymbol};
-
 #[derive(PartialEq, Eq)]
 struct Item {
     kind: &'static str,
@@ -16,13 +14,22 @@ fn text<'a>(source: &'a str, node: Node<'_>) -> &'a str {
     &source[node.byte_range()]
 }
 
-fn attribute_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    if node.kind() != "attribute_item" {
+pub(super) fn attribute_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    if !matches!(node.kind(), "attribute_item" | "inner_attribute_item") {
         return None;
     }
     node.named_child(0)?
         .named_child(0)
         .map(|name| text(source, name))
+}
+
+pub(super) fn is_cfg(node: Node<'_>, source: &str) -> bool {
+    matches!(attribute_name(node, source), Some("cfg" | "cfg_attr"))
+}
+
+pub(super) fn inner_cfg(body: Node<'_>, source: &str) -> bool {
+    body.named_children(&mut body.walk())
+        .any(|node| node.kind() == "inner_attribute_item" && is_cfg(node, source))
 }
 
 fn template_items<'a>(template: Node<'_>, source: &'a str) -> BTreeMap<&'a str, Item> {
@@ -107,26 +114,25 @@ fn definition<'a>(node: Node<'_>, source: &'a str) -> Option<BTreeMap<&'a str, I
     Some(items)
 }
 
-pub(super) struct Declaration<'tree> {
-    pub invocation: Node<'tree>,
-    pub symbol: BlobSymbol,
-    pub ty: TypeHint,
+pub(super) struct Declaration {
+    pub module: String,
+    pub name: String,
     pub visibility: String,
 }
 
 /// Only bare invocations of an earlier textual definition can contribute
 /// declarations. Inline modules inherit the definitions visible at their own
 /// declaration; definitions and shadowing inside them do not leak back out.
-pub(super) fn declarations<'tree>(source: &str, root: Node<'tree>) -> Vec<Declaration<'tree>> {
+pub(super) fn declarations(source: &str, root: Node<'_>) -> Vec<Declaration> {
     struct Scope<'tree, 'source> {
         cursor: tree_sitter::TreeCursor<'tree>,
-        definitions: HashMap<&'source str, BTreeMap<&'source str, Item>>,
+        definitions: HashMap<&'source str, Option<BTreeMap<&'source str, Item>>>,
         conditional: bool,
         macro_use: bool,
         opaque: bool,
     }
     let mut cursor = root.walk();
-    if !cursor.goto_first_child() {
+    if inner_cfg(root, source) || !cursor.goto_first_child() {
         return Vec::new();
     }
     let mut scopes = vec![Scope {
@@ -156,11 +162,11 @@ pub(super) fn declarations<'tree>(source: &str, root: Node<'tree>) -> Vec<Declar
         let child = match node.kind() {
             "macro_definition" => {
                 if let Some(name) = node.child_by_field_name("name") {
-                    // A definition with no supported items still shadows an earlier one.
+                    // An uncertain definition blocks the name rather than
+                    // letting a later invocation use an earlier definition.
                     let items = (!conditional && !node.has_error())
                         .then(|| definition(node, source))
-                        .flatten()
-                        .unwrap_or_default();
+                        .flatten();
                     scope.definitions.insert(text(source, name), items);
                 }
                 None
@@ -172,9 +178,10 @@ pub(super) fn declarations<'tree>(source: &str, root: Node<'tree>) -> Vec<Declar
                 scope.opaque = true;
                 None
             }
-            "mod_item" => node
+            "mod_item" if !conditional => node
                 .child_by_field_name("name")
-                .zip(node.child_by_field_name("body")),
+                .zip(node.child_by_field_name("body"))
+                .filter(|(_, body)| !inner_cfg(*body, source)),
             "macro_invocation" | "expression_statement" if !conditional => {
                 let invocation = if node.kind() == "macro_invocation" {
                     Some(node)
@@ -182,10 +189,9 @@ pub(super) fn declarations<'tree>(source: &str, root: Node<'tree>) -> Vec<Declar
                     node.named_child(0)
                         .filter(|n| n.kind() == "macro_invocation")
                 };
-                if let Some((invocation, name)) = invocation.and_then(|invocation| {
+                if let Some(name) = invocation.and_then(|invocation| {
                     let name = invocation.child_by_field_name("macro")?;
-                    (name.kind() == "identifier" && !invocation.has_error())
-                        .then_some((invocation, name))
+                    (name.kind() == "identifier" && !invocation.has_error()).then_some(name)
                 }) {
                     if let Some(items) = scopes
                         .iter()
@@ -194,49 +200,16 @@ pub(super) fn declarations<'tree>(source: &str, root: Node<'tree>) -> Vec<Declar
                             scope
                                 .definitions
                                 .get(text(source, name))
-                                .map(Some)
+                                .map(Option::as_ref)
                                 .or_else(|| scope.opaque.then_some(None))
                         })
                         .flatten()
                     {
                         for (&name, item) in items {
-                            let scoped_name = if modules.is_empty() {
-                                name.to_string()
-                            } else {
-                                format!("{}::{name}", modules.join("::"))
-                            };
-                            let kind = if item.kind == "union" {
-                                "struct"
-                            } else {
-                                item.kind
-                            };
-                            let start = invocation.start_position();
-                            let end = invocation.end_position();
                             result.push(Declaration {
-                                invocation,
+                                module: modules.join("::"),
+                                name: name.to_string(),
                                 visibility: item.visibility.clone(),
-                                symbol: BlobSymbol {
-                                    ordinal: 0,
-                                    name: name.into(),
-                                    scoped_name: scoped_name.clone(),
-                                    kind: kind.into(),
-                                    exported: !item.visibility.is_empty(),
-                                    is_default_export: false,
-                                    is_test: None,
-                                    program_start: false,
-                                    entry_attribute: None,
-                                    start_line: start.row as u32 + 1,
-                                    start_col: start.column as u32,
-                                    end_line: end.row as u32 + 1,
-                                    end_col: end.column as u32,
-                                    signature: None,
-                                },
-                                ty: TypeHint {
-                                    name: scoped_name,
-                                    bases: Vec::new(),
-                                    interface: false,
-                                    closed: false,
-                                },
                             });
                         }
                     }
@@ -287,25 +260,42 @@ mod callgraph_tests {
         else {
             panic!("expected Rust parse");
         };
-        let types = parse
-            .dispatch
-            .types
-            .iter()
-            .map(|ty| ty.name.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(types, ["generated::Core", "generated::Extra"]);
-        for expected in types {
-            let symbol = parse
+        let scopes = parse.rust_scopes.unwrap();
+        for name in ["Core", "Extra"] {
+            let expected = format!("generated::{name}");
+            assert!(scopes.name("generated", name).is_some());
+            assert!(scopes.name("shadow", name).is_none());
+            assert!(scopes.name("", name).is_none());
+            assert!(!parse
                 .symbols
                 .iter()
-                .find(|symbol| symbol.scoped_name == expected)
-                .unwrap();
-            assert!(symbol.exported);
-            assert_eq!(symbol.start_line, 5);
-            assert_eq!(
-                parse.ast_nodes[symbol.ordinal as usize].kind,
-                "macro_invocation"
-            );
+                .any(|symbol| symbol.scoped_name == expected));
+            assert!(!parse.exported_symbols.contains(&expected));
+            assert!(!parse.dispatch.types.iter().any(|ty| ty.name == expected));
+        }
+    }
+
+    #[test]
+    fn conditional_macro_sites_do_not_contribute_literal_bindings() {
+        let source = "macro_rules! make { ($f:ident) => { pub struct Phantom { $f: u8 } }; }
+            #[cfg(any())] mod generated { make!(field); }
+            #[cfg_attr(all(), cfg(any()))] make!(field);
+            mod present { make!(field); }
+            #[cfg(any())] macro_rules! make { ($f:ident) => { pub struct Other { $f: u8 } }; }
+            mod blocked { make!(field); }";
+        let CallgraphBlob::Parse(parse) = CallgraphBlob::extract(source, "rust", "test").unwrap()
+        else {
+            panic!("expected Rust parse")
+        };
+        let scopes = parse.rust_scopes.unwrap();
+        assert!(scopes.name("present", "Phantom").is_some());
+        for (module, name) in [
+            ("generated", "Phantom"),
+            ("", "Phantom"),
+            ("blocked", "Phantom"),
+            ("blocked", "Other"),
+        ] {
+            assert!(scopes.name(module, name).is_none(), "{module}::{name}");
         }
     }
 }

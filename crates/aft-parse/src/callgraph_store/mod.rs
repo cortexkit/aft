@@ -1004,6 +1004,7 @@ pub trait ResolverIndex {
     fn reexports_for(&self, file: &str) -> Vec<ReexportIndex>;
     fn rust_scope_name(&self, file: &str, scope: &str, name: &str) -> Option<rust_scope::Name>;
     fn rust_scope_globs(&self, file: &str, scope: &str) -> Option<Vec<rust_scope::Import>>;
+    fn rust_scope_module(&self, file: &str, scope: &str) -> Option<rust_scope::ModuleInfo>;
     fn node_for_symbol(&self, file: &str, symbol: &str) -> Option<String>;
     fn node_is_callable(&self, file: &str, node_id: &str) -> bool;
     fn export_alias(&self, file: &str, symbol: &str) -> Option<String>;
@@ -1124,6 +1125,10 @@ impl ResolverIndex for ProjectIndex<'_> {
 
     fn rust_scope_globs(&self, file: &str, scope: &str) -> Option<Vec<rust_scope::Import>> {
         self.file_index(file)?.rust_scopes.as_ref()?.globs(scope)
+    }
+
+    fn rust_scope_module(&self, file: &str, scope: &str) -> Option<rust_scope::ModuleInfo> {
+        self.file_index(file)?.rust_scopes.as_ref()?.module(scope)
     }
 
     fn node_for_symbol(&self, file: &str, symbol: &str) -> Option<String> {
@@ -3405,7 +3410,7 @@ fn rust_type_binding<I: ResolverIndex>(
         )
     } else {
         let modules = rust_reference_module_segments(index, caller_file, caller_data, raw);
-        if let Some(target) = rust_inline_scoped_target(index, caller_file, &modules, owner) {
+        if let Some(target) = index.inline_scoped_target(caller_file, &modules, owner) {
             if index
                 .node_for_symbol(&target.0, &target.1)
                 .is_some_and(|node| !index.node_is_callable(&target.0, &node))
@@ -3530,7 +3535,7 @@ fn rust_target_for_qualified<I: ResolverIndex>(
             &path_refs,
         ) {
             if let Some(target) =
-                rust_inline_scoped_target(index, caller_file, &module_segments, &requested_symbol)
+                index.inline_scoped_target(caller_file, &module_segments, &requested_symbol)
             {
                 return Some(target);
             }
@@ -3702,15 +3707,6 @@ fn rust_module_alias_segments(import: &ImportStatement) -> Vec<(String, Vec<Stri
         return Vec::new();
     }
     vec![(local_name, segments)]
-}
-
-fn rust_inline_scoped_target<I: ResolverIndex>(
-    index: &I,
-    caller_file: &str,
-    module_segments: &[String],
-    short_name: &str,
-) -> Option<(String, String)> {
-    index.inline_scoped_target(caller_file, module_segments, short_name)
 }
 
 fn rust_target_for_use<I: ResolverIndex>(
