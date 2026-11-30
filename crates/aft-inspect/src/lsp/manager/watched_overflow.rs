@@ -127,22 +127,10 @@ impl LspManager {
     }
 
     pub(super) fn watched_stale_event(&self, receipt: &ReceivedLspEvent) -> bool {
-        let (LspEvent::Notification {
-            server_kind, root, ..
-        }
-        | LspEvent::ServerRequest {
-            server_kind, root, ..
-        }
-        | LspEvent::DocumentDiagnosticsPulled {
-            server_kind, root, ..
-        }) = &receipt.event
-        else {
+        if matches!(&receipt.event, LspEvent::ServerExited { .. }) {
             return false;
-        };
-        let key = ServerKey {
-            kind: server_kind.clone(),
-            root: root.clone(),
-        };
+        }
+        let key = receipt.event.server_key();
         self.clients.get(&key).is_some_and(LspClient::watched_stale)
     }
 }

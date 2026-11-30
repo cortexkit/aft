@@ -127,9 +127,9 @@ impl LspWriter {
         }
     }
 
-    /// Give a healthy writer time to drain a burst of server requests, but
-    /// never park the stdout reader indefinitely behind a blocked stdin pipe.
-    pub(crate) fn send_response(&self, payload: String) -> bool {
+    /// Wait briefly for space in the writer queue, not for the wire write.
+    /// A burst of server requests can occupy the slot even when stdin is healthy.
+    pub(crate) fn enqueue_bounded(&self, payload: String) -> bool {
         let (done, _) = bounded(1);
         if self
             .tx
@@ -141,6 +141,17 @@ impl LspWriter {
         } else {
             true
         }
+    }
+
+    /// Queue a frame only if the writer's one slot is free, without waiting.
+    /// A taken slot is not evidence of a silent server, so this never marks
+    /// it unresponsive. Returns the payload when the slot is taken or the
+    /// writer thread has stopped.
+    pub(crate) fn try_enqueue(&self, payload: String) -> Result<(), String> {
+        let (done, _) = bounded(1);
+        self.tx
+            .try_send(WriteJob { payload, done })
+            .map_err(|error| error.into_inner().payload)
     }
 
     #[cfg(all(test, unix))]

@@ -2129,6 +2129,7 @@ pub fn drain_lsp_events_bounded(ctx: &AppContext, max_events: usize) -> DrainBat
             continue;
         }
         match event {
+            LspEvent::RustCheckBarrier { .. } => {}
             LspEvent::DocumentDiagnosticsPulled { .. } => {
                 // The manager already stored and version-checked this reply.
                 // Its diagnostics_changed flag drives the ordinary status signal.

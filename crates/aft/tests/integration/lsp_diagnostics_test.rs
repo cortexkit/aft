@@ -3197,12 +3197,385 @@ fn lsp_diagnostics_recovers_after_external_cargo_update_with_real_rust_analyzer(
     );
 }
 
-/// `lsp_diagnostics` after an AFT write removes a struct field that
-/// `src/user.rs` still sets. rust-analyzer's pull answers with its own
-/// analysis; the compiler's errors come from a `cargo check` that only a save
-/// starts. The answer must carry the compiler's error for the new contents,
-/// or say the check is still running; a complete answer without it is built
-/// from a check of the files before the write.
+fn diagnostics_with_fake_check_barrier(mode: &str, source: &str) -> serde_json::Value {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("project");
+    let file = root.join("src/lib.rs");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"check-barrier\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(&file, source).unwrap();
+    let ctx = configured_rust_context(&root);
+    enable_automatic_rust_checks(&ctx);
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::Rust, fake_server_path());
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "10");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_BARRIER", mode);
+    }
+    lsp_diagnostics_for(&ctx, "diag-check-barrier", &file)
+}
+
+/// A project whose fake rust-analyzer holds its first check's publishes
+/// after END until the test releases them (see the fake's
+/// AFT_FAKE_LSP_CHECK_BARRIER modes). The only Rust file has a compiler error.
+struct HeldRustCheck {
+    _temp: tempfile::TempDir,
+    file: PathBuf,
+    ctx: AppContext,
+    release: PathBuf,
+    barrier_log: PathBuf,
+}
+
+impl HeldRustCheck {
+    /// Start the fake in `mode` and return once AFT has applied the first
+    /// check's END, with that check's publishes still held.
+    fn start(mode: &str) -> Self {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("project");
+        let file = root.join("src/lib.rs");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"check-barrier\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(&file, "// fake_compile_error\n").unwrap();
+        let release = temp.path().join("release-publishes");
+        let refresh_answered = temp.path().join("refresh-answered");
+        let barrier_log = temp.path().join("status-requests");
+        let ctx = configured_rust_context(&root);
+        enable_automatic_rust_checks(&ctx);
+        {
+            let mut lsp = ctx.lsp();
+            lsp.override_binary(ServerKind::Rust, fake_server_path());
+            lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+            lsp.set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "10");
+            lsp.set_extra_env("AFT_FAKE_LSP_CHECK_BARRIER", mode);
+            lsp.set_extra_env("AFT_FAKE_LSP_CHECK_RELEASE_FILE", release.to_str().unwrap());
+            lsp.set_extra_env(
+                "AFT_FAKE_LSP_CHECK_REFRESH_ACK",
+                refresh_answered.to_str().unwrap(),
+            );
+            lsp.set_extra_env("AFT_FAKE_LSP_BARRIER_LOG", barrier_log.to_str().unwrap());
+        }
+        let config = ctx.config();
+        crate::test_helpers::settled_lsp(&mut ctx.lsp(), |manager| {
+            manager.ensure_server_for_file(&file, &config)
+        });
+        drop(config);
+        // The fake sends its refresh request right after END, and AFT's reader
+        // queues END before it reads (and answers) that request. Draining once
+        // the answer arrived therefore applies END, whatever the timing.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !refresh_answered.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the fake's first check never ended"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        ctx.lsp().drain_events();
+        Self {
+            _temp: temp,
+            file,
+            ctx,
+            release,
+            barrier_log,
+        }
+    }
+
+    fn status_requests(&self) -> usize {
+        fs::read_to_string(&self.barrier_log).map_or(0, |log| log.lines().count())
+    }
+
+    fn release_publishes(&self) {
+        fs::write(&self.release, "").unwrap();
+    }
+}
+
+fn has_rustc_row(response: &serde_json::Value) -> bool {
+    response["diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|row| row["source"] == "rustc")
+}
+
+/// The fake queues its status reply behind the check's held publishes. The
+/// query reaches its readiness decision well past 300 ms after END and while
+/// the publishes are still held, so it must wait for the reply instead of
+/// reporting the check complete without the compiler error.
+#[test]
+fn rust_check_barrier_keeps_late_closed_file_report_from_reading_clean() {
+    let check = HeldRustCheck::start("late-publish");
+    // Past the 300 ms settle that once followed END on its own.
+    thread::sleep(Duration::from_millis(600));
+    let (decided_while_held, requests_while_held, after) = thread::scope(|scope| {
+        let query = scope.spawn(|| lsp_diagnostics_for(&check.ctx, "diag-held-check", &check.file));
+        // The query may wait up to 5 s; the publishes stay held for 1 s of it.
+        thread::sleep(Duration::from_secs(1));
+        let decided = query.is_finished();
+        let requests = check.status_requests();
+        check.release_publishes();
+        (decided, requests, query.join().unwrap())
+    });
+    assert_eq!(after["success"], true, "{after:#}");
+    assert!(
+        !decided_while_held || after["complete"] == false,
+        "complete reply while the compiler publishes were held: {after:#}"
+    );
+    assert_eq!(
+        requests_while_held, 1,
+        "AFT must ask for one status reply after END, before the publishes are released"
+    );
+    assert!(
+        !decided_while_held,
+        "the query must wait for the status reply instead of deciding without it: {after:#}"
+    );
+    assert!(
+        has_rustc_row(&after) && after["complete"] == true,
+        "once released, the reply must be complete and carry the compiler error: {after:#}"
+    );
+}
+
+/// The known limit of the status barrier: rust-analyzer offers no request
+/// that proves earlier publishes were sent, and a second Worker can answer
+/// the status request while the first is still stalled before sending a
+/// publish. If that stall outlasts the reply plus 300 ms, the reply reads as
+/// complete without the compiler error. This test pins that residual so it
+/// stays explicit; it is not a guarantee AFT wants to keep.
+#[test]
+fn rust_check_barrier_reply_overtaking_a_held_publish_is_a_known_residual() {
+    let check = HeldRustCheck::start("overtake");
+    thread::sleep(Duration::from_millis(600));
+    let during = lsp_diagnostics_for(&check.ctx, "diag-overtaken", &check.file);
+    assert_eq!(check.status_requests(), 1, "{during:#}");
+    assert_eq!(during["complete"], true, "{during:#}");
+    assert!(!has_rustc_row(&during), "{during:#}");
+    check.release_publishes();
+    let after = poll_lsp_diagnostics(&check.ctx, &check.file, Duration::from_secs(30), |r| {
+        r["complete"] == true && has_rustc_row(r)
+    });
+    assert!(has_rustc_row(&after), "{after:#}");
+}
+
+/// Directory and global replies apply file mode's Rust check gate: while the
+/// status reply after a check's END is outstanding, neither is complete, even
+/// when every file under the directory has a stored report.
+#[test]
+fn directory_and_global_diagnostics_apply_the_rust_check_gate() {
+    let check = HeldRustCheck::start("late-publish");
+    let root = check.file.parent().unwrap().parent().unwrap().to_path_buf();
+    let query = |params: serde_json::Value| {
+        let mut request = serde_json::json!({"id": "scope", "command": "lsp_diagnostics"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(params.as_object().unwrap().clone());
+        let request: RawRequest = serde_json::from_value(request).unwrap();
+        serde_json::to_value(handle_lsp_diagnostics(&request, &check.ctx)).unwrap()
+    };
+    let directory = serde_json::json!({"directory": root.display().to_string()});
+    // Opening the file stores its analysis report, so directory mode has no
+    // unchecked file left to make it incomplete on its own.
+    let config = check.ctx.config();
+    crate::test_helpers::settled_lsp(&mut check.ctx.lsp(), |manager| {
+        manager.ensure_file_open(&check.file, &config)
+    })
+    .expect("open the file");
+    drop(config);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut held = query(directory.clone());
+    while held.get("unchecked_files").is_some() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        held = query(directory.clone());
+    }
+    assert!(held.get("unchecked_files").is_none(), "{held:#}");
+    // Re-query once the 300 ms settle that used to follow END alone has passed, with the fake still holding
+    // both compiler publishes and the status reply. The earlier query only
+    // observes whether the ordinary analysis report has arrived.
+    thread::sleep(Duration::from_millis(600));
+    for response in [query(directory), query(serde_json::json!({}))] {
+        assert!(response.get("unchecked_files").is_none(), "{response:#}");
+        assert_eq!(response["complete"], false, "{response:#}");
+        assert_eq!(
+            response["note"], "rust-analyzer: cargo check still running; retry",
+            "{response:#}"
+        );
+    }
+    assert_eq!(check.status_requests(), 1, "status reply still held");
+    check.release_publishes();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut settled = query(serde_json::json!({}));
+    while settled["complete"] != true && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+        settled = query(serde_json::json!({}));
+    }
+    assert_eq!(settled["complete"], true, "{settled:#}");
+}
+
+#[test]
+fn rust_check_barrier_failure_keeps_diagnostics_incomplete() {
+    let after = diagnostics_with_fake_check_barrier("fail", "pub fn clean() {}\n");
+    assert_eq!(after["success"], true, "{after:#}");
+    assert_eq!(after["complete"], false, "{after:#}");
+    assert_eq!(
+        after["note"], "rust-analyzer: cargo check still running; retry",
+        "{after:#}"
+    );
+}
+
+/// A transient failure of the status request after END is retried once by
+/// the next query, which then settles without starting another check.
+#[test]
+fn failed_rust_check_barrier_is_retried_once_without_a_new_check() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("project");
+    let file = root.join("src/lib.rs");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"check-barrier\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(&file, "pub fn clean() {}\n").unwrap();
+    let check_log = temp.path().join("checks");
+    let status_log = temp.path().join("status-requests");
+    let ctx = configured_rust_context(&root);
+    enable_automatic_rust_checks(&ctx);
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::Rust, fake_server_path());
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "10");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_BARRIER", "fail-once");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_LOG", check_log.to_str().unwrap());
+        lsp.set_extra_env("AFT_FAKE_LSP_BARRIER_LOG", status_log.to_str().unwrap());
+    }
+    let failed = lsp_diagnostics_for(&ctx, "diag-barrier-failed", &file);
+    assert_eq!(failed["complete"], false, "{failed:#}");
+    assert_eq!(
+        failed["note"], "rust-analyzer: cargo check still running; retry",
+        "{failed:#}"
+    );
+    let checks = fs::read_to_string(&check_log).unwrap();
+    let retried = lsp_diagnostics_for(&ctx, "diag-barrier-retried", &file);
+    assert_eq!(retried["complete"], true, "{retried:#}");
+    assert_eq!(
+        fs::read_to_string(&check_log).unwrap(),
+        checks,
+        "retrying the status request must not start another check"
+    );
+    assert_eq!(
+        fs::read_to_string(&status_log).unwrap().lines().count(),
+        2,
+        "one failed status request and one retry"
+    );
+}
+
+/// With workspace checks disabled, a save runs a package check. After two
+/// failed status replies, a retry must name the saved document even if it
+/// has since been closed: rust-analyzer ignores document-less retries here.
+#[test]
+fn rust_check_barrier_retries_the_last_saved_package_without_workspace_checks() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("project");
+    let file = root.join("src/lib.rs");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"package-check\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let content = "// fake_compile_error\npub fn f() {}\n";
+    fs::write(&file, content).unwrap();
+    let check_log = temp.path().join("checks");
+    let status_log = temp.path().join("status-requests");
+    let ctx = configured_rust_context(&root);
+    ctx.update_config(|config| {
+        config.lsp_servers.push(aft::config::UserServerDef {
+            id: "rust".into(),
+            initialization_options: Some(serde_json::json!({
+                "checkOnSave": true, "check": {"workspace": false}
+            })),
+            ..Default::default()
+        });
+    });
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::Rust, fake_server_path());
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "100");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_BARRIER", "fail-twice");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_LOG", check_log.to_str().unwrap());
+        lsp.set_extra_env("AFT_FAKE_LSP_BARRIER_LOG", status_log.to_str().unwrap());
+        let config = ctx.config();
+        crate::test_helpers::settled_lsp(&mut lsp, |manager| {
+            manager.ensure_server_for_file(&file, &config)
+        });
+        lsp.notify_file_changed(&file, content, &config)
+            .expect("open and save the file");
+    }
+
+    for (count, phase) in [(1, "first-barrier"), (2, "retried-barrier")] {
+        let failed = lsp_diagnostics_for(&ctx, phase, &file);
+        assert_eq!(failed["complete"], false, "{failed:#}");
+        assert_eq!(
+            fs::read_to_string(&status_log).unwrap().lines().count(),
+            count
+        );
+        assert_eq!(
+            fs::read_to_string(&check_log).unwrap(),
+            "load dropped\nsave\n"
+        );
+    }
+    ctx.lsp().notify_file_closed(&file).unwrap();
+
+    let retried = lsp_diagnostics_for(&ctx, "retried-package-check", &file);
+    assert_eq!(
+        fs::read_to_string(&check_log).unwrap(),
+        "load dropped\nsave\nrun\n",
+        "the recheck must target a package: {retried:#}"
+    );
+    assert_eq!(retried["complete"], true, "{retried:#}");
+    assert!(has_rustc_row(&retried), "{retried:#}");
+}
+
+/// Wait until a check newer than `previous` has settled: it ended and its
+/// status reply arrived (see `test_support::completed_rust_check_ordinal`).
+fn wait_for_settled_rust_check(
+    ctx: &AppContext,
+    file: &std::path::Path,
+    previous: u64,
+    trace: &aft::lsp::CompletedRustCheckTrace,
+) -> u64 {
+    let config = ctx.config();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let completed = {
+            let mut lsp = ctx.lsp();
+            lsp.drain_events();
+            lsp.client_for_file(file, &config)
+                .and_then(aft::lsp::test_support::completed_rust_check_ordinal)
+        };
+        if let Some(ordinal) = completed.filter(|ordinal| *ordinal > previous) {
+            return ordinal;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no check settled after check {previous}: cargo check did not finish, or its status reply failed\nRust check timeline:\n{trace}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Once the check triggered by an AFT write finishes, the use site's diagnostics
+/// must include rustc's error, not just rust-analyzer's own analysis.
 #[test]
 fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyzer() {
     if !crate::helpers::real_rust_analyzer_available(
@@ -3236,16 +3609,29 @@ fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyze
     assert!(generated.status.success(), "{generated:?}");
     let ctx = configured_rust_context(&root);
     enable_automatic_rust_checks(&ctx);
+    let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
 
     let clean = poll_lsp_diagnostics(&ctx, &user, Duration::from_secs(60), |response| {
         response["complete"] == true
     });
-    assert_eq!(clean["complete"], true, "{clean:#}");
+    assert_eq!(
+        clean["complete"], true,
+        "control: no complete diagnostics before the write: {clean:#}\nRust check timeline:\n{trace}"
+    );
     assert_eq!(
         error_lines_for(&clean),
         Vec::<u64>::new(),
         "control: the use site compiles before the removal: {clean:#}"
     );
+    // Keep the use site open so rust-analyzer assigns a document version to
+    // its compiler publish. The separate closed-file test covers unproven
+    // pushes without a version; this test isolates the check started by write.
+    let config = ctx.config();
+    crate::test_helpers::settled_lsp(&mut ctx.lsp(), |manager| {
+        manager.ensure_file_open(&user, &config)
+    })
+    .expect("open use site before the write");
+    let clean_check = wait_for_settled_rust_check(&ctx, &user, 0, &trace);
 
     let req: RawRequest = serde_json::from_value(serde_json::json!({
         "id": "write-field-removal",
@@ -3257,21 +3643,12 @@ fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyze
     let written = serde_json::to_value(handle_write(&req, &ctx)).expect("response serializes");
     assert_eq!(written["success"], true, "write failed: {written:#}");
 
-    let req: RawRequest = serde_json::from_value(serde_json::json!({
-        "id": "diag-after-removal",
-        "command": "lsp_diagnostics",
-        "file": user.display().to_string(),
-        "wait_ms": 10_000
-    }))
-    .expect("request parses");
-    let after =
-        serde_json::to_value(handle_lsp_diagnostics(&req, &ctx)).expect("response serializes");
-    if after["complete"] == false && after["note"].as_str().is_some() {
-        assert_eq!(
-            after["note"], "rust-analyzer: cargo check still running; retry",
-            "{after:#}"
-        );
-        return;
+    // Wait for a newer settled check; the client rejects a check that began
+    // before the pending save. Readiness must not depend on the rustc error.
+    wait_for_settled_rust_check(&ctx, &user, clean_check, &trace);
+    let after = lsp_diagnostics_for(&ctx, "diag-after-removal", &user);
+    if std::env::var_os("AFT_TEST_DIAG").is_some() {
+        eprintln!("Rust check timeline:\n{trace}Diagnostics after write: {after:#}");
     }
     let compiler_error = after["diagnostics"]
         .as_array()
@@ -3285,7 +3662,11 @@ fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyze
         });
     assert!(
         compiler_error,
-        "cargo check's error for the removed field is missing: {after:#}"
+        "cargo check's error for the removed field is missing: {after:#}\nRust check timeline:\n{trace}"
+    );
+    assert_eq!(
+        after["complete"], true,
+        "diagnostics after the check are incomplete: {after:#}\nRust check timeline:\n{trace}"
     );
 }
 
@@ -4378,10 +4759,14 @@ fn main() {
         assert!(generated.status.success(), "{generated:?}");
         let ctx = configured_rust_context_with_lsp(&root, lsp);
         enable_automatic_rust_checks(&ctx);
+        let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
         let clean = poll_lsp_diagnostics(&ctx, &source, Duration::from_secs(90), |r| {
             r["complete"] == true
         });
-        assert_eq!(clean["complete"], true, "{mode}: {clean:#}");
+        assert_eq!(
+            clean["complete"], true,
+            "{mode}: {clean:#}\nRust check timeline:\n{trace}"
+        );
         fs::write(root.join("armed"), "").unwrap();
         let write: RawRequest = serde_json::from_value(serde_json::json!({
             "id": "save-lock-fixture", "command": "write",

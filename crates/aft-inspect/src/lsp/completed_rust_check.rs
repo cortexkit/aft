@@ -32,9 +32,13 @@ const CHECK_BEGIN_TIMESTAMP_MARGIN: Duration = Duration::from_secs(2);
 // Worktree churn must not turn completed compiler checks into an unbounded disk cache.
 const MAX_RECORDS: usize = 64;
 const RECORD_SCAN_LIMIT: usize = 1024;
-// Older records do not store macro parameter fragment kinds. Rebuild cached
-// source facts before deciding which arguments can safely determine include paths.
-const RECORD_SCHEMA: u32 = 5;
+// Schema 6 records are written only for a check that settled after
+// rust-analyzer answered the status request AFT sends after the check's END.
+// Older AFT settled 300 ms after END alone and could save a check before its
+// last compiler publish arrived; nothing in such a record tells the two apart,
+// so older records are a cache miss and the next completed check replaces them.
+// Schema 5 added macro parameter fragment kinds to the cached source facts.
+const RECORD_SCHEMA: u32 = 6;
 
 fn canonical(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path)
@@ -2626,6 +2630,22 @@ mod tests {
             reload(&cache).saved.is_none(),
             "older records do not prove which macro names skipped sources were checked against"
         );
+    }
+
+    #[test]
+    fn schema_five_record_from_before_the_status_barrier_is_a_cache_miss() {
+        let (_temp, cache) = fixture();
+        let certified = cache.saved.as_ref().unwrap();
+        let mut old = (**certified).clone();
+        old.schema = 5;
+        write_record(&cache.path, &old).unwrap();
+        let missed = reload(&cache);
+        assert!(
+            missed.saved.is_none(),
+            "a schema 5 record may have been saved before the check's last compiler publish"
+        );
+        write_record(&missed.path, certified).unwrap();
+        assert!(valid(&reload(&missed)).is_some());
     }
 
     #[test]

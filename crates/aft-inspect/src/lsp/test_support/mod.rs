@@ -5,6 +5,11 @@ pub fn child_pid_for_test(client: &super::client::LspClient) -> u32 {
     client.child_pid()
 }
 
+/// Identifies a settled check without requiring it to report any diagnostics.
+pub fn completed_rust_check_ordinal(client: &super::client::LspClient) -> Option<u64> {
+    client.completed_rust_check_ordinal()
+}
+
 #[cfg(all(test, unix))]
 pub(super) fn wait_for_process_group_gone(pid: u32) {
     use std::io;

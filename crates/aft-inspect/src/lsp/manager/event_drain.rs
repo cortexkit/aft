@@ -195,6 +195,11 @@ impl LspManager {
         // check that still lacks authority needs a new server event instead.
         self.rust_publish_settle_at = None;
         for (key, client) in &mut self.clients {
+            client.advance_rust_check_barrier(now);
+            self.rust_publish_settle_at = earliest_settle(
+                self.rust_publish_settle_at,
+                client.rust_check_barrier_deadline(),
+            );
             let Some(deadline) = client.rust_publish_settle_deadline() else {
                 continue;
             };
@@ -376,38 +381,38 @@ impl LspManager {
                     title.unwrap_or("-")
                 );
             }
-            let matched_end = client.record_rust_progress(&token, kind, title, order);
+            let message = value.get("message").and_then(serde_json::Value::as_str);
+            let matched_end =
+                client.record_rust_progress_with_message(&token, kind, title, order, message);
             #[cfg(feature = "test-hooks")]
             if matches!(kind, "begin" | "end") {
                 trace::record(
                     &key.root,
                     format_args!(
-                        "manager progress {kind} token={token} order={order:?} matched_end={matched_end} message={:?}",
-                        value.get("message"),
+                        "manager progress {kind} token={token} order={order:?} matched_end={matched_end} message={message:?}",
                     ),
                 );
             }
             if !matched_end {
                 return;
             }
-            if value
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|message| {
-                    let message = message.to_lowercase();
-                    message.contains("cancel") || message.contains("fail")
-                })
-            {
-                if let Some(cache) = client.completed_rust_check.as_mut() {
-                    #[cfg(feature = "test-hooks")]
-                    trace::record(
-                        &key.root,
-                        format_args!("check aborted after unsuccessful end"),
-                    );
-                    cache.abort();
-                }
-            }
             // A synchronous waiter can handle END outside the main drain.
+            self.rust_publish_settle_at = earliest_settle(
+                self.rust_publish_settle_at,
+                client.rust_check_barrier_deadline(),
+            );
+        }
+    }
+
+    pub(super) fn handle_rust_check_barrier(
+        &mut self,
+        key: &ServerKey,
+        id: &crate::lsp::jsonrpc::RequestId,
+        success: bool,
+        received_at: Instant,
+    ) {
+        if let Some(client) = self.clients.get_mut(key) {
+            client.finish_rust_check_barrier(id, success, received_at);
             self.rust_publish_settle_at = earliest_settle(
                 self.rust_publish_settle_at,
                 client.rust_publish_settle_deadline(),
