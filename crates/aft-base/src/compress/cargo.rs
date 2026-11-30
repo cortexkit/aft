@@ -19,11 +19,15 @@ impl Compressor for CargoCompressor {
         output: &str,
         exit_code: Option<i64>,
     ) -> CompressionResult {
-        if let Some(raw) = short_output_passthrough(output) {
-            return raw;
+        let subcommand = cargo_subcommand(command);
+        let summarize_build = subcommand.as_deref() == Some("build") && exit_code == Some(0);
+        if !summarize_build {
+            if let Some(raw) = short_output_passthrough(output) {
+                return raw;
+            }
         }
-        match cargo_subcommand(command).as_deref() {
-            Some("build" | "check" | "clippy") => compress_build_like(output),
+        match subcommand.as_deref() {
+            Some("build" | "check" | "clippy") => compress_build_like(output, summarize_build),
             Some("test") => compress_test(output, exit_code),
             _ => GenericCompressor::compress_output(output).into(),
         }
@@ -45,11 +49,9 @@ impl Compressor for CargoCompressor {
     }
 }
 
-/// Output this short goes back exactly as the command printed it. A summary
-/// saves almost nothing at this size, and every line it leaves out is one the
-/// reader may need. 1 KiB is the size below which `git status` output is
-/// already passed through raw (`git::STATUS_SHORT_LIMIT`), and the byte window
-/// `line_cut::ensure_final_lines` keeps verbatim at the end of any output.
+/// Short output goes back exactly as printed unless a successful build gets a
+/// warning summary. 1 KiB is also the size below which `git status` is passed
+/// through raw (`git::STATUS_SHORT_LIMIT`).
 const SHORT_OUTPUT_BYTES: usize = 1024;
 
 fn short_output_passthrough(output: &str) -> Option<CompressionResult> {
@@ -92,14 +94,15 @@ fn cargo_subcommand(command: &str) -> Option<String> {
     None
 }
 
-fn compress_build_like(output: &str) -> CompressionResult {
+fn compress_build_like(output: &str, summarize_build: bool) -> CompressionResult {
     let lines: Vec<&str> = output.lines().collect();
     let has_diagnostic = lines
         .iter()
         .any(|line| is_warning_or_error(line) || line.trim_start().starts_with("error["));
 
     if !has_diagnostic {
-        return CompressionResult::new(output.trim_end().to_string());
+        return short_output_passthrough(output)
+            .unwrap_or_else(|| CompressionResult::new(output.trim_end()));
     }
 
     let mut blocks = Vec::new();
@@ -142,9 +145,107 @@ fn compress_build_like(output: &str) -> CompressionResult {
         index += 1;
     }
 
+    if summarize_build {
+        if let Some(summary) = summarize_successful_build(&blocks) {
+            return summary;
+        }
+        if let Some(raw) = short_output_passthrough(output) {
+            return raw;
+        }
+    }
+
     let capped = cap_classified_blocks(blocks);
     CompressionResult::with_class_drops(trim_trailing_lines(&capped.text), capped.dropped_by_class)
         .map_text(|text| ensure_final_lines(output, text))
+}
+
+fn summarize_successful_build(blocks: &[ClassifiedBlock]) -> Option<CompressionResult> {
+    let (finished, diagnostics) = blocks.split_last()?;
+    // Only reorder a recognized Cargo transcript. A line from another tool,
+    // or an error despite the zero exit code, still needs the full rendering.
+    if !finished.text.trim_start().starts_with("Finished ")
+        || diagnostics
+            .iter()
+            .any(|b| b.class != Some(DropClass::Warning))
+    {
+        return None;
+    }
+
+    let warnings: Vec<_> = diagnostics
+        .iter()
+        .filter_map(compact_build_warning)
+        .collect();
+    let count = warnings.len();
+    let label = match count {
+        0 => return None,
+        1 => DropClass::Warning.singular(),
+        _ => DropClass::Warning.plural(),
+    };
+    let capped = cap_classified_blocks(warnings);
+    Some(CompressionResult::with_class_drops(
+        format!(
+            "{}\n{count} {label}\n{}",
+            finished.text.trim_end(),
+            capped.text
+        ),
+        capped.dropped_by_class,
+    ))
+}
+
+fn compact_build_warning(block: &ClassifiedBlock) -> Option<ClassifiedBlock> {
+    let mut lines = block.text.lines().peekable();
+    let header = lines.next()?.trim();
+    let message = header.strip_prefix("warning:")?.trim_start();
+    if lines.peek().is_none() && is_build_warning_total(message) {
+        return None;
+    }
+    let text = match lines.find_map(build_warning_file_and_line) {
+        Some(location) => format!("{location}: {message}"),
+        None => header.to_string(),
+    };
+    Some(ClassifiedBlock::new(DropClass::Warning, text))
+}
+
+fn build_warning_file_and_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let location = trimmed
+        .strip_prefix("--> ")
+        .or_else(|| trimmed.strip_prefix("::: "))?;
+    // Split from the right so a Windows drive letter (or colon in a file
+    // name) stays part of the path.
+    let (file_line, column) = location.trim().rsplit_once(':')?;
+    let (file, line) = file_line.rsplit_once(':')?;
+    (!file.is_empty() && line.parse::<usize>().is_ok() && column.parse::<usize>().is_ok())
+        .then_some(file_line)
+}
+
+fn is_build_warning_total(message: &str) -> bool {
+    let (total, from_rustc) = if let Some(target) = message.strip_prefix('`') {
+        let Some((_, total)) = target
+            .split_once('`')
+            .and_then(|(_, rest)| rest.split_once(" generated "))
+        else {
+            return false;
+        };
+        (total, false)
+    } else {
+        (message, true)
+    };
+    let mut words = total.splitn(3, ' ');
+    if words
+        .next()
+        .and_then(|count| count.parse::<usize>().ok())
+        .is_none()
+        || !matches!(words.next(), Some("warning" | "warnings"))
+    {
+        return false;
+    }
+    let suffix = words.next();
+    if from_rustc {
+        suffix == Some("emitted")
+    } else {
+        suffix.is_none_or(|s| s.starts_with('(') && s.ends_with(')'))
+    }
 }
 
 fn starts_next_build_message(line: &str) -> bool {
@@ -381,7 +482,7 @@ fn compress_test(output: &str, exit_code: Option<i64>) -> CompressionResult {
         if has_error_diagnostic
             || (matches!(exit_code, Some(code) if code != 0) && has_warning_or_error)
         {
-            return append_cargo_test_total(compress_build_like(output), total.as_deref());
+            return append_cargo_test_total(compress_build_like(output, false), total.as_deref());
         }
 
         let result: Vec<String> = lines
@@ -916,6 +1017,70 @@ mod tests {
     );
 
     #[test]
+    fn cargo_build_success_keeps_one_pathless_warning_and_excludes_aggregates() {
+        let raw = concat!(
+            "   Compiling probe-demo v0.1.0\n",
+            "warning: redundant linker flag\n",
+            "warning: 1 warning emitted\n",
+            "warning: `probe-demo` (bin \"headless-probe\") generated 1 warning\n",
+            "    Finished `release` profile [optimized] target(s) in 0.16s\n",
+        );
+        let result = CargoCompressor.compress_with_exit_code("cargo build", raw, Some(0));
+        assert_eq!(
+            result.text,
+            "    Finished `release` profile [optimized] target(s) in 0.16s\n1 warning\nwarning: redundant linker flag"
+        );
+        assert!(result.dropped_by_class.is_empty());
+    }
+
+    #[test]
+    fn cargo_build_success_without_diagnostic_warnings_keeps_legacy_output() {
+        let finished = "    Finished `release` profile [optimized] target(s) in 0.16s\n";
+        for raw in [
+            format!("   Compiling probe-demo v0.1.0\n{finished}"),
+            format!(
+                "warning: `probe-demo` (bin \"headless-probe\") generated 2 warnings\n{finished}"
+            ),
+        ] {
+            let result = CargoCompressor.compress_with_exit_code("cargo build", &raw, Some(0));
+            assert_eq!(result.text, raw);
+            assert!(result.dropped_by_class.is_empty());
+        }
+    }
+
+    #[test]
+    fn cargo_build_requires_known_success_and_a_finish_line_to_compact_warnings() {
+        let fixture = include_str!("../../tests/fixtures/cargo_build_release_warnings.txt");
+        let (without_finish, _) = fixture.rsplit_once("    Finished ").unwrap();
+        for (raw, exit) in [
+            (fixture, None),
+            (fixture, Some(101)),
+            (without_finish, Some(0)),
+        ] {
+            let result = CargoCompressor.compress_with_exit_code("cargo build", raw, exit);
+            assert!(result.text.starts_with("warning: variable does not need to be mutable\n --> src/main.rs:2:9\n  |\n2 |     let mut point_00 = 0;"));
+        }
+    }
+
+    #[test]
+    fn cargo_build_failure_keeps_a_full_error_block() {
+        let error = concat!(
+            "error[E0308]: mismatched types\n",
+            " --> src/main.rs:3:18\n",
+            "  |\n",
+            "3 |     let n: u32 = \"no\";\n",
+            "  |            ---   ^^^^ expected `u32`, found `&str`\n",
+        );
+        let raw = format!(
+            "{}{error}\nerror: could not compile `probe-demo` (bin \"headless-probe\") due to 1 previous error\n",
+            "   Compiling probe-demo v0.1.0\n".repeat(40),
+        );
+        let result = CargoCompressor.compress_with_exit_code("cargo build", &raw, Some(101));
+        assert!(!result.text.contains("Compiling probe-demo"));
+        assert!(result.text.contains(error));
+    }
+
+    #[test]
     fn cargo_test_printed_failure_header_is_not_a_failure_list() {
         let raw = format!("{}running 1 test\ntest tests::foo ... FAILED\n\nfailures:\n\n---- tests::foo stdout ----\nthread 'tests::foo' panicked at src/lib.rs:1:1:\nfailures:\nnot_a_test\n\nfailures:\n    tests::foo\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\nerror: test failed, to rerun pass `--lib`\n", "   Compiling fixture v0.1.0\n".repeat(80));
         let registry = build_registry(builtin_filters::ALL, None, None);
@@ -1205,7 +1370,7 @@ error: could not compile `demo` (lib test) due to 1 previous error
     fn build_like_diagnostic_block_owns_every_continuation_shape() {
         let output = capped_warnings_then_indented_verdict("\n");
 
-        let result = compress_build_like(&output);
+        let result = compress_build_like(&output, false);
 
         assert_eq!(result.dropped_by_class.get(&DropClass::Warning), Some(&1));
         // The capped eleventh warning goes whole: none of its lines is left
