@@ -1,5 +1,41 @@
 use super::*;
 
+/// An analyzer that drops its first check must report unknown at the deadline.
+/// The next inspect asks again, and the resulting check counts even if its
+/// BEGIN reaches the reader before the sender records the acknowledged input.
+#[test]
+fn scoped_rust_inspect_reports_an_unstarted_first_check_as_unknown_then_asks_again() {
+    let (_temp_dir, root, _lib) = single_crate_fixture("first-check-dropped");
+    write_file(
+        &root,
+        "src/lib.rs",
+        "// fake_compile_error\npub fn f() {}\n",
+    );
+    let ctx = configured_context_with_diagnostics_timeout(&root, 40_000);
+    configure_fake_rust_lsp(&ctx);
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "0");
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_CHECK_DROP", "load");
+    let trace = aft::lsp::CompletedRustCheckTrace::wait_for_run_flycheck_begin(&root);
+
+    let first = scoped_diagnostics_inspect(&ctx, "first-check-dropped", "src/lib.rs");
+    assert!(
+        reported_check_still_running(&first),
+        "no check has run, so the result must be unknown:\n{trace}\n{first:#}"
+    );
+
+    let retried = scoped_diagnostics_inspect(&ctx, "first-check-retried", "src/lib.rs");
+    assert!(
+        !reported_check_still_running(&retried),
+        "a check that began after runFlycheck was dispatched must count:\n{trace}\n{retried:#}"
+    );
+    assert!(
+        diagnostic_messages_for(&retried, "src/lib.rs")
+            .iter()
+            .any(|message| message == "fake compile error"),
+        "the check asked for again reports the error:\n{trace}\n{retried:#}"
+    );
+}
+
 /// A cold request can expire before rust-analyzer reports quiescence. Once
 /// the relay delivers that status, it delays compiler-check progress and
 /// diagnostic reports to exercise the separate wait for the first check.

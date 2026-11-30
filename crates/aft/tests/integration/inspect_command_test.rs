@@ -7361,41 +7361,6 @@ fn scoped_rust_inspect_does_not_take_a_check_announced_before_a_save_for_the_sav
     );
 }
 
-/// rust-analyzer owes a check of the whole workspace once it is quiescent.
-/// When that check never begins (the fake drops it), inspect stops waiting
-/// at a deadline and reports the diagnostics as unknown instead of hanging
-/// or certifying them. The next inspect asks for the check again
-/// (`rust-analyzer/runFlycheck`), which the fake runs, and reports its
-/// compiler error.
-#[test]
-fn scoped_rust_inspect_reports_an_unstarted_first_check_as_unknown_then_asks_again() {
-    let (_temp_dir, root, _lib) = single_crate_fixture("first-check-dropped");
-    write_file(
-        &root,
-        "src/lib.rs",
-        "// fake_compile_error\npub fn f() {}\n",
-    );
-    let ctx = configured_context_with_diagnostics_timeout(&root, 40_000);
-    configure_fake_rust_lsp(&ctx);
-    ctx.lsp().set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "0");
-    ctx.lsp().set_extra_env("AFT_FAKE_LSP_CHECK_DROP", "load");
-
-    let first = scoped_diagnostics_inspect(&ctx, "first-check-dropped", "src/lib.rs");
-    assert!(
-        reported_check_still_running(&first),
-        "no check has run, so the result must be unknown: {first:#}"
-    );
-
-    let retried = scoped_diagnostics_inspect(&ctx, "first-check-retried", "src/lib.rs");
-    assert!(!reported_check_still_running(&retried), "{retried:#}");
-    assert!(
-        diagnostic_messages_for(&retried, "src/lib.rs")
-            .iter()
-            .any(|message| message == "fake compile error"),
-        "the check asked for again reports the error: {retried:#}"
-    );
-}
-
 /// Start the fake rust-analyzer for `lib` and return once its first check
 /// (the one it runs on becoming quiescent) has published and its events are
 /// queued, before anything opened `lib` in it. Its push for `lib` therefore

@@ -16,6 +16,10 @@ static TRACES: LazyLock<Mutex<HashMap<PathBuf, Arc<Timeline>>>> =
 struct Timeline {
     started: Instant,
     events: Mutex<VecDeque<String>>,
+    begin_gate: Option<(
+        crossbeam_channel::Sender<()>,
+        crossbeam_channel::Receiver<()>,
+    )>,
 }
 
 /// Records progress and persistence for a test checkout until the guard drops.
@@ -28,10 +32,22 @@ pub struct CompletedRustCheckTrace {
 
 impl CompletedRustCheckTrace {
     pub fn start(root: &Path) -> Self {
+        Self::start_with_begin_gate(root, false)
+    }
+
+    /// Make a fake server's first BEGIN reach the reader before the caller
+    /// records the runFlycheck send. Only use with a fixture that drops its
+    /// initial check and starts one in response to runFlycheck.
+    pub fn wait_for_run_flycheck_begin(root: &Path) -> Self {
+        Self::start_with_begin_gate(root, true)
+    }
+
+    fn start_with_begin_gate(root: &Path, gate_begin: bool) -> Self {
         let root = super::canonical(root).expect("completed-check trace checkout must exist");
         let timeline = Arc::new(Timeline {
             started: Instant::now(),
             events: Mutex::new(VecDeque::new()),
+            begin_gate: gate_begin.then(|| crossbeam_channel::bounded(1)),
         });
         let mut traces = TRACES.lock();
         assert!(
@@ -59,6 +75,30 @@ impl fmt::Display for CompletedRustCheckTrace {
 impl Drop for CompletedRustCheckTrace {
     fn drop(&mut self) {
         TRACES.lock().remove(&self.root);
+    }
+}
+
+pub(crate) fn check_begin_read(root: &Path) {
+    if let Some(timeline) = TRACES.lock().get(root) {
+        if let Some((begin, _)) = &timeline.begin_gate {
+            let _ = begin.try_send(());
+        }
+    }
+}
+
+pub(crate) fn wait_before_recording_run_flycheck(root: &Path, order: u64) {
+    let timeline = TRACES.lock().get(root).cloned();
+    if let Some((_, begin)) = timeline
+        .as_ref()
+        .and_then(|trace| trace.begin_gate.as_ref())
+    {
+        begin
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("fake server did not send BEGIN after runFlycheck");
+        record(
+            root,
+            format_args!("runFlycheck dispatch order={order}, BEGIN already read"),
+        );
     }
 }
 

@@ -1,5 +1,16 @@
 use super::*;
 
+pub(super) struct RustCheckBegin {
+    pub(super) ordinal: u64,
+    pub(super) receive_order: Option<u64>,
+}
+
+#[derive(Default)]
+pub(super) struct RustCheckInputFence {
+    dispatch_order: Option<u64>,
+    begins_read: u64,
+}
+
 /// Notifications that can change what rust-analyzer's next check reads, or
 /// restart a check that is running. In rust-analyzer 1.100, `didSave` (with
 /// check on save) and `runFlycheck` restart flycheck: rust-analyzer cancels the
@@ -20,13 +31,18 @@ pub(super) fn is_rust_check_input(method: &str) -> bool {
 }
 
 impl LspClient {
-    /// Record that AFT has just sent rust-analyzer a check input (see
-    /// [`is_rust_check_input`]). The count is taken after the send, so a run
-    /// whose BEGIN the reader had already read cannot pass as one that began
-    /// after the input; one read later counts as covering it, as for saves.
-    pub(super) fn note_rust_check_input(&mut self) {
+    /// Compare the writer's dispatch order with the reader's BEGIN order. A
+    /// fast BEGIN can arrive before the sender handles the acknowledgement.
+    /// A BEGIN emitted before rust-analyzer received the input but read after
+    /// dispatch can also pass this fence; the 300 ms post-reply settle gives a
+    /// quick replacement run time to announce itself. When either order is
+    /// unavailable, conservatively exclude all BEGINs already read.
+    pub(super) fn note_rust_check_input(&mut self, dispatch_order: Option<u64>) {
         if matches!(&self.kind, ServerKind::Rust) {
-            self.rust_inputs_sent_at_read = self.rust_check_begins_read.load(Ordering::SeqCst);
+            self.rust_check_input_fence = RustCheckInputFence {
+                dispatch_order,
+                begins_read: self.rust_check_begins_read.load(Ordering::SeqCst),
+            };
         }
     }
 
@@ -37,12 +53,21 @@ impl LspClient {
     /// been cancelled by it, and even if it finished it read the files from
     /// before it. An END whose message names a cancel or failure does not
     /// certify either.
-    pub(super) fn rust_check_end_certifies(&self, begin: u64, end_message: Option<&str>) -> bool {
+    pub(super) fn rust_check_end_certifies(
+        &self,
+        begin: &RustCheckBegin,
+        end_message: Option<&str>,
+    ) -> bool {
         let unsuccessful = end_message.is_some_and(|message| {
             let message = message.to_lowercase();
             message.contains("cancel") || message.contains("fail")
         });
-        begin > self.rust_inputs_sent_at_read && !unsuccessful
+        let fence = &self.rust_check_input_fence;
+        !unsuccessful
+            && match fence.dispatch_order.zip(begin.receive_order) {
+                Some((sent, received)) => received > sent,
+                None => begin.ordinal > fence.begins_read,
+            }
     }
 
     /// After an END that cannot certify the current inputs, keep a check owed

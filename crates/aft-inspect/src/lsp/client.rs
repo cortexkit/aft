@@ -413,6 +413,7 @@ fn spawn_lsp_child(
 mod rust_check_barrier;
 mod rust_check_inputs;
 use rust_check_barrier::RustCheckBarrier;
+use rust_check_inputs::{RustCheckBegin, RustCheckInputFence};
 
 enum PendingResponse {
     Request(Sender<JsonRpcResponse>),
@@ -1210,7 +1211,7 @@ pub struct LspClient {
     /// "flycheck") that have begun and not yet ended. Compiler errors reach
     /// the diagnostics store only when such a run finishes, so while one is
     /// running the published Rust diagnostics are missing those errors.
-    rust_flycheck_running: HashMap<String, u64>,
+    rust_flycheck_running: HashMap<String, RustCheckBegin>,
     /// The server event queue overflowed, so the last check cannot prove its
     /// results. Only a new BEGIN can associate later pushes with another run.
     rust_flycheck_lost: bool,
@@ -1233,11 +1234,8 @@ pub struct LspClient {
     /// while this is set the published compiler errors describe the files as
     /// they were before the save.
     rust_save: Option<RustSaveRequest>,
-    /// [`Self::rust_check_begins_read`] just after AFT last sent rust-analyzer
-    /// a save, a document change or `runFlycheck`. A check run read at or
-    /// before this count began before those inputs; see
-    /// [`Self::rust_check_end_certifies`].
-    rust_inputs_sent_at_read: u64,
+    /// Send boundary of the latest save, document change or `runFlycheck`.
+    rust_check_input_fence: RustCheckInputFence,
     /// How many check-run begin notifications the reader thread has read from
     /// the server so far, counted as they arrive rather than when events are
     /// drained. Events wait in the channel until a caller drains them, so a
@@ -1574,6 +1572,8 @@ impl LspClient {
                             if let Ok(mut receipts) = reader_check_begin_receipts.lock() {
                                 receipts.insert(receive_order, (ordinal, SystemTime::now()));
                             }
+                            #[cfg(feature = "test-hooks")]
+                            super::completed_rust_check::trace::check_begin_read(&reader_root);
                         }
                         let _ = event_tx.send_ordered(
                             LspEvent::Notification {
@@ -1699,7 +1699,7 @@ impl LspClient {
             rust_check_barrier_retried: false,
             rust_flycheck_started_at: None,
             rust_save: None,
-            rust_inputs_sent_at_read: 0,
+            rust_check_input_fence: RustCheckInputFence::default(),
             rust_check_begins_read,
             rust_check_begin_receipts,
             completed_rust_check: None,
@@ -2298,8 +2298,13 @@ impl LspClient {
                         self.rust_check_begins_read.load(Ordering::Acquire)
                     };
                     self.rust_flycheck_lost = false;
-                    self.rust_flycheck_running
-                        .insert(token.to_string(), ordinal);
+                    self.rust_flycheck_running.insert(
+                        token.to_string(),
+                        RustCheckBegin {
+                            ordinal,
+                            receive_order: order,
+                        },
+                    );
                     self.rust_flycheck_started_at = Some(Instant::now());
                     // A check run reads the files from disk as they are now,
                     // so it gives the results the expected workspace check
@@ -2328,7 +2333,7 @@ impl LspClient {
             }
             "end" => {
                 if let Some(begin) = self.rust_flycheck_running.remove(token) {
-                    if !self.rust_check_end_certifies(begin, end_message) {
+                    if !self.rust_check_end_certifies(&begin, end_message) {
                         self.owe_rust_check_after_uncertified_end();
                         return true;
                     }
@@ -2337,7 +2342,7 @@ impl LspClient {
                     }
                     self.rust_completed_check_begin = Some(
                         self.rust_completed_check_begin
-                            .map_or(begin, |previous| previous.max(begin)),
+                            .map_or(begin.ordinal, |previous| previous.max(begin.ordinal)),
                     );
                     self.start_rust_check_barrier();
                     return true;
@@ -2857,8 +2862,17 @@ impl LspClient {
         let order = self
             .writer
             .send_ordered(serde_json::to_string(&notification)?);
+        #[cfg(feature = "test-hooks")]
+        if N::METHOD == "rust-analyzer/runFlycheck" {
+            if let Ok(sent_order) = &order {
+                super::completed_rust_check::trace::wait_before_recording_run_flycheck(
+                    &self.root,
+                    *sent_order,
+                );
+            }
+        }
         if rust_check_inputs::is_rust_check_input(N::METHOD) {
-            self.note_rust_check_input();
+            self.note_rust_check_input(order.as_ref().ok().copied());
         }
         let order = order?;
         if matches!(
@@ -2872,14 +2886,6 @@ impl LspClient {
             notification.params.as_ref().unwrap_or(&Value::Null),
         );
         Ok(order)
-    }
-
-    /// Write an already serialized notification.
-    fn send_serialized_notification(&mut self, json: &str) -> Result<(), LspError> {
-        self.ensure_can_send()?;
-        self.writer.send(json.to_string())?;
-        self.last_used_at = Instant::now();
-        Ok(())
     }
 
     pub(crate) fn last_used_at(&self) -> Instant {
@@ -2943,7 +2949,7 @@ impl LspClient {
         let json = full_did_change_message(uri, version, text)?;
         self.note_diagnostic_input();
         let order = self.writer.send_ordered(json);
-        self.note_rust_check_input();
+        self.note_rust_check_input(order.as_ref().ok().copied());
         let order = order?;
         // A document change is use: it keeps this server from the per-server
         // idle stop, like every other didOpen/didChange/didSave sender.
@@ -2965,9 +2971,11 @@ impl LspClient {
         self.ensure_can_send()?;
         let json = did_save_message(uri, text)?;
         self.note_diagnostic_input();
-        let sent = self.send_serialized_notification(&json);
-        self.note_rust_check_input();
-        sent
+        let sent = self.writer.send_ordered(json);
+        self.note_rust_check_input(sent.as_ref().ok().copied());
+        sent?;
+        self.last_used_at = Instant::now();
+        Ok(())
     }
 
     /// Graceful shutdown: send shutdown request, then exit notification.
@@ -4580,10 +4588,21 @@ with open(sys.argv[1], 'w') as output:
         // runFlycheck sent while a BEGIN read before it is still undrained.
         client.rust_completed_check_begin = None;
         client.rust_check_begins_read.store(5, Ordering::SeqCst);
+        let received = client.writer.note_received();
+        client
+            .rust_check_begin_receipts
+            .lock()
+            .unwrap()
+            .insert(received, (5, SystemTime::now()));
         client
             .send_notification::<RustAnalyzerRunFlycheck>(json!({ "textDocument": null }))
             .unwrap();
-        begin(&mut client, 5);
+        client.record_rust_progress(
+            "rust-analyzer/flycheck/0",
+            "begin",
+            Some("cargo check"),
+            Some(received),
+        );
         end(&mut client);
         uncertified(&client, "runFlycheck");
 
