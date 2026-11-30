@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Resolve integration test scratch paths at runtime so nextest archives can run on a different drive. No search ranking changes."
+}
