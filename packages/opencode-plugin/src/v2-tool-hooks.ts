@@ -1,9 +1,11 @@
+import type { PermissionDomain } from "@opencode/plugin/effect/permission";
 import type { SessionContext, SessionDomain } from "@opencode/plugin/effect/session";
 import type { ToolDomain } from "@opencode/plugin/effect/tool";
 import { Effect, Schema } from "effect";
 import { appendInTurnBgCompletions, hasHeldBgCompletions } from "./bg-notifications.js";
 import { sessionWarn } from "./logger.js";
 import { prepareOpenCodeArguments } from "./normalize-schemas.js";
+import { keepAskingForUnreadableCommand } from "./permissions/unreadable.js";
 import { maybeAppendConflictsHint } from "./shared/bash-hints.js";
 import { rememberReadModel } from "./shared/read-vision.js";
 import { resolveSubagentStatus } from "./shared/subagent-detect.js";
@@ -82,10 +84,21 @@ export function registerV2ToolHooks(
   registeredTools: ReadonlySet<string>,
   bashDescription?: string,
 ) {
-  const host = context as { tool?: ToolDomain; session?: SessionDomain };
+  const host = context as {
+    tool?: ToolDomain;
+    session?: SessionDomain;
+    permission?: PermissionDomain;
+  };
   const shellDescription =
     bashDescription === undefined ? undefined : renameV2ToolReferences(bashDescription);
   return Effect.gen(function* () {
+    if (typeof host.permission?.hook === "function") {
+      // Keeps a command AFT's scanner could not parse from being allowed
+      // without a prompt; see permissions/unreadable.ts.
+      yield* host.permission.hook("evaluate", (event) =>
+        Effect.sync(() => keepAskingForUnreadableCommand(event)),
+      );
+    }
     if (typeof host.tool?.hook === "function") {
       yield* host.tool.hook("execute.after", (event) =>
         Effect.promise(async () => {

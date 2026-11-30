@@ -109,7 +109,7 @@ fn scan_with_read_exemption(
 
     let Some(tree) = parse_tree(command) else {
         // Permission scanning fails closed when syntax cannot be understood.
-        return vec![parse_failed_ask()];
+        return vec![parse_failed_ask(true)];
     };
 
     let root = tree.root_node();
@@ -132,7 +132,7 @@ fn scan_with_read_exemption(
     // and is intentional (cd has no externally visible effect beyond
     // updating scan_cwd, already handled).
     if command_nodes.is_empty() && !command.trim().is_empty() {
-        return vec![parse_failed_ask()];
+        return vec![parse_failed_ask(false)];
     }
 
     let mut asks = Vec::new();
@@ -249,18 +249,23 @@ fn scan_with_read_exemption(
             patterns: vec![command.to_string()],
             always: Vec::new(),
             reason: Some(UNKNOWN_CWD_PERMISSION_REASON.into()),
+            unreadable: false,
             targets: Vec::new(),
         });
     }
     asks
 }
 
-fn parse_failed_ask() -> PermissionAsk {
+/// The fail-closed ask: one bash ask for `*`. `unreadable` marks a command
+/// the scanner could not parse; a parsed command with no command word (a
+/// bare redirect or assignment) gets the same ask without the mark.
+fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
     PermissionAsk {
         kind: PermissionKind::Bash,
         patterns: vec!["*".to_string()],
         always: Vec::new(),
         reason: None,
+        unreadable,
         targets: Vec::new(),
     }
 }
@@ -1649,6 +1654,7 @@ fn push_bash_ask(
             patterns: vec![pattern],
             always: vec![format!("{stable} *")],
             reason: None,
+            unreadable: false,
             targets: Vec::new(),
         },
     );
@@ -1722,6 +1728,7 @@ fn push_external_path(
             patterns: vec![pattern.clone()],
             always: vec![pattern],
             reason: None,
+            unreadable: false,
             targets: vec![grant],
         },
     );
@@ -2730,6 +2737,7 @@ mod tests {
                 patterns: vec![pattern.into()],
                 always: vec![pattern.into()],
                 reason: None,
+                unreadable: false,
                 targets: vec![target],
             };
             let mut asks = Vec::new();

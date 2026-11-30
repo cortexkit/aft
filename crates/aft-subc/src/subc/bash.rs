@@ -1411,6 +1411,7 @@ pub(super) fn prepare_bash_elicitation_plan(
             patterns: vec![command.clone()],
             always: Vec::new(),
             reason: None,
+            unreadable: false,
             targets: Vec::new(),
         }]
     } else {
