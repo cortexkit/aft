@@ -103,7 +103,7 @@ class NarliHoldScriptTests(unittest.TestCase):
     def run_script(self, phase):
         result = subprocess.run(
             self.command(phase, 1), env=self.env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, timeout=15,
+            stderr=subprocess.STDOUT, text=True, timeout=60,
         )
         return result.returncode, result.stdout
 
@@ -114,13 +114,15 @@ class NarliHoldScriptTests(unittest.TestCase):
             stderr=subprocess.STDOUT, text=True,
         ) as process:
             try:
-                deadline = time.monotonic() + 10
+                # This bounds a hang, not PowerShell's start-up: on a hosted runner
+                # the first pwsh launches have taken 10-12 s to reach the script.
+                deadline = time.monotonic() + 60
                 while not self.hold_path.exists():
                     if process.poll() is not None:
                         output, _ = process.communicate()
                         self.fail(f"Hold script exited without publishing hold.json:\n{output}")
                     if time.monotonic() >= deadline:
-                        self.fail("Hold script did not publish hold.json within 10 seconds")
+                        self.fail("Hold script did not publish hold.json within 60 seconds")
                     time.sleep(0.02)
                 hold = json.loads(self.hold_path.read_text(encoding="utf-8"))
                 observed_at = datetime.now(timezone.utc)
