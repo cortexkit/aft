@@ -23,6 +23,9 @@
 //!   next line before looking for the terminator);
 //! - a heredoc inside a backtick substitution (bash ends the substitution at
 //!   the next backtick, even one inside the body);
+//! - a heredoc inside `$(…)`, `<(…)` or `>(…)` with any body line that
+//!   starts with the delimiter but is not the terminator (bash 5.2 ends the
+//!   body there when a `)` follows, and runs the rest of the line as code);
 //! - a heredoc line whose text after the delimiter leaves a quote, a
 //!   substitution or a line continuation open, so the body would start
 //!   later than the next line.
@@ -32,12 +35,13 @@
 //! carriage return, vertical tab, form feed or non-ASCII whitespace), it
 //! makes a same-length copy of the command in which each body line the
 //! grammar would wrongly take as the end has its first delimiter byte
-//! replaced by a different letter, and parses that copy once. Node byte
-//! ranges are identical in both strings, so callers keep reading text from
-//! the original command. If the second tree still disagrees, or a heredoc's
-//! end cannot be settled at all (no terminator line, a delimiter the grammar
-//! reads differently), parsing reports failure and the permission scanner
-//! fails closed.
+//! replaced by a different letter, and parses that copy once. Masking may
+//! touch only literal body text: a quoted body, or an unquoted body with no
+//! `$`, backtick or backslash in it. Node byte ranges are identical in both
+//! strings, so callers keep reading text from the original command. If the
+//! second tree still disagrees, or a heredoc's end cannot be settled at all
+//! (no terminator line, a delimiter the grammar reads differently), parsing
+//! reports failure and the permission scanner fails closed.
 
 use tree_sitter::{Node, Parser, Tree};
 
@@ -131,12 +135,17 @@ struct TreeHeredoc {
     end: Option<(usize, usize)>,
     /// Whether the heredoc sits inside a backtick command substitution.
     in_backticks: bool,
+    /// Whether the heredoc sits inside a `$(…)`, `<(…)` or `>(…)`.
+    in_substitution: bool,
 }
 
 /// Where the shell finds one heredoc's body and terminator.
 struct ShellHeredoc {
     /// Delimiter after quote removal.
     delimiter: String,
+    /// Whether any part of the delimiter word was quoted, which makes the
+    /// body plain text with no expansions.
+    quoted: bool,
     /// Start of the first line that can belong to the body.
     body_start: usize,
     /// Start of the terminator line.
@@ -156,11 +165,13 @@ impl ShellHeredoc {
 
 fn collect(node: Node<'_>, out: &mut Vec<TreeHeredoc>) {
     if node.kind() == "heredoc_start" {
+        let (in_backticks, in_substitution) = enclosing_substitutions(node);
         let mut heredoc = TreeHeredoc {
             word: (node.start_byte(), node.end_byte()),
             body_hint: None,
             end: None,
-            in_backticks: inside_backticks(node),
+            in_backticks,
+            in_substitution,
         };
         if let Some(parent) = node.parent().filter(|p| p.kind() == "heredoc_redirect") {
             let mut cursor = parent.walk();
@@ -185,17 +196,24 @@ fn collect(node: Node<'_>, out: &mut Vec<TreeHeredoc>) {
     }
 }
 
-fn inside_backticks(node: Node<'_>) -> bool {
+/// Whether `node` sits inside a backtick command substitution, and whether it
+/// sits inside any other command or process substitution.
+fn enclosing_substitutions(node: Node<'_>) -> (bool, bool) {
+    let (mut backticks, mut other) = (false, false);
     let mut ancestor = node.parent();
     while let Some(current) = ancestor {
-        if current.kind() == "command_substitution"
-            && current.child(0).is_some_and(|open| open.kind() == "`")
-        {
-            return true;
+        match current.kind() {
+            "command_substitution"
+                if current.child(0).is_some_and(|open| open.kind() == "`") =>
+            {
+                backticks = true;
+            }
+            "command_substitution" | "process_substitution" => other = true,
+            _ => {}
         }
         ancestor = current.parent();
     }
-    false
+    (backticks, other)
 }
 
 fn tree_heredocs(tree: &Tree) -> Vec<TreeHeredoc> {
@@ -260,6 +278,13 @@ fn pair<'a>(
             return None;
         }
         let shell = shell_end(source, body_start, delimiter, dash, quoted)?;
+        // Inside a substitution, bash 5.2 ends the body at a line that only
+        // starts with the delimiter when a `)` follows, and reads the rest of
+        // that line as code. Only a body whose one delimiter line is the
+        // exact terminator reads the same both ways.
+        if heredoc.in_substitution && !prefix_lines(source, &shell).is_empty() {
+            return None;
+        }
         paired.push((heredoc, shell));
     }
     Some(paired)
@@ -293,34 +318,55 @@ fn grammar_blank(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | 0x0b | 0x0c)
 }
 
+/// Where the delimiter starts on each body line before the shell's
+/// terminator that still starts, after blanks, with the delimiter: the lines
+/// the grammar would wrongly take as the end.
+fn prefix_lines(source: &str, shell: &ShellHeredoc) -> Vec<usize> {
+    let delimiter = shell.delimiter.as_bytes();
+    let mut found = Vec::new();
+    let mut at = shell.body_start;
+    while at < shell.end_line_start {
+        let line_end = source[at..].find('\n').map_or(source.len(), |o| at + o);
+        let line = &source.as_bytes()[at..line_end];
+        let blanks = line.iter().take_while(|byte| grammar_blank(**byte)).count();
+        if line[blanks..].starts_with(delimiter) {
+            found.push(at + blanks);
+        }
+        at = line_end + 1;
+    }
+    found
+}
+
 /// A same-length copy of `source` in which no body line before the shell's
 /// terminator still starts, after blanks, with the delimiter. `None` when the
-/// shell end of some heredoc cannot be settled or a byte cannot be replaced
-/// without changing how the body reads.
+/// shell end of some heredoc cannot be settled, or when a line to change is
+/// not plain text to the shell: masking may touch only a quoted body, or an
+/// unquoted body with no `$`, backtick or backslash anywhere in it. (In an
+/// unquoted body with a `$(…)`, changing `else` to `xlse` would turn a
+/// keyword inside the substitution into an ordinary word.)
 fn masked_source(source: &str, tree: &Tree) -> Option<String> {
     let heredocs = tree_heredocs(tree);
     let paired = pair(source, &heredocs, true)?;
     let mut bytes = source.as_bytes().to_vec();
     let mut changed = false;
     for (_, shell) in &paired {
-        let delimiter = shell.delimiter.as_bytes();
-        let mut at = shell.body_start;
-        while at < shell.end_line_start {
-            let line_end = source[at..].find('\n').map_or(source.len(), |o| at + o);
-            let line = &source.as_bytes()[at..line_end];
-            let blanks = line.iter().take_while(|byte| grammar_blank(**byte)).count();
-            if line[blanks..].starts_with(delimiter) {
-                let first = delimiter[0];
-                // Only a letter, digit or underscore is plain text everywhere
-                // in a body; replacing anything else could change quoting or
-                // an expansion.
-                if !(first.is_ascii_alphanumeric() || first == b'_') {
-                    return None;
-                }
-                bytes[at + blanks] = if first == b'x' { b'y' } else { b'x' };
-                changed = true;
-            }
-            at = line_end + 1;
+        let lines = prefix_lines(source, shell);
+        if lines.is_empty() {
+            continue;
+        }
+        let body = &source[shell.body_start..shell.end_line_start];
+        if !shell.quoted && body.contains(['$', '`', '\\']) {
+            return None;
+        }
+        let first = shell.delimiter.as_bytes()[0];
+        // Only a letter, digit or underscore is plain text everywhere in a
+        // body; replacing anything else could change quoting.
+        if !(first.is_ascii_alphanumeric() || first == b'_') {
+            return None;
+        }
+        for at in lines {
+            bytes[at] = if first == b'x' { b'y' } else { b'x' };
+            changed = true;
         }
     }
     if !changed {
@@ -416,6 +462,7 @@ fn shell_end(
         if line[tabs..] == delimiter {
             return Some(ShellHeredoc {
                 delimiter,
+                quoted,
                 body_start,
                 end_line_start: at,
                 end_word_start: at + tabs,
