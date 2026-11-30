@@ -30,12 +30,14 @@ await bridge.shutdown();
 console.log("host survived");
 `,
       );
-      const result = spawnSync(runtime, [runner], { encoding: "utf8", timeout: 5000 });
+      // A positive wait: the host exits as soon as its writes settle. A slow
+      // hosted runner has needed more than 5 s; a real hang still fails at 30 s.
+      const result = spawnSync(runtime, [runner], { encoding: "utf8", timeout: 30_000 });
       expect(result.error).toBeUndefined();
       expect({ status: result.status, stderr: result.stderr }).toEqual({ status: 0, stderr: "" });
       expect(result.stdout).toContain("host survived");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 35_000);
 }
