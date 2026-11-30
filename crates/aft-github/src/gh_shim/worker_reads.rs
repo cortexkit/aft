@@ -160,7 +160,7 @@ fn authorized_tuple(tuple: &str) -> &str {
 
 pub(super) fn candidate(args: &[OsString], manifest: &Manifest, platform: &str) -> bool {
     if manifest.manifest_version < 20
-        || shim_disabled_by_operator()
+        || enable_gate::operator_disabled()
         || args.iter().any(|arg| arg.to_str().is_none())
         || args
             .iter()

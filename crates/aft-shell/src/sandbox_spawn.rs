@@ -1989,21 +1989,19 @@ fn build_native_profile(
                 shell_read_deny.extend(git_policy.hooks.iter().cloned());
             }
         }
-        let storage = ctx.storage_dir();
-        let mut managed_paths = Vec::new();
-        if ctx.config().github.shim {
-            managed_paths.push(crate::pinned_executable::shims_dir(&storage));
-            managed_paths.push(crate::agent_child_env::shim_binary(&ctx.config())?);
-        }
-        if ctx.config().git.co_author != "off" {
-            managed_paths.push(crate::agent_child_env::managed_git_hooks_dir(&storage));
-            if ctx.config().git.co_author == "auto" {
-                managed_paths.push(crate::agent_child_env::shim_binary(&ctx.config())?);
-            }
-        }
-        // Governance injection materializes these before resolving a spawn.
-        // Do not grant a missing shim directory or a broad binary parent.
+        let mut managed_paths = crate::agent_child_env::managed_sandbox_paths(
+            &ctx.config(),
+            &ctx.storage_dir(),
+            jailed,
+        )?;
         managed_paths.retain(|path| profile_candidate_exists(path));
+        // Workers get the managed shim even if config-based read grants omit it.
+        if jailed {
+            policy
+                .private_stores
+                .read_allow
+                .extend(managed_paths.iter().cloned());
+        }
         shell_write_deny.extend(managed_paths);
 
         let mut cache_roots = vec![

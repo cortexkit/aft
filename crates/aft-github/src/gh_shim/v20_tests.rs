@@ -1204,6 +1204,7 @@ fn v20_budget_refusal_names_bot_rounds_minutes_and_is_not_retried() {
 
 #[test]
 fn v20_head_and_older_manifests_keep_mechanical_classification() {
+    let _config = crate::gh_shim::user_config::fixture::OptIn::new();
     let _lock = crate::test_env::process_env_lock();
     let manifest = manifest();
     let raw = args(&["api", "repos/cortexkit/aft/issues"]);
@@ -2211,6 +2212,7 @@ fn v20_preparer_pins_test_only_fixture_and_preserves_every_v19_row() {
 
 #[test]
 fn v20_status_records_the_last_lookup_outcome_and_reason() {
+    let _config = crate::gh_shim::user_config::fixture::OptIn::new();
     let _lock = crate::test_env::process_env_lock();
     let dir = tempfile::tempdir().unwrap();
     let paths = StatePaths::from_root(dir.path().to_path_buf());
@@ -2363,6 +2365,7 @@ fn v20_executor_uses_pinned_plexus_repo_get_request_and_success() {
 
 #[test]
 fn audit_candidate_excludes_payloads_methods_graphql_and_malformed_argv() {
+    let _config = crate::gh_shim::user_config::fixture::OptIn::new();
     let _lock = crate::test_env::process_env_lock();
     let manifest = manifest();
     for suffix in [
@@ -2699,6 +2702,7 @@ fn v20_broker_t7_worker_discovery_never_loads_general_connection() {
 #[cfg(unix)]
 #[test]
 fn v20_worker_lookup_failures_keep_cause_and_plain_reads_recover() {
+    let _config = crate::gh_shim::user_config::fixture::OptIn::new();
     use crate::gh_shim::tests::ScopedTestEnvVar;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
@@ -2911,6 +2915,7 @@ fn v20_watch_polls_status_then_reports_conclusion_and_failed_jobs() {
 
 #[test]
 fn v20_watch_interval_exit_codes_and_signed_read_authorization() {
+    let _config = crate::gh_shim::user_config::fixture::OptIn::new();
     let manifest = manifest();
     assert!(candidate(&args(&["run", "watch", "7"]), &manifest, "linux"));
     let mut no_view = manifest;
@@ -2987,6 +2992,7 @@ fn v20_watch_interval_exit_codes_and_signed_read_authorization() {
 
 #[test]
 fn v20_worker_download_refusal_names_the_supported_alternative() {
+    let _config = crate::gh_shim::user_config::fixture::OptIn::new();
     use crate::gh_shim::tests::ScopedTestEnvVar;
     let _state = crate::test_env::gh_shim_state_guard();
     let _worker = ScopedTestEnvVar::set(crate::gh_shim_ticket::GH_SHIM_WORKER_ENV, Some("1"));

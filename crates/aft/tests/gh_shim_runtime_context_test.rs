@@ -322,14 +322,18 @@ fn write_upstream_gh(bin: &Path) {
 }
 
 fn write_user_config(config_home: &Path, connection_file: &Path, enabled: Option<bool>) {
+    write_config(
+        config_home,
+        json!({
+            "subc": { "connection_file": connection_file },
+            "github": { "shim": enabled.unwrap_or(true) },
+        }),
+    );
+}
+
+fn write_config(config_home: &Path, config: Value) {
     let config_dir = config_home.join("cortexkit");
     fs::create_dir_all(&config_dir).expect("create user config directory");
-    let mut config = json!({
-        "subc": { "connection_file": connection_file },
-    });
-    if let Some(enabled) = enabled {
-        config["gh_shim"] = json!({ "enabled": enabled });
-    }
     fs::write(
         config_dir.join("aft.jsonc"),
         serde_json::to_vec_pretty(&config).expect("serialize user config"),
@@ -1732,6 +1736,7 @@ fn gh_shim_governed_binding_refuses_writes_when_daemon_is_unreachable() {
 fn gh_shim_bound_write_refuses_at_r1_without_reason_string_allowlisting() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
+    write_config(&config_home, json!({"github":{"shim":true}}));
     let state_home = temp.path().join("state");
     let home = temp.path().join("home");
     let project = write_project_repo(temp.path());
@@ -1862,6 +1867,7 @@ fn gh_shim_without_manifest_history_passes_write_when_daemon_is_unreachable() {
 fn gh_shim_invalid_manifest_announces_ambient_fallback_for_a_safe_read_only() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
+    write_config(&config_home, json!({"github":{"shim":true}}));
     let state_home = temp.path().join("state");
     let home = temp.path().join("home");
     let project = write_project_repo(temp.path());

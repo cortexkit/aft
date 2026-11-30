@@ -213,6 +213,7 @@ pub(super) fn configure(base: &Path, command: &mut Command) {
     let config = base.join("xdg/config/cortexkit/aft.jsonc");
     let mut settings: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
     settings["subc"] = json!({"connection_file":base.join("connection.json")});
+    settings["github"]["shim"] = json!(true);
     std::fs::write(config, serde_json::to_vec(&settings).unwrap()).unwrap();
     executable(
         &base.join("bin/gh"),

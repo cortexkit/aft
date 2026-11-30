@@ -5876,6 +5876,20 @@ mod tests {
     }
 
     #[test]
+    fn gh_shim_default_off_in_resolved_config() {
+        assert!(!resolve_config(&[]).config.github.shim);
+        for (doc, enabled) in [
+            (r#"{"github":{"read":true}}"#, false),
+            (r#"{"github":{"shim":true}}"#, true),
+            (r#"{"github":{"shim":false}}"#, false),
+        ] {
+            let resolved = resolve_config(&[tier("user", doc)]);
+            assert!(resolved.errors.is_empty(), "{doc}: {:?}", resolved.errors);
+            assert_eq!(resolved.config.github.shim, enabled, "{doc}");
+        }
+    }
+
+    #[test]
     fn github_is_user_only_and_records_project_drops() {
         let remains_disabled = resolve_config(&[
             tier(

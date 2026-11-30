@@ -9,7 +9,7 @@
   "experimental_bash_rewrite": true,
   "github": {
     "read": true,
-    "shim": true,
+    "shim": false,
     "write": true
   },
   "indexes": {

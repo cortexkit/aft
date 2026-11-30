@@ -1,12 +1,14 @@
 //! The shim's operator on/off gate.
 //!
-//! Two sources can say whether the shim is on. The daemon resolves the full
-//! configuration for the harness that launched the child, including any
+//! For main-agent shells, two sources can say whether the shim is on. The daemon
+//! resolves the full configuration for the harness that launched the child, including any
 //! `harnesses.<name>.github.shim` override, and puts the shim on the child's
 //! `PATH` only when that resolved value is on; it then marks the child with
 //! `AFT_GH_SHIM_ENABLED=1`. Without that marker (a shim started outside an AFT
 //! child), the shim falls back to reading the raw user file, which only knows
-//! the top-level keys.
+//! the top-level keys. With neither a marker nor a setting that enables it,
+//! the shim is off. Worker shells never honor that opt-out: they must not
+//! fall back to the operator's `gh`.
 //!
 //! The marker can only turn the shim on. The child's own shell can set any
 //! variable, so a value other than `1` is ignored rather than treated as "off":
@@ -16,10 +18,23 @@ use std::ffi::OsStr;
 
 use serde_json::Value;
 
+pub(super) fn operator_disabled() -> bool {
+    !worker_shell()
+        && !launched_enabled()
+        && !super::read_user_config_doc()
+            .as_deref()
+            .is_some_and(gh_shim_enabled_from_config_doc)
+}
+
 /// True when the shim must behave as operator-disabled (byte-transparent
 /// pass-through to the real `gh`).
 pub(super) fn shim_switched_off(config_doc: Option<&str>) -> bool {
-    switched_off(config_doc, launch_marker().as_deref())
+    !worker_shell() && switched_off(config_doc, launch_marker().as_deref())
+}
+
+fn worker_shell() -> bool {
+    let signals = super::native_guard::ShellSignals::from_process();
+    signals.sandboxed || signals.worker_marked
 }
 
 fn launch_marker() -> Option<std::ffi::OsString> {
@@ -42,13 +57,15 @@ fn switched_off(config_doc: Option<&str>, marker: Option<&OsStr>) -> bool {
     if marker == Some(OsStr::new("1")) {
         return false;
     }
-    gh_shim_enabled_from_config_doc(config_doc.unwrap_or("")) == Some(false)
+    !config_doc.is_some_and(gh_shim_enabled_from_config_doc)
 }
 
-/// Read the effective `github.enabled && github.shim` gate from user config.
-/// The deprecated `gh_shim.enabled` alias remains a fallback for one minor.
-pub(super) fn gh_shim_enabled_from_config_doc(doc: &str) -> Option<bool> {
-    let value: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(doc)).ok()?;
+/// Read the shim gate from user config, preserving the legacy master switch
+/// and enable alias for direct shim invocations.
+fn gh_shim_enabled_from_config_doc(doc: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(&crate::jsonc::strip_jsonc(doc)) else {
+        return false;
+    };
     let github = value.get("github");
     let master = github
         .and_then(|config| config.get("enabled"))
@@ -63,8 +80,8 @@ pub(super) fn gh_shim_enabled_from_config_doc(doc: &str) -> Option<bool> {
                 .and_then(|config| config.get("enabled"))
                 .and_then(Value::as_bool)
         })
-        .unwrap_or(true);
-    Some(master && shim)
+        .unwrap_or(false);
+    master && shim
 }
 
 #[cfg(test)]
@@ -75,6 +92,15 @@ mod tests {
     /// OpenCode child and put the shim on its PATH.
     const HARNESS_ON_OVER_BASE_OFF: &str =
         r#"{"github":{"shim":false},"harnesses":{"opencode":{"github":{"shim":true}}}}"#;
+
+    #[test]
+    fn gh_shim_default_off_without_a_governed_launch() {
+        for config in [None, Some("{}"), Some(r#"{"github":{"read":true}}"#)] {
+            assert!(switched_off(config, None), "{config:?}");
+            assert!(switched_off(config, Some(OsStr::new("0"))), "{config:?}");
+            assert!(!switched_off(config, Some(OsStr::new("1"))), "{config:?}");
+        }
+    }
 
     #[test]
     fn launch_marker_overrides_a_top_level_off_the_harness_turned_on() {
@@ -93,7 +119,6 @@ mod tests {
                 "marker {marker:?} must not disable the shim"
             );
         }
-        assert!(!switched_off(None, Some(OsStr::new("0"))));
     }
 
     #[test]
@@ -104,6 +129,64 @@ mod tests {
             Some(OsStr::new("0"))
         ));
         assert!(!switched_off(Some(r#"{"github":{"shim":true}}"#), None));
-        assert!(!switched_off(None, None));
+    }
+
+    #[test]
+    fn worker_native_gh_is_refused_regardless_of_the_user_setting() {
+        use std::{fs, process::Command};
+
+        use crate::gh_shim::{native_guard, run_with_native, REFUSAL_EXIT_STATUS};
+
+        const CHILD: &str = "AFT_TEST_WORKER_SHIM_CONFIG_CASE";
+        if let Ok(case) = std::env::var(CHILD) {
+            let path = crate::subc_config::cortexkit_user_config_path().unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            match case.as_str() {
+                "off" => fs::write(path, r#"{"github":{"shim":false}}"#).unwrap(),
+                "missing-key" => fs::write(path, "{}").unwrap(),
+                "missing-file" => assert!(!path.exists()),
+                "unreadable" => fs::create_dir(path).unwrap(),
+                "on" => fs::write(path, r#"{"github":{"shim":true}}"#).unwrap(),
+                _ => unreachable!(),
+            }
+
+            let status = run_with_native(
+                &["version".into()],
+                |guard, args| {
+                    assert!(guard.is_some(), "worker took the operator opt-out path");
+                    native_guard::delegate(guard, args)
+                },
+                |_, _, _, _| panic!("version cannot use the worker read broker"),
+            );
+            assert_eq!(status, REFUSAL_EXIT_STATUS);
+            return;
+        }
+
+        for case in ["off", "missing-key", "missing-file", "unreadable", "on"] {
+            let home = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gh_shim::enable_gate::tests::worker_native_gh_is_refused_regardless_of_the_user_setting",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join("config"))
+                .env(crate::gh_shim::GH_SHIM_STATE_DIR_ENV, home.path().join("state"))
+                .env(crate::gh_shim_paths::GH_SHIM_WORKER_ENV, "1")
+                .env(CHILD, case)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{case}: {stdout}\n{stderr}");
+            assert!(stdout.contains("1 passed"), "{case}: {stdout}");
+            assert!(
+                stderr.contains("gh_shim_worker_native_gh"),
+                "{case}: {stderr}"
+            );
+        }
     }
 }

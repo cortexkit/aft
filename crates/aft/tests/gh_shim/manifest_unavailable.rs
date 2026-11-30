@@ -26,6 +26,7 @@ impl Fixture {
         for dir in [&home, &state, &config, &bin] {
             fs::create_dir_all(dir).unwrap();
         }
+        write_config(&config, json!({"github":{"shim":true}}));
         let record = root.path().join("upstream-record");
         let gh = bin.join("gh");
         fs::write(
@@ -548,7 +549,7 @@ fn gh_shim_live_off_skips_captured_and_worker_shim_policies() {
 }
 
 #[test]
-fn gh_shim_live_off_does_not_bypass_native_worker_guard() {
+fn gh_shim_live_off_still_refuses_worker_writes() {
     let fixture = Fixture::new();
     fixture.high_water();
     fixture.disable_shim();
@@ -559,8 +560,11 @@ fn gh_shim_live_off_does_not_bypass_native_worker_guard() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(86), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("gh_shim_worker_native_gh"));
-    assert!(!fixture.record.exists());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("gh_shim_worker_write_refused"),
+        "{output:?}"
+    );
+    assert!(!fixture.record.exists(), "upstream gh ran: {output:?}");
 }
 
 #[test]

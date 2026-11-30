@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "The governed gh shim is now opt-in. Config defaults, parity fixtures and shim tests change; no changed path matches the search ranking fence."
+}

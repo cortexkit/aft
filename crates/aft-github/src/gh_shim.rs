@@ -839,8 +839,7 @@ fn run_with_native(
         print_self_report(&paths, status_audit_requested(args));
         return 0;
     }
-    // Opting out skips shim governance, not the native-gh restriction on workers.
-    if shim_disabled_by_operator() {
+    if enable_gate::operator_disabled() {
         return native_dispatch(None, args);
     }
     let manifest_guard = manifest_guard::ManifestGuard::new(&paths);
@@ -1515,12 +1514,6 @@ impl WriteTarget {
             Self::Undetermined(_) => None,
         }
     }
-}
-
-/// True when the user turned the shim off (`github.shim: false`), the same
-/// operator hard-off the rung determination honours.
-fn shim_disabled_by_operator() -> bool {
-    enable_gate::shim_switched_off(read_user_config_doc().as_deref())
 }
 
 /// The write in `args` when no signed binding covers what it targets.
@@ -7526,7 +7519,7 @@ fn build_self_report(paths: &StatePaths, full_audit: bool) -> SelfReport {
     // When the operator hard-off is set, the shim is byte-transparent passthrough
     // and never probes the daemon or catalog, so the status report reflects that
     // disabled determination instead of whatever stale rung/manifest cache exists.
-    let disabled = enable_gate::shim_switched_off(read_user_config_doc().as_deref());
+    let disabled = enable_gate::operator_disabled();
     let (cached_manifest, last_rung) = if disabled {
         (disabled_manifest_report(), disabled_last_rung_report())
     } else {
@@ -8381,6 +8374,7 @@ pub(crate) mod tests {
 
     #[test]
     fn status_serializes_one_json_document_with_the_exact_top_level_schema() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let directory = tempfile::tempdir().unwrap();
         let paths = StatePaths::from_root(directory.path().to_path_buf());
         let document = render_self_report(&paths, false).expect("self report serialization");
@@ -8652,6 +8646,7 @@ pub(crate) mod tests {
         let paths = StatePaths::from_root(directory.path().to_path_buf());
         let connection_file = directory.path().join("missing-connection.json");
         let doc = serde_json::json!({
+            "github": { "shim": true },
             "subc": { "connection_file": connection_file }
         })
         .to_string();
@@ -8730,16 +8725,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn enabled_default_keeps_structural_rungs() {
+    fn explicit_enable_keeps_structural_rungs() {
         let directory = tempfile::tempdir().unwrap();
         let paths = StatePaths::from_root(directory.path().to_path_buf());
-        // No gh_shim key (default true) and no connection file → structural R1.
+        // Shim on but no daemon connection file: routing can't be reached, so
+        // the rung is R1, the lowest (R3 is full routing through the daemon).
         let record = determine_rung_from_doc(
             &paths,
             Path::new("/cwd"),
             1,
             std::time::Instant::now() + TEST_DISCOVERY_DEADLINE,
-            Some("{}"),
+            Some(r#"{"github":{"shim":true}}"#),
         );
         assert_eq!(record.record.rung, Rung::R1);
         assert_eq!(
@@ -10914,10 +10910,12 @@ pub(crate) mod tests {
         })
         .to_string();
         let unreachable_doc = serde_json::json!({
+            "github": { "shim": true },
             "subc": { "connection_file": directory.path().join("still-missing.json") }
         })
         .to_string();
         let budget_doc = serde_json::json!({
+            "github": { "shim": true },
             "subc": { "connection_file": connection_file }
         })
         .to_string();
@@ -10935,7 +10933,13 @@ pub(crate) mod tests {
             ),
             (
                 R1Reason::AbsentOrUnparseable,
-                determine_rung_from_doc(&paths, directory.path(), 1, future_deadline(), Some("{}")),
+                determine_rung_from_doc(
+                    &paths,
+                    directory.path(),
+                    1,
+                    future_deadline(),
+                    Some(r#"{"github":{"shim":true}}"#),
+                ),
             ),
             (
                 R1Reason::Unreachable,
@@ -13711,7 +13715,11 @@ INHERITED FLAGS
             let paths = StatePaths::from_root(directory.path().join("state"));
             let connection_file = directory.path().join("subc-connection.json");
             fs::write(&connection_file, b"{}").expect("write placeholder connection file");
-            let config_doc = json!({ "subc": { "connection_file": connection_file } }).to_string();
+            let config_doc = json!({
+                "github": { "shim": true },
+                "subc": { "connection_file": connection_file },
+            })
+            .to_string();
             Self {
                 _directory: directory,
                 paths,
@@ -13877,7 +13885,7 @@ INHERITED FLAGS
             &os_args(&["auth", "status"]),
             &fixture.paths,
             TEST_NOW,
-            Some("{}"),
+            Some(r#"{"github":{"shim":true}}"#),
             || Some("cortexkit/aft".to_string()),
         ));
         assert_eq!(exit_code, 1);
@@ -15000,6 +15008,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn version_high_water_refuses_rollbacks_and_status_reports_them() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let directory = tempfile::tempdir().unwrap();
         let paths = StatePaths::from_root(directory.path().to_path_buf());
 
@@ -15608,7 +15617,11 @@ INHERITED FLAGS
         let paths = StatePaths::from_root(temp.path().join("state"));
         let connection = temp.path().join("connection.json");
         fs::write(&connection, "{}").unwrap();
-        let doc = json!({ "subc": { "connection_file": connection } }).to_string();
+        let doc = json!({
+            "github": { "shim": true },
+            "subc": { "connection_file": connection },
+        })
+        .to_string();
         let project = write_test_project_repo(temp.path(), "cortexkit/motor");
         write_signed_manifest(&paths, v12_fixture_manifest(), TEST_NOW);
         let provenance = RungRecordProvenance::for_target(&TargetRepository::default(), &project);
@@ -15661,7 +15674,11 @@ INHERITED FLAGS
         let paths = StatePaths::from_root(temp.path().join("state"));
         let connection = temp.path().join("connection.json");
         fs::write(&connection, "{}").unwrap();
-        let doc = json!({ "subc": { "connection_file": connection } }).to_string();
+        let doc = json!({
+            "github": { "shim": true },
+            "subc": { "connection_file": connection },
+        })
+        .to_string();
         let project = write_test_project_repo(temp.path(), "cortexkit/aft");
 
         for (rung, age) in [(Rung::R2, 1), (Rung::R3, 1), (Rung::R3, 30)] {
@@ -15699,7 +15716,11 @@ INHERITED FLAGS
         let paths = StatePaths::from_root(temp.path().join("state"));
         let connection = temp.path().join("connection.json");
         daemon.write_connection_file(&connection);
-        let doc = json!({ "subc": { "connection_file": connection } }).to_string();
+        let doc = json!({
+            "github": { "shim": true },
+            "subc": { "connection_file": connection },
+        })
+        .to_string();
         let unbound = write_test_project_repo(&temp.path().join("unbound"), "cortexkit/motor");
         let bound = write_test_project_repo(&temp.path().join("bound"), "cortexkit/aft");
         let manifest = v12_fixture_manifest();
@@ -15775,6 +15796,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_exceeded_at_catalog_list_names_stage_and_budget_in_status_and_refusal() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::from_secs(6),
@@ -15792,6 +15814,7 @@ INHERITED FLAGS
         write_signed_manifest(&paths, manifest, now);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -15826,6 +15849,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_exceeded_at_open_route_names_stage_and_budget_in_status_and_refusal() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::ZERO,
@@ -15843,6 +15867,7 @@ INHERITED FLAGS
         write_signed_manifest(&paths, manifest, now);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -15895,6 +15920,7 @@ INHERITED FLAGS
         write_signed_manifest(&paths, manifest, now);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -15917,6 +15943,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_connect_refused_keeps_unreachable_outcome() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
         let port = listener.local_addr().expect("port").port();
         drop(listener);
@@ -15944,6 +15971,7 @@ INHERITED FLAGS
         write_signed_manifest(&paths, manifest, now);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -15984,6 +16012,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_connect_stage_budget_exceeded_determines_r2_and_records_last_probe() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::from_secs(6),
             catalog_delay: Duration::ZERO,
@@ -16001,6 +16030,7 @@ INHERITED FLAGS
         write_signed_manifest(&paths, manifest, now);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -16030,6 +16060,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_connect_delay_fallback_active_determines_r3_and_records_last_probe() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::from_secs(6),
             catalog_delay: Duration::ZERO,
@@ -16051,6 +16082,7 @@ INHERITED FLAGS
         write_rung_record_silently(&paths, &cached_record);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -16080,6 +16112,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_catalog_list_delay_fallback_active_determines_r3_and_records_last_probe() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::from_secs(6),
@@ -16101,6 +16134,7 @@ INHERITED FLAGS
         write_rung_record_silently(&paths, &cached_record);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -16130,6 +16164,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_catalog_list_delay_expired_fallback_refuses_naming_stage() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::from_secs(6),
@@ -16152,6 +16187,7 @@ INHERITED FLAGS
         write_rung_record_silently(&paths, &cached_record);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -16181,6 +16217,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_open_route_delay_fallback_active_determines_r3_and_records_last_probe() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::ZERO,
@@ -16202,6 +16239,7 @@ INHERITED FLAGS
         write_rung_record_silently(&paths, &cached_record);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -16231,6 +16269,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_open_route_delay_expired_fallback_refuses_naming_stage() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::ZERO,
@@ -16253,6 +16292,7 @@ INHERITED FLAGS
         write_rung_record_silently(&paths, &cached_record);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();

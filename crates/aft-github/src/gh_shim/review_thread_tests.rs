@@ -207,6 +207,7 @@ struct Rig {
     temp: tempfile::TempDir,
     _env: Vec<Env>,
     _guard: crate::test_env::GhShimStateGuard,
+    _config: crate::gh_shim::user_config::fixture::OptIn,
 }
 
 /// One case's result at the shim boundary.
@@ -274,6 +275,7 @@ impl Rig {
             temp,
             _env: env,
             _guard: guard,
+            _config: crate::gh_shim::user_config::fixture::OptIn::new(),
         }
     }
 
