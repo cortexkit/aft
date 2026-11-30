@@ -69,6 +69,56 @@ fn outline_html_viewers_use_html_even_with_source_suffixes_and_zoom_reuses_the_c
 }
 
 #[test]
+fn outline_and_zoom_use_readable_json_and_markdown_media_types_before_the_suffix() {
+    let storage = tempfile::tempdir().unwrap();
+    let address = serve(|path, mut stream| {
+        let (media_type, body) = match path {
+            "/counter.md" => ("application/json", r#"{"count":3}"#),
+            "/guide.rs" => ("text/markdown", "# Guide\n\nBody\n"),
+            _ => panic!("unexpected request path: {path}"),
+        };
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let ctx = crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config {
+            url_fetch_allow_private: true,
+            storage_dir: Some(storage.path().to_path_buf()),
+            ..Default::default()
+        },
+    );
+    for (path, symbol, outline_entry, zoom_content) in [
+        ("/counter.md", "count", "- \"count\": 1 bytes", "3"),
+        ("/guide.rs", "Guide", "  # Guide 1:3", "# Guide\n\nBody"),
+    ] {
+        let target = url(address, path);
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "mime-outline", "command": "outline", "file": target,
+        }))
+        .unwrap();
+        let outline = crate::commands::outline::handle_outline(&request, &ctx);
+        assert!(outline.success, "{:?}", outline.data);
+        assert!(
+            outline.data["text"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|line| line == outline_entry),
+            "{:?}",
+            outline.data
+        );
+
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "mime-zoom", "command": "zoom", "file": target, "symbol": symbol,
+        }))
+        .unwrap();
+        let zoom = crate::commands::zoom::handle_zoom(&request, &ctx);
+        assert!(zoom.success, "{:?}", zoom.data);
+        assert_eq!(zoom.data["content"], zoom_content);
+    }
+}
+
+#[test]
 fn outline_reports_the_url_processing_deadline_without_an_outline_or_partial_result() {
     let ctx = crate::test_context(
         Box::new(crate::parser::TreeSitterProvider::new()),

@@ -320,8 +320,9 @@ struct CacheMeta {
     #[serde(rename = "contentType")]
     content_type: String,
     extension: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    html_converted: bool,
+    // Missing on entries from before the cache recorded whether it converted HTML.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    html_converted: Option<bool>,
     #[serde(rename = "fetchedAt")]
     fetched_at: u64,
     #[serde(default)]
@@ -697,15 +698,15 @@ fn download_to_cache(
     let content_type = response
         .headers()
         .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("text/plain")
-        .to_string();
+        .and_then(|value| value.to_str().ok());
     let (extension, from_source_path) =
-        resolve_fetch_extension(&fetch_url, &content_type).ok_or_else(|| {
+        resolve_fetch_extension(&fetch_url, content_type).ok_or_else(|| {
+            let content_type = content_type.unwrap_or("text/plain");
             UrlFetchError::new(format!(
                 "Unsupported content type '{content_type}' for {url}. Supported: text/html, text/markdown, application/json, text/plain; source files via URL path extension (e.g. .rs, .ts, .mjs)"
             ))
         })?;
+    let content_type = content_type.unwrap_or("text/plain").to_owned();
 
     let total_bytes = response.content_length();
     let (mut body, download_truncated) = read_response_body(response, url, &deadline)?;
@@ -726,14 +727,10 @@ fn download_to_cache(
         )));
     }
     let html_converted = extension == ".html";
-    let (body, content_type, extension) = if html_converted {
-        (
-            convert_html_body_to_markdown(&body, url)?,
-            CONVERTED_MARKDOWN_CONTENT_TYPE.to_string(),
-            ".md",
-        )
+    let (body, extension) = if html_converted {
+        (convert_html_body_to_markdown(&body, url)?, ".md")
     } else {
-        (body, content_type, extension)
+        (body, extension)
     };
 
     let content_file = content_path(storage_dir, &hash, extension);
@@ -743,7 +740,7 @@ fn download_to_cache(
         url: url.to_string(),
         content_type,
         extension: extension.to_string(),
-        html_converted,
+        html_converted: Some(html_converted),
         fetched_at: now_ms(),
         download_truncated,
         downloaded_bytes,
@@ -1220,7 +1217,7 @@ fn fetch_with_secrets(
         }
         None => Vec::new(),
     };
-    let (extension, from_source_path) = resolve_fetch_extension(&start, &content_type)
+    let (extension, from_source_path) = resolve_fetch_extension(&start, Some(&content_type))
         .ok_or_else(|| {
             UrlFetchError::new(format!(
                 "Unsupported content type '{content_type}' for {logical_url}. Supported: text/html, text/markdown, application/json, text/plain; source files via URL path extension (e.g. .rs, .ts, .mjs)"
@@ -1231,8 +1228,7 @@ fn fetch_with_secrets(
     // its markup would hide a key split across tags or spelled with entities
     // from the scrub while any browser shows it; converted, the residual
     // check below sees the text a reader sees.
-    let is_html =
-        extension == ".html" || resolve_extension_from_content_type(&content_type) == Some(".html");
+    let is_html = extension == ".html";
     let total_bytes = codings
         .is_empty()
         .then(|| response.content_length())
@@ -1296,7 +1292,7 @@ fn fetch_with_secrets(
         url: logical_url.to_string(),
         content_type,
         extension: extension.to_string(),
-        html_converted: is_html,
+        html_converted: Some(is_html),
         fetched_at: now_ms(),
         download_truncated,
         downloaded_bytes,
@@ -2109,20 +2105,20 @@ fn fresh_cached_path(
     }
 
     let content_type = meta.content_type.as_str();
-    let current = resolve_fetch_extension(url, content_type);
-    // The source URL can end in .rs or .md even though the HTML response was
-    // converted to Markdown. Older entries that still claim an HTML media
-    // type were stored without conversion; refetch even when their suffix is
-    // already .md. Older converted entries record the normalized media type.
-    if !meta.html_converted && resolve_extension_from_content_type(content_type) == Some(".html") {
+    let Some((format, _)) = resolve_fetch_extension(url, Some(content_type)) else {
         return Ok(None);
-    }
-    let expected_ext = if meta.html_converted {
-        Some(".md")
-    } else {
-        current.map(|(ext, _)| if ext == ".html" { ".md" } else { ext })
     };
-    if expected_ext != Some(meta.extension.as_str()) {
+    let should_convert = format == ".html";
+    let expected_ext = if should_convert { ".md" } else { format };
+    // Old conversions from an HTML path overwrote the response media type.
+    // Refetch them: the original media type might now pick a different format.
+    let legacy_html_path = meta.html_converted.is_none()
+        && content_type == CONVERTED_MARKDOWN_CONTENT_TYPE
+        && extension_from_url_path(url) == Some(".html");
+    if meta.extension != expected_ext
+        || meta.html_converted.unwrap_or(false) != should_convert
+        || legacy_html_path
+    {
         return Ok(None);
     }
 
@@ -2879,12 +2875,23 @@ fn body_contains_nul_in_prefix(body: &[u8]) -> bool {
     body[..end].contains(&0)
 }
 
-/// HTML viewers can keep the original source suffix in the URL. Trust an
-/// explicit HTML media type before using the suffix to select a grammar.
-fn resolve_fetch_extension(url: &Url, content_type: &str) -> Option<(&'static str, bool)> {
-    let media_extension = resolve_extension_from_content_type(content_type);
-    if media_extension == Some(".html") {
-        return Some((".html", false));
+/// Use a readable media type when the server names one. Generic or unsupported
+/// types leave the choice to the URL, as on hosts that serve source as plain text.
+fn resolve_fetch_extension(url: &Url, content_type: Option<&str>) -> Option<(&'static str, bool)> {
+    let lower = content_type.unwrap_or("text/plain").to_ascii_lowercase();
+    let media_type = lower.split([';', ',']).next().unwrap_or("").trim();
+    let media_extension = extension_for_media_type(media_type);
+    // GitHub's raw media types describe delivery, not the syntax of the body.
+    let generic = matches!(
+        media_type,
+        "" | "text/plain"
+            | "application/octet-stream"
+            | "application/vnd.github.raw"
+            | "application/vnd.github+raw"
+            | "application/vnd.github.v3.raw"
+    );
+    if let Some(ext) = media_extension.filter(|_| !generic) {
+        return Some((ext, false));
     }
     if let Some(ext) = extension_from_url_path(url) {
         return Some((ext, true));
@@ -2984,17 +2991,7 @@ fn static_extension_for_lang_ext(ext: &str) -> Option<&'static str> {
 }
 }
 
-fn resolve_extension_from_content_type(content_type: &str) -> Option<&'static str> {
-    let lower = content_type.to_ascii_lowercase();
-    let media_type = lower
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .trim();
-
+fn extension_for_media_type(media_type: &str) -> Option<&'static str> {
     match media_type {
         "text/html"
         | "application/xhtml+xml"
@@ -3782,7 +3779,7 @@ mod tests {
             url: url.to_string(),
             content_type: "text/markdown".to_string(),
             extension: ".md".to_string(),
-            html_converted: false,
+            html_converted: None,
             fetched_at,
             download_truncated: false,
             downloaded_bytes: 4,
@@ -3905,7 +3902,7 @@ mod tests {
     #[test]
     fn extension_from_path_uses_parser_mapping() {
         let url = Url::parse("https://example.com/pkg/index.mjs").unwrap();
-        let (ext, from_path) = resolve_fetch_extension(&url, "text/javascript").unwrap();
+        let (ext, from_path) = resolve_fetch_extension(&url, Some("text/plain")).unwrap();
         assert_eq!(ext, ".mjs");
         assert!(from_path);
     }
@@ -3913,54 +3910,80 @@ mod tests {
     #[test]
     fn text_plain_rs_url_ignores_content_type_gate() {
         let url = Url::parse("https://raw.githubusercontent.com/o/r/main/lib.rs").unwrap();
-        let (ext, from_path) = resolve_fetch_extension(&url, "text/plain").unwrap();
+        let (ext, from_path) = resolve_fetch_extension(&url, Some("text/plain")).unwrap();
         assert_eq!(ext, ".rs");
         assert!(from_path);
     }
 
     #[test]
-    fn html_media_type_wins_over_source_suffix_and_invalidates_unconverted_cache() {
+    fn readable_media_type_wins_and_generic_or_unsupported_types_use_the_url_suffix() {
+        for (suffix, media_type, expected) in [
+            ("rs", Some("text/html"), (".html", false)),
+            ("md", Some("Text/HTML; charset=utf-8"), (".html", false)),
+            ("md", Some("application/json"), (".json", false)),
+            ("rs", Some("text/markdown"), (".md", false)),
+            ("rs", Some("text/plain; charset=utf-8"), (".rs", true)),
+            ("rs", Some("application/vnd.github.raw"), (".rs", true)),
+            ("md", Some("application/octet-stream"), (".md", true)),
+            ("md", None, (".md", true)),
+            ("ts", Some("video/mp2t"), (".ts", true)),
+            ("ts", Some("application/javascript"), (".js", false)),
+            ("js", Some("text/typescript"), (".ts", false)),
+        ] {
+            let url = Url::parse(&format!("https://example.com/source/fixture.{suffix}")).unwrap();
+            assert_eq!(
+                resolve_fetch_extension(&url, media_type),
+                Some(expected),
+                "{url}, {media_type:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_cache_rechecks_legacy_formats_against_the_media_type_and_conversion() {
         let storage = tempfile::tempdir().unwrap();
         fs::create_dir(cache_dir(storage.path())).unwrap();
-        for extension in [".rs", ".md"] {
-            let target = format!("https://example.com/source/fixture{extension}");
+        for (suffix, media_type, format, converted, expected_hit) in [
+            ("rs", "text/html", ".rs", None, false),
+            ("md", "text/html", ".md", None, false),
+            ("md", "application/json", ".md", None, false),
+            ("rs", "text/markdown", ".rs", None, false),
+            ("ts", "application/javascript", ".ts", None, false),
+            ("rs", "text/plain", ".rs", None, true),
+            ("ts", "video/mp2t", ".ts", None, true),
+            ("html", CONVERTED_MARKDOWN_CONTENT_TYPE, ".md", None, false),
+            (
+                "html",
+                CONVERTED_MARKDOWN_CONTENT_TYPE,
+                ".md",
+                Some(false),
+                true,
+            ),
+            ("html", "application/json", ".json", Some(false), true),
+            ("rs", "text/html", ".md", Some(true), true),
+            ("md", "text/html", ".md", Some(true), true),
+        ] {
+            let target = format!("https://example.com/source/fixture.{suffix}");
             let url = Url::parse(&target).unwrap();
             let hash = hash_url(&target);
             let meta_file = meta_path(storage.path(), &hash);
-            let mut meta = CacheMeta {
+            let meta = CacheMeta {
                 url: target,
-                content_type: "text/html; charset=utf-8".into(),
-                extension: extension.into(),
-                html_converted: false,
+                content_type: media_type.into(),
+                extension: format.into(),
+                html_converted: converted,
                 fetched_at: now_ms(),
                 download_truncated: false,
-                downloaded_bytes: 17,
-                total_bytes: Some(17),
+                downloaded_bytes: 3,
+                total_bytes: Some(3),
             };
-            fs::write(
-                content_path(storage.path(), &hash, extension),
-                "<h1>Old</h1>",
-            )
-            .unwrap();
-            fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
-            assert_eq!(
-                resolve_fetch_extension(&url, &meta.content_type),
-                Some((".html", false))
-            );
-            assert_eq!(
-                fresh_cached_path(storage.path(), &hash, &meta_file, &url).unwrap(),
-                None
-            );
-
-            meta.content_type = CONVERTED_MARKDOWN_CONTENT_TYPE.into();
-            meta.extension = ".md".into();
-            meta.html_converted = true;
-            let converted = content_path(storage.path(), &hash, ".md");
-            fs::write(&converted, "# New\n").unwrap();
+            let cached = content_path(storage.path(), &hash, format);
+            fs::write(&cached, "doc").unwrap();
             fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
             assert_eq!(
                 fresh_cached_path(storage.path(), &hash, &meta_file, &url).unwrap(),
-                Some(converted)
+                expected_hit.then_some(cached),
+                "{url}, {media_type}, {format}, converted={converted:?}",
             );
         }
     }
@@ -3968,7 +3991,7 @@ mod tests {
     #[test]
     fn extensionless_javascript_maps_to_js() {
         let url = Url::parse("https://cdn.example/bundle").unwrap();
-        let (ext, from_path) = resolve_fetch_extension(&url, "text/javascript").unwrap();
+        let (ext, from_path) = resolve_fetch_extension(&url, Some("text/javascript")).unwrap();
         assert_eq!(ext, ".js");
         assert!(!from_path);
     }
@@ -3976,14 +3999,14 @@ mod tests {
     #[test]
     fn extensionless_plain_stays_md() {
         let url = Url::parse("https://example.com/readme").unwrap();
-        let (ext, _) = resolve_fetch_extension(&url, "text/plain").unwrap();
+        let (ext, _) = resolve_fetch_extension(&url, Some("text/plain")).unwrap();
         assert_eq!(ext, ".md");
     }
 
     #[test]
     fn query_and_fragment_do_not_break_path_extension() {
         let url = Url::parse("https://example.com/src/file.ts?v=2#L10").unwrap();
-        let (ext, from_path) = resolve_fetch_extension(&url, "text/plain").unwrap();
+        let (ext, from_path) = resolve_fetch_extension(&url, Some("text/plain")).unwrap();
         assert_eq!(ext, ".ts");
         assert!(from_path);
     }
@@ -3992,7 +4015,7 @@ mod tests {
     fn percent_encoded_path_segment() {
         let url = Url::parse("https://example.com/foo%2Fbar.rs").unwrap();
         // path is /foo%2Fbar.rs - segment is foo%2Fbar.rs -> decode to foo/bar.rs -> ext rs
-        let (ext, _) = resolve_fetch_extension(&url, "text/plain").unwrap();
+        let (ext, _) = resolve_fetch_extension(&url, Some("text/plain")).unwrap();
         assert_eq!(ext, ".rs");
     }
 
@@ -4007,7 +4030,7 @@ mod tests {
     #[test]
     fn unsupported_pdf_still_errors_via_resolve() {
         let url = Url::parse("https://example.com/doc.pdf").unwrap();
-        assert!(resolve_fetch_extension(&url, "application/pdf").is_none());
+        assert!(resolve_fetch_extension(&url, Some("application/pdf")).is_none());
     }
 
     #[test]
