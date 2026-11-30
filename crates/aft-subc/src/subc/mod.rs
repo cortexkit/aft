@@ -13641,8 +13641,10 @@ pub(crate) mod test_support {
             crate::tools_test_support::install_deferred_inspect_stat_gate_for_test();
         let (mut first, _first_cancellation) =
             submit_deferred_inspect_setup(&executor, &root, &ctx, "subc-inspect-first");
+        // Bounds a hang only: on a loaded Windows runner the first inspect has
+        // taken over 1 s to reach the gate.
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("first inspect owns the root flight");
         let (mut second, second_cancellation) =
             submit_deferred_inspect_setup(&executor, &root, &ctx, "subc-inspect-second");
