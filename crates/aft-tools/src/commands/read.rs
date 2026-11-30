@@ -4655,8 +4655,11 @@ mod github_deferred_deadline_tests {
             response
         };
 
+        // The fixture fetcher answers at once. These waits only bound a hang;
+        // a slow hosted Windows runner has needed more than 5 s to start the
+        // read and write its cache row.
         let live = start(Ok(document))
-            .wait_until(std::time::Instant::now() + Duration::from_secs(5))
+            .wait_until(std::time::Instant::now() + Duration::from_secs(60))
             .unwrap();
         assert_response(live, GithubReadFreshness::Fetched, live_complete);
 
@@ -4674,10 +4677,10 @@ mod github_deferred_deadline_tests {
             start(Err(GithubReadError::FetchFailed("offline".into()))).into_parts();
         for cached in [
             receiver
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(60))
                 .unwrap()
                 .unwrap(),
-            late.answer(Duration::from_secs(1)).unwrap(),
+            late.answer(Duration::from_secs(60)).unwrap(),
         ] {
             let response =
                 assert_response(cached, GithubReadFreshness::CachedFallback, cached_complete);

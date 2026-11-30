@@ -9837,9 +9837,17 @@ mod tests {
             let expected = build(&legacy);
             let mut actual = build(&current);
             let root_and_shared = |process: &crate::memory::ProcessMemorySnapshot| {
+                // sqlite, embedding-model, and reusable-parser-pool bytes are
+                // process-wide and re-measured inside each
+                // `rollup_snapshot_with_shared` build (see
+                // `process_from_root_rollups`), so other test threads can change
+                // them between the two builds; compare without them. The
+                // parser-pool term is read here from each snapshot, the same
+                // number the production rollup added to `total_attributed_bytes`.
                 process.total_attributed_bytes
                     - process.sqlite.memory_used_bytes
                     - process.embedding_model_bytes
+                    - process.reusable_parser_pools.estimated_bytes.unwrap_or(0)
             };
             assert_eq!(
                 root_and_shared(&actual.process),

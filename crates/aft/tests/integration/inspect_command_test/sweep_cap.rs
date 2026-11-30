@@ -1,4 +1,5 @@
 use super::*;
+use aft::commands::inspect::handle_inspect_with_hang_budget_for_test;
 use lsp_types::request::HoverRequest;
 use lsp_types::{HoverParams, Position, TextDocumentIdentifier, TextDocumentPositionParams};
 
@@ -73,7 +74,7 @@ fn scoped_blocking_inspect_caps_the_files_it_opens() {
     for index in 0..1000 {
         write_file(&root, &format!("src/m{index:04}.rs"), "pub fn g() {}\n");
     }
-    let ctx = configured_context_with_diagnostics_timeout(&root, 40_000);
+    let ctx = configured_context(&root);
     configure_fake_rust_lsp(&ctx);
     let buffered = root.join("burst-ready");
     {
@@ -82,7 +83,21 @@ fn scoped_blocking_inspect_caps_the_files_it_opens() {
         lsp.set_extra_env("AFT_FAKE_LSP_OPEN_BURST_COUNT", "1000");
     }
     let response = thread::scope(|thread| {
-        let inspect = thread.spawn(|| scoped_diagnostics_inspect(&ctx, "inspect-sweep-cap", "src"));
+        let inspect = thread.spawn(|| {
+            let req = request(json!({
+                "id": "inspect-sweep-cap",
+                "command": "inspect",
+                "scope": "src",
+                "sections": "diagnostics",
+                "topK": 20,
+            }));
+            serde_json::to_value(handle_inspect_with_hang_budget_for_test(
+                &req,
+                &ctx,
+                Duration::from_secs(90),
+            ))
+            .expect("inspect response serializes")
+        });
         wait_for_path_event(&buffered, "fake analyzer to buffer 1,000 didOpen reports");
         let config = ctx.config().clone();
         {
@@ -90,6 +105,7 @@ fn scoped_blocking_inspect_caps_the_files_it_opens() {
             // the reader has ingested every publish by the time this returns.
             // Holding the manager lock rules out a concurrent drain.
             let mut lsp = ctx.lsp();
+            let pending_before = lsp.pending_event_count_for_test();
             let client = lsp.client_for_file_mut(&lib, &config).unwrap();
             client
                 .send_request::<HoverRequest>(HoverParams {
@@ -100,6 +116,11 @@ fn scoped_blocking_inspect_caps_the_files_it_opens() {
                     work_done_progress_params: Default::default(),
                 })
                 .expect("flush all buffered reports before releasing the manager lock");
+            assert_eq!(
+                lsp.pending_event_count_for_test(),
+                pending_before + 1_000,
+                "all didOpen reports must be queued together"
+            );
         }
         inspect.join().unwrap()
     });

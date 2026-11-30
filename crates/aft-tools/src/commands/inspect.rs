@@ -662,32 +662,22 @@ fn resolve_inspect_applicability(
     Ok(snapshot)
 }
 
-/// Test-only warm-path entry that preserves nonblocking diagnostics semantics
-/// while waiting on scanner completion events with the normal phase hang catch.
-/// Integration fixtures use it when their assertion is unrelated to the
-/// one-second interactive soft deadline.
-#[doc(hidden)]
-pub fn handle_inspect_warm_for_test(req: &RawRequest, ctx: &AppContext) -> Response {
-    let phase_log = InspectPhaseLog::for_request(req.id.clone());
-    handle_inspect_payload(
-        req,
-        ctx,
-        false,
-        false,
-        &[],
-        &[],
-        &[],
-        &[],
-        false,
-        Some(&phase_log),
-        None,
-        None,
-        None,
-        Vec::new(),
-    )
-}
+mod test_support;
+pub use test_support::handle_inspect_warm_for_test;
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::handle_inspect_with_hang_budget_for_test;
 
 pub fn handle_inspect_tool_call(req: &RawRequest, ctx: &AppContext) -> Response {
+    handle_inspect_tool_call_with_deadline(req, ctx, || {
+        InspectRequestDeadline::for_request(req, &ctx.config())
+    })
+}
+
+fn handle_inspect_tool_call_with_deadline(
+    req: &RawRequest,
+    ctx: &AppContext,
+    make_deadline: impl FnOnce() -> InspectRequestDeadline,
+) -> Response {
     if let Some(reason) = ctx.cache_unavailable_reason() {
         return Response::error(&req.id, crate::root_cache::CACHE_DIR_UNAVAILABLE, reason);
     }
@@ -696,7 +686,7 @@ pub fn handle_inspect_tool_call(req: &RawRequest, ctx: &AppContext) -> Response 
         ctx.disable_rust_cargo_for_worker();
     }
     let phase_log = InspectPhaseLog::for_request(req.id.clone());
-    let deadline = InspectRequestDeadline::for_request(req, &ctx.config());
+    let deadline = make_deadline();
     let snapshot = match inspect_preflight(req, ctx) {
         Ok(snapshot) => snapshot,
         Err(response) => {
