@@ -1,3 +1,20 @@
+//! The status barrier that decides when a finished rust-analyzer check's
+//! compiler results may be read as current. It is a heuristic, not proof.
+//!
+//! rust-analyzer (checked against 1.100) sends a check's `$/progress` END on
+//! its main loop and only then queues that check's remaining
+//! `publishDiagnostics` as jobs on a multi-threaded Worker pool, each of
+//! which sends its notification directly. No request proves that those
+//! earlier jobs have sent. After a matched END, AFT therefore sends
+//! `rust-analyzer/analyzerStatus`, which runs on the same Worker pool and
+//! replies through the main loop, and treats the check as current only
+//! [`FLYCHECK_PUBLISH_SETTLE`] after a successful reply. With one Worker the
+//! reply comes after those publishes; with several, a reply can overtake a
+//! publish. A false complete therefore still needs one Worker stalled between
+//! taking a publish job and sending it for longer than the whole status
+//! round trip plus the settle time. A successful reply says nothing about
+//! any particular file.
+
 use super::*;
 
 /// How soon a status request that found the writer's one-slot queue full is
@@ -33,9 +50,10 @@ impl RustCheckBarrier {
 }
 
 pub(super) fn is_worker_reply(response: &JsonRpcResponse) -> bool {
-    // rust-analyzer can answer from the main thread before its VFS is ready.
-    // That shortcut returns an empty string; the Worker handler always prints
-    // a workspace header, even with no workspace or document.
+    // rust-analyzer answers from the main thread, with an empty string,
+    // before its VFS is ready; only the Worker handler prints a workspace
+    // header (even with no workspace or document). Only a Worker reply took
+    // a turn on the Worker pool, so only it counts.
     response.error.is_none()
         && response
             .result
@@ -84,11 +102,8 @@ impl LspClient {
             return;
         }
 
-        // The flycheck END is sent on rust-analyzer's main thread before it
-        // queues any remaining publishes. analyzerStatus without a document
-        // does no file analysis and uses that same Worker queue. Its reply
-        // returns through the main loop, unlike publishes, which send directly.
-        // Multiple workers can still finish out of order, so settle after the reply.
+        // See the module documentation for what the reply does and does not
+        // establish.
         let id = RequestId::Int(self.next_id.fetch_add(1, Ordering::Relaxed));
         let request = Request::new(id.clone(), "rust-analyzer/analyzerStatus", Some(json!({})));
         let Ok(payload) = serde_json::to_string(&request) else {

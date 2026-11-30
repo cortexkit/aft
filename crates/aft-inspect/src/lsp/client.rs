@@ -192,9 +192,10 @@ pub fn rust_analyzer_capacity_refusals() -> u64 {
 /// quiescence, the results stay unknown (never clean) until a check runs.
 const WORKSPACE_CHECK_START_DEADLINE: Duration = Duration::from_secs(10);
 
-/// rust-analyzer can report the end of a check run just before it publishes
-/// the run's last diagnostics; callers keep reading events this long after
-/// the end.
+/// How long after the successful status reply that follows a check's END
+/// callers keep reading events before the check counts as current. A
+/// heuristic margin for a publish job still in flight on another Worker; see
+/// the `rust_check_barrier` module.
 pub(crate) const FLYCHECK_PUBLISH_SETTLE: Duration = Duration::from_millis(300);
 
 /// How long after a `textDocument/didSave` a rust-analyzer check run is
@@ -613,7 +614,8 @@ impl LspEventSender {
 /// readers send these payloads inside a private instance-stamped receipt.
 #[derive(Debug, Clone)]
 pub enum LspEvent {
-    /// A rust-analyzer Worker request issued after a check's progress end.
+    /// The reply to the `rust-analyzer/analyzerStatus` request AFT sends
+    /// after a check's progress END (see the `rust_check_barrier` module).
     RustCheckBarrier {
         server_kind: ServerKind,
         root: PathBuf,

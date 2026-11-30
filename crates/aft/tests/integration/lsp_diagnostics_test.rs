@@ -3472,7 +3472,9 @@ fn failed_rust_check_barrier_is_retried_once_without_a_new_check() {
     );
 }
 
-fn wait_for_rust_check_end(
+/// Wait until a check newer than `previous` has settled: it ended and its
+/// status reply arrived (see `test_support::completed_rust_check_ordinal`).
+fn wait_for_settled_rust_check(
     ctx: &AppContext,
     file: &std::path::Path,
     previous: u64,
@@ -3492,7 +3494,7 @@ fn wait_for_rust_check_end(
         }
         assert!(
             Instant::now() < deadline,
-            "no cargo check finished after check {previous}\nRust check timeline:\n{trace}"
+            "no check settled after check {previous}: cargo check did not finish, or its status reply failed\nRust check timeline:\n{trace}"
         );
         thread::sleep(Duration::from_millis(50));
     }
@@ -3555,7 +3557,7 @@ fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyze
         manager.ensure_file_open(&user, &config)
     })
     .expect("open use site before the write");
-    let clean_check = wait_for_rust_check_end(&ctx, &user, 0, &trace);
+    let clean_check = wait_for_settled_rust_check(&ctx, &user, 0, &trace);
 
     let req: RawRequest = serde_json::from_value(serde_json::json!({
         "id": "write-field-removal",
@@ -3569,7 +3571,7 @@ fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyze
 
     // Wait for a newer settled check; the client rejects a check that began
     // before the pending save. Readiness must not depend on the rustc error.
-    wait_for_rust_check_end(&ctx, &user, clean_check, &trace);
+    wait_for_settled_rust_check(&ctx, &user, clean_check, &trace);
     let after = lsp_diagnostics_for(&ctx, "diag-after-removal", &user);
     if std::env::var_os("AFT_TEST_DIAG").is_some() {
         eprintln!("Rust check timeline:\n{trace}Diagnostics after write: {after:#}");
