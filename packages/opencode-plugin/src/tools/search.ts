@@ -212,16 +212,9 @@ export function searchTools(ctx: PluginContext): Record<string, ToolDefinition> 
         throw new Error((response.message as string) || "grep failed");
       }
 
-      if (pathSplit && pathSplit.missing.length > 0) {
-        response.complete = false;
-      }
-
       const matches = Array.isArray(response.matches) ? response.matches : [];
       return {
-        output: appendSkippedSearchPaths(
-          typeof response.text === "string" ? response.text : "",
-          pathSplit?.missing ?? [],
-        ),
+        output: typeof response.text === "string" ? response.text : "",
         metadata: {
           matches: matches.length,
           ...(typeof response.total_matches === "number"

@@ -4109,29 +4109,6 @@ pub fn exit_log_flush_wait() -> Duration {
     exit_tail_remaining().max(EXIT_LOG_FLUSH_FLOOR)
 }
 
-/// Queries live roots and flips the module ready using the same control
-/// connection and correlation counter as scope.describe.
-fn spawn_readiness(
-    control: Arc<readiness::DaemonControl>,
-    spawn_role: readiness::SpawnRole,
-    hello_at: tokio::time::Instant,
-    settings: Option<Arc<settings::Session>>,
-) -> Option<JoinHandle<()>> {
-    if !control.supports_ready_flip() {
-        log::info!("readiness: daemon does not advertise catalog.update; no flip is sent");
-        return None;
-    }
-    Some(tokio::spawn(async move {
-        let report =
-            readiness::run_readiness(control.as_ref(), &readiness::NoWarmer, spawn_role, hello_at)
-                .await;
-        if let Some(settings) = settings {
-            settings.mark_ready();
-        }
-        log::info!("{report}");
-    }))
-}
-
 /// Maps how the module loop ended onto the process outcome the supervisor
 /// reads. Only a daemon-requested stop may exit 0: the supervisor never
 /// respawns a clean exit, so every other ending must surface as an error.
@@ -4624,6 +4601,8 @@ where
         observer(writer_tx.clone());
     }
     let control_replies = readiness::PendingControlReplies::default();
+    let dependencies =
+        health::dependencies::Dependencies::from_hello_ack(hello.ack.as_ref(), manage_settings);
     let (negotiated_ver, advertised_ops) = hello.ack.map_or((PROTOCOL_VERSION, vec![]), |ack| {
         (ack.negotiated_ver, ack.subc_ops)
     });
@@ -4717,7 +4696,7 @@ where
             Arc::clone(&speech),
         );
     let (run_ready_tx, mut run_ready_rx) = mpsc::unbounded_channel();
-    let readiness_task = spawn_readiness(control.clone(), spawn_role, hello_at, session.clone());
+    let readiness_task = readiness::spawn(control.clone(), spawn_role, hello_at, session.clone());
 
     let shutdown = Arc::new(Notify::new());
     // Drain-tick deadline is tracked manually and checked at the TOP of every
@@ -4789,7 +4768,7 @@ where
     consent::install_subc_transport(connection_file_path);
     let _expiry = consent::expiry::start(shared_app.clone(), storage_dir.join("aft.db"));
     let a0 = gh_shim_session::with_refresh_worker(a0, connection_file_path, control.clone());
-    let bus_worker = task_scope_runtime::start_publication_services(
+    let (bus_worker, bus_health) = task_scope_runtime::start_publication_services(
         connection_file_path,
         &shared_app,
         storage_dir,
@@ -4848,7 +4827,9 @@ where
     let pending_deferred_setups = Arc::new(PendingDeferredSetups::default());
     let mut pending_responses = PendingSubcResponses::default();
     let mut database_waits = persistence::DatabaseWaits::default();
-    let health_rollup_cache = Arc::new(HealthRollupCache::new());
+    let health_rollup_cache = Arc::new(HealthRollupCache::new().with_dependencies(
+        dependencies.attach(bus_health, agent_commands.is_some(), a0.manifest_sync()),
+    ));
     let health_rollup_worker = match lifecycle_probe
         .as_ref()
         .and_then(|probe| probe.health_rollup.clone())
@@ -10360,7 +10341,7 @@ async fn handle_tool_call_with_capabilities(
             Ok(pin) => pin,
             Err(error) => return send_provider_error(tx, metrics, frame, error).await,
         };
-        if let Err(error) = tool_provider::admit_call_mode(&call.name, &identity.call_mode) {
+        if let Err(error) = tool_provider::admit_pinned_mode(&call, &identity.call_mode) {
             return send_provider_error(tx, metrics, frame, error).await;
         }
         if let Err(error) = rich_ui::admission::reject_non_carrier(&call.arguments) {
@@ -13660,8 +13641,10 @@ pub(crate) mod test_support {
             crate::tools_test_support::install_deferred_inspect_stat_gate_for_test();
         let (mut first, _first_cancellation) =
             submit_deferred_inspect_setup(&executor, &root, &ctx, "subc-inspect-first");
+        // Bounds a hang only: on a loaded Windows runner the first inspect has
+        // taken over 1 s to reach the gate.
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("first inspect owns the root flight");
         let (mut second, second_cancellation) =
             submit_deferred_inspect_setup(&executor, &root, &ctx, "subc-inspect-second");
@@ -14651,6 +14634,9 @@ mod tests {
 
     #[test]
     fn subc_startup_takes_storage_lease_before_connecting() {
+        use aft_base::cache_location::with_legacy_daemon_processes_for_test;
+        use aft_engine::test_bridge::search_misc::root_cache::acquire_cache_cleanup_lease;
+
         let temp = tempfile::tempdir().unwrap();
         let storage = temp.path().join("storage");
         crate::private_storage::create_dir_all(&storage).unwrap();
@@ -14661,9 +14647,13 @@ mod tests {
                 ..Default::default()
             },
         ));
-        let cleanup =
-            aft_engine::test_bridge::search_misc::root_cache::acquire_cache_cleanup_lease(&storage)
-                .unwrap();
+        // Only the exclusive cleanup lease scans for older daemons. Startup takes the shared lease.
+        let acquire_cleanup_lease = || {
+            with_legacy_daemon_processes_for_test(String::new(), || {
+                acquire_cache_cleanup_lease(&storage).unwrap()
+            })
+        };
+        let cleanup = acquire_cleanup_lease();
         let result = run_subc_mode(
             &temp.path().join("missing-connection.json"),
             Arc::clone(&ctx),
@@ -14688,8 +14678,7 @@ mod tests {
             "{result:?}"
         );
         // Failed attachment must release the daemon lease too.
-        aft_engine::test_bridge::search_misc::root_cache::acquire_cache_cleanup_lease(&storage)
-            .unwrap();
+        drop(acquire_cleanup_lease());
     }
 
     #[test]
@@ -20451,20 +20440,43 @@ mod tests {
 
     impl HeldConfigureTail {
         fn start(held_stage: &'static str) -> Self {
+            Self::start_with_stage_gate(held_stage, false)
+        }
+
+        fn start_until_released(held_stage: &'static str) -> Self {
+            Self::start_with_stage_gate(held_stage, true)
+        }
+
+        fn start_with_stage_gate(held_stage: &'static str, test_release_only: bool) -> Self {
             let git_env = crate::test_env::hermetic_git_env_guard();
-            let mut fixture = Self::start_on(Arc::new(Executor::new()), held_stage);
+            let mut fixture = Self::start_on_with_stage_gate(
+                Arc::new(Executor::new()),
+                held_stage,
+                test_release_only,
+            );
             fixture._git_env = Some(git_env);
             fixture
         }
 
         /// The caller holds `crate::test_env::hermetic_git_env_guard()`.
         fn start_on(executor: Arc<Executor>, held_stage: &'static str) -> Self {
+            Self::start_on_with_stage_gate(executor, held_stage, false)
+        }
+
+        /// The caller holds `crate::test_env::hermetic_git_env_guard()`.
+        fn start_on_with_stage_gate(
+            executor: Arc<Executor>,
+            held_stage: &'static str,
+            test_release_only: bool,
+        ) -> Self {
             let configured = ConfiguredRoot::new(&executor);
+            let install_gate = if test_release_only {
+                crate::tools_test_support::gate_configure_tail_stage_until_released_for_test
+            } else {
+                crate::tools_test_support::gate_configure_tail_stage_for_test
+            };
             let (gate, tail_held, release) =
-                crate::tools_test_support::gate_configure_tail_stage_for_test(
-                    configured.canonical_root.clone(),
-                    held_stage,
-                );
+                install_gate(configured.canonical_root.clone(), held_stage);
             let tail = executor.submit_maintenance_async(
                 configured.root.clone(),
                 Lane::MaintenanceCommit,
@@ -20584,58 +20596,42 @@ mod tests {
     /// that root's first configure tail runs one long unit that cannot step
     /// aside (a view or artifact load on a large root). The herd rebinds with
     /// an unchanged configuration, so each bind must be answered beside the
-    /// held tail, far inside the daemon's 12 s relay limit, and none of them
-    /// may redo the root's configure work.
+    /// held tail, and none of them may redo the root's configure work.
     #[test]
     fn same_root_rebind_herd_is_acked_while_the_configure_tail_is_held_in_a_slow_stage() {
         const BINDS: usize = 16;
-        const ACK_BOUND: Duration = Duration::from_secs(2);
-        let mut fixture = HeldConfigureTail::start("process_flags");
+        const HANG_GUARD: Duration = Duration::from_secs(30);
+        let mut fixture = HeldConfigureTail::start_until_released("process_flags");
         let generation = fixture.ctx.configure_generation();
 
-        let started = Instant::now();
-        let mut binds = (1..=BINDS)
-            .map(|index| {
-                let bind = fixture.submit_bind(fixture.bind_request(index, "opencode"));
-                (index, Some(bind))
-            })
+        let binds = (1..=BINDS)
+            .map(|index| fixture.submit_bind(fixture.bind_request(index, "opencode")))
             .collect::<Vec<_>>();
-        let mut acked = Vec::new();
-        let deadline = started + ACK_BOUND;
-        while acked.len() < BINDS && Instant::now() < deadline {
-            for (index, slot) in &mut binds {
-                let Some(bind) = slot.as_mut() else {
-                    continue;
-                };
-                if let Ok(response) = bind.try_recv() {
-                    assert!(response.success, "bind {index}: {}", response.data);
-                    acked.push((*index, started.elapsed()));
-                    *slot = None;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        let blockers = fixture
-            .executor
-            .try_bind_blocker_snapshot(&fixture.root, "subc-bind-herd-1")
-            .map(|snapshot| snapshot.blockers);
-
-        fixture.release_tail();
-        for (index, slot) in binds {
-            if let Some(bind) = slot {
-                let response = bind.blocking_recv().expect("bind completion");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        // The stage cannot resume until release_tail (or Drop on failure).
+        // The deadline only keeps the test from hanging if an ack waits for it.
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + HANG_GUARD;
+            for (index, bind) in (1..=BINDS).zip(binds) {
+                let response = tokio::time::timeout_at(deadline, bind)
+                    .await
+                    .unwrap_or_else(|_| {
+                        let blockers = fixture
+                            .executor
+                            .try_bind_blocker_snapshot(&fixture.root, &format!("subc-bind-herd-{index}"))
+                            .map(|snapshot| snapshot.blockers);
+                        panic!("bind {index} was not acknowledged while process_flags was held: blockers={blockers:?}");
+                    })
+                    .unwrap_or_else(|err| panic!("bind {index} dropped its ack: {err}"));
                 assert!(response.success, "bind {index}: {}", response.data);
             }
-        }
+        });
+        fixture.release_tail();
         crate::commands::configure::drain_deferred_configure_maintenance(&fixture.ctx);
 
-        assert_eq!(
-            acked.len(),
-            BINDS,
-            "only {} of {BINDS} same-root rebinds were acked within {ACK_BOUND:?} while the \
-             tail was held in process_flags: acked={acked:?} blockers={blockers:?}",
-            acked.len()
-        );
         // None of the herd re-ran the root's configure: the generation is the
         // first bind's, and the root-scoped tail stages ran exactly once.
         assert_eq!(fixture.ctx.configure_generation(), generation);

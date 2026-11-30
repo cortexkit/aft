@@ -8,6 +8,7 @@ struct Fixture {
     manifest: Manifest,
     _env: Vec<Env>,
     _guard: crate::test_env::GhShimStateGuard,
+    _config: crate::gh_shim::user_config::fixture::OptIn,
 }
 
 impl Fixture {
@@ -52,6 +53,7 @@ impl Fixture {
             manifest,
             _env: env,
             _guard: guard,
+            _config: crate::gh_shim::user_config::fixture::OptIn::new(),
         }
     }
 

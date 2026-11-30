@@ -872,6 +872,7 @@ pub(crate) fn anchored_candidate_files(
     search_root: &Path,
     retained_runs: &[String],
     include_tests: bool,
+    in_folder: &dyn Fn(&Path) -> bool,
 ) -> io::Result<Vec<PathBuf>> {
     if retained_runs.is_empty() {
         return Ok(Vec::new());
@@ -887,6 +888,7 @@ pub(crate) fn anchored_candidate_files(
     Ok(candidates
         .iter()
         .map(|relative| text.absolute(relative))
+        .filter(|path| in_folder(path))
         .filter(|path| {
             std::fs::canonicalize(path)
                 .unwrap_or_else(|_| path.clone())

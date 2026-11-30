@@ -1989,21 +1989,19 @@ fn build_native_profile(
                 shell_read_deny.extend(git_policy.hooks.iter().cloned());
             }
         }
-        let storage = ctx.storage_dir();
-        let mut managed_paths = Vec::new();
-        if ctx.config().github.shim {
-            managed_paths.push(crate::pinned_executable::shims_dir(&storage));
-            managed_paths.push(crate::agent_child_env::shim_binary(&ctx.config())?);
-        }
-        if ctx.config().git.co_author != "off" {
-            managed_paths.push(crate::agent_child_env::managed_git_hooks_dir(&storage));
-            if ctx.config().git.co_author == "auto" {
-                managed_paths.push(crate::agent_child_env::shim_binary(&ctx.config())?);
-            }
-        }
-        // Governance injection materializes these before resolving a spawn.
-        // Do not grant a missing shim directory or a broad binary parent.
+        let mut managed_paths = crate::agent_child_env::managed_sandbox_paths(
+            &ctx.config(),
+            &ctx.storage_dir(),
+            jailed,
+        )?;
         managed_paths.retain(|path| profile_candidate_exists(path));
+        // Workers get the managed shim even if config-based read grants omit it.
+        if jailed {
+            policy
+                .private_stores
+                .read_allow
+                .extend(managed_paths.iter().cloned());
+        }
         shell_write_deny.extend(managed_paths);
 
         let mut cache_roots = vec![
@@ -5268,7 +5266,7 @@ fn compute_linux_profile(
 }
 
 #[cfg(target_os = "linux")]
-fn add_linux_payload_read_grants(
+pub(crate) fn add_linux_payload_read_grants(
     profile: &mut SandboxProfile,
     payload_grants: &[PathBuf],
 ) -> Result<(), String> {
@@ -6298,15 +6296,10 @@ fn isolated_environment_for_plan(
                 &mut environment,
             );
             #[cfg(target_os = "macos")]
-            if profile.temp_dir.join(".worker-bin/mktemp").is_file() {
-                let mut paths = vec![profile.temp_dir.join(".worker-bin")];
-                if let Some(path) = environment.get(OsStr::new("PATH")) {
-                    paths.extend(std::env::split_paths(path));
-                }
-                if let Ok(path) = std::env::join_paths(paths) {
-                    environment.insert(OsString::from("PATH"), path);
-                }
-            }
+            crate::agent_child_env::worker_shell::add_task_mktemp_path(
+                &mut environment,
+                &profile.temp_dir,
+            );
             // RUSTC_WRAPPER was emptied to disable out-of-sandbox compile servers.
             // Restore only the direct launcher whose executable this profile
             // resolved from operator config and explicitly made read-only.

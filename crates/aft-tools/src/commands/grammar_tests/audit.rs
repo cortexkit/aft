@@ -1023,7 +1023,7 @@ fn publication_retry() {
     replace_polled(&f.dir, "clock", "30000");
     publication.wait_entered();
     assert_eq!(f.registry.request_count(), 2);
-    let low = crate::disk_floor::set_free_space_for_test(&f.storage, 1 << 30, 1 << 40);
+    let low = aft_base::disk_floor::set_free_space_for_test(&f.storage, 1 << 30, 1 << 40);
     drop(publication);
     runtime.wait_for_memory_profile_idle_for_test();
     assert!(runtime.checkout().has_unpublished_grammar_changes());
@@ -1131,7 +1131,7 @@ fn todos_during_publication(deferred: bool) {
     replace_polled(&f.dir, "clock", "30000");
     publication.wait_entered();
     let publication = if deferred {
-        let low = crate::disk_floor::set_free_space_for_test(&f.storage, 1 << 30, 1 << 40);
+        let low = aft_base::disk_floor::set_free_space_for_test(&f.storage, 1 << 30, 1 << 40);
         drop(publication);
         runtime.wait_for_memory_profile_idle_for_test();
         (None, Some(low))
@@ -1451,27 +1451,30 @@ isolated!(
         subscription.wait_entered();
         drop(forced);
         drop(subscription);
-        until(
-            || {
-                failed
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    .then_some(())
-            },
-            "first reread did not reach injected failure",
-        );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        failed.wait_entered();
+        // Arm the reread gate before releasing the injected failure, so only
+        // a later attempt can reach it.
+        let retry = test_gates::hold(&f.root, test_gates::Point::GrammarRetryRead);
+        drop(failed);
+        retry.wait_entered();
+        drop(retry);
+
+        let checkout = runtime.checkout();
+        let mut generation = checkout.readiness_generation();
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if runtime.view().is_some_and(|view| {
+            if checkout.view().is_some_and(|view| {
                 view.current_state().skipped_parses().is_empty()
-                    && !runtime.checkout().has_unpublished_grammar_changes()
+                    && !checkout.has_unpublished_grammar_changes()
             }) {
                 break;
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
-                Instant::now() < deadline,
-                "already-ready subscription lost its retry driver"
+                !remaining.is_zero(),
+                "retried grammar reread was not published"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            checkout.wait_for_readiness_change(&mut generation, remaining);
         }
     }
 );

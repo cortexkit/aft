@@ -30,9 +30,10 @@
         "walk"
       ],
       "narrow": [
-        "path"
+        "path",
+        "pattern"
       ]
     }
   },
-  "text": "≥0 files matching **/*.rs\n\nshown 0 of ≥0 files (walk) · narrow: path"
+  "text": "≥0 files matching **/*.rs\n\nshown 0 of ≥0 files (walk) · narrow: path, pattern"
 }

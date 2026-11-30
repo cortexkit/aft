@@ -2714,6 +2714,15 @@ fn handle_configure_inner(
     }
     ctx.begin_configure_ack_step("source_tracking");
     if !recovery {
+        next_config.user_formatting = match bind_config.as_ref() {
+            Some(snapshot) if snapshot.daemon_managed() => {
+                snapshot.resolved().user_formatting.clone()
+            }
+            _ => crate::config::UserFormatting::resolve(
+                tiers.iter().find(|tier| tier.tier == "user"),
+                Some(&harness),
+            ),
+        };
         let sources = if let Some(snapshot) = bind_config.as_ref() {
             snapshot.sources(&next_config)
         } else {
@@ -3183,6 +3192,7 @@ fn handle_configure_inner(
         && !ctx.database_runtime_failed()
         && !ctx.artifact_identity_provisional()
         && current_fingerprint.as_ref() == Some(&requested_fingerprint)
+        && previous_config.user_formatting == next_config.user_formatting
         && ctx.configure_warm_key_matches(&preflight_warm_key)
         && ctx.is_worktree_bridge() == is_worktree_bridge
         && ctx.git_common_dir() == git_common_dir
@@ -4384,6 +4394,7 @@ struct ConfigureTailStageGate {
     stage: &'static str,
     reached: crossbeam_channel::Sender<()>,
     release: crossbeam_channel::Receiver<()>,
+    test_release_only: bool,
     worker: Option<(thread::JoinHandle<()>, crossbeam_channel::Receiver<()>)>,
 }
 
@@ -4445,11 +4456,33 @@ impl Drop for ConfigureTailStageGateGuard {
 pub fn gate_configure_tail_stage_for_test(
     root: PathBuf,
     stage: &'static str,
-) -> (
+) -> ConfigureTailStageGateChannels {
+    install_configure_tail_stage_gate(root, stage, false)
+}
+
+/// Like [`gate_configure_tail_stage_for_test`], but without the fallback timer.
+/// Use a drop guard to release the tail if the test fails.
+#[cfg(any(test, feature = "test-support"))]
+pub fn gate_configure_tail_stage_until_released_for_test(
+    root: PathBuf,
+    stage: &'static str,
+) -> ConfigureTailStageGateChannels {
+    install_configure_tail_stage_gate(root, stage, true)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+type ConfigureTailStageGateChannels = (
     ConfigureTailStageGateGuard,
     crossbeam_channel::Receiver<()>,
     crossbeam_channel::Sender<()>,
-) {
+);
+
+#[cfg(any(test, feature = "test-support"))]
+fn install_configure_tail_stage_gate(
+    root: PathBuf,
+    stage: &'static str,
+    test_release_only: bool,
+) -> ConfigureTailStageGateChannels {
     let (reached_tx, reached_rx) = crossbeam_channel::bounded(1);
     let (release_tx, release_rx) = crossbeam_channel::bounded(1);
     configure_tail_stage_gates()
@@ -4460,6 +4493,7 @@ pub fn gate_configure_tail_stage_for_test(
             stage,
             reached: reached_tx,
             release: release_rx,
+            test_release_only,
             worker: None,
         });
     (ConfigureTailStageGateGuard { root }, reached_rx, release_tx)
@@ -4471,9 +4505,8 @@ fn wait_on_configure_tail_stage_gate_for_test(root: &Path, stage: ConfigureMaint
 }
 
 /// Holds the caller while a test gate for `root` and `label` is installed:
-/// signals that the gate was reached, then waits for the release. With
-/// `test_release_only`, only the test may release it; otherwise a 60 s timer
-/// also does, so a failed test never leaves a worker parked for good.
+/// signals that the gate was reached, then waits for the release. Unless the
+/// gate or the caller requires explicit release, a 60 s timer also releases it.
 #[cfg(any(test, feature = "test-support"))]
 fn wait_on_configure_tail_gate_for_test(root: &Path, label: &str, test_release_only: bool) {
     let gate = configure_tail_stage_gates()
@@ -4481,12 +4514,16 @@ fn wait_on_configure_tail_gate_for_test(root: &Path, label: &str, test_release_o
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|gate| gate.root == root && gate.stage == label)
-        .map(|gate| (gate.reached.clone(), gate.release.clone()));
-    if let Some((reached, release)) = gate {
+        .map(|gate| {
+            (
+                gate.reached.clone(),
+                gate.release.clone(),
+                gate.test_release_only,
+            )
+        });
+    if let Some((reached, release, gate_requires_release)) = gate {
         let _ = reached.try_send(());
-        if test_release_only {
-            // Only the test may release the sweep: a timer must not let an
-            // admission reply pass after the supposedly held worker resumes.
+        if test_release_only || gate_requires_release {
             let _ = release.recv();
         } else {
             let _ = release.recv_timeout(Duration::from_secs(60));

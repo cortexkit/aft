@@ -645,7 +645,6 @@ pub fn run_diagnostics_category(
                 row.provisional |= uncovered.contains(&row.diagnostic.file);
             }
         }
-        let saved_file_count = collection.saved_files.len();
         let saved_files = collection.saved_files.clone();
         let mut payload = collection.into_payload(snapshot);
         // File inventory is independent of analysis: warm collection performs
@@ -653,20 +652,29 @@ pub fn run_diagnostics_category(
         // a count. Keep uncovered files from being mistaken for an empty scope.
         payload["scope_files"] = serde_json::json!(candidates.files.len());
         if let Some(sweep) = sweep.as_mut() {
-            // Files with authoritative diagnostics, counted the same way the
-            // gap list is built, so the coverage line and the gap lines
-            // cannot disagree about how many scoped files were covered.
-            let authoritative = sweep
+            // Include scoped files the sweep skipped because they had saved
+            // results. A check that finishes during the sweep can cover a file
+            // in both sets; the union counts that file once.
+            let eligible = sweep
                 .eligible_files
                 .iter()
                 .chain(saved_files.iter())
+                .collect::<HashSet<_>>();
+            let not_examined = sweep
+                .not_examined
+                .keys()
+                .filter(|file| !saved_files.contains(*file))
+                .count();
+            let authoritative = eligible
+                .iter()
+                .copied()
                 .filter(|file| !uncovered.contains(*file))
                 .count();
             payload["coverage"] = serde_json::json!({
-                "files": sweep.eligible + saved_file_count,
-                "examined": sweep.examined + saved_file_count,
+                "files": eligible.len(),
+                "examined": eligible.len() - not_examined,
                 "authoritative": authoritative,
-                "not_examined": sweep.not_examined.len(),
+                "not_examined": not_examined,
                 "file_cap": SCOPED_SWEEP_FILE_CAP,
             });
             sweep.close_opened(ctx);
@@ -1179,9 +1187,21 @@ impl DiagnosticsCollection {
         }
         let manager = ctx.lsp_manager();
         let active: HashSet<ServerKey> = manager.lock().active_server_keys().into_iter().collect();
+        let failed_pulls = sweep
+            .into_iter()
+            .flat_map(|sweep| {
+                sweep
+                    .requested_reports
+                    .iter()
+                    .filter_map(|((file, _), result)| result.is_err().then_some(file))
+                    .chain(&sweep.failed_rust_pulls)
+            })
+            .collect::<HashSet<_>>();
         let mut tsconfig_membership = TsconfigMembershipCache::new();
         for file in candidates {
-            if self.saved_files.contains(file) {
+            // A saved compiler check can cover a file the sweep skipped, but
+            // it does not answer a failed language-server diagnostics pull for that file.
+            if self.saved_files.contains(file) && !failed_pulls.contains(file) {
                 continue;
             }
             let coverage = if !file.starts_with(&snapshot.project_root)
@@ -1429,10 +1449,14 @@ impl DiagnosticsCollection {
     }
 
     fn into_payload(mut self, snapshot: &InspectSnapshot) -> Value {
-        // Preserve provisional rows only for a timed-out wait. They explain
-        // what the producer has published so far, but cannot certify totals.
-        self.diagnostics
-            .retain(|diagnostic| !diagnostic.provisional || !self.indexing_gaps.is_empty());
+        // Provisional rows, collected while the server was still warming up, explain a timed-out wait. Saved compiler rows still
+        // explain the compiler result when a native pull left the file unknown.
+        // Neither certifies the totals for an uncovered file.
+        self.diagnostics.retain(|diagnostic| {
+            !diagnostic.provisional
+                || !self.indexing_gaps.is_empty()
+                || self.saved_files.contains(&diagnostic.diagnostic.file)
+        });
         self.diagnostics
             .append(&mut self.uncertified_compiler_reports);
         self.sort_and_dedup();

@@ -1,0 +1,529 @@
+use super::*;
+use parking_lot::{Condvar, Mutex};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
+
+/// Clock difference allowed between filesystem change times and the system clock.
+const CLOCK_SLACK: Duration = Duration::from_secs(2);
+// Cap the entries inspected and leave room in the I/O budget for two walks:
+// a recent file may need a second one if the first was already in progress.
+const WALK_ENTRY_LIMIT: usize = 20_000;
+const WALK_TIME_LIMIT: Duration = Duration::from_secs(2);
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(15);
+
+static WORKER: OnceLock<Arc<IndexWorker>> = OnceLock::new();
+
+pub(super) fn register(
+    trees: impl IntoIterator<Item = PathBuf>,
+    data_roots: impl IntoIterator<Item = PathBuf>,
+) {
+    WORKER
+        .get_or_init(|| {
+            let worker = Arc::new(IndexWorker::default());
+            let background = Arc::clone(&worker);
+            if let Err(error) = std::thread::Builder::new()
+                .name("aft-protected-file-index".into())
+                .spawn(move || {
+                    while background
+                        .run_one(|roots| Index::build(roots, WALK_ENTRY_LIMIT, WALK_TIME_LIMIT))
+                    {
+                    }
+                })
+            {
+                worker.stop();
+                log::warn!("[aft] could not start the protected-file index worker: {error}");
+            }
+            worker
+        })
+        .register(trees, data_roots);
+}
+
+pub(super) fn check(path: &Path, metadata: &Metadata, at: Option<Instant>) -> io::Result<()> {
+    WORKER
+        .get()
+        .map_or(Ok(()), |worker| worker.check(path, metadata, at))
+}
+
+#[derive(Default)]
+struct IndexWorker {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    roots: Arc<Roots>,
+    // Results from an older root set may not answer opens in the new one.
+    generation: u64,
+    index: Option<(u64, Index)>,
+    building: bool,
+    next_build: Option<Instant>,
+    retry_delay: Option<Duration>,
+    stopped: bool,
+    #[cfg(test)]
+    waiting_opens: usize,
+}
+
+impl State {
+    fn schedule_retry(&mut self, now: Instant) {
+        let delay = self.retry_delay.unwrap_or(FIRST_RETRY_DELAY);
+        self.next_build = Some(now + delay);
+        self.retry_delay = Some((delay * 2).min(MAX_RETRY_DELAY));
+    }
+}
+
+struct BuildGuard<'a> {
+    worker: &'a IndexWorker,
+    generation: u64,
+    root_count: usize,
+    started: Instant,
+    index: Option<Index>,
+}
+
+impl Drop for BuildGuard<'_> {
+    fn drop(&mut self) {
+        let index = self.index.take().unwrap_or_else(|| Index {
+            built_at: SystemTime::now(),
+            walk_started: self.started,
+            stopped: Some(WalkStop::Panicked),
+            examined: 0,
+            entries: HashMap::new(),
+        });
+        self.worker.publish(self.generation, self.root_count, index);
+    }
+}
+
+impl IndexWorker {
+    fn register(
+        &self,
+        trees: impl IntoIterator<Item = PathBuf>,
+        data_roots: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let mut state = self.state.lock();
+        if Arc::make_mut(&mut state.roots).extend(trees, data_roots) {
+            state.generation += 1;
+            state.retry_delay = None;
+            state.next_build = Some(Instant::now());
+            self.changed.notify_all();
+        }
+    }
+
+    fn stop(&self) {
+        self.state.lock().stopped = true;
+        self.changed.notify_all();
+    }
+
+    /// Wait for the next scheduled walk and publish its result. Only the worker
+    /// calls this; neither the walk nor its logging holds the state lock.
+    fn run_one(&self, build: impl FnOnce(&Roots) -> Index) -> bool {
+        let mut state = self.state.lock();
+        let (generation, roots) = loop {
+            if state.stopped {
+                return false;
+            }
+            if let Some(at) = state.next_build {
+                if Instant::now() >= at {
+                    state.next_build = None;
+                    state.building = true;
+                    break (state.generation, state.roots.clone());
+                }
+                self.changed.wait_until(&mut state, at);
+            } else {
+                self.changed.wait(&mut state);
+            }
+        };
+        drop(state);
+
+        let mut guard = BuildGuard {
+            worker: self,
+            generation,
+            root_count: roots.trees.len() + roots.data_roots.len(),
+            started: Instant::now(),
+            index: None,
+        };
+        // After a panic, publish an incomplete walk and let the same worker retry.
+        guard.index = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&roots))).ok();
+        true
+    }
+
+    fn publish(&self, generation: u64, root_count: usize, index: Index) {
+        let elapsed = index.walk_started.elapsed();
+        let stopped = index.stopped;
+        let examined = index.examined;
+        let entries = index.entries.len();
+
+        let mut state = self.state.lock();
+        state.building = false;
+        if state.generation == generation {
+            if stopped.is_some() {
+                state.schedule_retry(Instant::now());
+            } else {
+                state.retry_delay = None;
+            }
+            let old = state.index.replace((generation, index));
+            self.changed.notify_all();
+            drop(state);
+            drop(old);
+        } else {
+            // A root was added during the walk. Registration already scheduled
+            // a new one; do not publish a verdict or defer it with a retry.
+            self.changed.notify_all();
+            drop(state);
+        }
+
+        if let Some(reason) = stopped {
+            log::warn!(
+                "[aft] protected-file index stopped ({reason}) after admitting {examined} entries across {root_count} roots in {elapsed:?}; unknown multi-link files are refused until a complete walk"
+            );
+        } else {
+            log::debug!(
+                "[aft] protected-file index recorded {entries} multi-link identities after admitting {examined} entries across {root_count} roots in {elapsed:?}"
+            );
+        }
+    }
+
+    fn check(&self, path: &Path, metadata: &Metadata, at: Option<Instant>) -> io::Result<()> {
+        if metadata.nlink() <= 1 {
+            return Ok(());
+        }
+        let observed = Instant::now();
+        let deadline = crate::bounded_io::content_open_deadline(at);
+        let identity = (metadata.dev(), metadata.ino());
+        let changed = change_time(metadata);
+        let mut state = self.state.lock();
+        let verdict = loop {
+            if state.generation == 0 {
+                return Ok(());
+            }
+            if state.stopped {
+                break Some(None);
+            }
+            if let Some((_, index)) = state.index.as_ref().filter(|(g, _)| *g == state.generation) {
+                // A walk started before the handle was statted may already
+                // have passed a newly linked protected file. A later walk
+                // covers the change even if the file is still within the slack.
+                let ready = if index.stopped.is_none() {
+                    index.predates(changed) || index.walk_started > observed
+                } else {
+                    !state.building
+                };
+                if ready {
+                    break index.verdict(identity);
+                }
+            }
+            if Instant::now() >= deadline {
+                break Some(None);
+            }
+            if !state.building && state.next_build.is_none() {
+                state.next_build = Some(Instant::now());
+                self.changed.notify_all();
+            }
+            #[cfg(test)]
+            {
+                state.waiting_opens += 1;
+                self.changed.notify_all();
+            }
+            self.changed.wait_until(&mut state, deadline);
+            #[cfg(test)]
+            {
+                state.waiting_opens -= 1;
+            }
+            if Instant::now() >= deadline {
+                break Some(None);
+            }
+        };
+        let Some(protected) = verdict else {
+            return Ok(());
+        };
+        let roots = Arc::clone(&state.roots);
+        drop(state);
+        if is_protected_location(path, &roots) {
+            Ok(())
+        } else {
+            Err(refusal(path, protected))
+        }
+    }
+}
+
+fn change_time(metadata: &Metadata) -> SystemTime {
+    match (
+        u64::try_from(metadata.ctime()),
+        u32::try_from(metadata.ctime_nsec()),
+    ) {
+        (Ok(seconds), Ok(nanos)) => {
+            SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos.min(999_999_999))
+        }
+        // A change time before 1970 is long before any index build.
+        _ => SystemTime::UNIX_EPOCH,
+    }
+}
+
+pub(super) struct Index {
+    built_at: SystemTime,
+    walk_started: Instant,
+    stopped: Option<WalkStop>,
+    examined: usize,
+    entries: HashMap<(u64, u64), PathBuf>,
+}
+
+impl Index {
+    pub(super) fn build(roots: &Roots, entry_limit: usize, time_limit: Duration) -> Self {
+        let walk_started = Instant::now();
+        let built_at = SystemTime::now();
+        let mut walk = Walk {
+            entries: HashMap::new(),
+            examined: 0,
+            stopped: None,
+            entry_limit,
+            deadline: walk_started + time_limit,
+            // SAFETY: geteuid has no arguments and does not access caller memory.
+            euid: unsafe { libc::geteuid() },
+        };
+        for tree in &roots.trees {
+            walk.tree(tree, tree);
+        }
+        for root in &roots.data_roots {
+            walk.data_root(root);
+        }
+        // The last filesystem call can itself run past the limit.
+        walk.time_remaining();
+        Self {
+            built_at,
+            walk_started,
+            stopped: walk.stopped,
+            examined: walk.examined,
+            entries: walk.entries,
+        }
+    }
+
+    fn predates(&self, changed: SystemTime) -> bool {
+        changed
+            .checked_add(CLOCK_SLACK)
+            .is_some_and(|changed| changed < self.built_at)
+    }
+
+    /// `Some` when the file must be refused, with the protected name when
+    /// known. An incomplete walk cannot clear an unknown multi-link file.
+    pub(super) fn verdict(&self, identity: (u64, u64)) -> Option<Option<PathBuf>> {
+        if let Some(protected) = self.entries.get(&identity) {
+            return Some(Some(protected.clone()));
+        }
+        self.stopped.is_some().then_some(None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn summary(&self) -> (bool, usize) {
+        (self.stopped.is_none(), self.examined)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalkStop {
+    EntryCap,
+    TimeLimit,
+    Panicked,
+    UnreadableDirectory,
+    UnresolvedRoot,
+}
+
+impl std::fmt::Display for WalkStop {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::EntryCap => "entry cap",
+            Self::TimeLimit => "time limit",
+            Self::Panicked => "walker panicked",
+            Self::UnreadableDirectory => "unreadable owned directory",
+            Self::UnresolvedRoot => "unresolved symlink root",
+        })
+    }
+}
+
+struct Walk {
+    entries: HashMap<(u64, u64), PathBuf>,
+    examined: usize,
+    stopped: Option<WalkStop>,
+    entry_limit: usize,
+    deadline: Instant,
+    euid: u32,
+}
+
+impl Walk {
+    fn time_remaining(&mut self) -> bool {
+        if self.stopped.is_some() {
+            return false;
+        }
+        if Instant::now() >= self.deadline {
+            self.stopped = Some(WalkStop::TimeLimit);
+            return false;
+        }
+        true
+    }
+
+    /// Count one more entry, or stop the walk at its bound.
+    fn admit(&mut self) -> bool {
+        if !self.time_remaining() {
+            return false;
+        }
+        if self.examined >= self.entry_limit {
+            self.stopped = Some(WalkStop::EntryCap);
+            return false;
+        }
+        self.examined += 1;
+        true
+    }
+
+    /// Record a multi-link regular file. Only `lstat` is used, so no
+    /// protected file (a live database included) is ever opened.
+    fn note(&mut self, path: &Path, metadata: &Metadata, root: &Path, protected_root: &Path) {
+        if metadata.is_file() && metadata.nlink() > 1 {
+            // Keep the protected spelling even when the walk used a resolved root.
+            let protected = if root == path {
+                protected_root.to_path_buf()
+            } else {
+                protected_root.join(path.strip_prefix(root).expect("walk path under root"))
+            };
+            self.entries
+                .insert((metadata.dev(), metadata.ino()), protected);
+        }
+    }
+
+    // Only roots may follow symlinks. A missing ordinary root is common, but
+    // an existing symlink whose target can't be resolved leaves a gap.
+    fn resolve_root<'a>(&mut self, root: &'a Path) -> Option<(Cow<'a, Path>, Metadata)> {
+        let metadata = std::fs::symlink_metadata(root).ok()?;
+        if !metadata.is_symlink() {
+            return Some((Cow::Borrowed(root), metadata));
+        }
+        let resolved = (|| {
+            if !self.time_remaining() {
+                return None;
+            }
+            let path = std::fs::canonicalize(root).ok()?;
+            if !self.time_remaining() {
+                return None;
+            }
+            let metadata = std::fs::symlink_metadata(&path).ok()?;
+            (!metadata.is_symlink()).then_some((Cow::Owned(path), metadata))
+        })();
+        if resolved.is_none() {
+            self.stopped.get_or_insert(WalkStop::UnresolvedRoot);
+        }
+        resolved
+    }
+
+    fn read_dir(&mut self, path: &Path, owner: u32) -> Option<std::fs::ReadDir> {
+        match std::fs::read_dir(path) {
+            Ok(entries) => Some(entries),
+            Err(error) => {
+                // A searchable directory can hide names from its owner. Other
+                // users' runtime directories and OS privacy denials stay skipped.
+                if error.raw_os_error() == Some(libc::EACCES) && owner == self.euid {
+                    self.stopped = Some(WalkStop::UnreadableDirectory);
+                }
+                None
+            }
+        }
+    }
+
+    fn tree(&mut self, root: &Path, protected_root: &Path) {
+        if !self.admit() {
+            return;
+        }
+        let Some((root, metadata)) = self.resolve_root(root) else {
+            return;
+        };
+        if !metadata.is_dir() {
+            self.note(&root, &metadata, &root, protected_root);
+            return;
+        }
+        // Stay on the root's filesystem: a mount below a protected folder
+        // (a network share under /run/user, for example) is not walked.
+        let device = metadata.dev();
+        let mut pending = vec![(root.to_path_buf(), metadata.uid())];
+        while let Some((directory, owner)) = pending.pop() {
+            if !self.time_remaining() {
+                return;
+            }
+            let Some(entries) = self.read_dir(&directory, owner) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !self.admit() {
+                    return;
+                }
+                let path = entry.path();
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if metadata.is_dir() {
+                    if metadata.dev() == device {
+                        pending.push((path, metadata.uid()));
+                    }
+                } else {
+                    self.note(&path, &metadata, &root, protected_root);
+                }
+            }
+        }
+    }
+
+    fn data_root(&mut self, protected_root: &Path) {
+        if !self.time_remaining() {
+            return;
+        }
+        let Some((root, metadata)) = self.resolve_root(protected_root) else {
+            return;
+        };
+        if !metadata.is_dir() {
+            return;
+        }
+        for folder in CLOSED_DATA_FOLDERS {
+            self.tree(&root.join(folder), &protected_root.join(folder));
+        }
+        self.credential_names(&root, protected_root, metadata.uid());
+    }
+
+    /// Credential-named files in a CortexKit data root's top level and in
+    /// each module folder's top level. Deeper folders hold module data
+    /// and checkouts, which are too large to walk.
+    fn credential_names(&mut self, root: &Path, protected_root: &Path, owner: u32) {
+        let mut folders = vec![(root.to_path_buf(), owner, true)];
+        while let Some((folder, owner, descend)) = folders.pop() {
+            if !self.time_remaining() {
+                return;
+            }
+            let Some(entries) = self.read_dir(&folder, owner) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !self.admit() {
+                    return;
+                }
+                let path = entry.path();
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if metadata.is_dir() {
+                    let closed = CLOSED_DATA_FOLDERS
+                        .iter()
+                        .any(|name| entry.file_name() == std::ffi::OsStr::new(name));
+                    if descend && !closed {
+                        folders.push((path, metadata.uid(), false));
+                    }
+                } else if matches!(
+                    crate::cortexkit_data::floor(root, &path, false),
+                    Some(crate::cortexkit_data::Floor::Credential)
+                ) {
+                    self.note(&path, &metadata, root, protected_root);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "opened_floor_worker_tests.rs"]
+mod tests;

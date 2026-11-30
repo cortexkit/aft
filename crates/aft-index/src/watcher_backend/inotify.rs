@@ -99,6 +99,7 @@ impl ProjectWatcher {
     {
         let tx = tx.into();
         let root = std::fs::canonicalize(&root).unwrap_or(root);
+        tx.set_attachment_root(&root);
         // The watch set below describes the matcher at this generation. Capture
         // it here, not on the backend thread: a bump between spawn and the
         // thread's first instruction would otherwise be read as "already

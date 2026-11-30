@@ -545,7 +545,7 @@ impl BgTaskRegistry {
         metadata: &PersistedTask,
         cache: &TerminalOutputCache,
         paths: Option<&TaskPaths>,
-    ) -> (String, bool) {
+    ) -> (String, bool, Option<usize>) {
         self.masked_terminal_preview(metadata, cache, paths, true)
     }
 
@@ -560,7 +560,8 @@ impl BgTaskRegistry {
         if cache.output_preview.is_empty() {
             return (String::new(), cache.output_truncated);
         }
-        self.masked_terminal_preview(metadata, cache, paths, false)
+        let (text, truncated, _) = self.masked_terminal_preview(metadata, cache, paths, false);
+        (text, truncated)
     }
 
     fn masked_terminal_preview(
@@ -569,7 +570,7 @@ impl BgTaskRegistry {
         cache: &TerminalOutputCache,
         paths: Option<&TaskPaths>,
         notice: bool,
-    ) -> (String, bool) {
+    ) -> (String, bool, Option<usize>) {
         let task = self.task(&metadata.task_id);
         let guard = task.as_ref().map(|task| {
             task.completion_secrets
@@ -586,7 +587,9 @@ impl BgTaskRegistry {
             return withheld_preview(RESTART_PREVIEW_WITHHELD, cache);
         };
         if cache.output_preview.is_empty() {
-            return (String::new(), cache.output_truncated);
+            let blob_lines =
+                matches!(cache.kind, TerminalOutputKind::PlainBlob { .. }).then_some(0);
+            return (String::new(), cache.output_truncated, blob_lines);
         }
         if cache
             .recovery
@@ -599,10 +602,11 @@ impl BgTaskRegistry {
             return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
         };
         let buffer = BgBuffer::registered(paths, BgMode::Pipes);
+        let plain_blob = matches!(cache.kind, TerminalOutputKind::PlainBlob { .. });
         // Most captures hold nothing to mask. A scan of bounded windows proves
         // that without holding the whole capture in memory; only a capture
         // that may hold a credential is read whole and masked as one text.
-        let mut full = match capture_reads::capture_needs_full_mask(&buffer, secrets) {
+        let mut full = match capture_reads::capture_needs_full_mask(&buffer, secrets, plain_blob) {
             None => return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache),
             Some(false) => None,
             Some(true) => match buffer.read_complete_for_notice() {
@@ -615,7 +619,9 @@ impl BgTaskRegistry {
             .as_ref()
             .map(|(stdout, stderr)| combine_streams(stdout, stderr))
             .unwrap_or_default();
-        normalize_piped_display_output(&mut raw);
+        if !plain_blob {
+            normalize_piped_display_output(&mut raw);
+        }
         let masked_raw = secrets.redact(&raw);
         let secret_redaction_changed = matches!(&masked_raw, Cow::Owned(_));
         let mut safe_cache = cache.clone();
@@ -656,17 +662,26 @@ impl BgTaskRegistry {
             // Restore recovery notes and pipeline warnings before the smaller
             // completion cap, including when the new body fits under that cap.
             safe_cache.output_preview = if let Some(recovery) = &mut safe_cache.recovery {
-                let (preview, truncated) = if cache.kind == TerminalOutputKind::Raw {
-                    render_raw_body_with_recovery_marker(&body, recovery)
-                } else {
-                    render_body_with_recovery_marker(&body, recovery)
+                let (preview, truncated) = match cache.kind {
+                    TerminalOutputKind::Raw => {
+                        render_raw_body_with_recovery_marker(&body, recovery)
+                    }
+                    TerminalOutputKind::PlainBlob { .. } => {
+                        let (preview, truncated, shown_lines) =
+                            git_blob::cap_git_blob_prefix(&body, recovery);
+                        safe_cache.kind = TerminalOutputKind::PlainBlob { shown_lines };
+                        (preview, truncated)
+                    }
+                    _ => render_body_with_recovery_marker(&body, recovery),
                 };
                 safe_cache.output_truncated |= truncated;
                 preview
             } else {
                 body
             };
-            normalize_piped_display_output(&mut safe_cache.output_preview);
+            if !plain_blob {
+                normalize_piped_display_output(&mut safe_cache.output_preview);
+            }
             append_pipeline_warning(
                 &mut safe_cache,
                 metadata,
@@ -683,8 +698,20 @@ impl BgTaskRegistry {
                 safe_cache.output_truncated,
             )
         };
+        let blob_lines = match safe_cache.kind {
+            TerminalOutputKind::PlainBlob { shown_lines } if notice => Some(
+                if safe_cache.output_preview.len()
+                    > completion_preview_threshold(metadata.exit_code == Some(0))
+                {
+                    git_blob::notice_line_count(&preview.text)
+                } else {
+                    shown_lines
+                },
+            ),
+            _ => None,
+        };
         let Some(digest) = metadata.completion_ticket_digest.as_deref() else {
-            return (preview.text, truncated);
+            return (preview.text, truncated, blob_lines);
         };
         let intact_cache = !safe_cache
             .recovery
@@ -693,9 +720,15 @@ impl BgTaskRegistry {
         // Ticket masking compares the preview with the capture's two ends. A
         // capture the scan found clean is unchanged by masking, so its ends
         // are read alone rather than the whole capture.
-        let width = preview.text.len() + crate::log_redact::TICKET_HALO_BYTES;
+        // A notice can show the end of the blob's cached prefix, not the end
+        // of the capture. Read through that prefix, including its masking halo.
+        let width = if plain_blob {
+            safe_cache.output_preview.len()
+        } else {
+            preview.text.len()
+        } + crate::log_redact::TICKET_HALO_BYTES;
         let edges = scanned_clean
-            .then(|| capture_reads::read_raw_edges(&buffer, width))
+            .then(|| capture_reads::read_raw_edges(&buffer, width, plain_blob))
             .flatten();
         let mut whole = String::new();
         if scanned_clean && edges.is_none() {
@@ -703,7 +736,9 @@ impl BgTaskRegistry {
                 return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
             };
             whole = combine_streams(&stdout, &stderr);
-            normalize_piped_display_output(&mut whole);
+            if !plain_blob {
+                normalize_piped_display_output(&mut whole);
+            }
         }
         let raw = match &edges {
             Some(capture_reads::RawEdges::Ends { head, tail }) => RawSlices {
@@ -727,8 +762,9 @@ impl BgTaskRegistry {
                 .unwrap_or(&[]),
             &preview,
             digest,
+            plain_blob,
         ) {
-            Ok(preview) => (preview, truncated),
+            Ok(preview) => (preview, truncated, blob_lines),
             Err(RenderedTicketPreviewError::UnmappedEdge(remaining)) if notice && scanned_clean => {
                 raw_ending_notice(
                     &buffer,
@@ -739,7 +775,10 @@ impl BgTaskRegistry {
                     digest,
                     remaining,
                 )
-                .map(|preview| (preview, true))
+                .map(|preview| {
+                    let blob_lines = plain_blob.then(|| git_blob::notice_line_count(&preview));
+                    (preview, true, blob_lines)
+                })
                 .unwrap_or_else(|| withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache))
             }
             Err(_) => withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache),
@@ -1040,7 +1079,7 @@ impl From<crate::log_redact::TicketRedactionBudgetExceeded> for RenderedTicketPr
     }
 }
 
-/// The start and end of the normalized capture that ticket masking locates in
+/// The start and end of the displayed capture that ticket masking locates in
 /// a rendered preview, and whether more of the capture lies past each.
 struct RawSlices<'a> {
     head: &'a str,
@@ -1071,6 +1110,7 @@ fn mask_rendered_ticket_preview(
     final_lines: &[String],
     preview: &super::super::output::PiecedText,
     digest: &str,
+    plain_blob: bool,
 ) -> Result<String, RenderedTicketPreviewError> {
     use super::super::output::CapPiece;
     use crate::log_redact::{
@@ -1089,11 +1129,26 @@ fn mask_rendered_ticket_preview(
         (raw.head, false, raw.more_after_head),
         (raw.tail, raw.more_before_tail, false),
     ];
-    let mappings = sources.map(|(source, cut_start, cut_end)| {
-        cache
-            .find(source)
-            .map(|start| (source, start, cut_start, cut_end))
-    });
+    let mappings = if plain_blob {
+        // The cache starts at capture byte zero, but the capture head extends
+        // past the cache's recovery marker to supply the undisplayed halo.
+        let common = raw
+            .head
+            .bytes()
+            .zip(cache.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        [
+            Some((raw.head, 0, common, false, raw.more_after_head)),
+            None,
+        ]
+    } else {
+        sources.map(|(source, cut_start, cut_end)| {
+            cache
+                .find(source)
+                .map(|start| (source, start, source.len(), cut_start, cut_end))
+        })
+    };
     let mut remaining = TICKET_REDACTION_WINDOWS;
     let mut output = String::new();
     let mut mask = |slice: &str,
@@ -1132,10 +1187,10 @@ fn mask_rendered_ticket_preview(
                 let edge_hex = line.as_bytes()[0].is_ascii_hexdigit()
                     || line.as_bytes()[line.len() - 1].is_ascii_hexdigit();
                 let origin = mappings.iter().flatten().find_map(
-                    |(source, mapped_start, cut_start, cut_end)| {
+                    |(source, mapped_start, mapped_len, cut_start, cut_end)| {
                         let start = line_start.checked_sub(*mapped_start)?;
                         let end = start + line.len();
-                        if end > source.len()
+                        if end > *mapped_len
                             || (*cut_start && start < TICKET_HALO_BYTES)
                             || (*cut_end && end + TICKET_HALO_BYTES > source.len())
                         {
@@ -1260,7 +1315,8 @@ mod ticket_preview_tests {
             false,
             &[],
             &preview,
-            &digest
+            &digest,
+            false
         )
         .is_err());
     }
@@ -1297,7 +1353,8 @@ mod ticket_preview_tests {
                 true,
                 &[],
                 &copied_from(in_ticket),
-                &digest
+                &digest,
+                false
             )
             .unwrap(),
             crate::log_redact::SECRET_PLACEHOLDER
@@ -1309,7 +1366,8 @@ mod ticket_preview_tests {
                 true,
                 &[],
                 &copied_from(0),
-                &digest
+                &digest,
+                false
             )
             .unwrap(),
             fragment
@@ -1370,7 +1428,7 @@ mod keep_pattern_tests {
     }
 }
 
-fn withheld_preview(reason: &str, cache: &TerminalOutputCache) -> (String, bool) {
+fn withheld_preview(reason: &str, cache: &TerminalOutputCache) -> (String, bool, Option<usize>) {
     let mut text = reason.to_string();
     for path in [&cache.output_path, &cache.stderr_path]
         .into_iter()
@@ -1379,7 +1437,8 @@ fn withheld_preview(reason: &str, cache: &TerminalOutputCache) -> (String, bool)
         text.push_str("\nOutput file: ");
         text.push_str(&aft_redactor(path));
     }
-    (text, true)
+    let blob_lines = matches!(cache.kind, TerminalOutputKind::PlainBlob { .. }).then_some(0);
+    (text, true, blob_lines)
 }
 
 fn align_watch_range(text: &str, range: &mut std::ops::Range<usize>) {

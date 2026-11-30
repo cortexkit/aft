@@ -141,6 +141,62 @@ fn foreground_bash(
     (response, started.elapsed())
 }
 
+#[cfg(unix)]
+#[test]
+fn worker_shell_shims_refuse_subprocesses_but_leave_the_head_path_alone() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let mut aft = AftProcess::spawn();
+    let configure = aft.send(
+        &json!({
+            "id": "shim-config", "command": "configure", "harness": "opencode",
+            "project_root": project.path(), "storage_dir": storage.path(),
+            "config": crate::test_helpers::user_config(json!({
+                "sandbox": { "profile": { "head": "strict" } }
+            })),
+        })
+        .to_string(),
+    );
+    assert_eq!(configure["success"], true, "{configure:?}");
+
+    // Verify lookup before spawning so even a broken shim never launches real
+    // yes or stress. Python bounds each child; AFT's timeout kills the task's
+    // process group if Python, Bash, or a descendant fails to exit.
+    let command = r#"python3 -c 'import os, pathlib, shutil, subprocess
+for name in ("yes", "stress"):
+    found = shutil.which(name)
+    first = pathlib.Path(os.environ["PATH"].split(os.pathsep)[0])
+    assert first.parts[-2:] == ("shims", "worker") and found == str(first / name), found
+    result = subprocess.run([name], timeout=2, capture_output=True, text=True)
+    assert result.returncode == 1 and not result.stdout, result
+    print(result.stderr, end="")'"#;
+    let (worker, _) = foreground_bash(
+        &mut aft,
+        "worker-shims",
+        json!({ "command": command, "timeout": 5000, "foreground_orchestrate": true,
+                "wait": true, "compressed": false }),
+        true,
+    );
+    assert_eq!(worker["exit_code"], 0, "{worker:?}");
+    let output = worker["output"].as_str().unwrap();
+    for name in ["yes", "stress"] {
+        let line = format!("{name} is refused in worker shells: synthetic CPU load is not allowed. Prove timing with a paused clock or an awaited event instead.");
+        assert!(output.lines().any(|actual| actual == line), "{worker:?}");
+    }
+
+    let (head, _) = foreground_bash(
+        &mut aft,
+        "head-unshimmed",
+        json!({ "command": "yes | head -1", "timeout": 5000, "foreground_orchestrate": true,
+                "wait": true, "compressed": false }),
+        false,
+    );
+    assert_eq!(head["exit_code"], 0, "{head:?}");
+    let stdout = std::fs::read_to_string(head["output_path"].as_str().unwrap()).unwrap();
+    assert_eq!(stdout, "y\n", "{head:?}");
+    assert!(aft.shutdown().success());
+}
+
 fn status_of(aft: &mut AftProcess, task_id: &str) -> Value {
     aft.send_with_timeout(
         &json!({
@@ -185,6 +241,7 @@ fn assert_detached_at_limit(
     label: &str,
     response: &Value,
     elapsed: Duration,
+    main_session: bool,
 ) {
     assert_eq!(response["success"], true, "{label}: {response:?}");
     assert_eq!(response["status"], "running", "{label}: {response:?}");
@@ -202,7 +259,18 @@ fn assert_detached_at_limit(
     assert!(text.contains("it was not killed"), "{label}: {text:?}");
     assert!(text.contains("It has run for"), "{label}: {text:?}");
     assert!(text.contains("bash_kill"), "{label}: {text:?}");
-    assert!(!text.contains("completion reminder"), "{label}: {text:?}");
+    if main_session {
+        assert!(
+            text.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
+            "{label}: {text:?}"
+        );
+    } else {
+        assert!(
+            text.contains("It won't wake you when it finishes."),
+            "{label}: {text:?}"
+        );
+        assert!(!text.contains("completion reminder"), "{label}: {text:?}");
+    }
     assert!(
         text.contains("AFT kills this task at ")
             && text.contains("when it has run 30 minutes (its default background limit)")
@@ -245,7 +313,7 @@ fn worker_wait_detaches_at_the_worker_wait_limit_and_keeps_running() {
         }),
         true,
     );
-    assert_detached_at_limit(&mut aft, "wait:true", &response, elapsed);
+    assert_detached_at_limit(&mut aft, "wait:true", &response, elapsed, false);
     assert!(aft.shutdown().success());
 }
 
@@ -269,7 +337,7 @@ fn worker_blocking_foreground_detaches_at_the_worker_wait_limit() {
         }),
         true,
     );
-    assert_detached_at_limit(&mut aft, "block_to_completion", &response, elapsed);
+    assert_detached_at_limit(&mut aft, "block_to_completion", &response, elapsed, false);
     assert!(aft.shutdown().success());
 }
 
@@ -408,7 +476,7 @@ fn head_wait_detaches_at_the_configured_wait_limit_and_keeps_running() {
         }),
         false,
     );
-    assert_detached_at_limit(&mut aft, "head wait:true", &response, elapsed);
+    assert_detached_at_limit(&mut aft, "head wait:true", &response, elapsed, true);
     assert!(aft.shutdown().success());
 }
 
@@ -429,7 +497,13 @@ fn head_blocking_foreground_detaches_at_the_configured_wait_limit() {
         }),
         false,
     );
-    assert_detached_at_limit(&mut aft, "head block_to_completion", &response, elapsed);
+    assert_detached_at_limit(
+        &mut aft,
+        "head block_to_completion",
+        &response,
+        elapsed,
+        true,
+    );
     assert!(aft.shutdown().success());
 }
 

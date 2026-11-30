@@ -123,6 +123,7 @@ impl Fixture {
             reader_eof.clone(),
             coordinator.clone(),
             None,
+            None,
         )
         .unwrap();
         reached_rx

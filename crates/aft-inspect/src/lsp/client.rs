@@ -192,9 +192,10 @@ pub fn rust_analyzer_capacity_refusals() -> u64 {
 /// quiescence, the results stay unknown (never clean) until a check runs.
 const WORKSPACE_CHECK_START_DEADLINE: Duration = Duration::from_secs(10);
 
-/// rust-analyzer can report the end of a check run just before it publishes
-/// the run's last diagnostics; callers keep reading events this long after
-/// the end.
+/// How long after the successful status reply that follows a check's END
+/// callers keep reading events before the check counts as current. A
+/// heuristic margin for a publish job still in flight on another Worker; see
+/// the `rust_check_barrier` module.
 pub(crate) const FLYCHECK_PUBLISH_SETTLE: Duration = Duration::from_millis(300);
 
 /// How long after a `textDocument/didSave` a rust-analyzer check run is
@@ -334,12 +335,17 @@ pub enum RustCheckState {
 }
 
 /// rust-analyzer's own notification (not part of the LSP specification)
-/// that starts a `cargo check`; with no document it checks the workspace.
+/// that starts a `cargo check` for a document's package or the workspace.
 pub(crate) enum RustAnalyzerRunFlycheck {}
 
 impl lsp_types::notification::Notification for RustAnalyzerRunFlycheck {
     type Params = Value;
     const METHOD: &'static str = "rust-analyzer/runFlycheck";
+}
+
+pub(super) enum RustCheckRetryTarget {
+    Workspace,
+    Document(lsp_types::Uri),
 }
 
 #[cfg(target_os = "linux")]
@@ -409,7 +415,17 @@ fn spawn_lsp_child(
     }
 }
 
-type PendingMap = HashMap<RequestId, Sender<JsonRpcResponse>>;
+mod rust_check_barrier;
+mod rust_check_inputs;
+use rust_check_barrier::RustCheckBarrier;
+use rust_check_inputs::{RustCheckBegin, RustCheckInputFence};
+
+enum PendingResponse {
+    Request(Sender<JsonRpcResponse>),
+    RustCheckBarrier,
+}
+
+type PendingMap = HashMap<RequestId, PendingResponse>;
 /// Dynamic `workspace/didChangeWatchedFiles` registrations by registration
 /// id. A registration whose watchers could not be parsed still counts as a
 /// registration: the server asked for watched-file notifications, it just did
@@ -604,6 +620,15 @@ impl LspEventSender {
 /// readers send these payloads inside a private instance-stamped receipt.
 #[derive(Debug, Clone)]
 pub enum LspEvent {
+    /// The reply to the `rust-analyzer/analyzerStatus` request AFT sends
+    /// after a check's progress END (see the `rust_check_barrier` module).
+    RustCheckBarrier {
+        server_kind: ServerKind,
+        root: PathBuf,
+        id: RequestId,
+        success: bool,
+        received_at: Instant,
+    },
     /// A manager-owned document pull completed; the epoch prevents a later
     /// replacement from being accepted as this pull's observation.
     DocumentDiagnosticsPulled {
@@ -636,6 +661,30 @@ pub enum LspEvent {
         pid: u32,
         reason: ServerExitReason,
     },
+}
+
+impl LspEvent {
+    pub(crate) fn server_key(&self) -> super::roots::ServerKey {
+        let (Self::Notification {
+            server_kind, root, ..
+        }
+        | Self::ServerRequest {
+            server_kind, root, ..
+        }
+        | Self::ServerExited {
+            server_kind, root, ..
+        }
+        | Self::DocumentDiagnosticsPulled {
+            server_kind, root, ..
+        }
+        | Self::RustCheckBarrier {
+            server_kind, root, ..
+        }) = self;
+        super::roots::ServerKey {
+            kind: server_kind.clone(),
+            root: root.clone(),
+        }
+    }
 }
 
 /// Why the background reader stopped.
@@ -902,9 +951,12 @@ pub struct ServerDiagnosticCapabilities {
 }
 
 /// rust-analyzer analysis state saved when AFT requests a workspace reload,
-/// so it can be put back if the server rejects the request.
+/// so it can be put back if the server rejects the request. It belongs to the
+/// server instance it was taken from: a replacement started at the same key
+/// while the reload request was outstanding never ran that load.
 #[derive(Debug)]
 pub(crate) struct RustWorkspaceState {
+    instance: ServerInstanceId,
     quiescent: bool,
     workspace_check_owed_since: Option<Instant>,
     failure: Option<String>,
@@ -1153,8 +1205,8 @@ pub struct LspClient {
     /// Non-fatal analyzer health warning; published diagnostics remain usable.
     pub(crate) rust_analyzer_warning: Option<String>,
     /// Since when AFT has been expecting rust-analyzer to begin a `cargo
-    /// check` of the whole workspace: the one it starts on becoming
-    /// quiescent after loading the workspace, or one AFT asked for again with
+    /// check`: the workspace check it starts on becoming quiescent after
+    /// loading the workspace, or one AFT asked for again with
     /// `rust-analyzer/runFlycheck` (see
     /// [`LspClient::rearm_unreported_rust_check`]). Cleared when any check
     /// begins. While set, the published diagnostics lack the compiler's
@@ -1164,7 +1216,7 @@ pub struct LspClient {
     /// "flycheck") that have begun and not yet ended. Compiler errors reach
     /// the diagnostics store only when such a run finishes, so while one is
     /// running the published Rust diagnostics are missing those errors.
-    rust_flycheck_running: HashMap<String, u64>,
+    rust_flycheck_running: HashMap<String, RustCheckBegin>,
     /// The server event queue overflowed, so the last check cannot prove its
     /// results. Only a new BEGIN can associate later pushes with another run.
     rust_flycheck_lost: bool,
@@ -1174,8 +1226,12 @@ pub struct LspClient {
     /// A check begun before reloading the Cargo workspace cannot certify the
     /// reloaded manifests, even if its queued notification is processed later.
     rust_check_begins_at_load: u64,
-    /// When the most recent rust-analyzer check run ended.
+    /// When the Worker reply after the latest matched check end was handled.
     rust_flycheck_finished_at: Option<Instant>,
+    rust_check_barrier: Option<RustCheckBarrier>,
+    /// Whether the barrier for the latest check END was already asked for a
+    /// second time; see `retry_failed_rust_check_barrier`.
+    rust_check_barrier_retried: bool,
     /// When the most recent rust-analyzer check run began.
     rust_flycheck_started_at: Option<Instant>,
     /// The latest save AFT asked rust-analyzer to check, until a check run
@@ -1183,6 +1239,11 @@ pub struct LspClient {
     /// while this is set the published compiler errors describe the files as
     /// they were before the save.
     rust_save: Option<RustSaveRequest>,
+    /// Last successful save notification, kept after its check begins so a
+    /// package check can be restarted even if the document has closed.
+    rust_last_saved: Option<lsp_types::Uri>,
+    /// Send boundary of the latest save, document change or `runFlycheck`.
+    rust_check_input_fence: RustCheckInputFence,
     /// How many check-run begin notifications the reader thread has read from
     /// the server so far, counted as they arrive rather than when events are
     /// drained. Events wait in the channel until a caller drains them, so a
@@ -1462,12 +1523,30 @@ impl LspClient {
             loop {
                 match transport::read_message(&mut reader) {
                     Ok(Some(ServerMessage::Response(response))) => {
-                        reader_writer.note_received();
-                        if let Ok(mut guard) = reader_pending.lock() {
-                            if let Some(tx) = guard.remove(&response.id) {
-                                if tx.send(response).is_err() {
-                                    log::debug!("response channel closed");
+                        let receive_order = reader_writer.note_received();
+                        if let Ok(pending) = reader_pending
+                            .lock()
+                            .map(|mut guard| guard.remove(&response.id))
+                        {
+                            match pending {
+                                Some(PendingResponse::Request(tx)) => {
+                                    if tx.send(response).is_err() {
+                                        log::debug!("response channel closed");
+                                    }
                                 }
+                                Some(PendingResponse::RustCheckBarrier) => {
+                                    let _ = event_tx.send_ordered(
+                                        LspEvent::RustCheckBarrier {
+                                            server_kind: reader_kind.clone(),
+                                            root: reader_root.clone(),
+                                            success: rust_check_barrier::is_worker_reply(&response),
+                                            id: response.id,
+                                            received_at: Instant::now(),
+                                        },
+                                        Some(receive_order),
+                                    );
+                                }
+                                None => {}
                             }
                         } else {
                             let _ = event_tx.send(LspEvent::ServerExited {
@@ -1482,11 +1561,17 @@ impl LspClient {
                     Ok(Some(ServerMessage::Notification { method, params })) => {
                         let receive_order = reader_writer.note_received();
                         #[cfg(feature = "test-hooks")]
-                        if reader_kind == ServerKind::Rust && method == "$/progress" {
-                            super::completed_rust_check::trace::progress_received(
+                        if reader_kind == ServerKind::Rust
+                            && matches!(
+                                method.as_str(),
+                                "$/progress" | "textDocument/publishDiagnostics"
+                            )
+                        {
+                            super::completed_rust_check::trace::notification_received(
                                 &reader_root,
                                 child_pid,
                                 receive_order,
+                                &method,
                                 params.as_ref(),
                             );
                         }
@@ -1495,6 +1580,8 @@ impl LspClient {
                             if let Ok(mut receipts) = reader_check_begin_receipts.lock() {
                                 receipts.insert(receive_order, (ordinal, SystemTime::now()));
                             }
+                            #[cfg(feature = "test-hooks")]
+                            super::completed_rust_check::trace::check_begin_read(&reader_root);
                         }
                         let _ = event_tx.send_ordered(
                             LspEvent::Notification {
@@ -1535,7 +1622,7 @@ impl LspClient {
                         if let Ok(payload) = serde_json::to_string(&response) {
                             // The FIFO writer must queue registration acknowledgement
                             // before any caller can queue a diagnostic pull.
-                            if reader_writer.send_response(payload)
+                            if reader_writer.enqueue_bounded(payload)
                                 && reader_allow_diagnostic_registration.load(Ordering::SeqCst)
                                 && method == "client/registerCapability"
                             {
@@ -1616,8 +1703,12 @@ impl LspClient {
             rust_completed_check_begin: None,
             rust_check_begins_at_load: 0,
             rust_flycheck_finished_at: None,
+            rust_check_barrier: None,
+            rust_check_barrier_retried: false,
             rust_flycheck_started_at: None,
             rust_save: None,
+            rust_last_saved: None,
+            rust_check_input_fence: RustCheckInputFence::default(),
             rust_check_begins_read,
             rust_check_begin_receipts,
             completed_rust_check: None,
@@ -2116,6 +2207,7 @@ impl LspClient {
         requested_at: SystemTime,
     ) -> RustWorkspaceState {
         let previous = RustWorkspaceState {
+            instance: self.instance,
             quiescent: self.rust_analyzer_quiescent,
             workspace_check_owed_since: self.rust_workspace_check_owed_since,
             failure: self.rust_analyzer_failure.take(),
@@ -2135,8 +2227,13 @@ impl LspClient {
     /// Put back the analysis state saved by
     /// [`Self::begin_rust_workspace_reload`] when the server rejected the
     /// reload request: no new load is running, so no quiescence report would
-    /// ever end the warming state.
+    /// ever end the warming state. State saved from another server instance
+    /// is ignored: putting its quiescence and owed check on a replacement
+    /// could let the replacement read as current before its first check.
     pub(crate) fn restore_rust_workspace_state(&mut self, previous: RustWorkspaceState) {
+        if previous.instance != self.instance {
+            return;
+        }
         self.rust_analyzer_quiescent = previous.quiescent;
         self.rust_workspace_check_owed_since = previous.workspace_check_owed_since;
         self.rust_analyzer_failure = previous.failure;
@@ -2161,16 +2258,31 @@ impl LspClient {
         true
     }
 
-    /// Record one rust-analyzer `$/progress` notification. Only check runs
-    /// are tracked: rust-analyzer names their token `rust-analyzer/flycheck/N`
-    /// and titles them with the check command (`cargo check`, `cargo clippy`).
-    /// Returns true only when an END matches a tracked run.
+    /// [`Self::record_rust_progress_with_message`] without an END message.
+    #[cfg(test)]
     pub(super) fn record_rust_progress(
         &mut self,
         token: &str,
         kind: &str,
         title: Option<&str>,
         order: Option<u64>,
+    ) -> bool {
+        self.record_rust_progress_with_message(token, kind, title, order, None)
+    }
+
+    /// Record one rust-analyzer `$/progress` notification. Only check runs
+    /// are tracked: rust-analyzer names their token `rust-analyzer/flycheck/N`
+    /// and titles them with the check command (`cargo check`, `cargo clippy`).
+    /// Returns true only when an END matches a tracked run. A matched END that
+    /// cannot certify the current inputs (see [`Self::rust_check_end_certifies`])
+    /// leaves a check owed instead of starting the barrier.
+    pub(super) fn record_rust_progress_with_message(
+        &mut self,
+        token: &str,
+        kind: &str,
+        title: Option<&str>,
+        order: Option<u64>,
+        end_message: Option<&str>,
     ) -> bool {
         if !matches!(&self.kind, ServerKind::Rust) {
             return false;
@@ -2195,8 +2307,13 @@ impl LspClient {
                         self.rust_check_begins_read.load(Ordering::Acquire)
                     };
                     self.rust_flycheck_lost = false;
-                    self.rust_flycheck_running
-                        .insert(token.to_string(), ordinal);
+                    self.rust_flycheck_running.insert(
+                        token.to_string(),
+                        RustCheckBegin {
+                            ordinal,
+                            receive_order: order,
+                        },
+                    );
                     self.rust_flycheck_started_at = Some(Instant::now());
                     // A check run reads the files from disk as they are now,
                     // so it gives the results the expected workspace check
@@ -2225,14 +2342,18 @@ impl LspClient {
             }
             "end" => {
                 if let Some(begin) = self.rust_flycheck_running.remove(token) {
+                    if !self.rust_check_end_certifies(&begin, end_message) {
+                        self.owe_rust_check_after_uncertified_end();
+                        return true;
+                    }
                     if let Some(cache) = self.completed_rust_check.as_mut() {
                         cache.finished = true;
                     }
-                    self.rust_flycheck_finished_at = Some(Instant::now());
                     self.rust_completed_check_begin = Some(
                         self.rust_completed_check_begin
-                            .map_or(begin, |previous| previous.max(begin)),
+                            .map_or(begin.ordinal, |previous| previous.max(begin.ordinal)),
                     );
+                    self.start_rust_check_barrier();
                     return true;
                 }
             }
@@ -2257,6 +2378,7 @@ impl LspClient {
             self.rust_completed_check_begin = None;
             self.rust_flycheck_started_at = None;
             self.rust_flycheck_finished_at = None;
+            self.discard_rust_check_barrier();
             self.rust_save = None;
             self.rust_workspace_check_owed_since = None;
             self.rust_flycheck_lost = true;
@@ -2272,10 +2394,17 @@ impl LspClient {
             .insert(order, (ordinal, began));
     }
 
+    /// When a finished check whose fingerprint capture is ready may be saved.
+    /// Only a successful, timely status reply after the check's END sets
+    /// `rust_flycheck_finished_at` (see `finish_rust_check_barrier`), so a
+    /// check whose barrier is pending, failed or never sent is never saved.
     pub(super) fn rust_publish_settle_deadline(&self) -> Option<Instant> {
         self.completed_rust_check
             .as_ref()
             .filter(|cache| cache.finished)?;
+        if self.rust_check_barrier.is_some() {
+            return None;
+        }
         self.rust_flycheck_finished_at
             .map(|finished| finished + FLYCHECK_PUBLISH_SETTLE)
     }
@@ -2310,6 +2439,7 @@ impl LspClient {
 
     fn record_save_sent_at(&mut self, uri: &lsp_types::Uri, at: Instant, begins_read: u64) {
         if self.rust_checks_on_save {
+            self.rust_last_saved = Some(uri.clone());
             self.rust_save = Some(RustSaveRequest {
                 allow_resend: true,
                 uri: uri.clone(),
@@ -2368,11 +2498,14 @@ impl LspClient {
         due.then(|| save.uri.clone())
     }
 
-    /// Record that the save returned by [`Self::take_rust_save_to_send`]
-    /// was sent.
-    pub(crate) fn mark_rust_save_sent(&mut self, now: Instant) {
+    /// Record a deferred save or resend attempt, remembering the document
+    /// when the notification was sent.
+    pub(crate) fn mark_rust_save_sent(&mut self, now: Instant, sent: bool) {
         let begins_read = self.rust_check_begins_read.load(Ordering::SeqCst);
         if let Some(save) = self.rust_save.as_mut() {
+            if sent {
+                self.rust_last_saved = Some(save.uri.clone());
+            }
             save.due_at = None;
             save.last_sent_at = Some(now);
             save.sends = save.sends.saturating_add(1);
@@ -2383,16 +2516,15 @@ impl LspClient {
     /// Whether rust-analyzer's published diagnostics carry the compiler's
     /// results for the files as they are now.
     ///
-    /// [`RustCheckState::Running`] while a check run is in progress, ended
-    /// less than `publish_settle` ago (rust-analyzer can announce the end
-    /// before it publishes the final batch), or is expected and still within
-    /// its deadline: a save asked for one (until it begins, the published
-    /// compiler errors describe the files before the save, including errors
-    /// already fixed), or the server became quiescent and has not begun the
-    /// workspace check it starts then.
+    /// [`RustCheckState::Running`] while a check runs, waits for its Worker
+    /// reply, or settles after that reply. Also running within the deadline
+    /// for a check that has not started yet, whether expected after a save
+    /// or after the workspace becomes quiescent. Until then the published
+    /// compiler errors can describe files from before the save.
     ///
-    /// [`RustCheckState::Unreported`] once an expected check has not begun by
-    /// its deadline: [`SAVE_CHECK_START_GRACE`] after the last of
+    /// [`RustCheckState::Unreported`] if the Worker reply failed or did not
+    /// arrive in time, or if an expected check has not begun by its deadline:
+    /// [`SAVE_CHECK_START_GRACE`] after the last of
     /// [`MAX_SAVE_SENDS`] sends of a save, or
     /// [`WORKSPACE_CHECK_START_DEADLINE`] after quiescence. A late start and
     /// a check that never comes look the same from here, and in neither case
@@ -2408,7 +2540,9 @@ impl LspClient {
         now: Instant,
         publish_settle: Duration,
     ) -> RustCheckState {
-        if !matches!(&self.kind, ServerKind::Rust) || !self.rust_analyzer_quiescent {
+        if !matches!(&self.kind, ServerKind::Rust)
+            || (!self.rust_analyzer_quiescent && self.rust_check_barrier.is_none())
+        {
             return RustCheckState::Current;
         }
         if !self.rust_flycheck_running.is_empty() {
@@ -2434,6 +2568,9 @@ impl LspClient {
             } else {
                 RustCheckState::Unreported
             };
+        }
+        if let Some(barrier) = &self.rust_check_barrier {
+            return barrier.check_state(now);
         }
         match self.rust_flycheck_finished_at {
             Some(finished) if now.saturating_duration_since(finished) < publish_settle => {
@@ -2471,6 +2608,7 @@ impl LspClient {
         if let Some(finished) = self.rust_flycheck_finished_at {
             times.push(finished + publish_settle);
         }
+        times.extend(self.rust_check_barrier_deadline());
         times.into_iter().filter(|time| *time > now).min()
     }
 
@@ -2493,29 +2631,58 @@ impl LspClient {
             && self.rust_check_state(now, publish_settle) == RustCheckState::Current
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn completed_rust_check_ordinal(&self) -> Option<u64> {
+        self.rust_completed_check_begin
+            .filter(|_| self.rust_check_completed_current(Instant::now(), FLYCHECK_PUBLISH_SETTLE))
+    }
+
     /// When a check was expected and did not begin by its deadline
     /// ([`Self::rust_check_state`] reports [`RustCheckState::Unreported`]),
     /// ask rust-analyzer for it again, so a new caller waits with a fresh
     /// deadline. Without this, a check that never began would leave every
     /// later request unknown, and the "retry" each of them suggests could
     /// never succeed. A save is queued to be sent again by
-    /// [`Self::take_rust_save_to_send`]. For the workspace check this returns
-    /// true: the caller sends [`RustAnalyzerRunFlycheck`], which starts one.
-    pub(crate) fn rearm_unreported_rust_check(&mut self, now: Instant) -> bool {
+    /// [`Self::take_rust_save_to_send`]. The caller sends
+    /// [`RustAnalyzerRunFlycheck`] for the returned target, if any. When only
+    /// the status reply after the latest END failed or timed out, the status
+    /// request is retried once instead.
+    pub(super) fn rearm_unreported_rust_check(
+        &mut self,
+        now: Instant,
+        open_rust_document: impl FnOnce() -> Option<lsp_types::Uri>,
+    ) -> Option<RustCheckRetryTarget> {
         if self.rust_check_state(now, Duration::ZERO) != RustCheckState::Unreported {
-            return false;
+            return None;
+        }
+        if self.retry_failed_rust_check_barrier() {
+            return None;
         }
         if let Some(save) = self.rust_save.as_mut() {
             if !save.allow_resend {
-                return false;
+                return None;
             }
             save.due_at = Some(now);
             save.last_sent_at = None;
             save.sends = 0;
-            return false;
+            return None;
         }
+        let target = if self.rust_checks_on_save && !self.rust_checks_on_load {
+            // With check.workspace off, rust-analyzer ignores a document-less
+            // runFlycheck. Without a package document keep the result unknown
+            // rather than wait on a check the server will never start.
+            let uri = self
+                .rust_last_saved
+                .as_ref()
+                .filter(|uri| super::position::uri_to_path(uri).is_some_and(|path| path.is_file()))
+                .cloned()
+                .or_else(open_rust_document)?;
+            RustCheckRetryTarget::Document(uri)
+        } else {
+            RustCheckRetryTarget::Workspace
+        };
         self.rust_workspace_check_owed_since = Some(now);
-        true
+        Some(target)
     }
 
     /// Whether the server has registered for watched-file notifications.
@@ -2630,7 +2797,7 @@ impl LspClient {
         let (tx, rx) = bounded(1);
         {
             let mut pending = self.lock_pending()?;
-            pending.insert(id.clone(), tx);
+            pending.insert(id.clone(), PendingResponse::Request(tx));
         }
 
         let received_before_request = self.writer.received_count();
@@ -2725,7 +2892,20 @@ impl LspClient {
         }
         let order = self
             .writer
-            .send_ordered(serde_json::to_string(&notification)?)?;
+            .send_ordered(serde_json::to_string(&notification)?);
+        #[cfg(feature = "test-hooks")]
+        if N::METHOD == "rust-analyzer/runFlycheck" {
+            if let Ok(sent_order) = &order {
+                super::completed_rust_check::trace::wait_before_recording_run_flycheck(
+                    &self.root,
+                    *sent_order,
+                );
+            }
+        }
+        if rust_check_inputs::is_rust_check_input(N::METHOD) {
+            self.note_rust_check_input(order.as_ref().ok().copied());
+        }
+        let order = order?;
         if matches!(
             N::METHOD,
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave"
@@ -2737,14 +2917,6 @@ impl LspClient {
             notification.params.as_ref().unwrap_or(&Value::Null),
         );
         Ok(order)
-    }
-
-    /// Write an already serialized notification.
-    fn send_serialized_notification(&mut self, json: &str) -> Result<(), LspError> {
-        self.ensure_can_send()?;
-        self.writer.send(json.to_string())?;
-        self.last_used_at = Instant::now();
-        Ok(())
     }
 
     pub(crate) fn last_used_at(&self) -> Instant {
@@ -2807,7 +2979,9 @@ impl LspClient {
         self.ensure_can_send()?;
         let json = full_did_change_message(uri, version, text)?;
         self.note_diagnostic_input();
-        let order = self.writer.send_ordered(json)?;
+        let order = self.writer.send_ordered(json);
+        self.note_rust_check_input(order.as_ref().ok().copied());
+        let order = order?;
         // A document change is use: it keeps this server from the per-server
         // idle stop, like every other didOpen/didChange/didSave sender.
         self.last_used_at = Instant::now();
@@ -2828,7 +3002,11 @@ impl LspClient {
         self.ensure_can_send()?;
         let json = did_save_message(uri, text)?;
         self.note_diagnostic_input();
-        self.send_serialized_notification(&json)
+        let sent = self.writer.send_ordered(json);
+        self.note_rust_check_input(sent.as_ref().ok().copied());
+        sent?;
+        self.last_used_at = Instant::now();
+        Ok(())
     }
 
     /// Graceful shutdown: send shutdown request, then exit notification.
@@ -4153,6 +4331,8 @@ with open(sys.argv[1], 'w') as output:
         );
         assert!(!client.rust_check_completed_current(Instant::now(), Duration::ZERO));
         client.record_rust_progress("rust-analyzer/flycheck/0", "end", None, None);
+        assert!(!client.rust_check_completed_current(Instant::now(), Duration::ZERO));
+        client.complete_rust_check_barrier_for_test();
         assert!(client.rust_check_completed_current(Instant::now(), Duration::ZERO));
         assert!(!client.rust_check_completed_current(Instant::now(), Duration::from_secs(1)));
 
@@ -4168,6 +4348,7 @@ with open(sys.argv[1], 'w') as output:
             None,
         );
         client.record_rust_progress("rust-analyzer/flycheck/1", "end", None, None);
+        client.complete_rust_check_barrier_for_test();
         assert!(!client.rust_check_completed_current(Instant::now(), Duration::ZERO));
         client.rust_check_begins_read.store(3, Ordering::SeqCst);
         client.record_rust_progress(
@@ -4177,6 +4358,7 @@ with open(sys.argv[1], 'w') as output:
             None,
         );
         client.record_rust_progress("rust-analyzer/flycheck/2", "end", None, None);
+        client.complete_rust_check_barrier_for_test();
         assert!(client.rust_check_completed_current(Instant::now(), Duration::ZERO));
 
         // Reloading the workspace requires a check begun after the reload;
@@ -4191,6 +4373,7 @@ with open(sys.argv[1], 'w') as output:
             None,
         );
         client.record_rust_progress("rust-analyzer/flycheck/3", "end", None, None);
+        client.complete_rust_check_barrier_for_test();
         assert!(!client.rust_check_completed_current(Instant::now(), Duration::ZERO));
         client.restore_rust_workspace_state(previous);
         assert!(client.rust_check_completed_current(Instant::now(), Duration::ZERO));
@@ -4204,7 +4387,302 @@ with open(sys.argv[1], 'w') as output:
             None,
         );
         client.record_rust_progress("rust-analyzer/flycheck/4", "end", None, None);
+        client.complete_rust_check_barrier_for_test();
         assert!(client.rust_check_completed_current(Instant::now(), Duration::ZERO));
+    }
+
+    /// A reload rejected after its server was replaced at the same key must
+    /// not put the old instance's saved state (quiescent, no check owed) on
+    /// the replacement, which has not run a check yet.
+    #[cfg(unix)]
+    #[test]
+    fn rejected_reload_state_from_another_instance_is_not_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spawn = || {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut client = spawn_long_lived_client(
+                "exec sleep 60",
+                tx,
+                LspChildRegistry::new(),
+                tmp.path().to_path_buf(),
+            );
+            client.kind = ServerKind::Rust;
+            client
+        };
+        let mut old = spawn();
+        let mut replacement = spawn();
+        assert_ne!(old.instance, replacement.instance);
+        // The replacement has not reported quiescence yet.
+        replacement.rust_analyzer_quiescent = false;
+        old.rust_analyzer_quiescent = true;
+        let previous = old.begin_rust_workspace_reload(SystemTime::now());
+        replacement.restore_rust_workspace_state(previous);
+        assert!(!replacement.rust_analyzer_quiescent);
+        // Control: the instance that saved the state gets it back.
+        old.rust_analyzer_quiescent = true;
+        let previous = old.begin_rust_workspace_reload(SystemTime::now());
+        assert!(!old.rust_analyzer_quiescent);
+        old.restore_rust_workspace_state(previous);
+        assert!(old.rust_analyzer_quiescent);
+    }
+
+    /// Every event drain advances the barrier; a request already queued must
+    /// stay pending until its reply, not read as current.
+    #[cfg(unix)]
+    #[test]
+    fn advancing_a_queued_check_barrier_keeps_it_pending() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = spawn_long_lived_client(
+            "exec sleep 60",
+            tx,
+            LspChildRegistry::new(),
+            tmp.path().to_path_buf(),
+        );
+        client.kind = ServerKind::Rust;
+        client.rust_analyzer_quiescent = true;
+        client.rust_check_begins_read.store(1, Ordering::SeqCst);
+        client.record_rust_progress(
+            "rust-analyzer/flycheck/0",
+            "begin",
+            Some("cargo check"),
+            None,
+        );
+        client.record_rust_progress("rust-analyzer/flycheck/0", "end", None, None);
+        assert!(matches!(
+            client.rust_check_barrier,
+            Some(RustCheckBarrier::Pending { .. })
+        ));
+        client.advance_rust_check_barrier(Instant::now());
+        assert!(matches!(
+            client.rust_check_barrier,
+            Some(RustCheckBarrier::Pending { .. })
+        ));
+        assert_eq!(
+            client.rust_check_state(Instant::now(), Duration::ZERO),
+            RustCheckState::Running
+        );
+    }
+
+    /// The status request after END is offered to the writer without
+    /// waiting. While the writer's one slot is taken (here by a frame queued
+    /// behind a write to a server that is not reading), handling END must not
+    /// block for the bounded enqueue, fail the barrier, or mark the server
+    /// unresponsive; the request stays unsent until its reply deadline.
+    #[cfg(unix)]
+    #[test]
+    fn full_writer_slot_leaves_the_check_barrier_unsent_without_marking_the_server() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = spawn_long_lived_client(
+            "exec sleep 60",
+            tx,
+            LspChildRegistry::new(),
+            tmp.path().to_path_buf(),
+        );
+        client.kind = ServerKind::Rust;
+        client.rust_analyzer_quiescent = true;
+        // The child never reads stdin: the writer thread blocks on a frame
+        // larger than the pipe buffer, and the next frame takes the slot.
+        client
+            .writer
+            .try_enqueue("x".repeat(1 << 20))
+            .expect("the writer slot starts free");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.writer.try_enqueue("{}".into()).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "the writer never took the large frame"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client.rust_check_begins_read.store(1, Ordering::SeqCst);
+        client.record_rust_progress(
+            "rust-analyzer/flycheck/0",
+            "begin",
+            Some("cargo check"),
+            None,
+        );
+        let started = Instant::now();
+        assert!(client.record_rust_progress("rust-analyzer/flycheck/0", "end", None, None));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "END waited {:?} for the writer",
+            started.elapsed()
+        );
+        assert!(matches!(
+            client.rust_check_barrier,
+            Some(RustCheckBarrier::Unsent { .. })
+        ));
+        assert!(
+            !client.is_unresponsive(),
+            "a taken writer slot is not a silent server"
+        );
+        client.advance_rust_check_barrier(Instant::now());
+        assert_eq!(
+            client.rust_check_state(Instant::now(), Duration::ZERO),
+            RustCheckState::Running
+        );
+        let after_deadline = Instant::now() + INTERACTIVE_REQUEST_TIMEOUT;
+        client.advance_rust_check_barrier(after_deadline);
+        assert_eq!(
+            client.rust_check_state(after_deadline, Duration::ZERO),
+            RustCheckState::Unreported
+        );
+        assert!(!client.is_unresponsive());
+    }
+
+    /// rust-analyzer sends the same unlabelled END when a save or
+    /// `runFlycheck` restarts (and so cancels) the running check as when the
+    /// check finishes, and sends no BEGIN if the replacement fails to start.
+    /// An END for a run that began before AFT's latest check input cannot
+    /// certify that input: the check stays owed, with no barrier and no
+    /// completed check, until a run that began afterwards ends.
+    #[cfg(unix)]
+    #[test]
+    fn unlabelled_end_after_a_mid_check_input_does_not_certify_the_check() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = spawn_long_lived_client(
+            "exec sleep 60",
+            tx,
+            LspChildRegistry::new(),
+            tmp.path().to_path_buf(),
+        );
+        client.kind = ServerKind::Rust;
+        client.rust_analyzer_quiescent = true;
+        client.rust_checks_on_save = true;
+        client.rust_checks_on_load = true;
+        let uri: lsp_types::Uri = "file:///test/lib.rs".parse().unwrap();
+        let begin = |client: &mut LspClient, ordinal: u64| {
+            client
+                .rust_check_begins_read
+                .store(ordinal, Ordering::SeqCst);
+            client.record_rust_progress(
+                "rust-analyzer/flycheck/0",
+                "begin",
+                Some("cargo check"),
+                None,
+            );
+        };
+        let end = |client: &mut LspClient| {
+            assert!(client.record_rust_progress("rust-analyzer/flycheck/0", "end", None, None));
+        };
+        let uncertified = |client: &LspClient, label: &str| {
+            assert!(
+                client.rust_check_barrier.is_none(),
+                "{label}: barrier started"
+            );
+            assert_eq!(client.rust_completed_check_begin, None, "{label}");
+            assert_eq!(
+                client.rust_check_state(Instant::now(), Duration::ZERO),
+                RustCheckState::Running,
+                "{label}"
+            );
+            let later = Instant::now() + Duration::from_secs(60);
+            assert_ne!(
+                client.rust_check_state(later, Duration::ZERO),
+                RustCheckState::Current,
+                "{label}: an owed check that never begins must not read as current"
+            );
+        };
+
+        // A save sent while the run is in progress.
+        begin(&mut client, 1);
+        client.send_did_save_borrowed(&uri, None).unwrap();
+        client.record_save_sent(&uri);
+        end(&mut client);
+        uncertified(&client, "save");
+        begin(&mut client, 2);
+        end(&mut client);
+        assert!(!client.rust_check_completed_current(Instant::now(), Duration::ZERO));
+        client.complete_rust_check_barrier_for_test();
+        assert!(client.rust_check_completed_current(Instant::now(), Duration::ZERO));
+
+        // A document change with no save owed: nothing else keeps the check owed.
+        client.rust_completed_check_begin = None;
+        begin(&mut client, 3);
+        client
+            .send_full_did_change(&uri, 2, "pub fn changed() {}\n")
+            .unwrap();
+        end(&mut client);
+        uncertified(&client, "change");
+        assert!(
+            matches!(
+                client
+                    .rearm_unreported_rust_check(Instant::now() + Duration::from_secs(60), || None),
+                Some(RustCheckRetryTarget::Workspace)
+            ),
+            "an owed check that never begins is asked for again"
+        );
+        begin(&mut client, 4);
+        end(&mut client);
+        client.complete_rust_check_barrier_for_test();
+        assert!(client.rust_check_completed_current(Instant::now(), Duration::ZERO));
+
+        // runFlycheck sent while a BEGIN read before it is still undrained.
+        client.rust_completed_check_begin = None;
+        client.rust_check_begins_read.store(5, Ordering::SeqCst);
+        let received = client.writer.note_received();
+        client
+            .rust_check_begin_receipts
+            .lock()
+            .unwrap()
+            .insert(received, (5, SystemTime::now()));
+        client
+            .send_notification::<RustAnalyzerRunFlycheck>(json!({ "textDocument": null }))
+            .unwrap();
+        client.record_rust_progress(
+            "rust-analyzer/flycheck/0",
+            "begin",
+            Some("cargo check"),
+            Some(received),
+        );
+        end(&mut client);
+        uncertified(&client, "runFlycheck");
+
+        // An END whose message names a cancel never certifies.
+        begin(&mut client, 6);
+        assert!(client.record_rust_progress_with_message(
+            "rust-analyzer/flycheck/0",
+            "end",
+            None,
+            None,
+            Some("cancelled"),
+        ));
+        uncertified(&client, "cancel message");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_package_check_retry_requires_a_document() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = spawn_long_lived_client(
+            "exec sleep 60",
+            tx,
+            LspChildRegistry::new(),
+            tmp.path().to_path_buf(),
+        );
+        client.kind = ServerKind::Rust;
+        client.rust_analyzer_quiescent = true;
+        client.rust_checks_on_save = true;
+        client.rust_check_barrier = Some(RustCheckBarrier::Failed);
+        let now = Instant::now();
+        assert!(client.rearm_unreported_rust_check(now, || None).is_none());
+        assert_eq!(
+            client.rust_check_state(now, Duration::ZERO),
+            RustCheckState::Unreported
+        );
+        let uri: lsp_types::Uri = "file:///test/lib.rs".parse().unwrap();
+        assert!(matches!(
+            client.rearm_unreported_rust_check(now, || Some(uri.clone())),
+            Some(RustCheckRetryTarget::Document(target)) if target == uri
+        ));
+        assert_eq!(
+            client.rust_check_state(now, Duration::ZERO),
+            RustCheckState::Running
+        );
     }
 
     #[cfg(unix)]

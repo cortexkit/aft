@@ -1,0 +1,342 @@
+{
+  "$schema": "../../harness/registration.schema.json",
+  "schema_version": 1,
+  "tool": "patch",
+  "scenarios": [
+    {
+      "schema_version": 1,
+      "id": "patch/T1/happy",
+      "model": "openai/gpt-5-mock",
+      "tool": "patch",
+      "trajectory": "T1",
+      "execution": "standalone",
+      "auto": true,
+      "prompt": "Run the deterministic patch fixture call.",
+      "fixture": "./fixture",
+      "turns": [
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "patch-happy",
+                "name": "patch",
+                "arguments": {
+                  "patchText": "*** Begin Patch\n*** Add File: patched.txt\n+patched by scenario\n*** End Patch"
+                },
+                "disk_effects": [
+                  "patched.txt"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "label": "finish",
+          "response": {
+            "kind": "text",
+            "content": "done"
+          }
+        }
+      ],
+      "expected_turns": [
+        "call-tool",
+        "finish"
+      ],
+      "compare_call_id": "patch-happy",
+      "comparison": {
+        "mode": "shape",
+        "rules": [
+          {
+            "kind": "field",
+            "field": "fixture_marker",
+            "pattern": "^(?=[\\s\\S]*(?<value>patched\\.txt))[\\s\\S]+$",
+            "min_lines": 1,
+            "max_lines": 10000
+          }
+        ],
+        "expected": {
+          "fixture_marker": "patched.txt"
+        }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "patch/T2/invalid_arguments",
+      "model": "openai/gpt-5-mock",
+      "tool": "patch",
+      "trajectory": "T2",
+      "execution": "standalone",
+      "auto": true,
+      "prompt": "Attempt the scripted patch call with an invalid argument type.",
+      "fixture": "./fixture",
+      "subcase": "invalid_arguments",
+      "error_origin": "host",
+      "turns": [
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "patch-invalid",
+                "name": "patch",
+                "arguments": {
+                  "patchText": 42
+                },
+                "non_mutating_evidence": {
+                  "reason": "the host rejects the argument type before execution"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "label": "finish",
+          "response": {
+            "kind": "text",
+            "content": "done"
+          }
+        }
+      ],
+      "expected_turns": [
+        "call-tool",
+        "finish"
+      ]
+    },
+    {
+      "schema_version": 1,
+      "id": "patch/T2/missing_target",
+      "model": "openai/gpt-5-mock",
+      "tool": "patch",
+      "trajectory": "T2",
+      "execution": "standalone",
+      "auto": true,
+      "prompt": "Attempt the scripted patch call without its required target.",
+      "fixture": "./fixture",
+      "subcase": "missing_target",
+      "error_origin": "host",
+      "turns": [
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "patch-missing",
+                "name": "patch",
+                "arguments": {},
+                "non_mutating_evidence": {
+                  "reason": "the host rejects missing required arguments before execution"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "label": "finish",
+          "response": {
+            "kind": "text",
+            "content": "done"
+          }
+        }
+      ],
+      "expected_turns": [
+        "call-tool",
+        "finish"
+      ]
+    },
+    {
+      "schema_version": 1,
+      "id": "patch/T3/patch_ask_allow",
+      "model": "openai/gpt-5-mock",
+      "tool": "patch",
+      "trajectory": "T3",
+      "auto": true,
+      "execution": "shared-server",
+      "prompt": "Allow the patch mutation and restore its checkpoint.",
+      "fixture": "./fixture",
+      "turns": [
+        {
+          "label": "mutate",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "patch-allow-mutation",
+                "name": "patch",
+                "arguments": {
+                  "patchText": "*** Begin Patch\n*** Add File: patched.txt\n+patched by scenario\n*** End Patch"
+                },
+                "disk_effects": [
+                  "patched.txt"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "label": "undo",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "patch-allow-mutation-undo",
+                "name": "aft_safety",
+                "arguments": {
+                  "op": "undo"
+                },
+                "disk_effects": [
+                  "patched.txt"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "label": "finish",
+          "response": {
+            "kind": "text",
+            "content": "done"
+          }
+        }
+      ],
+      "expected_turns": [
+        "mutate",
+        "undo",
+        "finish"
+      ],
+      "restore_evidence": {
+        "operation": "undo",
+        "identifier": "last-tool-call",
+        "calls": [
+          {
+            "tool": "patch",
+            "arguments": {
+              "patchText": "*** Begin Patch\n*** Add File: patched.txt\n+patched by scenario\n*** End Patch"
+            }
+          },
+          {
+            "tool": "aft_safety",
+            "arguments": {
+              "op": "undo"
+            }
+          }
+        ],
+        "paths": [
+          {
+            "path": "patched.txt",
+            "transition": "create",
+            "expected_intermediate_sha256": "406e6d91737234e64918ffeee7e3323a23f1574ecc29f000fa690b01add47f6c"
+          }
+        ]
+      },
+      "metadata": {
+        "permission": {
+          "operation": "apply_patch",
+          "reply": "once",
+          "requested_paths": [
+            "patched.txt"
+          ]
+        }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "patch/T3/patch_ask_deny",
+      "model": "openai/gpt-5-mock",
+      "tool": "patch",
+      "trajectory": "T3",
+      "execution": "shared-server",
+      "prompt": "Deny the patch mutation.",
+      "fixture": "./fixture",
+      "turns": [
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "patch-ask_deny",
+                "name": "patch",
+                "arguments": {
+                  "patchText": "*** Begin Patch\n*** Add File: patched.txt\n+patched by scenario\n*** End Patch"
+                },
+                "non_mutating_evidence": {
+                  "reason": "reject prevents fixture mutation"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "expected_turns": [
+        "call-tool"
+      ],
+      "metadata": {
+        "permission": {
+          "operation": "apply_patch",
+          "reply": "reject",
+          "requested_paths": [
+            "patched.txt"
+          ]
+        },
+        "accepted_exit_codes": [
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "patch/T3/patch_config_deny",
+      "model": "openai/gpt-5-mock",
+      "tool": "patch",
+      "trajectory": "T3",
+      "execution": "shared-server",
+      "prompt": "Configuration-deny the patch mutation.",
+      "fixture": "./fixture",
+      "turns": [
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "patch-config_deny",
+                "name": "patch",
+                "arguments": {
+                  "patchText": "*** Begin Patch\n*** Add File: patched.txt\n+patched by scenario\n*** End Patch"
+                },
+                "non_mutating_evidence": {
+                  "reason": "config_deny prevents fixture mutation"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "label": "finish",
+          "response": {
+            "kind": "text",
+            "content": "done"
+          }
+        }
+      ],
+      "expected_turns": [
+        "call-tool",
+        "finish"
+      ],
+      "metadata": {
+        "permission": {
+          "operation": "apply_patch",
+          "reply": "config_deny",
+          "requested_paths": [
+            "patched.txt"
+          ]
+        }
+      }
+    }
+  ]
+}

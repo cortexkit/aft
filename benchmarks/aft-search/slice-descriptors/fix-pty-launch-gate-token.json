@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Shell launch only: a gated terminal command starts only on a per-launch token, and an aborted launch stops the child before closing its terminal. No search code, ranking input or reference changes."
+}

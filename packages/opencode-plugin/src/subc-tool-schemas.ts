@@ -39,8 +39,6 @@ import type { PluginContext } from "./types.js";
 
 const z = tool.schema;
 
-const STATUS_DESCRIPTION = "Show AFT status, index health, cache usage, and runtime details";
-
 /**
  * Catalog wording for `bash_status`. The OpenCode description ends with "To
  * wait, use bash_watch", but the module catalog cannot offer `bash_watch`: its
@@ -49,20 +47,13 @@ const STATUS_DESCRIPTION = "Show AFT status, index health, cache usage, and runt
 const BASH_STATUS_CATALOG_DESCRIPTION =
   "Read-only snapshot of a background or PTY bash task's current state and output; a remote job ID works too. Returns immediately and never waits; the task keeps running, and a completion reminder arrives when it exits.";
 
-const STATUS_SCHEMA = {
-  type: "object",
-  properties: {},
-  additionalProperties: false,
-} as const;
-
 const BARE_TOOL_ORDER = [
-  "status",
   "bash",
   "powershell",
   "read",
   "write",
   "edit",
-  "apply_patch",
+  "patch",
   "grep",
   "glob",
   "search",
@@ -283,13 +274,15 @@ export function buildSubcToolSchemas(
   }
 
   return {
-    status: { ...STATUS_SCHEMA, description: STATUS_DESCRIPTION },
     bash: bashSchema,
     powershell: powershellSchema,
     read: canonicalFileSchema(read),
     write: canonicalFileSchema(write),
     edit: canonicalFileSchema(edit),
-    apply_patch: argsToJsonSchema(applyPatch),
+    patch: argsToJsonSchema({
+      ...applyPatch,
+      description: applyPatch.description.replaceAll("`apply_patch`", "`patch`"),
+    }),
     grep: argsToJsonSchema(grepTool),
     glob: argsToJsonSchema(globTool),
     search: argsToJsonSchema(search),

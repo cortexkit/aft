@@ -213,7 +213,7 @@ fn answer(
         reply.complete = false;
         reply.reason.get_or_insert(reason);
     }
-    if !crate::bash_background::store_writes::authoritative(storage) {
+    if !crate::bash_background::store_writes::authoritative(storage, &params.scope) {
         reply.complete = false;
         reply.reason = Some("store_read_failed".into());
     }
@@ -326,7 +326,7 @@ fn scan_saved(
     deadline: Instant,
     sessions: &[PathBuf],
 ) -> Result<(), String> {
-    if !crate::bash_background::store_writes::authoritative(storage) {
+    if !crate::bash_background::store_writes::authoritative(storage, scope) {
         return Err("store_read_failed".into());
     }
     let database = storage.join("aft.db");
@@ -1103,12 +1103,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn scope_background_tasks_outstanding_or_failed_write_is_a_named_gap() {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scope_background_tasks_excludes_locally_ended_remote_kill_from_saved_rows() {
+        use crate::bash_background::BgTaskStatus;
+        use aft_engine::test_bridge::bash_remote::{remote_support as fixture, remote_wire};
+
         let dir = tempfile::tempdir().unwrap();
-        crate::db::open(&dir.path().join("aft.db")).unwrap();
+        let clock = fixture::PausedReattachClock::new(dir.path());
+        let daemon =
+            remote_wire::daemon(remote_wire::Script::AcceptedCancelStalls, "exec-remote/v1").await;
+        let database = dir.path().join("aft.db");
+        let registry = fixture::registry();
+        registry.set_harness(crate::harness::Harness::Opencode);
+        registry.set_db_pool(Arc::new(std::sync::Mutex::new(
+            crate::db::open(&database).unwrap(),
+        )));
         let selected = selector();
-        let ticket = aft_engine::test_bridge::bash_remote::store_write_ticket(dir.path());
+        let scope = subc_protocol::scope::ScopeStamp::new(
+            selected.owner.clone(),
+            selected.scope_ref.clone(),
+            selected.epoch,
+            subc_protocol::scope::ScopeKind::Worker,
+        );
+        let task = fixture::start_scoped_runon_retry(
+            &registry,
+            dir.path(),
+            daemon.connection().clone(),
+            &scope,
+        );
+        fixture::wait_for("the runner must accept the scoped task", || {
+            let snapshot = registry.status(&task, "session", None, None, 0)?;
+            snapshot.remote_job_id
+        })
+        .await;
+        // Without a live registry or session directories, only a matching
+        // unfinished database row can produce `registry_not_loaded`.
         let observe = || {
             answer(
                 json!({"scope": selected}),
@@ -1118,17 +1148,163 @@ mod tests {
                 &[],
             )
         };
-        let reply = observe();
+        fixture::wait_for("the SQL fallback must see the saved running task", || {
+            (observe().data["reason"] == "registry_not_loaded").then_some(())
+        })
+        .await;
+
+        let killing = registry.clone();
+        let killed_id = task.clone();
+        let kill = tokio::task::spawn_blocking(move || killing.kill(&killed_id, "session"));
+        daemon.wait_for_requests("exec.attach", 1).await;
+        clock.advance(Duration::from_secs(120));
+        let done = tokio::time::timeout(
+            Duration::from_millis(900),
+            fixture::terminal(&registry, &task),
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
+        let reply = fixture::wait_for("the terminal write must reach the SQL fallback", || {
+            let reply = observe();
+            (reply.data["complete"] == true).then_some(reply)
+        })
+        .await;
+        assert_eq!(reply.data["running"], json!([]));
+        let conn = crate::db::open(&database).unwrap();
+        let row: (String, Option<i64>) = conn
+            .query_row(
+                "SELECT status, completed_at FROM bash_tasks WHERE task_id = ?1",
+                [&task],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row.0, "fate_unknown");
+        assert!(row.1.is_some());
+        assert_eq!(
+            kill.await.unwrap().unwrap().info.status,
+            BgTaskStatus::FateUnknown
+        );
+        daemon.completion_gate().notify_one();
+        fixture::remote_worker_exited(&task).await;
+    }
+
+    #[test]
+    fn scope_background_tasks_failed_mirror_is_scoped_and_recovers() {
+        use aft_engine::test_bridge::bash_remote::PersistedTaskTestExt;
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(
+            crate::db::open(&dir.path().join("aft.db")).unwrap(),
+        ));
+        let registry = crate::bash_background::BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+        registry.set_db_pool(db.clone());
+        let selected = selector();
+        let mut metadata = crate::bash_background::persistence::PersistedTask::starting(
+            "bash-0000000000000001".into(),
+            "session".into(),
+            "true".into(),
+            dir.path().into(),
+            None,
+            None,
+            true,
+            false,
+        );
+        metadata.harness = Some("opencode".into());
+        *metadata.lifecycle_scope_mut() = Some(subc_protocol::scope::ScopeStamp::new(
+            selected.owner.clone(),
+            selected.scope_ref.clone(),
+            selected.epoch,
+            subc_protocol::scope::ScopeKind::Worker,
+        ));
+        metadata.mark_terminal(
+            crate::bash_background::BgTaskStatus::Completed,
+            Some(0),
+            None,
+        );
+        let paths = crate::bash_background::persistence::task_paths(
+            dir.path(),
+            "session",
+            &metadata.task_id,
+        )
+        .unwrap();
+        db.lock().unwrap().execute_batch(
+            "CREATE TRIGGER reject_task BEFORE INSERT ON bash_tasks BEGIN SELECT RAISE(FAIL, 'test failure'); END;",
+        ).unwrap();
+        registry.mirror_task_for_test(&paths, &metadata);
+
+        let observe = |scope: &Selector| {
+            answer(
+                json!({"scope": scope}),
+                Some(&scope.owner),
+                &[],
+                dir.path(),
+                &[],
+            )
+        };
+        let reply = observe(&selected);
+        assert_eq!(reply.data["complete"], false, "{reply:?}");
+        assert_eq!(reply.data["reason"], "store_read_failed", "{reply:?}");
+        for other in [
+            Selector {
+                epoch: selected.epoch + 1,
+                ..selector()
+            },
+            Selector {
+                scope_ref: "unrelated-worker".into(),
+                ..selector()
+            },
+            Selector {
+                owner: Principal::Direct {},
+                ..selector()
+            },
+        ] {
+            let reply = observe(&other);
+            assert_eq!(reply.data["complete"], true, "{reply:?}");
+            assert!(reply.data.get("reason").is_none(), "{reply:?}");
+        }
+
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_task")
+            .unwrap();
+        registry.mirror_task_for_test(&paths, &metadata);
+        assert_eq!(observe(&selected).data["complete"], true);
+    }
+
+    #[test]
+    fn scope_background_tasks_outstanding_or_failed_write_is_a_named_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::db::open(&dir.path().join("aft.db")).unwrap();
+        let selected = selector();
+        let ticket = aft_engine::test_bridge::bash_remote::store_write_ticket(dir.path());
+        let observe = |scope: &Selector| {
+            answer(
+                json!({"scope": scope}),
+                Some(&scope.owner),
+                &[],
+                dir.path(),
+                &[],
+            )
+        };
+        let reply = observe(&selected);
         assert_eq!(reply.data["complete"], false);
         assert_eq!(reply.data["reason"], "store_read_failed");
         ticket.resolved();
-        assert_eq!(observe().data["complete"], true);
+        assert_eq!(observe(&selected).data["complete"], true);
         drop(aft_engine::test_bridge::bash_remote::store_write_ticket(
             dir.path(),
         ));
-        let reply = observe();
-        assert_eq!(reply.data["complete"], false);
-        assert_eq!(reply.data["reason"], "store_read_failed");
+        let other = Selector {
+            scope_ref: "unrelated-worker".into(),
+            ..selector()
+        };
+        for scope in [selected, other] {
+            let reply = observe(&scope);
+            assert_eq!(reply.data["complete"], false);
+            assert_eq!(reply.data["reason"], "store_read_failed");
+        }
     }
 
     #[test]

@@ -422,7 +422,7 @@ export interface ResolvedGithubConfig {
 export function resolveGithubConfig(config: AftConfig): ResolvedGithubConfig {
   const write = config.github?.write === true;
   return {
-    shim: config.github?.shim ?? true,
+    shim: config.github?.shim ?? false,
     read: (config.github?.read ?? false) || write,
     write,
   };

@@ -84,20 +84,25 @@ pub(super) fn start_publication_services(
     app: &Arc<App>,
     storage_dir: &Path,
     _probe: Option<&SubcTestLifecycleProbe>,
-) -> Option<crate::late_result_bus::Worker> {
+) -> (
+    Option<crate::late_result_bus::Worker>,
+    crate::late_result_bus::ConnectionHealth,
+) {
     #[cfg(test)]
     display_hook_tests::observe(_probe, display_hook_tests::Step::StartingBus);
+    let bus_health = crate::late_result_bus::ConnectionHealth::connecting();
     let bus = crate::late_result_bus::start(
         Arc::clone(app),
         connection.to_path_buf(),
         storage_dir.join("aft.db"),
+        bus_health.clone(),
     );
     #[cfg(target_os = "macos")]
     consent::start_macos_permission_cleanup(Arc::clone(app), storage_dir.join("aft.db"));
     rich_ui::display::start(connection, app, storage_dir);
     #[cfg(test)]
     display_hook_tests::observe(_probe, display_hook_tests::Step::StartedDisplay);
-    bus
+    (bus, bus_health)
 }
 
 // A current-thread runtime polls its root future on the thread calling

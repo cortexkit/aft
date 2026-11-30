@@ -46,14 +46,17 @@ impl BgTaskRegistry {
             return;
         };
         *json_writes += 1;
-        let deferred = self.task_row_ticket(&task.paths, &metadata).map(|ticket| {
-            let sequence = order.captured.fetch_add(1, Ordering::SeqCst) + 1;
-            self.inner.deferred_watch_acks.insert(PendingAck {
-                task: Arc::clone(&task),
-                sequence,
-                ticket,
+        let deferred = self
+            .task_row_ticket(&task.paths, &metadata)
+            .map(|mut ticket| {
+                ticket.on_drop("registry_dropped_with_pending_watch_ack");
+                let sequence = order.captured.fetch_add(1, Ordering::SeqCst) + 1;
+                self.inner.deferred_watch_acks.insert(PendingAck {
+                    task: Arc::clone(&task),
+                    sequence,
+                    ticket,
+                });
             });
-        });
         task.drain_reply
             .publish_metadata(&metadata, task.hard_kill_renewable);
         state.metadata = metadata;
@@ -132,6 +135,9 @@ impl BgTaskRegistry {
             ack_watch_rows(&tx, &harness, &task.session_id, &task.task_id, true, true)?;
             tx.commit()
         })();
+        if result.is_ok() {
+            self.task_row_mirrored(&task.paths, &harness, &task.task_id);
+        }
         conn.busy_timeout(crate::db::STEADY_BUSY_TIMEOUT)?;
         match result {
             Ok(()) => {
@@ -145,7 +151,7 @@ impl BgTaskRegistry {
                     .is_some_and(|snapshot| snapshot.seq <= sequence)
                 {
                     if let Some(ticket) = pending.take().and_then(|snapshot| snapshot.ticket) {
-                        ticket.resolved();
+                        ticket.superseded();
                     }
                 }
                 Ok(true)
@@ -189,7 +195,7 @@ impl DeferredWatchAcks {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(old) = pending.insert(ack.task.task_id.clone(), ack) {
-            old.ticket.resolved();
+            old.ticket.superseded();
         }
     }
 
@@ -203,7 +209,7 @@ impl DeferredWatchAcks {
             .is_some_and(|ack| ack.sequence == sequence)
         {
             if let Some(ack) = pending.remove(task_id) {
-                ack.ticket.resolved();
+                ack.ticket.superseded();
             }
         }
     }

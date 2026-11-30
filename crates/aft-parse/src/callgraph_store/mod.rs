@@ -21,6 +21,8 @@ pub mod method_call_facts;
 #[cfg(target_os = "macos")]
 mod readiness_watch_macos;
 pub mod resolution_facts;
+mod rust_literal_macros;
+pub mod rust_scope;
 use facts::{byte_path, EntryKind, FactPaths, ProjectFacts};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::Mutex;
@@ -728,6 +730,7 @@ pub struct DbFileIndex {
     pub reexports: Vec<ReexportIndex>,
     #[cfg(not(any(test, feature = "test-support")))]
     reexports: Vec<ReexportIndex>,
+    pub rust_scopes: Option<Arc<rust_scope::Scopes>>,
 }
 
 #[derive(Debug, Clone)]
@@ -758,6 +761,7 @@ aft_store::heap_bytes_of_fields!(DbFileIndex {
     declared_module_targets,
     macro_use_module_targets,
     reexports,
+    rust_scopes,
 });
 aft_store::heap_bytes_of_fields!(ReexportIndex {
     target_file,
@@ -1001,6 +1005,9 @@ pub trait ResolverIndex {
         rust_module_aliases_of(data)
     }
     fn reexports_for(&self, file: &str) -> Vec<ReexportIndex>;
+    fn rust_scope_name(&self, file: &str, scope: &str, name: &str) -> Option<rust_scope::Name>;
+    fn rust_scope_globs(&self, file: &str, scope: &str) -> Option<Vec<rust_scope::Import>>;
+    fn rust_scope_module(&self, file: &str, scope: &str) -> Option<rust_scope::ModuleInfo>;
     fn node_for_symbol(&self, file: &str, symbol: &str) -> Option<String>;
     fn node_is_callable(&self, file: &str, node_id: &str) -> bool;
     fn export_alias(&self, file: &str, symbol: &str) -> Option<String>;
@@ -1110,6 +1117,21 @@ impl ResolverIndex for ProjectIndex<'_> {
 
     fn reexports_for(&self, file: &str) -> Vec<ReexportIndex> {
         self.reexports_for(file)
+    }
+
+    fn rust_scope_name(&self, file: &str, scope: &str, name: &str) -> Option<rust_scope::Name> {
+        self.file_index(file)?
+            .rust_scopes
+            .as_ref()?
+            .name(scope, name)
+    }
+
+    fn rust_scope_globs(&self, file: &str, scope: &str) -> Option<Vec<rust_scope::Import>> {
+        self.file_index(file)?.rust_scopes.as_ref()?.globs(scope)
+    }
+
+    fn rust_scope_module(&self, file: &str, scope: &str) -> Option<rust_scope::ModuleInfo> {
+        self.file_index(file)?.rust_scopes.as_ref()?.module(scope)
     }
 
     fn node_for_symbol(&self, file: &str, symbol: &str) -> Option<String> {
@@ -1859,23 +1881,14 @@ fn rust_path_attribute(attribute: &str) -> Option<&str> {
 }
 
 fn extend_rust_imports_from_tree(source: &str, root: Node<'_>, data: &mut FileCallData) {
-    let mut seen = HashSet::new();
-    let mut nested_imports = Vec::new();
-    collect_rust_use_imports(source, root, &mut seen, &mut nested_imports);
-    if nested_imports.is_empty() {
-        return;
-    }
-
-    // Replace use declarations with their leaf bindings once, at extraction.
-    // Other import forms retain their original representation.
-    data.import_block
-        .imports
-        .retain(|import| !seen.contains(&(import.byte_range.start, import.byte_range.end)));
-    data.import_block.imports.extend(nested_imports);
-    data.import_block
-        .imports
-        .sort_by_key(|import| import.byte_range.start);
-    data.import_block.byte_range = import_byte_range_from_imports(&data.import_block.imports);
+    let mut uses = Vec::new();
+    Direct.walk(root, |node, kind| {
+        if kind == "use_declaration" {
+            uses.push(node);
+        }
+        true
+    });
+    extend_rust_imports_from_uses(source, uses.into_iter(), data);
 }
 
 /// Like [`extend_rust_imports_from_tree`], given the tree's
@@ -1901,28 +1914,6 @@ fn extend_rust_imports_from_uses<'tree>(
         .imports
         .sort_by_key(|import| import.byte_range.start);
     data.import_block.byte_range = import_byte_range_from_imports(&data.import_block.imports);
-}
-
-fn collect_rust_use_imports(
-    source: &str,
-    node: Node<'_>,
-    seen: &mut HashSet<(usize, usize)>,
-    imports: &mut Vec<ImportStatement>,
-) {
-    if node.kind() == "use_declaration" {
-        collect_rust_use_import(source, node, seen, imports);
-    }
-
-    let mut cursor = node.walk();
-    if !cursor.goto_first_child() {
-        return;
-    }
-    loop {
-        collect_rust_use_imports(source, cursor.node(), seen, imports);
-        if !cursor.goto_next_sibling() {
-            break;
-        }
-    }
 }
 
 /// The imports one `use` declaration binds: one per leaf of its use tree.
@@ -3422,7 +3413,7 @@ fn rust_type_binding<I: ResolverIndex>(
         )
     } else {
         let modules = rust_reference_module_segments(index, caller_file, caller_data, raw);
-        if let Some(target) = rust_inline_scoped_target(index, caller_file, &modules, owner) {
+        if let Some(target) = index.inline_scoped_target(caller_file, &modules, owner) {
             if index
                 .node_for_symbol(&target.0, &target.1)
                 .is_some_and(|node| !index.node_is_callable(&target.0, &node))
@@ -3547,7 +3538,7 @@ fn rust_target_for_qualified<I: ResolverIndex>(
             &path_refs,
         ) {
             if let Some(target) =
-                rust_inline_scoped_target(index, caller_file, &module_segments, &requested_symbol)
+                index.inline_scoped_target(caller_file, &module_segments, &requested_symbol)
             {
                 return Some(target);
             }
@@ -3719,15 +3710,6 @@ fn rust_module_alias_segments(import: &ImportStatement) -> Vec<(String, Vec<Stri
         return Vec::new();
     }
     vec![(local_name, segments)]
-}
-
-fn rust_inline_scoped_target<I: ResolverIndex>(
-    index: &I,
-    caller_file: &str,
-    module_segments: &[String],
-    short_name: &str,
-) -> Option<(String, String)> {
-    index.inline_scoped_target(caller_file, module_segments, short_name)
 }
 
 fn rust_target_for_use<I: ResolverIndex>(
@@ -4073,29 +4055,11 @@ fn rust_reference_module_segments<I: ResolverIndex>(
     raw: &RawRef,
 ) -> Vec<String> {
     let mut modules = rust_caller_module_segments(index, caller_file);
-    let Some(caller) = raw.caller_symbol.as_deref() else {
-        return modules;
-    };
-    let mut scope = caller.split("::").collect::<Vec<_>>();
-    scope.pop();
-    if caller_data
-        .symbol_metadata
-        .get(caller)
-        .is_some_and(|meta| meta.kind == SymbolKind::Method)
-    {
-        scope.pop();
-    }
-    // Scoped names include inline modules as well as enclosing functions and
-    // impl owners. Only the module prefix changes the meaning of self/super.
-    for (position, segment) in scope.iter().enumerate() {
-        if caller_data
-            .symbol_metadata
-            .contains_key(&scope[..=position].join("::"))
-        {
-            break;
-        }
-        modules.push((*segment).to_string());
-    }
+    modules.extend(
+        rust_scope::inline_segments(caller_data, raw)
+            .into_iter()
+            .map(str::to_string),
+    );
     modules
 }
 
@@ -4582,6 +4546,7 @@ impl DbFileIndex {
             declared_module_targets,
             macro_use_module_targets,
             reexports,
+            rust_scopes: None,
         }
     }
 }
@@ -5237,6 +5202,7 @@ impl DbFileIndex {
             declared_module_targets: HashMap::new(),
             macro_use_module_targets: BTreeSet::new(),
             reexports: Vec::new(),
+            rust_scopes: None,
         }
     }
 }

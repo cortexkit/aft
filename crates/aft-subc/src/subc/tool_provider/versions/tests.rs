@@ -134,7 +134,7 @@ fn bash_admission_accepts_legacy_pins_without_description() {
 fn bash_admission_only_relaxes_the_advertised_description_requirement() {
     let served = head_tool("bash");
     for tool in [&served.catalog, served.with_runon.as_ref().unwrap()] {
-        assert_eq!(tool.version, Some(ToolVersion::new(1, 1, 0)));
+        assert_eq!(tool.version, Some(ToolVersion::new(1, 3, 0)));
         assert_eq!(
             tool.input_schema["required"],
             json!(["command", "description"])
@@ -173,6 +173,22 @@ fn bash_admission_refuses_the_briefly_served_major_two_pin() {
             Some(json!({"tool":"bash","expected":sent,"current":current}))
         );
     }
+}
+
+#[test]
+fn search_minor_bump_keeps_major_one_pins_live() {
+    let tool = &served_tools(CatalogPreset::Worker)
+        .iter()
+        .find(|tool| tool.catalog.name == "search")
+        .unwrap()
+        .catalog;
+    assert_eq!(tool.version, Some(ToolVersion::new(1, 2, 0)));
+    let previous = ToolMajorPin::new("search", "0".repeat(64), 1)
+        .encode()
+        .unwrap();
+    let mut call = ToolCallRequest::new("search", json!({"query":"load_config","path":"src"}));
+    call.schema_pin = Some(previous);
+    assert_eq!(admit(&call).unwrap(), CallerRole::Head);
 }
 
 #[test]
@@ -299,16 +315,22 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
             } else {
                 variant.version.unwrap().major
             };
-            assert_eq!(shipped_major(&pin), Some(major), "{pin}");
+            let recorded = if variant.name == "patch" {
+                legacy_admission_major(&pin)
+            } else {
+                shipped_major(&pin)
+            };
+            assert_eq!(recorded, Some(major), "{pin}");
         }
     }
     assert_eq!(names, VERSIONS.iter().map(|(name, _)| *name).collect());
     for pin in crate::subc::tool_views::SHIPPED.keys() {
-        assert!(SHIPPED.contains_key(pin), "{pin}");
+        assert!(legacy_admission_major(pin).is_some(), "{pin}");
     }
     for key in SHIPPED.keys() {
+        let tool = SchemaPin::parse(key).unwrap().tool;
         assert!(
-            names.contains(SchemaPin::parse(key).unwrap().tool.as_str()),
+            names.contains(tool.as_str()) || matches!(tool.as_str(), "status" | "apply_patch"),
             "{key}"
         );
     }

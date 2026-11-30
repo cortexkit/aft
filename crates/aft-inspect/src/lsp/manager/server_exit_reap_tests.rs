@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::lsp::child_registry::LspChildRegistry;
 use crate::lsp::client::{LspClient, LspEvent, LspEventSender, ServerExitReason};
 use crate::lsp::registry::ServerKind;
+use crate::lsp::test_support::wait_for_process_group_gone;
 
 #[cfg(unix)]
 fn spawn_session_sleep() -> Child {
@@ -147,6 +148,7 @@ fn lifecycle_census_reports_dropped_client_until_reaper_cleans_child() {
     }
     assert!(libc::WIFSIGNALED(status));
     assert_eq!(libc::WTERMSIG(status), libc::SIGTERM);
+    wait_for_process_group_gone(pid as u32);
     assert_eq!(registry.reap_children_without_client(), 1);
     assert_eq!(registry.health_snapshot().children_without_client, 0);
     assert_eq!(registry.health_snapshot().children_total, 0);
@@ -205,6 +207,8 @@ fn ensure_server_reaps_unreferenced_children_before_spawn() {
         );
         thread::sleep(Duration::from_millis(20));
     }
+    wait_for_process_group_gone(pid1);
+    wait_for_process_group_gone(pid2);
     assert_eq!(registry.reap_children_without_client(), 2);
     assert!(
         !registry.pids().contains(&pid1) && !registry.pids().contains(&pid2),

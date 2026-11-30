@@ -1,0 +1,177 @@
+use super::*;
+
+#[cfg(test)]
+#[path = "git_blob_tests.rs"]
+mod git_blob_tests;
+
+pub(super) fn append_bash_output_envelope(
+    cache: &TerminalOutputCache,
+    output: &mut String,
+    notice_blob_lines: Option<usize>,
+) -> Option<ListEnvelope> {
+    use crate::list_surfaces::bash;
+
+    let total = cache.compression_input_line_count?;
+    if let TerminalOutputKind::PlainBlob { shown_lines } = cache.kind {
+        let shown = notice_blob_lines.unwrap_or(shown_lines);
+        let envelope = bash::build_bash_output_envelope(shown, total)?;
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&bash::envelope_trailer(&envelope));
+        Some(envelope)
+    } else {
+        bash::append_envelope_trailer(output, total)
+    }
+}
+
+#[cfg(unix)]
+impl BgTaskState {
+    pub(super) fn invalidate_terminal_preview(&mut self) {
+        self.terminal_output_revision = self.terminal_output_revision.wrapping_add(1);
+        self.terminal_output_cache = None;
+        self.terminal_output_cache_bytes = 0;
+    }
+}
+
+impl BgTaskRegistry {
+    pub(super) fn render_terminal_output(
+        &self,
+        metadata: &PersistedTask,
+        buffer: &BgBuffer,
+        disk_truncation: DiskTruncation,
+        paths: Option<&TaskPaths>,
+    ) -> TerminalOutputCache {
+        let output_readable = buffer
+            .output_path()
+            .is_some_and(|path| self.is_session_owned_artifact_path(&metadata.session_id, &path));
+        let stderr_readable = buffer
+            .stderr_path()
+            .map(|path| self.is_session_owned_artifact_path(&metadata.session_id, path))
+            .unwrap_or(true);
+        let artifact_access = ArtifactRecoveryAccess {
+            task_id: metadata.task_id.clone(),
+            readable: output_readable && stderr_readable,
+        };
+
+        if metadata.mode == BgMode::Pty {
+            #[cfg(unix)]
+            self.finish_db_hint(metadata, buffer);
+            return TerminalOutputCache {
+                output_preview: String::new(),
+                output_truncated: false,
+                compression_input_line_count: None,
+                kind: TerminalOutputKind::Raw,
+                output_path: buffer.output_path().map(|path| path.display().to_string()),
+                stderr_path: buffer.stderr_path().map(|path| path.display().to_string()),
+                artifact_access,
+                recovery: None,
+                read_only_note: None,
+            };
+        }
+
+        let mut rendered = if let Some(structured) = render_structured_output(
+            &metadata.command,
+            buffer,
+            disk_truncation,
+            artifact_access.clone(),
+        ) {
+            #[cfg(unix)]
+            self.finish_db_hint(metadata, buffer);
+            structured
+        } else if !metadata.compressed {
+            #[cfg(unix)]
+            self.finish_db_hint(metadata, buffer);
+            render_raw_passthrough(buffer, disk_truncation, artifact_access)
+        } else {
+            let (raw, stdout_end) = buffer.read_combined_head_tail_with_boundary(
+                COMPRESS_INPUT_CAP_BYTES,
+                COMPRESS_INPUT_HEAD_BYTES,
+                COMPRESS_INPUT_TAIL_BYTES,
+            );
+            #[cfg(unix)]
+            if let Some(job) = self.db_hint_job(&metadata.task_id) {
+                job.finish(&raw.text, metadata.exit_code);
+            }
+            let mut cache = if metadata.exit_code == Some(0) && git_blob::is_show(&metadata.command)
+            {
+                git_blob::render(buffer, &raw, disk_truncation, artifact_access)
+            } else {
+                let endings = stream_endings([&raw.text[..stdout_end], &raw.text[stdout_end..]]);
+                let mut compressed =
+                    self.compress_output(&metadata.command, raw.text, metadata.exit_code);
+                // Restore the last lines from stdout and stderr before capping the preview.
+                let final_lines = restore_stream_endings(&mut compressed.text, &endings);
+                render_compressed_with_recovery(
+                    buffer,
+                    compressed,
+                    final_lines,
+                    raw.truncated,
+                    disk_truncation,
+                    artifact_access,
+                    matches!(metadata.exit_code, Some(code) if code != 0),
+                )
+            };
+            raw_render::disclose_read_gaps(&mut cache, &raw.read_gaps);
+            cache
+        };
+        if !matches!(rendered.kind, TerminalOutputKind::PlainBlob { .. }) {
+            normalize_piped_display_output(&mut rendered.output_preview);
+        }
+        append_pipeline_warning(&mut rendered, metadata, paths);
+        rendered.read_only_note = source_read_only_note_for(metadata, buffer);
+        rendered
+    }
+
+    pub(super) fn ensure_terminal_output_cache(
+        &self,
+        task: &Arc<BgTask>,
+    ) -> Option<TerminalOutputCache> {
+        // A failed/panicked fill leaves the cache empty and must be retryable.
+        let _render = task
+            .terminal_render
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (metadata, mut buffer, revision) = {
+            let state = task.lock_state().ok()?;
+            if !state.metadata.status.is_terminal() || state.metadata.mode == BgMode::Pty {
+                return None;
+            }
+            if let Some(cache) = state.terminal_output_cache.clone() {
+                return Some(cache);
+            }
+            (
+                state.metadata.clone(),
+                state.buffer.clone(),
+                state.terminal_output_revision,
+            )
+        };
+
+        // A locally ended remote job may still be writing at its original offsets.
+        #[cfg(unix)]
+        let awaiting_proof = remote::awaiting_terminal_proof(&metadata);
+        #[cfg(not(unix))]
+        let awaiting_proof = false;
+        let disk_truncation = if awaiting_proof {
+            DiskTruncation::default()
+        } else {
+            buffer.enforce_terminal_cap()
+        };
+        let cache =
+            self.render_terminal_output(&metadata, &buffer, disk_truncation, Some(&task.paths));
+        let mut state = task.lock_state().ok()?;
+        if !state.metadata.status.is_terminal() || state.metadata.mode == BgMode::Pty {
+            return None;
+        }
+        if let Some(existing) = state.terminal_output_cache.clone() {
+            return Some(existing);
+        }
+        // The render runs outside the task state lock. A late write or final
+        // outcome must not let an in-flight reader republish a stale cache.
+        if state.terminal_output_revision == revision {
+            state.terminal_output_cache_bytes = terminal_output_cache_estimated_bytes(&cache);
+            state.terminal_output_cache = Some(cache.clone());
+        }
+        Some(cache)
+    }
+}

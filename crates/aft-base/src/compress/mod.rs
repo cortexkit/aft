@@ -459,7 +459,7 @@ fn compress_with_registry_exit_code_inner(
     // must stay generic: the shell already ran the user's pipeline verbatim, so
     // the captured output belongs to the pipeline result, not necessarily to the
     // runner that appeared before `|`.
-    let dispatch_owned = match resolve_dispatch_target(command) {
+    let dispatch_owned = match resolve_dispatch_target(command, DispatchView::Compression) {
         DispatchTarget::Pipeline(_) | DispatchTarget::ForceGeneric => {
             return GenericCompressor::compress_stripped_output(&stripped_for_generic).into();
         }
@@ -805,6 +805,7 @@ pub fn build_registry_for_paths(
 ///   - `timeout 30 cmd ...`             → `cmd ...`
 ///   - `nohup cmd ...`                  → `cmd ...`
 ///   - `(cd /path && cmd ...)`          → `cmd ...`   (trailing `)` is kept; harmless for matchers)
+///   - `set -eo pipefail; cmd ...`      → `cmd ...`
 ///
 /// Real agent invocations almost always wrap their actual command in
 /// `cd "$ROOT" && ...`. Without this normalization, BunCompressor /
@@ -816,7 +817,7 @@ pub fn build_registry_for_paths(
 /// and bails on anything ambiguous, so a malformed command degrades to
 /// the same dispatch behaviour as before this helper existed.
 pub fn normalize_command_for_dispatch(command: &str) -> Option<String> {
-    match resolve_dispatch_target(command) {
+    match resolve_dispatch_target(command, DispatchView::Compression) {
         // Ambiguous or unsafe pipelines must not be claimed by specific
         // compressors, so return None to make callers use generic dispatch.
         DispatchTarget::ForceGeneric => None,
@@ -833,7 +834,7 @@ pub fn normalize_command_for_dispatch(command: &str) -> Option<String> {
 /// Normalize commands for structured-output detection, where a top-level pipe
 /// must suppress structured handling instead of falling back to the raw command.
 pub fn plain_command_for_structured_output(command: &str) -> Option<String> {
-    match resolve_dispatch_target(command) {
+    match resolve_dispatch_target(command, DispatchView::StructuredOutput) {
         DispatchTarget::Command(resolved) => Some(resolved),
         DispatchTarget::Pipeline(_) | DispatchTarget::ForceGeneric => None,
     }
@@ -855,16 +856,23 @@ enum DispatchTarget {
     ForceGeneric,
 }
 
-fn resolve_dispatch_target(command: &str) -> DispatchTarget {
+enum DispatchView {
+    Compression,
+    StructuredOutput,
+}
+
+fn resolve_dispatch_target(command: &str, view: DispatchView) -> DispatchTarget {
     // Strip top-level comments FIRST. A `#` comment's text otherwise reaches the
     // head-token matchers, which scan the whole string for their tool name — so
     // `printf keep # cargo test` would let CargoCompressor claim the printf
     // command's output and drop it (issue #137), with or without a pipe.
     let decommented = strip_top_level_comment(command);
-    let peeled = peel_shell_prefixes(&decommented);
-    let base = peeled
-        .as_deref()
-        .unwrap_or_else(|| decommented.trim_start());
+    let command = match view {
+        DispatchView::Compression => strip_silent_set_prologue(&decommented),
+        DispatchView::StructuredOutput => &decommented,
+    };
+    let peeled = peel_shell_prefixes(command);
+    let base = peeled.as_deref().unwrap_or_else(|| command.trim_start());
     match split_top_level_pipe(base) {
         PipeSplit::LastStage(last) => DispatchTarget::Pipeline(last),
         PipeSplit::Unsafe => DispatchTarget::ForceGeneric,
@@ -973,6 +981,52 @@ fn strip_top_level_comment(command: &str) -> String {
     }
     result.push_str(&command[seg_start..]);
     result
+}
+
+fn strip_silent_set_prologue(mut command: &str) -> &str {
+    while let Some(options_and_rest) = command
+        .trim_start_matches([' ', '\t', '\n'])
+        .strip_prefix("set")
+        .filter(|rest| rest.starts_with([' ', '\t']))
+    {
+        let Some((options, rest)) = options_and_rest.split_once([';', '\n']) else {
+            break;
+        };
+        // The literal option grammar excludes quotes, escapes and substitutions,
+        // so the delimiter after a matching statement is necessarily top-level.
+        if !are_silent_set_options(options) || rest.trim().is_empty() {
+            break;
+        }
+        command = rest;
+    }
+    command
+}
+
+fn are_silent_set_options(options: &str) -> bool {
+    let mut words = options
+        .split([' ', '\t'])
+        .filter(|w| !w.is_empty())
+        .peekable();
+    if words.peek().is_none() {
+        return false;
+    }
+
+    while let Some(word) = words.next() {
+        let Some(flags) = word.strip_prefix(['-', '+']).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        for flag in flags.bytes() {
+            match flag {
+                b'e' | b'u' | b'E' | b'T' => {}
+                b'o' if matches!(
+                    words.next(),
+                    Some("errexit" | "nounset" | "pipefail" | "errtrace" | "functrace")
+                ) => {}
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 /// Peel known shell-prefix idioms (`cd … &&`, `env VAR=v`, `VAR=v`, `timeout N`,
@@ -2175,6 +2229,90 @@ mod dispatch_specificity_tests {
     }
 
     #[test]
+    fn silent_set_prologues_preserve_cargo_dispatch() {
+        let output = format!(
+            "running 1 test\ntest ok_test ... ok\n{}\ntest result: ok. 1 passed; 0 failed\n",
+            cargo_test_progress_padding()
+        );
+        let bare = dispatch("cargo test -p sample", &output);
+        assert!(!bare.contains("test ok_test ... ok"));
+        for command in [
+            "set -eo pipefail\ncargo test -p sample",
+            "set -euo pipefail; cargo test -p sample",
+            "set -eo pipefail\nRUNE_ALLOW_NO_GPU=1 cargo test -p sample",
+            "set +euET +o pipefail -o errexit +o nounset -o errtrace +o functrace; cargo test -p sample",
+        ] {
+            assert_eq!(dispatch(command, &output), bare, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn stacked_silent_set_prologues_preserve_bun_dispatch() {
+        let output = "bun test v1.3.14\n\n 1 pass\n 0 fail\nRan 1 test across 1 file. [1.00ms]\n";
+        let bare = dispatch("bun test", output);
+        assert_eq!(bare.lines().next(), Some("bun test"));
+        assert_eq!(dispatch("set -e\nset -o pipefail\nbun test", output), bare);
+    }
+
+    #[test]
+    fn non_silent_set_statements_keep_cargo_dispatch_generic() {
+        let output = format!(
+            "running 1 test\ntest ok_test ... ok\n{}\ntest result: ok. 1 passed; 0 failed\n",
+            cargo_test_progress_padding()
+        );
+        let generic = GenericCompressor::compress_output(&output);
+        for prologue in [
+            "set",
+            "set -x",
+            "set -ev",
+            "set +o xtrace",
+            "set -o verbose",
+            "set -e\nset +o",
+            "set -oo pipefail",
+            "set -e -- extra",
+            "set -eo pipefail extra",
+            "set -e $(printf extra)",
+            "set -eo \"pipefail\"",
+            "set -e >log",
+            "set -e \\\n-o pipefail",
+            "set -eo pipefail\r",
+        ] {
+            let command = format!("{prologue}\ncargo test");
+            assert_eq!(dispatch(&command, &output), generic, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn silent_set_prologue_does_not_hide_compound_commands() {
+        let output = format!(
+            "running 1 test\ntest ok_test ... ok\n{}\ntest result: ok. 1 passed; 0 failed\nkept sentinel\n",
+            cargo_test_progress_padding()
+        );
+        let generic = GenericCompressor::compress_output(&output);
+        for command in [
+            "set -eo pipefail\ncargo build && cargo test",
+            "set -eo pipefail\ncargo test | tee log",
+            "set -eo pipefail\ncargo test; printf 'kept sentinel'",
+            "set -eo pipefail\ncargo build\ncargo test",
+        ] {
+            let compressed = dispatch(command, &output);
+            assert_eq!(compressed, generic, "{command:?}");
+            assert!(compressed.contains("kept sentinel"), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn silent_set_prologue_does_not_enable_structured_output() {
+        let bare = "gh pr list --json number";
+        assert_eq!(
+            plain_command_for_structured_output(bare).as_deref(),
+            Some(bare)
+        );
+        let command = format!("set -eo pipefail\n{bare}");
+        assert!(plain_command_for_structured_output(&command).is_none());
+    }
+
+    #[test]
     fn git_status_still_routes_to_git() {
         // Regression: git is Specific tier.
         let output =
@@ -2883,6 +3021,73 @@ mod normalize_command_tests {
         assert!(compressed.contains("Finished `dev` profile"));
     }
 
+    const RELEASE_BUILD: &str = "cargo build --locked --release -p probe-demo --bin headless-probe";
+    const RELEASE_BUILD_OUTPUT: &str =
+        include_str!("../../tests/fixtures/cargo_build_release_warnings.txt");
+    const RELEASE_BUILD_SUMMARY: &str = concat!(
+        "    Finished `release` profile [optimized] target(s) in 0.16s\n",
+        "37 warnings\n",
+        "src/main.rs:2: variable does not need to be mutable\n",
+        "src/main.rs:3: variable does not need to be mutable\n",
+        "src/main.rs:4: variable does not need to be mutable\n",
+        "src/main.rs:5: variable does not need to be mutable\n",
+        "src/main.rs:6: variable does not need to be mutable\n",
+        "src/main.rs:7: variable does not need to be mutable\n",
+        "src/main.rs:8: variable does not need to be mutable\n",
+        "src/main.rs:9: variable does not need to be mutable\n",
+        "src/main.rs:10: variable does not need to be mutable\n",
+        "src/main.rs:11: variable does not need to be mutable",
+    );
+
+    #[test]
+    fn cargo_build_release_transcript_has_exact_success_summary() {
+        let result = compress_with_registry_exit_code(
+            RELEASE_BUILD,
+            RELEASE_BUILD_OUTPUT,
+            Some(0),
+            &empty_registry(),
+        );
+
+        assert_eq!(result.text, RELEASE_BUILD_SUMMARY);
+        assert_eq!(
+            result.dropped_by_class,
+            [(caps::DropClass::Warning, 27)].into()
+        );
+        assert_eq!(result.input_line_count(), 301);
+        let mut displayed = result.text;
+        crate::list_surfaces::bash::append_envelope_trailer(&mut displayed, 301).unwrap();
+        assert!(displayed.ends_with("\nshown 12 of 301 lines (cap)"));
+    }
+
+    #[test]
+    fn assigned_cargo_build_compresses_warning_heavy_output_like_plain_build() {
+        let registry = empty_registry();
+        let compress = |command: &str| {
+            compress_with_registry_exit_code(command, RELEASE_BUILD_OUTPUT, Some(0), &registry)
+        };
+        let assigned = compress(&format!("RUSTUP_TOOLCHAIN=1.100.0 {RELEASE_BUILD}"));
+
+        assert_eq!(assigned.text, RELEASE_BUILD_SUMMARY);
+        assert_eq!(assigned, compress(RELEASE_BUILD));
+    }
+
+    #[test]
+    fn assigned_cargo_build_in_compound_command_uses_generic_output() {
+        let registry = empty_registry();
+        let generic = GenericCompressor::compress_output(RELEASE_BUILD_OUTPUT);
+
+        for suffix in [" | cat", " && true", "; true", "\ntrue"] {
+            let command = format!("RUSTUP_TOOLCHAIN=1.100.0 {RELEASE_BUILD}{suffix}");
+            let result = compress_with_registry_exit_code(
+                &command,
+                RELEASE_BUILD_OUTPUT,
+                Some(0),
+                &registry,
+            );
+            assert_eq!(result.text, generic, "{command}");
+        }
+    }
+
     #[test]
     fn timeout_prefix_cargo_build_still_routes_to_cargo() {
         let output =
@@ -3243,7 +3448,7 @@ mod approved_audit11 {
         ] {
             assert!(
                 matches!(
-                    resolve_dispatch_target(command),
+                    resolve_dispatch_target(command, DispatchView::Compression),
                     DispatchTarget::ForceGeneric
                 ),
                 "compound dispatch must remain generic: {command}"
@@ -3261,7 +3466,10 @@ mod approved_audit11 {
             "cargo build --message $(printf 'a;b')",
         ] {
             assert!(
-                matches!(resolve_dispatch_target(command), DispatchTarget::Command(_)),
+                matches!(
+                    resolve_dispatch_target(command, DispatchView::Compression),
+                    DispatchTarget::Command(_)
+                ),
                 "{command}"
             );
         }

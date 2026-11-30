@@ -33,6 +33,23 @@ pub fn symbol_kind_string(kind: &SymbolKind) -> String {
         .unwrap_or_else(|| format!("{kind:?}").to_lowercase())
 }
 
+pub(super) fn search_symbol_kind_label(kind: &SymbolKind) -> &'static str {
+    match kind {
+        SymbolKind::Function => "function",
+        SymbolKind::Kernel => "kernel",
+        SymbolKind::Macro => "macro",
+        SymbolKind::Class => "class",
+        SymbolKind::Method => "method",
+        SymbolKind::Struct => "struct",
+        SymbolKind::Interface => "interface",
+        SymbolKind::Enum => "enum",
+        SymbolKind::TypeAlias => "type_alias",
+        SymbolKind::Variable => "variable",
+        SymbolKind::Heading => "heading",
+        SymbolKind::FileSummary => "file-summary",
+    }
+}
+
 pub fn qualified_symbol_name(symbol: &Symbol) -> String {
     let mut parts = symbol
         .scope_chain

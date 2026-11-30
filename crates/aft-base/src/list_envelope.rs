@@ -53,6 +53,8 @@ pub enum Unit {
     Paths,
     Files,
     Results,
+    #[serde(rename = "ranked results")]
+    RankedResults,
     Rows,
     Lines,
     Items,
@@ -67,6 +69,7 @@ impl Unit {
             Self::Paths => "paths",
             Self::Files => "files",
             Self::Results => "results",
+            Self::RankedResults => "ranked results",
             Self::Rows => "rows",
             Self::Lines => "lines",
             Self::Items => "items",
@@ -166,10 +169,10 @@ pub fn render_total(total: &Total) -> String {
 pub fn render_trailer(envelope: &ListEnvelope) -> Option<String> {
     let reason = envelope.reason?;
     let shown = envelope.shown;
+    let unit_str = envelope.unit.as_str();
 
     let total_str = render_total(&envelope.total);
 
-    let unit_str = envelope.unit.as_str();
     let reason_str = reason.as_str();
 
     let base = format!("shown {shown} of {total_str} {unit_str} ({reason_str})");

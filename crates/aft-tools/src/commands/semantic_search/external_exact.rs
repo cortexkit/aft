@@ -702,7 +702,11 @@ pub(super) fn reply(
             ListEnvelope::new(
                 rendered,
                 Total::Exact(total),
-                Unit::Results,
+                if rendered < shown {
+                    Unit::Results
+                } else {
+                    Unit::RankedResults
+                },
                 if rendered < shown {
                     vec![Reason::Budget]
                 } else {

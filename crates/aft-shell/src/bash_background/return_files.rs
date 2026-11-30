@@ -20,6 +20,23 @@ pub(crate) const MAX_RETURN_PATHS: usize = 64;
 pub(crate) mod return_types;
 pub(crate) use return_types::{ReturnOutcome, ReturnedPath};
 
+#[cfg(unix)]
+/// Use the checkout the runner snapshots for submission checks and returned writes.
+/// Non-git workdirs retain the project boundary;
+/// request construction separately refuses workdirs it cannot snapshot.
+pub fn return_paths_root(
+    project_root: &std::path::Path,
+    workdir: &std::path::Path,
+) -> std::path::PathBuf {
+    super::remote::worktree_root_containing(
+        workdir,
+        crate::exec_remote::DirectoryKind::WorkingDirectory,
+    )
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| project_root.to_path_buf())
+}
+
 /// Why a requested path was not written locally.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

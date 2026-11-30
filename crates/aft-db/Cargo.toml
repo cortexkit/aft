@@ -18,7 +18,7 @@ test-timing-hooks = ["aft-base/test-timing-hooks"]
 
 [dependencies]
 aft-base = { path = "../aft-base", version = "0.68.1" }
-rusqlite = { version = "0.32", features = ["bundled", "backup", "trace", "functions"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
@@ -31,7 +31,7 @@ globset = "0.4"
 ignore = "0.4"
 sha2 = { version = "0.10", features = ["compress"] }
 subc-protocol = "=0.37.4"
-cortexkit-role-tool-provider = "=0.15.21"
+cortexkit-role-tool-provider = "=0.15.23"
 tempfile = { version = "3", optional = true }
 
 [target.'cfg(windows)'.dependencies]

@@ -232,7 +232,11 @@ impl WindowsShell {
             // PowerShell console reads can block during ConPTY initialization.
             // A private file gate leaves terminal input available for the command.
             Self::Pwsh | Self::Powershell => format!("$aftMemoryDeadline = [DateTime]::UtcNow.AddSeconds(30)\r\nwhile (-not (Test-Path -LiteralPath '{}')) {{ if ([DateTime]::UtcNow -ge $aftMemoryDeadline) {{ exit 125 }}; Start-Sleep -Milliseconds 10 }}\r\n", memory_gate_path(exit_path).display().to_string().replace('\'', "''")),
-            Self::Cmd => "@set /p _aft_memory_ready=\r\n@if not \"%_aft_memory_ready%\"==\"aft-memory-ready\" exit /B 125\r\n".into(),
+            // SET /P leaves the variable unchanged at EOF or on an empty line.
+            Self::Cmd => "@set \"_aft_memory_ready=\"\r\n\
+                          @set /p _aft_memory_ready=\r\n\
+                          @if not defined _aft_memory_ready exit /B 125\r\n\
+                          @if not \"%_aft_memory_ready%\"==\"aft-memory-ready\" exit /B 125\r\n".into(),
             Self::Posix(_) => "read -r _aft_memory_ready && [ \"$_aft_memory_ready\" = aft-memory-ready ] || exit 125\n".into(),
         }
     }
@@ -1410,6 +1414,53 @@ mod tests {
             Some((CMD_WRAPPER_COMMAND_ENV, "echo hi"))
         );
         assert_eq!(WindowsShell::Pwsh.wrapper_environment("echo hi"), None);
+    }
+
+    #[test]
+    fn cmd_memory_gate_clears_inherited_value_before_reading_input() {
+        let bytes = WindowsShell::Cmd
+            .memory_gated_wrapper_bytes("echo ran", Path::new(r"C:\Temp\bash.exit"));
+        assert!(bytes.starts_with(
+            b"@set \"_aft_memory_ready=\"\r\n\
+              @set /p _aft_memory_ready=\r\n\
+              @if not defined _aft_memory_ready exit /B 125\r\n\
+              @if not \"%_aft_memory_ready%\"==\"aft-memory-ready\" exit /B 125\r\n"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_memory_gate_rejects_eof_with_an_inherited_ready_value() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let temp = tempfile::tempdir().unwrap();
+        let wrapper = temp.path().join("wrapper.bat");
+        let marker = temp.path().join("bash.exit");
+        let shell = WindowsShell::Cmd;
+        let command = "echo ran";
+        std::fs::write(&wrapper, shell.memory_gated_wrapper_bytes(command, &marker)).unwrap();
+        let (key, value) = shell.wrapper_environment(command).unwrap();
+        let run = |line: &[u8]| {
+            let mut child = Command::new(shell.binary().as_ref())
+                .args(shell.wrapper_file_args(&wrapper))
+                .env(key, value)
+                .env("_aft_memory_ready", "aft-memory-ready")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(line).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let output = run(b"");
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        assert!(!marker.exists(), "the command ran after stdin closed");
+
+        let output = run(b"aft-memory-ready\r\n");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert!(marker.exists(), "a release line did not start the command");
     }
 
     /// The wrapper must run a command exactly as `cmd /D /S /C <command>`

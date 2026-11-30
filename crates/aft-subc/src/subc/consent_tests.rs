@@ -6721,7 +6721,7 @@ async fn macos_permission_cards_deduplicate_and_withdraw_on_readable_probe() {
         .await
         .unwrap();
     assert_eq!(f.fake.calls("consent.withdraw").len(), 1);
-    let count: u64 = db
+    let count: i64 = db
         .lock()
         .unwrap()
         .query_row("SELECT COUNT(*) FROM macos_permission_cards", [], |r| {
@@ -6961,7 +6961,7 @@ async fn macos_permission_startup_db_contention_does_not_block_runtime_polling()
             db.lock()
                 .unwrap()
                 .query_row("SELECT count(*) FROM macos_permission_cards", [], |row| row
-                    .get::<_, usize>(0))
+                    .get::<_, i64>(0))
                 .unwrap(),
             0
         );
@@ -7255,7 +7255,7 @@ async fn macos_walk_skips_protected_descendants_with_named_gap_and_no_card() {
         .lock()
         .unwrap()
         .query_row("SELECT COUNT(*) FROM macos_permission_cards", [], |row| {
-            row.get(0)
+            aft_base::private_storage::sqlite_integer::read_usize(row, 0)
         })
         .unwrap();
     assert_eq!(cards, 0);
@@ -7375,7 +7375,7 @@ async fn macos_platform_refusal_is_named_and_drops_unpublished_card() {
     .unwrap_err();
     assert!(matches!(error, ConsentError::Refused { code, .. } if code == "access_macos_only"));
     assert!(f.fake.calls("consent.await").is_empty());
-    let count: u64 = db
+    let count: i64 = db
         .lock()
         .unwrap()
         .query_row("SELECT COUNT(*) FROM macos_permission_cards", [], |r| {
@@ -7448,7 +7448,7 @@ async fn macos_blocked_or_refused_card_does_not_block_or_replace_tool_denial() {
         db.lock()
             .unwrap()
             .query_row("SELECT COUNT(*) FROM macos_permission_cards", [], |r| {
-                r.get::<_, u64>(0)
+                r.get::<_, i64>(0)
             })
             .unwrap()
     };

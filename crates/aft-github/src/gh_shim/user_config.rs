@@ -32,11 +32,39 @@ fn connection_file_from_user_config(config_path: &Path) -> Option<PathBuf> {
 }
 
 /// Read the raw user-tier `aft.jsonc` document for the shim's config gates.
-/// `None` means the config file was absent or unreadable, which the rung
-/// determination treats as "no user config" (structural rungs decide).
+/// `None` means the config file was absent or unreadable. It cannot opt the
+/// shim in; an existing governed launch still takes precedence.
 pub(super) fn read_user_config_doc() -> Option<String> {
+    #[cfg(test)]
+    if fixture::ENABLED.with(std::cell::Cell::get) {
+        return Some(r#"{"github":{"shim":true}}"#.into());
+    }
     let config_path = crate::subc_config::cortexkit_user_config_path()?;
     fs::read_to_string(config_path).ok()
+}
+
+#[cfg(test)]
+pub(super) mod fixture {
+    thread_local! {
+        pub(super) static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    // Routing fixtures opt in without changing the environment or supplying a
+    // launch marker, which would also change the missing-manifest policy.
+    #[must_use]
+    pub(crate) struct OptIn(bool);
+
+    impl OptIn {
+        pub(crate) fn new() -> Self {
+            Self(ENABLED.replace(true))
+        }
+    }
+
+    impl Drop for OptIn {
+        fn drop(&mut self) {
+            ENABLED.set(self.0);
+        }
+    }
 }
 
 pub(super) fn connection_file_from_config_doc(doc: &str) -> Option<PathBuf> {

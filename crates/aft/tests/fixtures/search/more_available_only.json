@@ -27,7 +27,7 @@
         "kind": "at_least",
         "value": 11
       },
-      "unit": "results",
+      "unit": "ranked results",
       "reason": "cap",
       "causes": [
         "cap"

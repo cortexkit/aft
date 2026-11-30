@@ -59,6 +59,7 @@ const SWAP_CANDIDATE_ROLE: &str = "swap_candidate";
 
 /// The daemon op name for the live-root query, as advertised in HelloAck.
 pub(super) const LIVE_ROOTS_OP: &str = "supervisor.live_roots";
+pub(super) const AGENT_COMMANDS_OP: &str = "supervisor.agent_commands";
 
 /// One live-root query may not take longer than this even when the budget is
 /// larger, so a daemon that never answers flips a swap candidate quickly too.
@@ -794,7 +795,7 @@ impl DaemonControl {
         batch: crate::agent_commands::Batch,
     ) -> Result<(), subc_client_rs::AgentCommandsError> {
         use subc_client_rs::AgentCommandsError;
-        if !self.advertises("supervisor.agent_commands") {
+        if !self.advertises(AGENT_COMMANDS_OP) {
             return Err(AgentCommandsError::Unsupported);
         }
         let body = ModuleControlRequestFromModule::AgentCommands {
@@ -976,6 +977,27 @@ pub(super) fn daemon_supports_ready_flip(advertised_ops: &[String]) -> bool {
     advertised_ops
         .iter()
         .any(|op| op == MODULE_TO_SUBC_OP_CATALOG_UPDATE)
+}
+
+/// Flip ready on the same control connection and correlation counter used by
+/// scope.describe. AFT loads root artifacts on first bind, not before the flip.
+pub(super) fn spawn(
+    control: Arc<DaemonControl>,
+    spawn_role: SpawnRole,
+    hello_at: Instant,
+    settings: Option<Arc<super::settings::Session>>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !control.supports_ready_flip() {
+        log::info!("readiness: daemon does not advertise catalog.update; no flip is sent");
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let report = run_readiness(control.as_ref(), &NoWarmer, spawn_role, hello_at).await;
+        if let Some(settings) = settings {
+            settings.mark_ready();
+        }
+        log::info!("{report}");
+    }))
 }
 
 #[cfg(test)]

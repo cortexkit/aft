@@ -203,6 +203,7 @@ pub mod walk_profile;
 pub mod watcher_markers;
 pub mod windows_command;
 pub mod windows_path;
+pub mod work_deadline;
 pub mod worker_jail_canary;
 pub mod write_counters;
 pub mod write_intent;

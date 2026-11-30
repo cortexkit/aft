@@ -422,7 +422,7 @@ pub fn reload_daemon_settings(
             ) = user_lsp_limits;
         });
     }
-    if !source.uses(changed) {
+    if !source.uses(changed) && !source.uses_user(changed) {
         return ReloadOutcome::NotConfigured;
     }
     let outcome = reload_config_inner_with(ctx, true);
@@ -503,7 +503,21 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
     if was_holding && !holding {
         state.project_hold_active.store(false, Ordering::Release);
     }
-    if !was_holding && user.text == sources.user.text && project.text == sources.project.text {
+    let formatting_user = sources
+        .approved_user
+        .as_ref()
+        .map(|approved| approved.user_snapshot())
+        .or_else(|| tier_for(&user));
+    let published = ctx.config_unpinned();
+    let user_formatting = crate::config::UserFormatting::resolve(
+        formatting_user.as_ref(),
+        published.harness.as_ref(),
+    );
+    if !was_holding
+        && user.text == sources.user.text
+        && project.text == sources.project.text
+        && user_formatting == published.user_formatting
+    {
         // The texts match, but a tier relayed on the wire may now come from
         // its file; record that so a later deletion of the file is noticed.
         if let Some(record) = state.sources.lock().as_mut() {
@@ -598,6 +612,10 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             Vec::new()
         };
         let mut live = apply_live_config(&published, &candidate, &sources.connected);
+        live.next.user_formatting = crate::config::UserFormatting::resolve(
+            formatting_user.as_ref(),
+            published.harness.as_ref(),
+        );
         if sources.approved_user.is_some()
             && published.experimental_bash_compress != candidate.experimental_bash_compress
         {
@@ -612,7 +630,7 @@ fn reload_config_inner_with(ctx: &AppContext, approved_only: bool) -> ReloadOutc
             live.applied.push("experimental.lsp_ty");
             live.deferred.retain(|key| *key != "experimental.lsp_ty");
         }
-        if live.applied.is_empty() {
+        if live.applied.is_empty() && live.next.user_formatting == published.user_formatting {
             break (live.applied, live.deferred, dropped, held);
         }
         if let Some(next) = ctx.publish_config_if_current_retaining(&published, live.next) {
@@ -1069,6 +1087,8 @@ fn classification_is_exhaustive(config: &Config) {
         harness: _,
         diagnostic_cache_size: _,
         aft_search_registered: _,
+        // Resolved separately from the underlying user document during reload.
+        user_formatting: _,
         // Classified in `apply_live_config`.
         durability: _,
         cache_dir: _,

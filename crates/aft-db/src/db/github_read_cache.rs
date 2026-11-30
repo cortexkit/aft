@@ -101,7 +101,7 @@ fn prepare_github_read_cache_schema(
 ) -> rusqlite::Result<bool> {
     // A read-only connection can look up legacy rows without creating the index
     // or trying to add the metadata column.
-    if allow_legacy && conn.is_readonly(rusqlite::DatabaseName::Main)? {
+    if allow_legacy && conn.is_readonly("main")? {
         return has_document_gap_column(conn);
     }
     conn.execute_batch(CREATE_GITHUB_READ_CACHE_SCHEMA)?;
@@ -277,7 +277,7 @@ const SWEEP_LIMIT: i64 = 256;
 /// rows beyond [`GITHUB_READ_CACHE_MAX_ROWS`], at most [`SWEEP_LIMIT`] in
 /// all. Both selections walk the `fetched_at_ms` index.
 pub(crate) fn sweep(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
-    if conn.is_readonly(rusqlite::DatabaseName::Main)? {
+    if conn.is_readonly("main")? {
         return Ok(0);
     }
     let exists: bool = conn.query_row(

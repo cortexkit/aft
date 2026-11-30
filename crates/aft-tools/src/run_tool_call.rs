@@ -520,13 +520,36 @@ pub fn prepare_tool_call(
     if let Some(trace) = phase_trace.as_mut() {
         trace.mark_setup_done();
     }
+    let runner_context;
+    let ctx = if ctx.host_tool_names.is_none()
+        && (bare_name == "patch" || (bare_name == "edit" && ctx.standard_edit_grammar))
+    {
+        runner_context = ToolCallContext {
+            host_tool_names: Some(crate::host_tool_names::HostToolNames::runner()),
+            ..ctx.clone()
+        };
+        &runner_context
+    } else {
+        ctx
+    };
+    let public_name = match bare_name {
+        "apply_patch"
+            if ctx
+                .host_tool_names
+                .as_ref()
+                .is_some_and(|names| names.patch() == "patch") =>
+        {
+            "patch"
+        }
+        _ => bare_name,
+    };
     // A tool the user disabled is refused before anything else happens: no
     // hashline registration, translation, permission preflight or backup.
     let refusal = match ctx.disabled_tools.as_deref() {
-        Some(disabled) => crate::tool_gate::refusal(&ctx.request_id, bare_name, &args, disabled),
+        Some(disabled) => crate::tool_gate::refusal(&ctx.request_id, public_name, &args, disabled),
         None => crate::tool_gate::refusal(
             &ctx.request_id,
-            bare_name,
+            public_name,
             &args,
             &app_ctx.config().disabled_tools,
         ),
@@ -595,11 +618,11 @@ pub fn prepare_tool_call(
         effective_hashline: !standard_edit_grammar
             && crate::hashline::integration::effective_for_capture(binding_guard.as_ref()),
     };
-    let translated_bare_name = match bare_name {
+    let translated_bare_name = match public_name {
         // The public tool is registered as `aft_inspect`, while hoisted plugin
         // callers normally send the translator's bare `inspect` spelling.
         "aft_inspect" => "inspect",
-        _ => bare_name,
+        _ => public_name,
     };
     let (command, translated_args) = if crate::subc_translate::supports_tool(translated_bare_name) {
         // An edit target spelled with glob characters may still be an

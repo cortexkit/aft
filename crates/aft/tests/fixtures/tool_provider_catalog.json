@@ -16,27 +16,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "8ef5832a2a0f13056fdad5d18368218811e95d83c60ccd393cadcf09926db91e",
-      "catalog_digest": "8ef5832a2a0f13056fdad5d18368218811e95d83c60ccd393cadcf09926db91e",
+      "generation": "656b48266a666b3f6ff5678e313dbf65a0a02eff738629b660b79adb69794a15",
+      "catalog_digest": "656b48266a666b3f6ff5678e313dbf65a0a02eff738629b660b79adb69794a15",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -121,6 +105,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -177,6 +162,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -209,6 +195,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -292,7 +279,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -303,7 +291,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -320,6 +308,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -360,6 +349,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -391,6 +381,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -433,7 +424,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -441,6 +432,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -488,6 +480,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -615,6 +608,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -705,7 +699,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -713,6 +707,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -779,6 +774,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -848,6 +844,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -883,6 +880,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -915,6 +913,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -1190,7 +1189,6 @@
         "item_digest": "dbb7648f1557891c954ebe1b9181a56fbdccb18ed76d7e608029d077ddb1a4fe",
         "preflight_digest": "dbb7648f1557891c954ebe1b9181a56fbdccb18ed76d7e608029d077ddb1a4fe",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -1207,10 +1205,10 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -1242,27 +1240,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "28ffbf087ad4ee8819351e191d21fa19722c4d0c5fba815a418917ab9716f1d1",
-      "catalog_digest": "28ffbf087ad4ee8819351e191d21fa19722c4d0c5fba815a418917ab9716f1d1",
+      "generation": "6ce1a83941dc82045d7ae0f4479f7298ae55938632006e16f1260a2665bb34d3",
+      "catalog_digest": "6ce1a83941dc82045d7ae0f4479f7298ae55938632006e16f1260a2665bb34d3",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -1347,6 +1329,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -1403,6 +1386,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -1435,6 +1419,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -1518,7 +1503,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -1529,7 +1515,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1546,6 +1532,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -1586,6 +1573,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -1617,6 +1605,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -1659,7 +1648,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -1667,6 +1656,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -1714,6 +1704,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -1841,6 +1832,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -1931,7 +1923,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -1939,6 +1931,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -2005,6 +1998,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -2074,6 +2068,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -2109,6 +2104,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -2141,6 +2137,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -2416,7 +2413,6 @@
         "item_digest": "075e2c71942951ee54fe4ad0176503bccf15b40b39cf31679ac4cb6d20eb204b",
         "preflight_digest": "075e2c71942951ee54fe4ad0176503bccf15b40b39cf31679ac4cb6d20eb204b",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -2433,10 +2429,10 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -2470,28 +2466,12 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "27736f36847567dd99ff31dfbe9a9ddbe6026550df255352f332c936ffaba7f9",
-      "catalog_digest": "27736f36847567dd99ff31dfbe9a9ddbe6026550df255352f332c936ffaba7f9",
+      "generation": "008138cf1e58e22854cbabc61eb0613143b890f796b9476e313449823c829958",
+      "catalog_digest": "008138cf1e58e22854cbabc61eb0613143b890f796b9476e313449823c829958",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -2548,6 +2528,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -2580,6 +2561,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -2663,7 +2645,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -2674,7 +2657,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2691,6 +2674,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -2731,6 +2715,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -2762,6 +2747,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -2804,7 +2790,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -2812,6 +2798,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -2859,6 +2846,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -2986,6 +2974,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -3076,7 +3065,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -3084,6 +3073,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -3150,6 +3140,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -3219,6 +3210,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -3254,6 +3246,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -3286,6 +3279,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -3561,7 +3555,6 @@
         "item_digest": "7bc8f9447be87c0913820bd4de77ecd7dc8914a017fc6d79a44fd02bb7378156",
         "preflight_digest": "7bc8f9447be87c0913820bd4de77ecd7dc8914a017fc6d79a44fd02bb7378156",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash_kill",
@@ -3577,10 +3570,10 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -3614,27 +3607,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "3450bad50e0e31542d69512389d119e6d3e45dc5f383d4910a411c5b615933e4",
-      "catalog_digest": "3450bad50e0e31542d69512389d119e6d3e45dc5f383d4910a411c5b615933e4",
+      "generation": "c70154e708ce0a921ea2ee8c852797cba56a414d62a87c0b877feb512597cd2c",
+      "catalog_digest": "c70154e708ce0a921ea2ee8c852797cba56a414d62a87c0b877feb512597cd2c",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -3719,6 +3696,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -3775,6 +3753,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -3807,6 +3786,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -3890,7 +3870,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -3901,7 +3882,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3918,6 +3899,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -3958,6 +3940,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -3989,6 +3972,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -4031,7 +4015,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -4039,6 +4023,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -4166,6 +4151,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -4256,7 +4242,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -4264,6 +4250,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -4330,6 +4317,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -4399,6 +4387,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -4434,6 +4423,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -4466,6 +4456,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -4741,7 +4732,6 @@
         "item_digest": "5c32561a13391dd85af3257e5213f8b892cb897a514471dcad3e2a7ccf584b77",
         "preflight_digest": "5c32561a13391dd85af3257e5213f8b892cb897a514471dcad3e2a7ccf584b77",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -4757,10 +4747,10 @@
           "import",
           "inspect",
           "move",
+          "patch",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -4794,27 +4784,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "44f3b694508f8db099bf5ea44c79344d8d3f0ff0ae3c9ae492d83388660a2005",
-      "catalog_digest": "44f3b694508f8db099bf5ea44c79344d8d3f0ff0ae3c9ae492d83388660a2005",
+      "generation": "a558f4ef4c887804ebd89655966541cc597ecbc960fb274b14ac43f9694ffa9b",
+      "catalog_digest": "a558f4ef4c887804ebd89655966541cc597ecbc960fb274b14ac43f9694ffa9b",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -4899,6 +4873,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -4955,6 +4930,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -4987,6 +4963,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -5070,7 +5047,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -5081,7 +5059,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5098,6 +5076,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -5138,6 +5117,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -5169,6 +5149,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -5216,6 +5197,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -5343,6 +5325,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -5433,7 +5416,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -5441,6 +5424,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -5507,6 +5491,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -5576,6 +5561,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -5611,6 +5597,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -5643,6 +5630,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -5918,7 +5906,6 @@
         "item_digest": "b0f786c5a162a8c357c3f43826dd6bf7a219d66b19b654704603fa9adfdbb583",
         "preflight_digest": "b0f786c5a162a8c357c3f43826dd6bf7a219d66b19b654704603fa9adfdbb583",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -5935,9 +5922,9 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "read",
           "safety",
-          "status",
           "write",
           "zoom"
         ]
@@ -5972,27 +5959,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fae850d81ff092afc1dfd9275dc668c4e5dde03880cabbaf02e382d7f9de7f2e",
-      "catalog_digest": "fae850d81ff092afc1dfd9275dc668c4e5dde03880cabbaf02e382d7f9de7f2e",
+      "generation": "cc909e2c4f74f840e698d3f32dc064f83fa463ffb45a0957241ecb730b1db583",
+      "catalog_digest": "cc909e2c4f74f840e698d3f32dc064f83fa463ffb45a0957241ecb730b1db583",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -6077,6 +6048,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -6133,6 +6105,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -6165,6 +6138,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -6248,7 +6222,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -6259,7 +6234,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -6276,6 +6251,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -6316,6 +6292,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -6347,6 +6324,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -6389,7 +6367,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -6397,6 +6375,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -6464,6 +6443,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -6554,7 +6534,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -6562,6 +6542,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -6628,6 +6609,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -6697,6 +6679,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -6732,6 +6715,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -6764,6 +6748,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -7039,7 +7024,6 @@
         "item_digest": "7a839e260efa6c10b32df2dff5b2fbe29983c43d487d92345eb2987ddf516460",
         "preflight_digest": "7a839e260efa6c10b32df2dff5b2fbe29983c43d487d92345eb2987ddf516460",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -7054,10 +7038,10 @@
           "grep",
           "import",
           "move",
+          "patch",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -7092,27 +7076,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "0bec705b47788bc3fde4f75e22b0303547171db253804b89d2fc8d870a33fe4d",
-      "catalog_digest": "0bec705b47788bc3fde4f75e22b0303547171db253804b89d2fc8d870a33fe4d",
+      "generation": "e7ab016bd252f784a11ddd4520478cb3fc88b9b13b8780ce6d4e5da2e490f18b",
+      "catalog_digest": "e7ab016bd252f784a11ddd4520478cb3fc88b9b13b8780ce6d4e5da2e490f18b",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -7197,6 +7165,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -7253,6 +7222,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -7285,6 +7255,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -7368,7 +7339,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -7379,7 +7351,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7396,6 +7368,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -7436,6 +7409,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -7467,6 +7441,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -7514,6 +7489,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -7581,6 +7557,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -7671,7 +7648,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -7679,6 +7656,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -7745,6 +7723,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -7814,6 +7793,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -7849,6 +7829,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -7881,6 +7862,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -8156,7 +8138,6 @@
         "item_digest": "402c3dff101cfa8aec94952f4ef4bcdf0a23ba6d45730c77ea464a3529641719",
         "preflight_digest": "402c3dff101cfa8aec94952f4ef4bcdf0a23ba6d45730c77ea464a3529641719",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -8172,9 +8153,9 @@
           "import",
           "move",
           "outline",
+          "patch",
           "read",
           "safety",
-          "status",
           "write",
           "zoom"
         ]
@@ -8209,27 +8190,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "23b4b73561158d9bf174f9d1bedd7ec8f5bd14e6a77c523c2e9bb55b724d7ef8",
-      "catalog_digest": "23b4b73561158d9bf174f9d1bedd7ec8f5bd14e6a77c523c2e9bb55b724d7ef8",
+      "generation": "2a7615e4a5ac0ed3d32fd692ee01c1ec5ffa434b80f7f4d581a41e3df24c0cd7",
+      "catalog_digest": "2a7615e4a5ac0ed3d32fd692ee01c1ec5ffa434b80f7f4d581a41e3df24c0cd7",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -8314,6 +8279,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -8370,6 +8336,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -8402,6 +8369,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -8485,7 +8453,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -8496,7 +8465,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8513,6 +8482,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -8553,6 +8523,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -8584,6 +8555,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -8626,7 +8598,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -8694,6 +8666,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -8784,7 +8757,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -8792,6 +8765,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -8858,6 +8832,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -8927,6 +8902,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -8962,6 +8938,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -8994,6 +8971,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -9269,7 +9247,6 @@
         "item_digest": "5c32561a13391dd85af3257e5213f8b892cb897a514471dcad3e2a7ccf584b77",
         "preflight_digest": "5c32561a13391dd85af3257e5213f8b892cb897a514471dcad3e2a7ccf584b77",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -9285,10 +9262,10 @@
           "import",
           "inspect",
           "move",
+          "patch",
           "read",
           "safety",
           "search",
-          "status",
           "write"
         ]
       },
@@ -9322,27 +9299,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "ebc0e9f433d2b05792986840974c90f47d0b5c75348eeedaf8ddcbb310c933a5",
-      "catalog_digest": "ebc0e9f433d2b05792986840974c90f47d0b5c75348eeedaf8ddcbb310c933a5",
+      "generation": "2f786c4f0bc4630f2e72aca354fe038da282f111def9208b3679c1e741dedd29",
+      "catalog_digest": "2f786c4f0bc4630f2e72aca354fe038da282f111def9208b3679c1e741dedd29",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -9427,6 +9388,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -9483,6 +9445,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -9515,6 +9478,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -9598,7 +9562,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -9609,7 +9574,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9626,6 +9591,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -9666,6 +9632,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -9697,6 +9664,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -9804,6 +9772,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -9894,7 +9863,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -9902,6 +9871,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -9968,6 +9938,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -10037,6 +10008,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -10072,6 +10044,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -10104,6 +10077,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -10379,7 +10353,6 @@
         "item_digest": "88e1cca21a4e652ea8c4d857b0d7e6fd21b677e80cc7bb37ca1643e8eaa49edf",
         "preflight_digest": "88e1cca21a4e652ea8c4d857b0d7e6fd21b677e80cc7bb37ca1643e8eaa49edf",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -10396,9 +10369,9 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "read",
           "safety",
-          "status",
           "write"
         ]
       },
@@ -10429,27 +10402,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "30103c4fa6b49a0b75396e08522fc3b3ea05149189f7c7066cf50d5dae2c56ef",
-      "catalog_digest": "30103c4fa6b49a0b75396e08522fc3b3ea05149189f7c7066cf50d5dae2c56ef",
+      "generation": "f2f0e67f381201b8574980f328c4997d4c76f1ff81fa7c8496ff30de5f6543aa",
+      "catalog_digest": "f2f0e67f381201b8574980f328c4997d4c76f1ff81fa7c8496ff30de5f6543aa",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -10608,6 +10565,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -10664,6 +10622,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -10696,6 +10655,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -10779,7 +10739,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -10790,7 +10751,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10807,6 +10768,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -10847,6 +10809,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -10878,6 +10841,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -10920,7 +10884,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -10928,6 +10892,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -10975,6 +10940,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -11102,6 +11068,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -11192,7 +11159,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -11200,6 +11167,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -11266,6 +11234,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -11335,6 +11304,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -11370,6 +11340,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -11402,6 +11373,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -11677,7 +11649,6 @@
         "item_digest": "dbb7648f1557891c954ebe1b9181a56fbdccb18ed76d7e608029d077ddb1a4fe",
         "preflight_digest": "dbb7648f1557891c954ebe1b9181a56fbdccb18ed76d7e608029d077ddb1a4fe",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -11694,11 +11665,11 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "powershell",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -11730,27 +11701,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2eaf9df62c23a1842a5f372eeffa8ddbefd79449efe19d1f75799ccf8e8db93f",
-      "catalog_digest": "2eaf9df62c23a1842a5f372eeffa8ddbefd79449efe19d1f75799ccf8e8db93f",
+      "generation": "23e9a4ccb970ef9deb6fd66118b4e727808f6e5af4ca1774e67a3a8df2b9539d",
+      "catalog_digest": "23e9a4ccb970ef9deb6fd66118b4e727808f6e5af4ca1774e67a3a8df2b9539d",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -11909,6 +11864,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -11965,6 +11921,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -11997,6 +11954,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -12080,7 +12038,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -12091,7 +12050,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -12108,6 +12067,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -12148,6 +12108,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -12179,6 +12140,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -12221,7 +12183,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -12229,6 +12191,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -12276,6 +12239,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -12403,6 +12367,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -12493,7 +12458,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -12501,6 +12466,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -12567,6 +12533,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -12636,6 +12603,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -12671,6 +12639,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -12703,6 +12672,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -12978,7 +12948,6 @@
         "item_digest": "075e2c71942951ee54fe4ad0176503bccf15b40b39cf31679ac4cb6d20eb204b",
         "preflight_digest": "075e2c71942951ee54fe4ad0176503bccf15b40b39cf31679ac4cb6d20eb204b",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -12995,11 +12964,11 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "powershell",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -13033,26 +13002,9 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2abbe7bbd49476474fba6b283e78a187ada587b029262f9f8ab236c35d23a077",
-      "catalog_digest": "2abbe7bbd49476474fba6b283e78a187ada587b029262f9f8ab236c35d23a077",
+      "generation": "e516ce68747a14c2ca471fdf5fceba3a6d705417d19fbbc932818b933e6f53ed",
+      "catalog_digest": "e516ce68747a14c2ca471fdf5fceba3a6d705417d19fbbc932818b933e6f53ed",
       "tools": [
-        {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
         {
           "name": "powershell",
           "schema_digest": "da852fe71bf96fc7597ea7236d99a23f311dbd1d32f6ef026259c7140a70fc0a",
@@ -13129,6 +13081,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -13185,6 +13138,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -13217,6 +13171,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -13300,7 +13255,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -13311,7 +13267,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -13328,6 +13284,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -13368,6 +13325,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -13399,6 +13357,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -13441,7 +13400,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -13449,6 +13408,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -13496,6 +13456,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -13623,6 +13584,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -13713,7 +13675,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -13721,6 +13683,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -13787,6 +13750,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -13856,6 +13820,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -13891,6 +13856,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -13923,6 +13889,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -14198,7 +14165,6 @@
         "item_digest": "7bc8f9447be87c0913820bd4de77ecd7dc8914a017fc6d79a44fd02bb7378156",
         "preflight_digest": "7bc8f9447be87c0913820bd4de77ecd7dc8914a017fc6d79a44fd02bb7378156",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash_kill",
@@ -14214,11 +14180,11 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "powershell",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -14252,27 +14218,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e360491adbb5224bf78a31f68ed6c52b123bb46dba0bea18fc098e73dfe48f10",
-      "catalog_digest": "e360491adbb5224bf78a31f68ed6c52b123bb46dba0bea18fc098e73dfe48f10",
+      "generation": "0367016099bb215a43c0d1c1b440968a3b67a971807277e49923472736dcd12d",
+      "catalog_digest": "0367016099bb215a43c0d1c1b440968a3b67a971807277e49923472736dcd12d",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -14431,6 +14381,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -14487,6 +14438,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -14519,6 +14471,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -14602,7 +14555,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -14613,7 +14567,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -14630,6 +14584,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -14670,6 +14625,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -14701,6 +14657,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -14743,7 +14700,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -14751,6 +14708,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -14878,6 +14836,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -14968,7 +14927,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -14976,6 +14935,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -15042,6 +15002,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -15111,6 +15072,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -15146,6 +15108,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -15178,6 +15141,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -15453,7 +15417,6 @@
         "item_digest": "5c32561a13391dd85af3257e5213f8b892cb897a514471dcad3e2a7ccf584b77",
         "preflight_digest": "5c32561a13391dd85af3257e5213f8b892cb897a514471dcad3e2a7ccf584b77",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -15469,11 +15432,11 @@
           "import",
           "inspect",
           "move",
+          "patch",
           "powershell",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -15507,27 +15470,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "adb08330b32b0d90b5c71374a8e17f9e7c21acde1e311da561201d2478acb30b",
-      "catalog_digest": "adb08330b32b0d90b5c71374a8e17f9e7c21acde1e311da561201d2478acb30b",
+      "generation": "73592556f5558a60c66466c07a6f912fe417801f0969264955382ed793b92d35",
+      "catalog_digest": "73592556f5558a60c66466c07a6f912fe417801f0969264955382ed793b92d35",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -15686,6 +15633,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -15742,6 +15690,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -15774,6 +15723,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -15857,7 +15807,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -15868,7 +15819,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -15885,6 +15836,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -15925,6 +15877,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -15956,6 +15909,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -16003,6 +15957,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -16130,6 +16085,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -16220,7 +16176,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -16228,6 +16184,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -16294,6 +16251,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -16363,6 +16321,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -16398,6 +16357,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -16430,6 +16390,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -16705,7 +16666,6 @@
         "item_digest": "b0f786c5a162a8c357c3f43826dd6bf7a219d66b19b654704603fa9adfdbb583",
         "preflight_digest": "b0f786c5a162a8c357c3f43826dd6bf7a219d66b19b654704603fa9adfdbb583",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -16722,10 +16682,10 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "powershell",
           "read",
           "safety",
-          "status",
           "write",
           "zoom"
         ]
@@ -16760,27 +16720,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "30f5345cc276b63ed811ca5996064151d96e918c0b997e6ddbea319344865394",
-      "catalog_digest": "30f5345cc276b63ed811ca5996064151d96e918c0b997e6ddbea319344865394",
+      "generation": "fa98f420b8c9d070503c88e990f99acd97b38175a990904a4fbb7a09b308e990",
+      "catalog_digest": "fa98f420b8c9d070503c88e990f99acd97b38175a990904a4fbb7a09b308e990",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -16939,6 +16883,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -16995,6 +16940,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -17027,6 +16973,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -17110,7 +17057,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -17121,7 +17069,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -17138,6 +17086,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -17178,6 +17127,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -17209,6 +17159,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -17251,7 +17202,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -17259,6 +17210,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -17326,6 +17278,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -17416,7 +17369,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -17424,6 +17377,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -17490,6 +17444,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -17559,6 +17514,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -17594,6 +17550,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -17626,6 +17583,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -17901,7 +17859,6 @@
         "item_digest": "7a839e260efa6c10b32df2dff5b2fbe29983c43d487d92345eb2987ddf516460",
         "preflight_digest": "7a839e260efa6c10b32df2dff5b2fbe29983c43d487d92345eb2987ddf516460",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -17916,11 +17873,11 @@
           "grep",
           "import",
           "move",
+          "patch",
           "powershell",
           "read",
           "safety",
           "search",
-          "status",
           "write",
           "zoom"
         ]
@@ -17955,27 +17912,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "81d291d80c0dab2edddc9c784fcdffff2ca42961d9970d3aa751d8b44314c40a",
-      "catalog_digest": "81d291d80c0dab2edddc9c784fcdffff2ca42961d9970d3aa751d8b44314c40a",
+      "generation": "dcf552cc0b1c561f19def23aa1cb870974f28168f8758337ef55992c2be5ed46",
+      "catalog_digest": "dcf552cc0b1c561f19def23aa1cb870974f28168f8758337ef55992c2be5ed46",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -18134,6 +18075,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -18190,6 +18132,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -18222,6 +18165,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -18305,7 +18249,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -18316,7 +18261,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -18333,6 +18278,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -18373,6 +18319,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -18404,6 +18351,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -18451,6 +18399,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "zoom",
           "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
           "semantics": 1,
@@ -18518,6 +18467,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -18608,7 +18558,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -18616,6 +18566,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -18682,6 +18633,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -18751,6 +18703,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -18786,6 +18739,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -18818,6 +18772,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -19093,7 +19048,6 @@
         "item_digest": "402c3dff101cfa8aec94952f4ef4bcdf0a23ba6d45730c77ea464a3529641719",
         "preflight_digest": "402c3dff101cfa8aec94952f4ef4bcdf0a23ba6d45730c77ea464a3529641719",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -19109,10 +19063,10 @@
           "import",
           "move",
           "outline",
+          "patch",
           "powershell",
           "read",
           "safety",
-          "status",
           "write",
           "zoom"
         ]
@@ -19147,27 +19101,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "10340075a4daae6ed02b3c48b59aaec7e0fcbc36c26b92999ac20b1b426c0549",
-      "catalog_digest": "10340075a4daae6ed02b3c48b59aaec7e0fcbc36c26b92999ac20b1b426c0549",
+      "generation": "109635b06bdb46ab899db279a0d47c47682e178400ea63c87c2fd940640c7160",
+      "catalog_digest": "109635b06bdb46ab899db279a0d47c47682e178400ea63c87c2fd940640c7160",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -19326,6 +19264,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -19382,6 +19321,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -19414,6 +19354,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -19497,7 +19438,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -19508,7 +19450,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -19525,6 +19467,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -19565,6 +19508,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -19596,6 +19540,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "search",
           "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
           "semantics": 1,
@@ -19638,7 +19583,7 @@
                 "type": "boolean"
               },
               "path": {
-                "description": "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+                "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
                 "type": "string"
               }
             }
@@ -19706,6 +19651,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -19796,7 +19742,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -19804,6 +19750,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -19870,6 +19817,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -19939,6 +19887,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -19974,6 +19923,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -20006,6 +19956,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -20281,7 +20232,6 @@
         "item_digest": "5c32561a13391dd85af3257e5213f8b892cb897a514471dcad3e2a7ccf584b77",
         "preflight_digest": "5c32561a13391dd85af3257e5213f8b892cb897a514471dcad3e2a7ccf584b77",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -20297,11 +20247,11 @@
           "import",
           "inspect",
           "move",
+          "patch",
           "powershell",
           "read",
           "safety",
           "search",
-          "status",
           "write"
         ]
       },
@@ -20335,27 +20285,11 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "6b5f3ae24aa3aea54458ab052d588ae712a4c9a726ee3af59b9ac78e4505531a",
-      "catalog_digest": "6b5f3ae24aa3aea54458ab052d588ae712a4c9a726ee3af59b9ac78e4505531a",
+      "generation": "1b6eb7ecb31094e269bdd7606ae0faac3609f5e4b0abd2c9f9c46314287b745c",
+      "catalog_digest": "1b6eb7ecb31094e269bdd7606ae0faac3609f5e4b0abd2c9f9c46314287b745c",
       "tools": [
         {
-          "name": "status",
-          "schema_digest": "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa",
-          "semantics": 1,
-          "modes": [
-            "classic",
-            "codemode"
-          ],
-          "result_format": "tool-result/v1",
-          "capabilities": [],
-          "description": "Show AFT status, index health, cache usage, and runtime details",
-          "input_schema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
+          "remote": true,
           "name": "bash",
           "schema_digest": "c0483a7bcb53cbe7b3779c216e2eb7b238a6d6348254d98b46ac985decccc9b0",
           "semantics": 3,
@@ -20514,6 +20448,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "read",
           "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
           "semantics": 1,
@@ -20570,6 +20505,7 @@
           }
         },
         {
+          "remote": true,
           "name": "write",
           "schema_digest": "e4b3deed1a39fc2a5b990b319b17e1f19c84c891a770c219d97d9cdefe6181cf",
           "semantics": 1,
@@ -20602,6 +20538,7 @@
           }
         },
         {
+          "remote": true,
           "name": "edit",
           "schema_digest": "20dfe0eb13e87c68a0d54412e2e9605a3c1ce7935d36acf1c6df8e8660609ef8",
           "semantics": 1,
@@ -20685,7 +20622,8 @@
           }
         },
         {
-          "name": "apply_patch",
+          "remote": true,
+          "name": "patch",
           "schema_digest": "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548",
           "semantics": 1,
           "modes": [
@@ -20696,7 +20634,7 @@
           "capabilities": [
             "code.edit/v1"
           ],
-          "description": "Use the `apply_patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
+          "description": "Use the `patch` tool to edit files. Your patch language is a stripped‑down, file‑oriented diff format designed to be easy to parse and safe to apply. You can think of it as a high‑level envelope:\n\n*** Begin Patch\n[ one or more file sections ]\n*** End Patch\n\nWithin that envelope, you get a sequence of file operations.\nYou MUST include a header to specify the action you are taking.\nEach operation starts with one of three headers:\n\n*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).\n*** Delete File: <path> - remove an existing file. Nothing follows.\n*** Update File: <path> - patch an existing file in place (optionally with a rename).\n*** Move to: <path> - after update file header, renames the file.\n\n\nExample patch:\n\n```\n*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** End Patch\n```\n\n**Behavior:**\n- Per-file commit: each file's edits apply independently. If a later file fails, earlier successful changes are kept. Use `safety` undo if you need to revert the applied changes.\n- Files are backed up before modification\n- Parent directories are created automatically for new files\n- Fuzzy matching for context anchors (handles whitespace and Unicode differences)\n\n**It is important to remember:**\n\n- You must include a header with your intended action (Add/Delete/Update)\n- You must prefix new lines with `+` even when creating a new file\n\nEdits return as soon as the write completes unless `lsp.diagnostics_on_edit` requests legacy sync-wait behavior. Call `inspect` afterward to check diagnostics across a batch of edits.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -20713,6 +20651,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "grep",
           "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
           "semantics": 1,
@@ -20753,6 +20692,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "glob",
           "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
           "semantics": 1,
@@ -20784,6 +20724,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "outline",
           "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
           "semantics": 1,
@@ -20891,6 +20832,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "callgraph",
           "schema_digest": "cc1143512feeca2585bd922ab9047a00ef2496807a1307dac19e9047ae4e86de",
           "semantics": 1,
@@ -20981,7 +20923,7 @@
             "type": "object",
             "properties": {
               "path": {
-                "description": "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+                "description": "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
                 "type": "string"
               }
             }
@@ -20989,6 +20931,7 @@
         },
         {
           "read_only": true,
+          "remote": true,
           "name": "ast_search",
           "schema_digest": "9baa9cf880ce69d7eb41c25fd7c43d358b325be852d79298a8b0196e11a99c4c",
           "semantics": 1,
@@ -21055,6 +20998,7 @@
           }
         },
         {
+          "remote": true,
           "name": "ast_replace",
           "schema_digest": "524ddc3bc03d6558c238293b068fc42fe26892a7b51f29e15256809e88db514a",
           "semantics": 1,
@@ -21124,6 +21068,7 @@
           }
         },
         {
+          "remote": true,
           "name": "delete",
           "schema_digest": "07bc6db89f72b9f24d4386fe7f68607d66aaddb420215fcc2ed6d57ec478fc6f",
           "semantics": 1,
@@ -21159,6 +21104,7 @@
           }
         },
         {
+          "remote": true,
           "name": "move",
           "schema_digest": "f48d7c918c2557edb16221599142aee3d8fb52c2564866cdc37d4591ee5c1dad",
           "semantics": 1,
@@ -21191,6 +21137,7 @@
           }
         },
         {
+          "remote": true,
           "name": "import",
           "schema_digest": "b52e0484b4abdaeb843b9738de9fd6927e229ca0337cacb87fb1e2cdcf24cbf4",
           "semantics": 1,
@@ -21466,7 +21413,6 @@
         "item_digest": "88e1cca21a4e652ea8c4d857b0d7e6fd21b677e80cc7bb37ca1643e8eaa49edf",
         "preflight_digest": "88e1cca21a4e652ea8c4d857b0d7e6fd21b677e80cc7bb37ca1643e8eaa49edf",
         "tool_names": [
-          "apply_patch",
           "ast_replace",
           "ast_search",
           "bash",
@@ -21483,10 +21429,10 @@
           "inspect",
           "move",
           "outline",
+          "patch",
           "powershell",
           "read",
           "safety",
-          "status",
           "write"
         ]
       },

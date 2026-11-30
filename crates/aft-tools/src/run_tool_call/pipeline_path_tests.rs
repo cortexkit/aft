@@ -100,7 +100,7 @@ fn tool_write_uses_physical_parent_for_missing_targets_and_root_checks() {
 }
 
 #[test]
-fn tool_grep_does_not_drop_missing_roots() {
+fn tool_grep_searches_existing_roots_and_reports_missing_roots() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir
         .path()
@@ -122,16 +122,20 @@ fn tool_grep_does_not_drop_missing_roots() {
     }
     let grep = |path: Value| call(&root, "grep", json!({"pattern":"needle","path":path}));
 
-    let missing = grep(json!("first missing"));
-    assert!(!missing.response.success, "{:?}", missing.response);
-    assert_eq!(missing.response.data["code"], "path_not_found");
-    assert!(
-        missing
-            .text
-            .contains(&*root.join("missing").to_string_lossy()),
-        "{}",
-        missing.text
-    );
+    for path in [json!("first missing"), json!(["first", "missing"])] {
+        let partial = grep(path);
+        assert!(partial.response.success, "{:?}", partial.response);
+        assert_eq!(partial.response.data["complete"], false);
+        assert!(partial.text.contains("needle one"), "{}", partial.text);
+        assert!(
+            partial
+                .text
+                .lines()
+                .any(|line| line == "Skipped 1 path not found: missing"),
+            "{}",
+            partial.text
+        );
+    }
 
     let literal = grep(json!("literal name"));
     assert!(
@@ -156,6 +160,4 @@ fn tool_grep_does_not_drop_missing_roots() {
         explicit.text
     );
     assert!(explicit.text.contains("needle two"), "{}", explicit.text);
-    let missing = grep(json!(["first", "missing"]));
-    assert_eq!(missing.response.data["code"], "path_not_found");
 }

@@ -872,7 +872,9 @@ impl InspectCache {
         self.conn
             .lock()
             .expect("inspect cache connection lock")
-            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .pragma_query_value(None, "page_size", |row| {
+                aft_base::private_storage::sqlite_integer::read_u64(row, 0)
+            })
             .expect("read inspect cache page size")
     }
 
@@ -3029,7 +3031,7 @@ pub(crate) mod tests {
                 conn.query_row(
                     "SELECT COUNT(*) FROM tier2_contributions WHERE project_key = ?1",
                     params![cache.project_key],
-                    |row| row.get::<_, usize>(0)
+                    |row| row.get::<_, i64>(0)
                 )
                 .unwrap(),
                 0
@@ -3093,7 +3095,7 @@ pub(crate) mod tests {
                 conn.query_row(
                     "SELECT COUNT(*) FROM tier2_contributions WHERE project_key = ?1",
                     params![cache.project_key],
-                    |row| row.get::<_, usize>(0)
+                    |row| row.get::<_, i64>(0)
                 )
                 .unwrap(),
                 1

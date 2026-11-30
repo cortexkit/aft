@@ -203,7 +203,7 @@ impl PatternSummary {
             };
         }
         let mut line = format!(
-            "[pattern `{pattern}`: {files} file{} matched, {overlap} also found by the query",
+            "[pattern `{pattern}`: {files} file{} matched the regex, {overlap} also found by the query",
             if *files == 1 { "" } else { "s" }
         );
         let sites = sites
@@ -1225,6 +1225,7 @@ mod tests {
     fn key() -> CanonicalListKey {
         CanonicalListKey {
             project_root: PathBuf::from("/p"),
+            search_folder: None,
             snapshot_generation: "g".to_string(),
             normalized_query: "how are loads scheduled".to_string(),
             include_tests: false,
@@ -1815,7 +1816,7 @@ mod tests {
             .collect();
         assert_eq!(
             list.summary_line(&prose, Path::new("/p")),
-            "[pattern `load`: 5 files matched, 2 also found by the query; defined in src/a.rs:7, src/b.rs:7, src/c.rs:7]"
+            "[pattern `load`: 5 files matched the regex, 2 also found by the query; defined in src/a.rs:7, src/b.rs:7, src/c.rs:7]"
         );
     }
 
@@ -1828,7 +1829,7 @@ mod tests {
         );
         assert_eq!(
             list.summary_line(&HashSet::new(), Path::new("/p")),
-            "[pattern `autoSearch|auto_search|runAutoSearch`: 3 files matched, 0 also found by the query; defined in pi/auto-search-pi.ts:256]"
+            "[pattern `autoSearch|auto_search|runAutoSearch`: 3 files matched the regex, 0 also found by the query; defined in pi/auto-search-pi.ts:256]"
         );
         // With no module-level declaration the local binding is still named.
         let local_only = PatternList::from_collection(
@@ -1838,7 +1839,7 @@ mod tests {
         );
         assert_eq!(
             local_only.summary_line(&HashSet::new(), Path::new("/p")),
-            "[pattern `autoSearch`: 1 file matched, 0 also found by the query; defined in dashboard/ConfigEditor.tsx:1362]"
+            "[pattern `autoSearch`: 1 file matched the regex, 0 also found by the query; defined in dashboard/ConfigEditor.tsx:1362]"
         );
         // A broad alternative names only whole-name declarations: `Error` in
         // `ParseError` is not listed, `enum Error` is, after the selective
@@ -1883,7 +1884,7 @@ mod tests {
         );
         assert_eq!(
             list.summary_line(&HashSet::new(), Path::new("/p")),
-            "[pattern `old_name`: 1 file matched, 0 also found by the query; no definition found; examined 1 of 11 candidate files]"
+            "[pattern `old_name`: 1 file matched the regex, 0 also found by the query; no definition found; examined 1 of 11 candidate files]"
         );
     }
 

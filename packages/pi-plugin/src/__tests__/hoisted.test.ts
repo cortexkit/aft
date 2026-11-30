@@ -792,16 +792,12 @@ describe("hoisted tool adapters", () => {
     expect(toolArgs(calls[0])).toEqual({ pattern: "oauth", path: [home] });
   });
 
-  test("grep forwards missing fragments and marks a partial server reply incomplete", async () => {
+  test("grep forwards missing fragments to the binary", async () => {
     const root = await tempRoot();
     await mkdir(join(root, "src"));
     const missing = join(root, "test");
     const { api, tools } = makeMockApi();
-    const { bridge, calls } = makeMockBridge(() => ({
-      success: true,
-      complete: true,
-      text: "src/app.ts:1: console.log('x');",
-    }));
+    const { bridge, calls } = makeMockBridge(() => ({ success: true }));
     registerHoistedTools(api, makePluginContext(bridge), {
       hoistRead: false,
       hoistWrite: false,
@@ -810,17 +806,14 @@ describe("hoisted tool adapters", () => {
       restrictToProjectRoot: true,
     });
 
-    const result = (await executeTool(
+    await executeTool(
       tools.get("grep")!,
       { pattern: "console", path: `${join(root, "src")} ${missing}` },
       { cwd: root } as never,
-    )) as { content: Array<{ text: string }>; details: { complete?: boolean } };
+    );
 
     expect(calls[0].command).toBe("tool_call");
     expect(toolArgs(calls[0]).path).toEqual([join(root, "src"), missing]);
-    expect(result.content[0].text).toContain("src/app.ts:1");
-    expect(result.content[0].text).toContain(`Skipped 1 path not found: ${missing}`);
-    expect(result.details.complete).toBe(false);
   });
 
   test("grep keeps all-valid multi-path searches complete", async () => {

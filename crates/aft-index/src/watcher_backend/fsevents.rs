@@ -109,6 +109,7 @@ impl ProjectWatcher {
     ) -> notify::Result<Self> {
         let tx = tx.into();
         let root = std::fs::canonicalize(&root).unwrap_or(root);
+        tx.set_attachment_root(&root);
         // Same rule as the inotify backend: the exclusion set describes the
         // matcher at this generation, so the generation is captured beside it
         // rather than on the backend thread after spawn.

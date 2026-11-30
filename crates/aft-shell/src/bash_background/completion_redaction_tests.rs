@@ -298,7 +298,7 @@ fn cargo_notice_with_unmapped_ending(ending: &str) -> String {
         .0
         .starts_with(completion_preview::TRUNCATED_PREVIEW_WITHHELD));
 
-    let (notice, truncated) =
+    let (notice, truncated, _) =
         registry.completion_preview_for_notice(&metadata, &cache, Some(&task.paths));
     assert!(truncated);
     notice
@@ -947,7 +947,7 @@ fn bash_background_completion_redaction_preserves_short_recovery_trailers() {
         cache.output_truncated = true;
         cache.recovery = Some(recovery);
         let metadata = task.state.lock().unwrap().metadata.clone();
-        let (preview, truncated) =
+        let (preview, truncated, _) =
             registry.completion_preview_for_notice(&metadata, &cache, Some(&task.paths));
         assert!(truncated);
         assert!(!preview.contains(&token));

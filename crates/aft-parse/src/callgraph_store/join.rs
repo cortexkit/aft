@@ -231,6 +231,12 @@ pub struct ParseBlob {
     pub exported_symbols: Vec<String>,
     pub callable_symbols: Vec<String>,
     pub imports: Vec<BlobImport>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::rust_scope::shared"
+    )]
+    pub rust_scopes: Option<Arc<super::rust_scope::Scopes>>,
     #[serde(default)]
     pub python_bindings: Vec<callgraph::python::CallBinding>,
     pub refs: Vec<BlobRef>,
@@ -424,6 +430,7 @@ impl CallgraphBlob {
                 .map(|(name, _)| name.clone())
                 .collect(),
             dispatch: dispatch::DispatchFacts::default(),
+            rust_scopes: None,
             extractor_version,
             language: language.to_string(),
             ast_nodes,
@@ -830,6 +837,7 @@ fn symbol_kind_name(kind: &SymbolKind) -> &'static str {
         SymbolKind::Variable => "variable",
         SymbolKind::Heading => "heading",
         SymbolKind::FileSummary => "file_summary",
+        SymbolKind::Macro => "macro",
     }
 }
 
@@ -1330,7 +1338,8 @@ pub(super) fn resolve_dispatch_type_names<I: super::ResolverIndex>(
         }
         return targets;
     }
-    let mut names = dispatch_type_names(parse);
+    let type_names = dispatch_type_names(parse);
+    let mut names = type_names.clone();
     for import in &data.import_block.imports {
         names.extend(callgraph::rust_import_local_names(import));
     }
@@ -1394,6 +1403,9 @@ pub(super) fn resolve_dispatch_type_names<I: super::ResolverIndex>(
             .unwrap_or_else(|| vec![None]);
         let mut bindings = BTreeSet::new();
         let mut incomplete = false;
+        let mut exact_bindings = BTreeSet::new();
+        let mut exact_incomplete = false;
+        let mut scope_used = false;
         for site in sites {
             let raw = super::RawRef {
                 ref_id: String::new(),
@@ -1413,20 +1425,51 @@ pub(super) fn resolve_dispatch_type_names<I: super::ResolverIndex>(
                 byte_end: site.map_or(0, |raw| raw.byte_end),
                 dependencies: BTreeSet::new(),
             };
-            if let Some((_, target_file, symbol)) =
-                super::resolve_rust_target(index, file, &name, short, data, &raw)
-            {
-                if super::ResolverIndex::node_for_symbol(index, &target_file, &symbol).is_some() {
-                    bindings.insert((target_file, symbol));
-                } else {
-                    incomplete = true;
+            let hint = super::resolve_rust_target(index, file, &name, short, data, &raw)
+                .map(|(_, target_file, symbol)| (target_file, symbol));
+            let legacy = hint
+                .as_ref()
+                .filter(|(file, symbol)| index.node_for_symbol(file, symbol).is_some())
+                .cloned();
+            let binding = if type_names.contains(&name) {
+                super::rust_scope::bind(
+                    index,
+                    parse.rust_scopes.as_deref(),
+                    file,
+                    &name,
+                    data,
+                    &raw,
+                    hint.as_ref(),
+                    legacy,
+                )
+            } else {
+                super::rust_scope::Binding {
+                    legacy,
+                    scope: None,
                 }
+            };
+            // A proven explicit shadow can replace a legacy binding. A new
+            // glob proof cannot feed the legacy approximate dispatch rules.
+            if let Some(legacy) = &binding.legacy {
+                bindings.insert(legacy.clone());
             } else {
                 incomplete = true;
             }
+            scope_used |= binding.scope.is_some();
+            if let Some(binding) = binding.scope.or(binding.legacy) {
+                exact_bindings.insert(binding);
+            } else {
+                exact_incomplete = true;
+            }
         }
         if !incomplete && bindings.len() == 1 {
-            targets.insert(name, bindings.into_iter().next().unwrap());
+            targets.insert(name.clone(), bindings.into_iter().next().unwrap());
+        }
+        if scope_used && !exact_incomplete && exact_bindings.len() == 1 {
+            targets.insert(
+                dispatch::rust_scope_type_key(&name),
+                exact_bindings.into_iter().next().unwrap(),
+            );
         }
     }
     targets
@@ -1720,6 +1763,12 @@ struct ViewFileSurface {
     declared_module_targets: BTreeMap<String, Option<String>>,
     macro_use_module_targets: BTreeSet<String>,
     reexports: Vec<(Option<String>, BTreeMap<String, String>, bool)>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::rust_scope::shared"
+    )]
+    rust_scopes: Option<Arc<super::rust_scope::Scopes>>,
 }
 
 impl ViewFileSurface {
@@ -1746,6 +1795,7 @@ impl ViewFileSurface {
             module_targets: index.module_targets.clone().into_iter().collect(),
             declared_module_targets: index.declared_module_targets.clone().into_iter().collect(),
             macro_use_module_targets: index.macro_use_module_targets.clone(),
+            rust_scopes: index.rust_scopes.clone(),
             reexports: index
                 .reexports
                 .iter()
@@ -2198,7 +2248,8 @@ pub fn bind_file(
     facts.take_config();
     facts.take_answers();
     let extract = blob.bind_with_dependencies(rel, &paths, cache.map(|cache| &cache.references))?;
-    let file_index = super::DbFileIndex::from_extract(root, &extract, &paths);
+    let mut file_index = super::DbFileIndex::from_extract(root, &extract, &paths);
+    file_index.rust_scopes = blob.rust_scopes.clone();
     let mut binding = cache.cloned().unwrap_or_default();
     binding.surface = Some(ViewFileSurface::capture(&blob.language, &file_index));
     if cache.is_none() {
@@ -2438,6 +2489,9 @@ pub enum ViewSurfaceQuery {
     /// The `.go` files of the package a Go caller looks a symbol up in: its own
     /// directory, or the directory of an imported module path.
     GoPackage(String, Option<String>),
+    RustScopeName(String, String, String),
+    RustScopeGlobs(String, String),
+    RustScopeModule(String, String),
 }
 
 fn surface_value(value: &impl Serialize) -> String {
@@ -2583,6 +2637,9 @@ impl ViewSurfaceQuery {
                     vec![VIEW_GO_PACKAGE_DOMAIN.into(), VIEW_GO_MODULES_DOMAIN.into()]
                 }
                 Self::Language(file)
+                | Self::RustScopeName(file, ..)
+                | Self::RustScopeGlobs(file, ..)
+                | Self::RustScopeModule(file, ..)
                 | Self::MacroUse(file)
                 | Self::Reexports(file)
                 | Self::Node(file, _)
@@ -2609,6 +2666,9 @@ impl ViewSurfaceQuery {
                     changed.contains(VIEW_GO_PACKAGE_DOMAIN) || changed.contains(VIEW_GO_MODULES_DOMAIN)
                 }
                 Self::Language(file)
+                | Self::RustScopeName(file, ..)
+                | Self::RustScopeGlobs(file, ..)
+                | Self::RustScopeModule(file, ..)
                 | Self::MacroUse(file)
                 | Self::Parent(file)
                 | Self::Reexports(file)
@@ -2635,6 +2695,15 @@ impl ViewSurfaceQuery {
             Self::MacroUse(file) => surface_value(&index.macro_use_modules(file)),
             Self::Parent(file) => surface_value(&index.module_parent(file)),
             Self::Reexports(file) => reexport_surface(&index.reexports_for(file)),
+            Self::RustScopeName(file, scope, name) => {
+                surface_value(&index.rust_scope_name(file, scope, name))
+            }
+            Self::RustScopeGlobs(file, scope) => {
+                surface_value(&index.rust_scope_globs(file, scope))
+            }
+            Self::RustScopeModule(file, scope) => {
+                surface_value(&index.rust_scope_module(file, scope))
+            }
             Self::Node(file, symbol) => surface_value(&index.node_for_symbol(file, symbol)),
             Self::Callable(file, node) => surface_value(&index.node_is_callable(file, node)),
             Self::Alias(file, symbol) => surface_value(&index.export_alias(file, symbol)),
@@ -2797,6 +2866,38 @@ impl<I: super::ResolverIndex> super::ResolverIndex for ViewSurfaceIndex<'_, I> {
         );
         value
     }
+
+    fn rust_scope_name(
+        &self,
+        file: &str,
+        scope: &str,
+        name: &str,
+    ) -> Option<super::rust_scope::Name> {
+        let value = self.inner.rust_scope_name(file, scope, name);
+        self.record(
+            ViewSurfaceQuery::RustScopeName(file.into(), scope.into(), name.into()),
+            &value,
+        );
+        value
+    }
+
+    fn rust_scope_globs(&self, file: &str, scope: &str) -> Option<Vec<super::rust_scope::Import>> {
+        let value = self.inner.rust_scope_globs(file, scope);
+        self.record(
+            ViewSurfaceQuery::RustScopeGlobs(file.into(), scope.into()),
+            &value,
+        );
+        value
+    }
+
+    fn rust_scope_module(&self, file: &str, scope: &str) -> Option<super::rust_scope::ModuleInfo> {
+        let value = self.inner.rust_scope_module(file, scope);
+        self.record(
+            ViewSurfaceQuery::RustScopeModule(file.into(), scope.into()),
+            &value,
+        );
+        value
+    }
     fn node_for_symbol(&self, file: &str, symbol: &str) -> Option<String> {
         let value = self.inner.node_for_symbol(file, symbol);
         self.record(ViewSurfaceQuery::Node(file.into(), symbol.into()), &value);
@@ -2898,6 +2999,7 @@ aft_store::heap_bytes_of_fields!(ParseBlob {
     exported_symbols,
     callable_symbols,
     imports,
+    rust_scopes,
     python_bindings,
     refs,
 });
@@ -2998,6 +3100,7 @@ aft_store::heap_bytes_of_fields!(ViewFileSurface {
     declared_module_targets,
     macro_use_module_targets,
     reexports,
+    rust_scopes,
 });
 
 impl aft_store::heap::HeapBytes for ViewSurfaceQuery {
@@ -3015,7 +3118,12 @@ impl aft_store::heap::HeapBytes for ViewSurfaceQuery {
             | Self::Node(a, b)
             | Self::Callable(a, b)
             | Self::Alias(a, b)
+            | Self::RustScopeGlobs(a, b)
+            | Self::RustScopeModule(a, b)
             | Self::Export(a, b) => a.heap_bytes(seen) + b.heap_bytes(seen),
+            Self::RustScopeName(a, scope, b) => {
+                a.heap_bytes(seen) + scope.heap_bytes(seen) + b.heap_bytes(seen)
+            }
             Self::Inline(a, names, b) => {
                 a.heap_bytes(seen) + names.heap_bytes(seen) + b.heap_bytes(seen)
             }

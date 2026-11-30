@@ -51,10 +51,10 @@ use std::os::windows::process::CommandExt;
 
 use super::buffer::{combine_streams, BgBuffer, DiskTruncation, StreamKind, TokenCountInput};
 use super::output::{
-    completion_preview_threshold, json_output_pointer, quote_path, retained_json_output_pointer,
-    COMPRESS_INPUT_CAP_BYTES, COMPRESS_INPUT_HEAD_BYTES, COMPRESS_INPUT_TAIL_BYTES,
-    FINAL_OUTPUT_BODY_CAP_BYTES, RAW_PASSTHROUGH_CAP_BYTES, RAW_PASSTHROUGH_HEAD_BYTES,
-    RAW_PASSTHROUGH_TAIL_BYTES, RUNNING_OUTPUT_PREVIEW_BYTES, STRUCTURED_OUTPUT_CAP_BYTES,
+    completion_preview_threshold, COMPRESS_INPUT_CAP_BYTES, COMPRESS_INPUT_HEAD_BYTES,
+    COMPRESS_INPUT_TAIL_BYTES, FINAL_OUTPUT_BODY_CAP_BYTES, RAW_PASSTHROUGH_CAP_BYTES,
+    RAW_PASSTHROUGH_HEAD_BYTES, RAW_PASSTHROUGH_TAIL_BYTES, RUNNING_OUTPUT_PREVIEW_BYTES,
+    STRUCTURED_OUTPUT_CAP_BYTES,
 };
 use super::persistence::{
     allocate_task_layout, delete_resolved_task, delete_task_bundle,
@@ -81,9 +81,12 @@ use super::{counted_mutex::CountedMutex, BgTaskInfo, BgTaskStatus};
 use crate::db::bash_tasks::BashTaskRow;
 use crate::db::bash_watches::BashPatternWatchRow;
 mod composition;
+mod git_blob;
 mod recovered_output;
 mod saved_delivery;
+mod terminal_preview;
 use saved_delivery::list_delivery_gaps;
+use terminal_preview::append_bash_output_envelope;
 mod live_delivery;
 mod live_process_count;
 use live_delivery::LiveDelivery;
@@ -91,6 +94,9 @@ pub use live_delivery::RouteDeliverySessions;
 
 #[path = "display_bodies.rs"]
 mod display_bodies;
+#[path = "recovery_hints.rs"]
+mod recovery_hints;
+use recovery_hints::{is_recovery_marker, recovery_marker, structured_output_pointer};
 #[path = "lifecycle_scope.rs"]
 mod lifecycle_scope;
 #[path = "scope_runtime.rs"]
@@ -771,6 +777,7 @@ pub struct ProjectReplayFailureHealth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalOutputKind {
     Compressed,
+    PlainBlob { shown_lines: usize },
     Raw,
     Structured,
 }
@@ -1017,6 +1024,9 @@ pub use completion_listener::BgCompletion;
 mod scratch_retention;
 #[path = "shell_registry.rs"]
 mod shell_registry;
+mod task_row_mirror;
+#[cfg(test)]
+mod task_row_mirror_tests;
 mod terminal_watch_ack;
 
 pub use shell_registry::{ShellReader, ShellSnapshot, ShellSnapshotCache, SHELL_MASK_WITHHELD};
@@ -1571,7 +1581,7 @@ impl DbWriteOrder {
                 );
                 *written = pending.seq;
             } else if let Some(ticket) = pending.ticket {
-                ticket.resolved();
+                ticket.superseded();
             }
         }
         written
@@ -1651,7 +1661,7 @@ impl<'a> DeferredDbWrites<'a> {
             };
             if let Some(old) = pending.replace(next) {
                 if let Some(ticket) = old.ticket {
-                    ticket.resolved();
+                    ticket.superseded();
                 }
             }
         }
@@ -2295,7 +2305,7 @@ impl BgTaskRegistry {
             }
         }
         // Evicted tasks can no longer supply a row. Release their queued
-        // tickets but retain a sticky gap rather than claiming DB authority.
+        // tickets but retain their scoped gaps rather than claiming DB authority.
         let held = self
             .inner
             .tasks
@@ -2303,7 +2313,13 @@ impl BgTaskRegistry {
             .ok()
             .map(|tasks| tasks.keys().cloned().collect::<HashSet<_>>());
         if let (Ok(mut awaiting), Some(held)) = (self.inner.db_writes_awaiting_pool.lock(), held) {
-            awaiting.retain(|id, _| held.contains(id));
+            awaiting.retain(|id, ticket| {
+                let held = held.contains(id);
+                if !held {
+                    ticket.on_drop("evicted_before_pool_attached");
+                }
+                held
+            });
         }
         if written > 0 {
             crate::slog_info!(
@@ -2635,120 +2651,6 @@ impl BgTaskRegistry {
             Some(compressor) => compressor(command, output, exit_code),
             None => CompressionResult::new(output),
         }
-    }
-
-    fn ensure_terminal_output_cache(&self, task: &Arc<BgTask>) -> Option<TerminalOutputCache> {
-        // A failed/panicked fill leaves the cache empty and must be retryable.
-        let _render = task
-            .terminal_render
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let (metadata, buffer) = {
-            let state = task.lock_state().ok()?;
-            if !state.metadata.status.is_terminal() || state.metadata.mode == BgMode::Pty {
-                return None;
-            }
-            if let Some(cache) = state.terminal_output_cache.clone() {
-                return Some(cache);
-            }
-            (state.metadata.clone(), state.buffer.clone())
-        };
-
-        let mut cap_buffer = buffer.clone();
-        let disk_truncation = cap_buffer.enforce_terminal_cap();
-        let cache =
-            self.render_terminal_output(&metadata, &cap_buffer, disk_truncation, Some(&task.paths));
-        let mut state = task.lock_state().ok()?;
-        if !state.metadata.status.is_terminal() || state.metadata.mode == BgMode::Pty {
-            return None;
-        }
-        if let Some(existing) = state.terminal_output_cache.clone() {
-            return Some(existing);
-        }
-        state.terminal_output_cache_bytes = terminal_output_cache_estimated_bytes(&cache);
-        state.terminal_output_cache = Some(cache.clone());
-        Some(cache)
-    }
-
-    fn render_terminal_output(
-        &self,
-        metadata: &PersistedTask,
-        buffer: &BgBuffer,
-        disk_truncation: DiskTruncation,
-        paths: Option<&TaskPaths>,
-    ) -> TerminalOutputCache {
-        let output_readable = buffer
-            .output_path()
-            .is_some_and(|path| self.is_session_owned_artifact_path(&metadata.session_id, &path));
-        let stderr_readable = buffer
-            .stderr_path()
-            .map(|path| self.is_session_owned_artifact_path(&metadata.session_id, path))
-            .unwrap_or(true);
-        let artifact_access = ArtifactRecoveryAccess {
-            task_id: metadata.task_id.clone(),
-            readable: output_readable && stderr_readable,
-        };
-
-        if metadata.mode == BgMode::Pty {
-            #[cfg(unix)]
-            self.finish_db_hint(metadata, buffer);
-            return TerminalOutputCache {
-                output_preview: String::new(),
-                output_truncated: false,
-                compression_input_line_count: None,
-                kind: TerminalOutputKind::Raw,
-                output_path: buffer.output_path().map(|path| path.display().to_string()),
-                stderr_path: buffer.stderr_path().map(|path| path.display().to_string()),
-                artifact_access,
-                recovery: None,
-                read_only_note: None,
-            };
-        }
-
-        let mut rendered = if let Some(structured) = render_structured_output(
-            &metadata.command,
-            buffer,
-            disk_truncation,
-            artifact_access.clone(),
-        ) {
-            #[cfg(unix)]
-            self.finish_db_hint(metadata, buffer);
-            structured
-        } else if !metadata.compressed {
-            #[cfg(unix)]
-            self.finish_db_hint(metadata, buffer);
-            render_raw_passthrough(buffer, disk_truncation, artifact_access)
-        } else {
-            let (raw, stdout_end) = buffer.read_combined_head_tail_with_boundary(
-                COMPRESS_INPUT_CAP_BYTES,
-                COMPRESS_INPUT_HEAD_BYTES,
-                COMPRESS_INPUT_TAIL_BYTES,
-            );
-            #[cfg(unix)]
-            if let Some(job) = self.db_hint_job(&metadata.task_id) {
-                job.finish(&raw.text, metadata.exit_code);
-            }
-            let endings = stream_endings([&raw.text[..stdout_end], &raw.text[stdout_end..]]);
-            let mut compressed =
-                self.compress_output(&metadata.command, raw.text, metadata.exit_code);
-            // Repair all compressor tiers here, before either byte cap runs.
-            let final_lines = restore_stream_endings(&mut compressed.text, &endings);
-            let mut cache = render_compressed_with_recovery(
-                buffer,
-                compressed,
-                final_lines,
-                raw.truncated,
-                disk_truncation,
-                artifact_access,
-                matches!(metadata.exit_code, Some(code) if code != 0),
-            );
-            raw_render::disclose_read_gaps(&mut cache, &raw.read_gaps);
-            cache
-        };
-        normalize_piped_display_output(&mut rendered.output_preview);
-        append_pipeline_warning(&mut rendered, metadata, paths);
-        rendered.read_only_note = source_read_only_note_for(metadata, buffer);
-        rendered
     }
 
     fn snapshot_with_terminal_cache(
@@ -3250,165 +3152,6 @@ impl BgTaskRegistry {
         *task.db_write_order.lock_json_writes()
     }
 
-    /// Records that `task_id`'s aft.db row write found no handle attached, and
-    /// logs the first such write of each interval without a handle.
-    fn queue_task_row_until_db_attaches(&self, task_id: &str, ticket: super::store_writes::Ticket) {
-        if let Ok(mut awaiting) = self.inner.db_writes_awaiting_pool.lock() {
-            // Ids of tasks this registry no longer holds have nothing left to
-            // write; drop them as the set grows so a root whose database never
-            // opens does not keep every id it ever ran. `try_lock`, because a
-            // caller may already hold the task map.
-            if awaiting.len() >= 1024 && awaiting.len().is_power_of_two() {
-                if let Ok(tasks) = self.inner.tasks.try_lock() {
-                    awaiting.retain(|id, _| tasks.contains_key(id));
-                }
-            }
-            if let Some(old) = awaiting.insert(task_id.to_string(), ticket) {
-                old.resolved();
-            }
-        }
-        if !self.inner.db_detached_logged.swap(true, Ordering::SeqCst) {
-            crate::slog_info!(
-                "aft.db is not attached to this registry yet; bash_task rows (first: {task_id}) are written when it attaches"
-            );
-        }
-    }
-
-    pub(crate) fn dual_write_task(&self, paths: &TaskPaths, metadata: &PersistedTask) {
-        self.dual_write_task_tracked(paths, metadata, self.task_row_ticket(paths, metadata));
-    }
-
-    fn task_row_ticket(
-        &self,
-        paths: &TaskPaths,
-        metadata: &PersistedTask,
-    ) -> Option<super::store_writes::Ticket> {
-        let harness = metadata
-            .harness
-            .clone()
-            .or_else(|| self.fallback_db_harness());
-        if harness.is_none()
-            && self
-                .inner
-                .db_pool
-                .read()
-                .ok()
-                .is_some_and(|pool| pool.is_none())
-        {
-            // Unconfigured library registries intentionally have no store.
-            return None;
-        }
-        let root = paths.session_dir.parent()?.parent()?;
-        let segment = harness
-            .and_then(|harness| harness.parse::<crate::harness::Harness>().ok())
-            .map(|harness| harness.storage_segment());
-        let storage = if segment
-            .is_some_and(|segment| root.file_name() == Some(std::ffi::OsStr::new(&segment)))
-        {
-            root.parent().unwrap_or(root)
-        } else {
-            root
-        };
-        Some(super::store_writes::Ticket::new(storage))
-    }
-
-    fn dual_write_task_tracked(
-        &self,
-        paths: &TaskPaths,
-        metadata: &PersistedTask,
-        mut ticket: Option<super::store_writes::Ticket>,
-    ) {
-        super::shell_metadata::facts_changed();
-        let pool = {
-            let slot = self.inner.db_pool.read().ok();
-            let pool = slot.as_ref().and_then(|slot| (*slot).clone());
-            if pool.is_none() {
-                // A registry without a harness belongs to an unconfigured
-                // library context, which never has a database. A configured
-                // one opens aft.db after its bind is acknowledged and releases
-                // it while unbound, so this write is expected; the task is
-                // queued and `set_db_pool` writes its current row. The read
-                // lock is held while queueing so `set_db_pool` cannot drain
-                // the queue between this check and the insert.
-                if self.fallback_db_harness().is_some() {
-                    if let Some(ticket) = ticket.take() {
-                        self.queue_task_row_until_db_attaches(&metadata.task_id, ticket);
-                    }
-                }
-            }
-            pool
-        };
-        let Some(pool) = pool else {
-            return;
-        };
-        let harness = metadata
-            .harness
-            .clone()
-            .or_else(|| self.fallback_db_harness());
-        let Some(harness) = harness else {
-            crate::slog_warn!(
-                "dual-write bash_task to DB skipped for {}: harness not configured",
-                metadata.task_id
-            );
-            return;
-        };
-        let row = match metadata.to_bash_task_row(&harness, paths) {
-            Ok(row) => row,
-            Err(error) => {
-                crate::slog_warn!(
-                    "dual-write bash_task to DB failed for {}: {}",
-                    metadata.task_id,
-                    error
-                );
-                return;
-            }
-        };
-        let conn = match pool.lock() {
-            Ok(conn) => conn,
-            Err(_) => {
-                crate::slog_warn!(
-                    "dual-write bash_task to DB failed for {}: db mutex poisoned",
-                    metadata.task_id
-                );
-                return;
-            }
-        };
-        // The first durable task write and its ledger link must commit
-        // together. Recovery must never infer a task from a reusable call key.
-        let persisted = (|| -> rusqlite::Result<()> {
-            let tx = conn.unchecked_transaction()?;
-            crate::db::bash_tasks::upsert_bash_task(&tx, &row)?;
-            if let Some(key) = LEDGER_SPAWN.with(|slot| slot.borrow().clone()) {
-                if metadata.call_key.as_ref().is_some_and(|task_key| {
-                    !task_key.minted
-                        && task_key.requester == key.carrier
-                        && task_key.key == key.call_key
-                }) {
-                    crate::db::call_ledger::link_task(&tx, &key, &metadata.task_id)?;
-                }
-            }
-            tx.commit()
-        })();
-        if let Err(error) = persisted {
-            crate::slog_warn!(
-                "dual-write bash_task to DB failed for {}: {}",
-                metadata.task_id,
-                error
-            );
-        } else {
-            if let Some(ticket) = ticket.take() {
-                ticket.resolved();
-            }
-            if let Ok(mut awaiting) = self.inner.db_writes_awaiting_pool.lock() {
-                if let Some(ticket) = awaiting.remove(&metadata.task_id) {
-                    ticket.resolved();
-                }
-            }
-        }
-        drop(conn);
-        self.settle_recovered_call(metadata, paths, row);
-    }
-
     fn settle_recovered_call(&self, metadata: &PersistedTask, paths: &TaskPaths, row: BashTaskRow) {
         let Some(key) = metadata
             .call_key
@@ -3483,7 +3226,7 @@ impl BgTaskRegistry {
         if let Some(render) = render {
             snapshot.output_preview = render.output_preview.clone();
             snapshot.bash_output_list_envelope =
-                append_bash_output_envelope(&render, &mut snapshot.output_preview);
+                append_bash_output_envelope(&render, &mut snapshot.output_preview, None);
             snapshot.output_truncated = render.output_truncated;
         }
         let ledger_key = crate::db::call_ledger::Key {
@@ -3949,6 +3692,7 @@ impl BgTaskRegistry {
                     tx.commit()
                 })() {
                     Ok(()) => {
+                        self.task_row_mirrored(&task.paths, &harness, &task.task_id);
                         crate::slog_warn!(
                             "bash_task row for {} was missing under harness {harness}; rewrote it from the live task",
                             task.task_id
@@ -5450,6 +5194,7 @@ impl BgTaskRegistry {
             persisted_hard_kill_ms: AtomicU64::new(timeout_ms.unwrap_or(0)),
             last_reminder_at: Mutex::new(None),
             terminal_at: Mutex::new(None),
+            terminal_published: AtomicBool::new(false),
             terminal_image_cleaned: AtomicBool::new(false),
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
@@ -5489,6 +5234,7 @@ impl BgTaskRegistry {
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
                 terminal_output_cache: None,
+                terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
                 pending_terminal_override: None,
             }),
@@ -5959,6 +5705,7 @@ impl BgTaskRegistry {
             persisted_hard_kill_ms: AtomicU64::new(timeout_ms.unwrap_or(0)),
             last_reminder_at: Mutex::new(None),
             terminal_at: Mutex::new(None),
+            terminal_published: AtomicBool::new(false),
             terminal_image_cleaned: AtomicBool::new(false),
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
@@ -5998,6 +5745,7 @@ impl BgTaskRegistry {
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pty),
                 terminal_output_cache: None,
+                terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
                 pending_terminal_override: None,
             }),
@@ -6348,6 +6096,7 @@ impl BgTaskRegistry {
             persisted_hard_kill_ms: AtomicU64::new(timeout_ms.unwrap_or(0)),
             last_reminder_at: Mutex::new(None),
             terminal_at: Mutex::new(None),
+            terminal_published: AtomicBool::new(false),
             terminal_image_cleaned: AtomicBool::new(false),
             terminal_notification_routed: Mutex::new(false),
             notice_registry: Mutex::new(None),
@@ -6387,6 +6136,7 @@ impl BgTaskRegistry {
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
                 terminal_output_cache: None,
+                terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
                 pending_terminal_override: None,
             }),
@@ -6813,7 +6563,7 @@ impl BgTaskRegistry {
                     rusqlite::TransactionBehavior::Immediate,
                 )
                 .map_err(|error| error.to_string())?;
-                let (watches, views): (u64, u64) = tx
+                let (watches, views): (i64, i64) = tx
                     .query_row(
                         "SELECT
                             (SELECT count(*) FROM bash_pattern_watches
@@ -7683,12 +7433,8 @@ impl BgTaskRegistry {
         // owner pause marks the task finished before its worker sends it).
         // Its worker is started once the task is registered below.
         #[cfg(unix)]
-        let owed_cancel = (metadata.is_terminal()
-            && metadata
-                .remote
-                .as_ref()
-                .is_some_and(|remote| remote.cancel_pending))
-        .then(|| metadata.task_id.clone());
+        let owed_cancel =
+            remote::needs_terminal_recovery(&metadata).then(|| metadata.task_id.clone());
         // A saved folder grant this command's sandbox holds may have been
         // revoked while AFT was down, when no revoke could see the command.
         let folder_check = metadata
@@ -10218,7 +9964,7 @@ impl BgTaskRegistry {
             let mut output_preview = cache.output_preview.clone();
             self.append_db_hint(&task.task_id, &mut output_preview);
             push_read_only_note(&mut output_preview, cache.read_only_note.as_deref());
-            let envelope = append_bash_output_envelope(&cache, &mut output_preview);
+            let envelope = append_bash_output_envelope(&cache, &mut output_preview, None);
             snapshot.output_preview = output_preview;
             snapshot.bash_output_list_envelope = envelope;
             snapshot.output_truncated = cache.output_truncated;
@@ -11508,21 +11254,22 @@ impl BgTaskRegistry {
                     saved.bash_output_list_envelope,
                 )
             } else {
-                let (mut output_preview, output_truncated, cache) =
+                let (mut output_preview, output_truncated, blob_lines, cache) =
                     if snapshot.info.mode == BgMode::Pty {
-                        (String::new(), false, None)
+                        (String::new(), false, None, None)
                     } else {
                         let metadata = task.lock_state().ok()?.metadata.clone();
                         self.ensure_terminal_output_cache(task)
                             .map(|cache| {
-                                let (preview, truncated) = self.completion_preview_for_notice(
-                                    &metadata,
-                                    &cache,
-                                    Some(&task.paths),
-                                );
-                                (preview, truncated, Some(cache))
+                                let (preview, truncated, blob_lines) = self
+                                    .completion_preview_for_notice(
+                                        &metadata,
+                                        &cache,
+                                        Some(&task.paths),
+                                    );
+                                (preview, truncated, blob_lines, Some(cache))
                             })
-                            .unwrap_or_else(|| (String::new(), false, None))
+                            .unwrap_or_else(|| (String::new(), false, None, None))
                     };
                 if let Ok(state) = task.lock_state() {
                     if let Some(note) = rendered_execution_note(&state.metadata) {
@@ -11534,9 +11281,9 @@ impl BgTaskRegistry {
                     .and_then(|cache| cache.read_only_note.as_deref());
                 push_read_only_note(&mut output_preview, note);
                 self.append_db_hint(&task.task_id, &mut output_preview);
-                let bash_output_list_envelope = cache
-                    .as_ref()
-                    .and_then(|cache| append_bash_output_envelope(cache, &mut output_preview));
+                let bash_output_list_envelope = cache.as_ref().and_then(|cache| {
+                    append_bash_output_envelope(cache, &mut output_preview, blob_lines)
+                });
                 self.mask_completion_text(&task.task_id, &mut output_preview);
                 let saved = self.save_completion_preview(
                     &task.task_id,
@@ -13083,6 +12830,7 @@ impl BgTaskRegistry {
             persisted_hard_kill_ms: AtomicU64::new(persisted_hard_kill_ms),
             last_reminder_at: Mutex::new(suppress_replayed_running_reminder.then(Instant::now)),
             terminal_at: Mutex::new(metadata.finished_at.map(started_instant_from_unix_millis)),
+            terminal_published: AtomicBool::new(metadata.is_terminal()),
             terminal_image_cleaned: AtomicBool::new(false),
             terminal_notification_routed: Mutex::new(terminal_already_delivered),
             notice_registry: Mutex::new(None),
@@ -13132,6 +12880,7 @@ impl BgTaskRegistry {
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, mode.clone()),
                 terminal_output_cache: None,
+                terminal_output_revision: 0,
                 terminal_output_cache_bytes: 0,
                 pending_terminal_override: None,
             }),
@@ -15399,90 +15148,6 @@ fn append_recovery_marker(body: &str, marker: &str) -> String {
     output
 }
 
-fn recovery_marker(recovery: &RecoveryContext) -> Option<String> {
-    let mut parts = Vec::new();
-    for (class, count) in &recovery.dropped_by_class {
-        let label = if *count == 1 {
-            class.singular()
-        } else {
-            class.plural()
-        };
-        parts.push(format!("+{count} more {label}"));
-    }
-    if recovery.byte_truncated {
-        parts.push("truncated output".to_string());
-    }
-    let disk_truncated_prefix_bytes = recovery.disk_truncated_prefix_bytes;
-    if disk_truncated_prefix_bytes > 0 {
-        parts.push(format!(
-            "truncated {disk_truncated_prefix_bytes} bytes from saved output prefix"
-        ));
-    } else if recovery.had_inner_drop && parts.is_empty() {
-        parts.push("omitted output".to_string());
-    }
-
-    if parts.is_empty() {
-        return None;
-    }
-
-    let hint = recovery_hint(recovery);
-    Some(format!("[{}; {hint}]", parts.join(", ")))
-}
-
-fn bash_status_recovery_hint(access: &ArtifactRecoveryAccess) -> String {
-    let task_id = serde_json::to_string(&access.task_id)
-        .unwrap_or_else(|_| format!("\"{}\"", access.task_id));
-    format!("use bash_status({{taskId: {task_id}}})")
-}
-
-fn recovery_hint(recovery: &RecoveryContext) -> String {
-    if !recovery.artifact_access.readable {
-        return bash_status_recovery_hint(&recovery.artifact_access);
-    }
-
-    // AFT stores stdout/stderr separately and combines them in memory. Class caps,
-    // middle truncation, and mixed stdout/stderr renders are not line-offset
-    // portable. Only a single-file contiguous-prefix drop may use `tail -n +N`.
-    if recovery.offset_hint_eligible
-        && !recovery.byte_truncated
-        && recovery.dropped_by_class.is_empty()
-        && !recovery.include_stderr_path
-    {
-        if let (Some(path), Some(line)) =
-            (recovery.output_path.as_deref(), recovery.offset_start_line)
-        {
-            return format!("see remaining: tail -n +{line} {}", quote_path(path));
-        }
-    }
-
-    let mut paths = Vec::new();
-    if let Some(path) = recovery.output_path.as_deref() {
-        paths.push(path);
-    }
-    if recovery.include_stderr_path {
-        if let Some(path) = recovery.stderr_path.as_deref() {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-    }
-
-    if paths.is_empty() {
-        return "full output unavailable".to_string();
-    }
-
-    let reads = paths
-        .into_iter()
-        .map(|path| format!("read {}", quote_path(path)))
-        .collect::<Vec<_>>()
-        .join(" and ");
-    if recovery.disk_truncated_prefix_bytes > 0 {
-        format!("retained output: {reads}")
-    } else {
-        format!("full output: {reads}")
-    }
-}
-
 fn strip_plain_truncation_marker_lines(input: &str) -> String {
     input
         .lines()
@@ -15518,50 +15183,6 @@ fn is_plain_truncation_marker(line: &str) -> bool {
         return false;
     };
     !bytes.is_empty() && bytes.chars().all(|ch| ch.is_ascii_digit())
-}
-
-fn is_recovery_marker(line: &str) -> bool {
-    line.starts_with('[')
-        && line.ends_with(']')
-        && (line.contains("full output: read ")
-            || line.contains("retained output: read ")
-            || line.contains("see remaining: tail -n +")
-            || line.contains("use bash_status({taskId:")
-            || line.contains("full output unavailable"))
-}
-
-fn structured_output_pointer(
-    total_bytes: u64,
-    output_path: &str,
-    truncated_prefix_bytes: u64,
-    artifact_access: &ArtifactRecoveryAccess,
-) -> String {
-    if artifact_access.readable {
-        return if truncated_prefix_bytes > 0 {
-            retained_json_output_pointer(total_bytes, output_path, truncated_prefix_bytes)
-        } else {
-            json_output_pointer(total_bytes, output_path)
-        };
-    }
-
-    let kb = total_bytes.div_ceil(1024);
-    let hint = bash_status_recovery_hint(artifact_access);
-    if truncated_prefix_bytes > 0 {
-        format!(
-            "[JSON output {kb} KB; truncated {truncated_prefix_bytes} bytes from saved output prefix; retained output: {hint}]"
-        )
-    } else {
-        format!("[JSON output {kb} KB; full output: {hint}]")
-    }
-}
-
-fn append_bash_output_envelope(
-    cache: &TerminalOutputCache,
-    output: &mut String,
-) -> Option<ListEnvelope> {
-    cache
-        .compression_input_line_count
-        .and_then(|total| crate::list_surfaces::bash::append_envelope_trailer(output, total))
 }
 
 /// The completion preview of `cache`, with the cache byte range every copied
@@ -16867,16 +16488,6 @@ impl BgTask {
     fn finish_local_capture_command(&self) {
         if let Some(command) = self.local_capture_command.get() {
             command.finish();
-        }
-    }
-
-    fn mark_terminal_now(&self) {
-        #[cfg(unix)]
-        self.finish_local_capture_command();
-        if let Ok(mut terminal_at) = self.terminal_at.lock() {
-            if terminal_at.is_none() {
-                *terminal_at = Some(Instant::now());
-            }
         }
     }
 }
@@ -20276,6 +19887,48 @@ mod tests {
         assert!(is_recovery_marker(
             r#"[truncated 123 bytes from saved output prefix; retained output: read "/tmp/out"]"#
         ));
+    }
+
+    #[test]
+    fn recovery_marker_pages_stdout_when_artifacts_are_unreadable() {
+        let recovery = unreadable_recovery(false, 0);
+        let marker = recovery_marker(&recovery).expect("preview truncation must emit marker");
+        assert_eq!(
+            marker,
+            r#"[truncated output; use bash_status({taskId: "bash-test", outputOffset: 0})]"#
+        );
+        assert!(is_recovery_marker(&marker));
+    }
+
+    #[test]
+    fn recovery_marker_pages_both_streams_as_retained_when_prefix_is_lost() {
+        let recovery = unreadable_recovery(true, 4096);
+        let marker = recovery_marker(&recovery).expect("disk truncation must emit marker");
+        assert_eq!(
+            marker,
+            r#"[truncated output, truncated 4096 bytes from saved output prefix; retained output: use bash_status({taskId: "bash-test", outputOffset: 0, stderrOffset: 0})]"#
+        );
+        assert!(is_recovery_marker(&marker));
+    }
+
+    fn unreadable_recovery(include_stderr_path: bool, prefix_bytes: u64) -> RecoveryContext {
+        RecoveryContext {
+            final_lines: Vec::new(),
+            dropped_by_class: BTreeMap::new(),
+            had_inner_drop: false,
+            offset_hint_eligible: false,
+            offset_start_line: None,
+            byte_truncated: true,
+            disk_truncated_prefix_bytes: prefix_bytes,
+            output_path: None,
+            stderr_path: None,
+            include_stderr_path,
+            artifact_access: ArtifactRecoveryAccess {
+                task_id: "bash-test".to_string(),
+                readable: false,
+            },
+            failed_exit: false,
+        }
     }
 
     #[test]
@@ -24431,7 +24084,7 @@ mod tests {
         assert_eq!(row.status, "completed", "the deferred row write must land");
     }
 
-    fn scope_task_store_fixture() -> (
+    pub(super) fn scope_task_store_fixture() -> (
         tempfile::TempDir,
         BgTaskRegistry,
         Arc<Mutex<TrackedConnection>>,
@@ -24452,6 +24105,9 @@ mod tests {
             false,
         );
         metadata.harness = Some("opencode".into());
+        metadata.lifecycle_scope = Some(super::super::store_writes::test_stamp(
+            &scope_task_store_selector(),
+        ));
         metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
         metadata.completion_delivered = true;
         write_task_at(&layout, &metadata).unwrap();
@@ -24470,6 +24126,35 @@ mod tests {
         (storage, registry, db, task)
     }
 
+    pub(super) fn scope_task_store_selector() -> scoped_tasks::Selector {
+        super::super::store_writes::test_selector("mirror-worker")
+    }
+
+    fn scope_task_store_authoritative(storage: &Path) -> bool {
+        super::super::store_writes::authoritative(storage, &scope_task_store_selector())
+    }
+
+    pub(super) fn assert_scope_task_store_gap(
+        storage: &tempfile::TempDir,
+        task_id: &str,
+        reason: &str,
+        operation: impl FnOnce(),
+    ) {
+        let (_, lines) = crate::logging::capture_log_lines(operation);
+        assert!(!scope_task_store_authoritative(storage.path()));
+        assert!(super::super::store_writes::authoritative(
+            storage.path(),
+            &super::super::store_writes::test_selector("other-worker")
+        ));
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("WARN") && line.contains("bash_task mirror gap:"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{lines:?}");
+        assert!(warnings[0].contains(&format!("task_id={task_id} reason={reason}")));
+        assert!(!warnings[0].contains("private command omitted"));
+    }
+
     #[test]
     fn scope_background_tasks_store_coalesced_writes_release_tickets() {
         let (storage, registry, db, task) = scope_task_store_fixture();
@@ -24484,7 +24169,7 @@ mod tests {
         drop(newer);
         drop(older);
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(super::super::store_writes::authoritative(storage.path()));
+        assert!(scope_task_store_authoritative(storage.path()));
         assert_eq!(
             crate::db::bash_tasks::get_bash_task(
                 &db.lock().unwrap(),
@@ -24508,10 +24193,14 @@ mod tests {
         registry.dual_write_task(&task.paths, &metadata);
         registry.dual_write_task(&task.paths, &metadata);
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 1);
-        assert!(!super::super::store_writes::authoritative(storage.path()));
+        assert!(!scope_task_store_authoritative(storage.path()));
+        assert!(super::super::store_writes::authoritative(
+            storage.path(),
+            &super::super::store_writes::test_selector("other-worker")
+        ));
         registry.set_db_pool(db.clone());
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(super::super::store_writes::authoritative(storage.path()));
+        assert!(scope_task_store_authoritative(storage.path()));
         assert_eq!(
             crate::db::bash_tasks::get_bash_task(
                 &db.lock().unwrap(),
@@ -24534,9 +24223,15 @@ mod tests {
         registry.dual_write_task(&task.paths, &metadata);
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 1);
         registry.inner.tasks.lock().unwrap().remove(&task.task_id);
-        registry.set_db_pool(db);
+        assert_scope_task_store_gap(
+            &storage,
+            &task.task_id,
+            "evicted_before_pool_attached",
+            || {
+                registry.set_db_pool(db);
+            },
+        );
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(!super::super::store_writes::authoritative(storage.path()));
     }
 
     #[test]
@@ -24555,20 +24250,27 @@ mod tests {
         assert_eq!(super::super::store_writes::outstanding(&harness_root), 0);
         registry.set_db_pool(db);
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(!super::super::store_writes::authoritative(storage.path()));
+        assert!(!scope_task_store_authoritative(storage.path()));
     }
 
     #[test]
-    fn scope_background_tasks_store_successful_retry_releases_tickets_and_failure_stays_sticky() {
+    fn scope_background_tasks_store_successful_retry_releases_tickets_and_clears_failure() {
         let (storage, registry, db, task) = scope_task_store_fixture();
         let mut metadata = task.lock_state().unwrap().metadata.clone();
         db.lock()
             .unwrap()
             .execute_batch("ALTER TABLE bash_tasks RENAME TO hidden_bash_tasks")
             .unwrap();
-        registry.dual_write_task(&task.paths, &metadata);
+        assert_scope_task_store_gap(
+            &storage,
+            &task.task_id,
+            "task_row_transaction_failed",
+            || {
+                registry.dual_write_task(&task.paths, &metadata);
+                registry.dual_write_task(&task.paths, &metadata);
+            },
+        );
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(!super::super::store_writes::authoritative(storage.path()));
         db.lock()
             .unwrap()
             .execute_batch("ALTER TABLE hidden_bash_tasks RENAME TO bash_tasks")
@@ -24576,7 +24278,7 @@ mod tests {
         metadata.command = "retry landed".into();
         registry.dual_write_task(&task.paths, &metadata);
         assert_eq!(super::super::store_writes::outstanding(storage.path()), 0);
-        assert!(!super::super::store_writes::authoritative(storage.path()));
+        assert!(scope_task_store_authoritative(storage.path()));
         assert_eq!(
             crate::db::bash_tasks::get_bash_task(
                 &db.lock().unwrap(),
@@ -26566,16 +26268,9 @@ mod tests {
         });
         let metadata = task.lock_state().unwrap().metadata.clone();
         registry.enqueue_completion_if_needed(&metadata, Some(&task.paths), true);
-        registry.emit_bash_long_running(BashLongRunningFrame::new(
-            &task_id,
-            "session",
-            "printf ready",
-            100,
-        ));
         let notices = frames.lock().unwrap();
         assert!(notices.iter().any(|frame| matches!(frame, PushFrame::BashCompleted(frame) if frame.launching_identity.as_ref() == Some(&identity))));
         assert!(notices.iter().any(|frame| matches!(frame, PushFrame::BashPatternMatch(frame) if frame.launching_identity.as_ref() == Some(&identity))));
-        assert!(notices.iter().any(|frame| matches!(frame, PushFrame::BashLongRunning(frame) if frame.launching_identity.as_ref() == Some(&identity))));
         drop(notices);
         assert!(registry
             .pending_pattern_matches_for_session("session")
@@ -26679,6 +26374,11 @@ mod tests {
             state.metadata.cancelled_call_unannounced = true;
             write_task(&task.paths.json, &state.metadata).unwrap();
         }
+        registry.emit_bash_long_running(
+            &task,
+            BashLongRunningFrame::new(&task_id, "session", "printf ready", 100),
+        );
+        assert!(frames.lock().unwrap().iter().any(|frame| matches!(frame, PushFrame::BashLongRunning(frame) if frame.launching_identity.as_ref() == Some(&identity))));
         registry.index_cancelled_call_here("session", &task_id);
         assert!(registry.take_cancelled_call_notices("session").is_empty());
         with_task_caller(other.clone(), || {

@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "The parser gains a cooperative deadline check that only acts when a call has set a work deadline (URL outline) or a downloaded grammar has its existing parse limit; local search parses run with no work deadline, so ranking and result order must stay byte-identical. URL routing changes affect only fetched pages."
+}

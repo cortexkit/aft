@@ -180,6 +180,13 @@ impl Budget {
         budget.deadline = budget.deadline.min(deadline);
         budget
     }
+    pub(crate) fn deadline_before_reply(&self, margin: Duration) -> Instant {
+        if self.reply_margin_kept {
+            self.deadline
+        } else {
+            self.deadline.checked_sub(margin).unwrap_or(self.deadline)
+        }
+    }
     pub fn after(duration: Duration) -> Self {
         Self {
             id: NEXT_BUDGET.fetch_add(1, Ordering::Relaxed),
@@ -942,11 +949,8 @@ pub fn keep_reply_margin(margin: Duration) {
     CURRENT.with(|current| {
         if let Some(budget) = current.borrow_mut().as_mut() {
             if !budget.reply_margin_kept {
+                budget.deadline = budget.deadline_before_reply(margin);
                 budget.reply_margin_kept = true;
-                budget.deadline = budget
-                    .deadline
-                    .checked_sub(margin)
-                    .unwrap_or(budget.deadline);
             }
         }
     });
@@ -956,6 +960,32 @@ fn deadline(at: Option<Instant>) -> Instant {
         .into_iter()
         .fold(Instant::now() + IO_BUDGET, Instant::min)
 }
+
+#[cfg(unix)]
+pub(crate) fn content_open_deadline(at: Option<Instant>) -> Instant {
+    // Give a helper time to return the file-local refusal before its owner
+    // treats the filesystem call as blocked and fails the request.
+    const HELPER_REPLY_MARGIN: Duration = Duration::from_millis(100);
+    let end = deadline(at);
+    HELPER_DEADLINE.with(|helper| {
+        helper.get().map_or(end, |hard_end| {
+            end.min(
+                hard_end
+                    .checked_sub(HELPER_REPLY_MARGIN)
+                    .unwrap_or(hard_end),
+            )
+        })
+    })
+}
+
+fn content_open_timed_out(path: &Path) -> io::Error {
+    failure(
+        path,
+        "read_deadline_exceeded",
+        "scan deadline elapsed before file access",
+    )
+}
+
 fn request_deadline(at: Option<Instant>) -> Option<Instant> {
     at.into_iter()
         .chain(current().map(|budget| budget.deadline))
@@ -2101,19 +2131,15 @@ fn local_filesystem(_: &Path) -> io::Result<bool> {
 
 pub fn read(path: &Path, at: Option<Instant>) -> io::Result<Vec<u8>> {
     if Instant::now() >= deadline(at) {
-        return Err(failure(
-            path,
-            "read_deadline_exceeded",
-            "scan deadline elapsed before file access",
-        ));
+        return Err(content_open_timed_out(path));
     }
     let access = parent(path, at)?;
     if !access.direct {
-        return run(path, at, |path| regular_read(&path, false));
+        return run(path, at, move |path| regular_read(&path, false, at));
     }
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
-        return run(path, at, |path| regular_read(&path, false));
+        return run(path, at, move |path| regular_read(&path, false, at));
     }
     if !metadata.is_file() {
         return Err(io::Error::new(
@@ -2121,10 +2147,10 @@ pub fn read(path: &Path, at: Option<Instant>) -> io::Result<Vec<u8>> {
             "not a regular file",
         ));
     }
-    match regular_read(path, true) {
+    match regular_read(path, true, at) {
         #[cfg(unix)]
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-            run(path, at, |path| regular_read(&path, false))
+            run(path, at, move |path| regular_read(&path, false, at))
         }
         result => result,
     }
@@ -2143,11 +2169,7 @@ pub struct Reader {
 
 pub fn reader(path: &Path, at: Option<Instant>) -> io::Result<Reader> {
     if Instant::now() >= deadline(at) {
-        return Err(failure(
-            path,
-            "read_deadline_exceeded",
-            "scan deadline elapsed before file access",
-        ));
+        return Err(content_open_timed_out(path));
     }
     let access = parent(path, at)?;
     let metadata = access
@@ -2164,17 +2186,17 @@ pub fn reader(path: &Path, at: Option<Instant>) -> io::Result<Reader> {
         ));
     }
     let ((file, size_at_open), direct) = if direct {
-        match regular_open_sized(path, true) {
+        match regular_open_sized(path, true, at) {
             #[cfg(unix)]
             Err(error) if error.raw_os_error() == Some(libc::ELOOP) => (
-                run(path, at, |path| regular_open_sized(&path, false))?,
+                run(path, at, move |path| regular_open_sized(&path, false, at))?,
                 false,
             ),
             result => (result?, true),
         }
     } else {
         (
-            run(path, at, |path| regular_open_sized(&path, false))?,
+            run(path, at, move |path| regular_open_sized(&path, false, at))?,
             false,
         )
     };
@@ -2273,14 +2295,10 @@ impl Reader {
     }
 }
 
-fn regular_open(path: &Path, no_follow: bool) -> io::Result<std::fs::File> {
-    regular_open_sized(path, no_follow).map(|(file, _)| file)
-}
-
 /// Open project content without waiting for a FIFO writer. Judge the opened
 /// handle so replacing an admitted path cannot bypass the regular-file check.
 pub fn open_content_file(path: &Path) -> io::Result<std::fs::File> {
-    open_content_file_sized(path, false).map(|(file, _)| file)
+    open_content_file_opened(path, false, false, None).map(|(file, _)| file)
 }
 
 /// Read UTF-8 project content with the same opened-handle requirement.
@@ -2292,11 +2310,7 @@ pub fn read_content_to_string(path: impl AsRef<Path>) -> io::Result<String> {
 /// guarded temp reads. On Windows it opens a final reparse point itself, so
 /// the caller's opened-handle check sees and refuses it.
 pub(crate) fn open_content_file_no_follow(path: &Path) -> io::Result<std::fs::File> {
-    open_content_file_opened(path, true, true).map(|(file, _)| file)
-}
-
-fn open_content_file_sized(path: &Path, no_follow: bool) -> io::Result<(std::fs::File, u64)> {
-    open_content_file_opened(path, no_follow, false)
+    open_content_file_opened(path, true, true, None).map(|(file, _)| file)
 }
 
 /// `reparse_point` is Windows-only: open a final reparse point itself rather
@@ -2306,6 +2320,7 @@ fn open_content_file_opened(
     path: &Path,
     _no_follow: bool,
     _reparse_point: bool,
+    at: Option<Instant>,
 ) -> io::Result<(std::fs::File, u64)> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -2335,12 +2350,16 @@ fn open_content_file_opened(
     }
     // Path floors judged the name; a hard link can give a protected file this
     // name too. Judge the opened file before the caller reads any byte.
-    crate::opened_floor::check(path, &file, &metadata)?;
+    crate::opened_floor::check(path, &file, &metadata, at)?;
     Ok((file, metadata.len()))
 }
 
-/// [`regular_open`], with the opened descriptor's size.
-fn regular_open_sized(path: &Path, _no_follow: bool) -> io::Result<(std::fs::File, u64)> {
+/// Open a regular file and return the opened descriptor's size.
+fn regular_open_sized(
+    path: &Path,
+    _no_follow: bool,
+    at: Option<Instant>,
+) -> io::Result<(std::fs::File, u64)> {
     if !_no_follow && !std::fs::metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2353,13 +2372,13 @@ fn regular_open_sized(path: &Path, _no_follow: bool) -> io::Result<(std::fs::Fil
     crate::io_accounting::WORK
         .content_reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (file, size) = open_content_file_opened(path, _no_follow, scratch_check.is_some())?;
+    let (file, size) = open_content_file_opened(path, _no_follow, scratch_check.is_some(), at)?;
     crate::task_temp_reads::check_opened(path, scratch_check.as_ref(), &file)?;
     Ok((file, size))
 }
 
-fn regular_read(path: &Path, no_follow: bool) -> io::Result<Vec<u8>> {
-    let mut file = regular_open(path, no_follow)?;
+fn regular_read(path: &Path, no_follow: bool, at: Option<Instant>) -> io::Result<Vec<u8>> {
+    let (mut file, _) = regular_open_sized(path, no_follow, at)?;
     let metadata = file.metadata()?;
     let mut bytes = Vec::new();
     bytes
@@ -2694,54 +2713,71 @@ pub mod tests {
     #[test]
     fn abandoned_helper_cap_bounds_threads_and_recovers_after_release() {
         let pool = Limiter::with_limits(1, 2);
+        let watchdog = Duration::from_secs(30);
+        let access_cap = Duration::from_millis(80);
         let mut releases = Vec::new();
         for _ in 0..2 {
             let (release, blocked) = std::sync::mpsc::channel();
+            let (started, running) = std::sync::mpsc::channel();
             releases.push(release);
-            let error = run_with_limiter(
-                Path::new("blocked"),
-                Some(Instant::now() + Duration::from_millis(200)),
-                pool.clone(),
-                move |_| {
-                    blocked.recv().unwrap();
+            let budget = Budget::after(watchdog).with_access_budget(access_cap);
+            let error = with_budget(Some(budget), || {
+                // Give admission its own watchdog so starting a helper does
+                // not have to fit within the short access cap.
+                let _admission = enter_mutation();
+                run_with_limiter(Path::new("blocked"), None, pool.clone(), move |_| {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
                     Ok(())
-                },
-            )
+                })
+            })
             .unwrap_err();
-            assert_eq!(timeout_code(&error), "read_blocked");
+            assert_eq!(timeout_code(&error), "read_blocked", "{error}");
+            running
+                .recv_timeout(watchdog)
+                .expect("the abandoned helper must have entered the blocking job");
         }
         let fired = Arc::new(AtomicBool::new(false));
         let work_fired = fired.clone();
-        let before = Instant::now();
-        let error = run_with_limiter(
-            Path::new("queued"),
-            Some(before + Duration::from_millis(80)),
-            pool.clone(),
-            move |_| {
-                work_fired.store(true, Ordering::Relaxed);
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        let health = pool.health();
+        let queued_pool = pool.clone();
+        let (result, returned) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let _ = result.send(run_with_timeout(
+                Path::new("queued"),
+                None,
+                queued_pool,
+                access_cap,
+                None,
+                move |_| {
+                    work_fired.store(true, Ordering::Relaxed);
+                    Ok(())
+                },
+            ));
+        });
+        let error = returned
+            .recv_timeout(watchdog)
+            .expect("the queued call must time out before either helper is released")
+            .unwrap_err();
+        caller.join().unwrap();
+        let health = {
+            // Take an exact snapshot even if the factory briefly holds the lock.
+            let state = pool.state.lock().unwrap();
+            pool_health_snapshot(&state, pool.max, pool.max_live, "ready")
+        };
         for release in releases {
             release.send(()).unwrap();
         }
         assert_eq!(timeout_code(&error), "read_io_queue_timeout");
         assert!(!fired.load(Ordering::Relaxed));
-        assert!(before.elapsed() < Duration::from_millis(300));
         assert_eq!(health["live"], 2);
         assert_eq!(health["abandoned"], 2);
         assert_eq!(health["spawned_total"], 2);
         assert_eq!(health["replacements_total"], 1);
         assert_eq!(health["cap_hits_total"], 1);
         assert_eq!(health["queue_timeouts_total"], 1);
-        run_with_limiter(
-            Path::new("recovered"),
-            Some(Instant::now() + Duration::from_secs(2)),
-            pool,
-            |_| Ok(()),
-        )
+        run_with_timeout(Path::new("recovered"), None, pool, watchdog, None, |_| {
+            Ok(())
+        })
         .unwrap();
     }
 

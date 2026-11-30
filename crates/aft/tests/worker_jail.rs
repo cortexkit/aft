@@ -1585,6 +1585,42 @@ fn assert_stripped_gh_refused(reply: &str) {
     assert!(reply.contains("gh_shim_worker_native_gh"), "{reply}");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn worker_jail_refuses_native_gh_with_explicit_opt_out_and_unreadable_settings() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut jail =
+        Jail::start_with_layout_and_env(None, None, true, "strict", false, false, |base, _| {
+            std::fs::write(
+                base.join("xdg/config/cortexkit/aft.jsonc"),
+                br#"{"github":{"shim":false},"sandbox":{"profile":{"worker":"strict"}}}"#,
+            )
+            .unwrap();
+        })
+        .await;
+    let settings = jail.base.join("xdg/config/cortexkit/aft.jsonc");
+    for unreadable in [false, true] {
+        // Change the mode after the route binds, so the next shim process
+        // encounters an unreadable file without testing daemon startup errors.
+        if unreadable {
+            std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let access = if unreadable { "! -r" } else { "-r" };
+        let reply = jail.bash(&format!(
+            r#"test {access} {} && test "$(command -v gh)" = "$AFT_GH_SHIMS_DIR/gh" && test -z "${{AFT_GH_SHIM_ENABLED+x}}" || exit 1
+env -u AFT_GH_SHIM_WORKER -u AFT_GH_SHIM_TICKET gh version
+printf 'NATIVE_GH_EXIT=%s\n' "$?""#,
+            quote(&settings),
+        )).await;
+        assert!(reply.contains("NATIVE_GH_EXIT=86"), "{access}: {reply}");
+        assert!(
+            reply.contains("gh_shim_worker_native_gh"),
+            "{access}: {reply}"
+        );
+    }
+}
+
 /// Even without the gh shim, workers must not read ~/.config/gh/hosts.yml or
 /// inherit GH_TOKEN or GITHUB_TOKEN from the daemon.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

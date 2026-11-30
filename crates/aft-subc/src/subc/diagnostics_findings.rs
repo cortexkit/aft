@@ -8,7 +8,10 @@ use subc_protocol::{
     ErrorBody,
 };
 
-use super::health::FINDINGS_SNAPSHOT_MAX_AGE_MS;
+use super::health::{
+    dependencies::{Condition, BUS_DETAIL, BUS_UNREACHABLE},
+    FINDINGS_SNAPSHOT_MAX_AGE_MS,
+};
 
 pub(super) const OPERATION: &str = "diagnostics.findings";
 
@@ -167,6 +170,7 @@ fn reply(
     let window = window_ms(&envelope["params"])
         .map_err(|message| ErrorBody::new("invalid_params", message))?;
     let mut findings = cache.findings(now, window);
+    collect_dependencies(cache.dependency_conditions(), now, &mut findings);
     collect_executor(
         &super::health::dispatch_liveness_metrics(executor),
         now,
@@ -187,6 +191,39 @@ fn reply(
         window_ms: window,
         findings,
     }))
+}
+
+fn collect_dependencies(
+    conditions: impl Iterator<Item = Condition>,
+    now: u64,
+    findings: &mut Vec<Finding>,
+) {
+    for dependency in conditions {
+        findings.push(match dependency {
+            Condition::BusUnreachable(elapsed) => condition(
+                "bus",
+                BUS_UNREACHABLE,
+                Severity::Warn,
+                1,
+                now.saturating_sub(elapsed.as_millis().try_into().unwrap_or(u64::MAX)),
+                now,
+                BUS_DETAIL,
+                vec![],
+                "Check ck-bus availability and AFT's bus connection. AFT retries automatically.",
+            ),
+            Condition::MissingDaemonFeature(feature) => condition(
+                "daemon_feature",
+                feature.name,
+                Severity::Warn,
+                1,
+                now,
+                now,
+                &feature.detail(),
+                vec![],
+                "Check the daemon's advertised features; use a daemon that advertises this feature.",
+            ),
+        });
+    }
 }
 
 fn collect_cold_waits(
@@ -602,6 +639,25 @@ fn bounded_body(mut result: Findings) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fleet_health_outage_is_a_live_finding() {
+        let mut findings = vec![];
+        collect_dependencies(
+            std::iter::once(Condition::BusUnreachable(std::time::Duration::from_secs(
+                61,
+            ))),
+            90_000,
+            &mut findings,
+        );
+        let [finding] = findings.as_slice() else {
+            panic!("expected one finding, got {findings:?}");
+        };
+        assert_eq!(finding.check, "bus");
+        assert_eq!(finding.key, "bus_unreachable");
+        assert_eq!(finding.first_seen_ms, 29_000);
+        assert_eq!(finding.severity, Severity::Warn);
+    }
 
     fn healthy_metrics() -> Value {
         json!({"embedding_backend": {"available": true}, "root_details_omitted": 0,

@@ -543,6 +543,7 @@ pub fn discover_anchored_candidate_files(
 
     let canonical_root =
         fs::canonicalize(search_root).unwrap_or_else(|_| search_root.to_path_buf());
+    let visible = super::folder_scope::candidates(search_root, include_tests);
     Ok(candidate_file_ids
         .into_iter()
         .filter_map(|file_id| index.files.get(file_id as usize))
@@ -552,7 +553,7 @@ pub fn discover_anchored_candidate_files(
                 fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.to_path_buf());
             canonical_path.starts_with(&canonical_root)
         })
-        .filter(|file| super::path_allowed_by_include_tests(&file.path, search_root, include_tests))
+        .filter(|file| visible(&file.path))
         .map(|file| file.path.clone())
         .collect())
 }
@@ -674,6 +675,7 @@ impl AnchoredLane {
             search_root,
             &split.retained_runs,
             include_tests,
+            &super::folder_scope::predicate(),
         )?;
         Ok(verify_anchored_candidates(candidate_files, &split))
     }

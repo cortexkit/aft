@@ -6,6 +6,7 @@ use crate::exec_remote::wire_fixture::{daemon, id, Script};
 
 #[path = "bookkeeping_probe.rs"]
 mod bookkeeping_probe;
+mod placement_cancel;
 
 #[test]
 fn runon_read_only_note_ignores_stdout_and_local_tasks() {
@@ -775,7 +776,7 @@ fn exec_remote_bash_unknown_reply_without_job_omits_status_hint() {
 #[test]
 fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
     let mut remote = RemoteTask {
-        copy_warning: Default::default(),
+        capture_notes: Default::default(),
         submission: None,
         accepted_platform: None,
         explicit_runon: false,
@@ -797,6 +798,9 @@ fn remote_execution_header_without_a_job_id_keeps_its_existing_text() {
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
+        kill_deadline_ms: None,
+        host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
         terminal: None,
@@ -2118,96 +2122,6 @@ async fn remote_cancel_placement_without_job_id_expires_with_truthful_warning() 
 }
 
 #[tokio::test]
-async fn remote_cancel_placement_progress_id_cancels_before_acceptance() {
-    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
-        Script::PlacementWait { job_id: true },
-        &["exec-remote/v1", exec::types::PROGRESS_CAPABILITY],
-        1,
-    )
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let registry = registry();
-    let task_id = start(&registry, dir.path(), daemon.connection.clone());
-    wait_for(
-        "progress must supply the job id before cancellation",
-        || {
-            registry
-                .status(&task_id, "session", None, None, 0)
-                .unwrap()
-                .remote_job_id
-        },
-    )
-    .await;
-    let task = registry.task(&task_id).unwrap();
-    let saved = read_task(&task.paths.json).unwrap();
-    let remote = saved.remote.unwrap();
-    assert_eq!(remote.job_id, Some(id()));
-    assert!(!remote.accepted);
-    assert_eq!(remote.last_seq, None);
-    let killing = registry.clone();
-    let killed_id = task_id.clone();
-    let done = tokio::task::spawn_blocking(move || killing.kill(&killed_id, "session").unwrap())
-        .await
-        .unwrap();
-    assert_eq!(done.info.status, BgTaskStatus::Killed);
-    let expected_job_id = id().to_string();
-    assert_eq!(
-        done.remote_job_id.as_deref(),
-        Some(expected_job_id.as_str())
-    );
-    assert!(
-        done.output_preview
-            .contains("command never started on ck-motor"),
-        "{done:?}"
-    );
-    assert!(!done.output_preview.contains("ran remotely"), "{done:?}");
-    let requests = cancel_requests(&daemon);
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["params"]["job_id"], id().to_string());
-    let saved = read_task(&task.paths.json).unwrap();
-    let remote = saved.remote.unwrap();
-    assert!(!remote.accepted, "the fake server never released Accepted");
-    assert_eq!(remote.terminal.unwrap().ran, Some(Ran::None));
-}
-
-#[tokio::test]
-async fn remote_cancel_restart_with_progress_id_cancels_before_acceptance() {
-    let daemon = daemon(Script::PlacementWait { job_id: true }, "exec-remote/v1").await;
-    let dir = tempfile::tempdir().unwrap();
-    let (original, task_id, paths) = persist_accepted_with_snapshot(
-        dir.path(),
-        daemon.connection.clone(),
-        "printf must-not-run",
-    );
-    let mut saved = read_task(&paths.json).unwrap();
-    let remote = saved.remote.as_mut().unwrap();
-    remote.accepted = false;
-    remote.queue_position = None;
-    remote.cancel_requested = true;
-    write_task(&paths.json, &saved).unwrap();
-    original.dual_write_task(&paths, &saved);
-    drop(original);
-    let restarted = registry();
-    restarted.replay_session(dir.path(), "session").unwrap();
-    let done = terminal(&restarted, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Killed);
-    assert!(
-        done.output_preview
-            .contains("command never started on ck-motor"),
-        "{done:?}"
-    );
-    let requests = cancel_requests(&daemon);
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["params"]["job_id"], id().to_string());
-    assert!(!daemon
-        .log
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(_, body)| body["method"] == "exec.run"));
-}
-
-#[tokio::test]
 async fn remote_cancel_restart_without_job_id_does_not_claim_cancellation() {
     let daemon = daemon(Script::PlacementWait { job_id: false }, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
@@ -2477,7 +2391,7 @@ async fn exec_remote_bash_kill_with_held_terminal_replies_pending_within_request
     let dir = tempfile::tempdir().unwrap();
     let registry = registry();
     let (daemon, task_id) = start_held_terminal_task(&registry, dir.path()).await;
-    let budget = REMOTE_KILL_REPLY_MARGIN + Duration::from_secs(1);
+    let budget = source_cancel::REMOTE_KILL_REPLY_MARGIN + Duration::from_secs(1);
     let (result, elapsed) = timed_kill(&registry, &task_id, Some(budget)).await;
     assert_eq!(result.unwrap_err(), TERMINAL_PENDING);
     assert!(
@@ -2692,7 +2606,7 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
     metadata.harness = Some("runner".into());
     metadata.execution_note = Some("ran remotely on ck-motor".into());
     metadata.remote = Some(RemoteTask {
-        copy_warning: Default::default(),
+        capture_notes: Default::default(),
         submission: keyed.then(|| KeyedSubmission {
             key: format!("aft:{task_id}"),
             created_at_ms: unix_millis(),
@@ -2724,6 +2638,9 @@ async fn restart_uses_persisted_seq_without_duplicates_or_gaps(keyed: bool) {
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
+        kill_deadline_ms: None,
+        host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
         terminal: None,
@@ -5057,7 +4974,7 @@ fn unreported_git_untracked_and_ignored_reports_stay_silent() {
 #[test]
 fn remote_phase_comes_from_runner_evidence() {
     let mut remote = RemoteTask {
-        copy_warning: Default::default(),
+        capture_notes: Default::default(),
         submission: None,
         accepted_platform: None,
         connection_file: None,
@@ -5079,6 +4996,9 @@ fn remote_phase_comes_from_runner_evidence() {
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
+        kill_deadline_ms: None,
+        host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
         terminal: None,
@@ -5208,7 +5128,7 @@ fn remote_phase_note_says_submitting_then_queued_until_started() {
     metadata.status = BgTaskStatus::Running;
     metadata.started_at = 1_000_000;
     metadata.remote = Some(RemoteTask {
-        copy_warning: Default::default(),
+        capture_notes: Default::default(),
         submission: None,
         accepted_platform: None,
         connection_file: None,
@@ -5230,6 +5150,9 @@ fn remote_phase_note_says_submitting_then_queued_until_started() {
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
+        kill_deadline_ms: None,
+        host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
         terminal: None,
@@ -5466,7 +5389,7 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
     // Submitted first nine minutes ago; the runner drained until now.
     metadata.started_at = now - 9 * MINUTE_MS;
     metadata.remote = Some(RemoteTask {
-        copy_warning: Default::default(),
+        capture_notes: Default::default(),
         submission: None,
         accepted_platform: None,
         connection_file: None,
@@ -5488,6 +5411,9 @@ async fn reattach_limit_counts_from_a_late_draining_resubmission() {
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
+        kill_deadline_ms: None,
+        host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
         terminal: None,
@@ -5844,53 +5770,6 @@ async fn runon_draining_restart_preserves_remaining_budget_and_request() {
         retry.request_digest,
         saved.remote.unwrap().retry.unwrap().request_digest
     );
-}
-
-#[tokio::test]
-async fn runon_draining_restart_resubmits_and_accepts() {
-    let daemon = crate::exec_remote::wire_fixture::daemon_with_clients(
-        Script::Draining {
-            refusals: 1,
-            retry_after_ms: Some(200),
-        },
-        "exec-remote/v1",
-        2,
-    )
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let mut clock = PausedDrainingClock::new(dir.path());
-    clock.set_retry_jitter_ms(1000);
-    stopped_draining_roots()
-        .lock()
-        .unwrap()
-        .insert(dir.path().into());
-    let original = registry();
-    let task = start_runon_retry(&original, dir.path(), daemon.connection.clone());
-    clock.expect_event(DrainingClockEvent::Stopped).await;
-    let first = clock.now();
-    let saved = read_task(&original.task(&task).unwrap().paths.json).unwrap();
-    assert_eq!(
-        saved.remote.unwrap().retry.unwrap().next_retry_at_ms,
-        Some(first + 6000)
-    );
-    // Replaying must keep the sampled deadline, not choose jitter again.
-    clock.set_retry_jitter_ms(0);
-    let restarted = registry();
-    restarted.replay_session(dir.path(), "session").unwrap();
-    clock.expect_sleep(first, first + 1000).await;
-    clock.advance(5999);
-    clock.expect_sleep(first + 5999, first + 6000).await;
-    assert_eq!(
-        exec_runs(&daemon).len(),
-        1,
-        "persisted jitter must survive restart"
-    );
-    clock.advance(1);
-    let done = terminal(&restarted, &task).await;
-    assert_eq!(done.exit_code, Some(0), "{done:?}");
-    let requests = exec_runs(&daemon);
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0], requests[1]);
 }
 
 #[test]
@@ -8647,7 +8526,7 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
     metadata.harness = Some("runner".into());
     metadata.execution_note = Some("ran remotely on ck-motor".into());
     metadata.remote = Some(RemoteTask {
-        copy_warning: Default::default(),
+        capture_notes: Default::default(),
         submission: None,
         accepted_platform: None,
         explicit_runon: true,
@@ -8669,6 +8548,9 @@ async fn runon_return_paths_restart_before_the_manifest_replays_chunks_and_place
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
+        kill_deadline_ms: None,
+        host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
         terminal: None,

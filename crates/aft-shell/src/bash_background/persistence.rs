@@ -363,7 +363,7 @@ pub struct PersistedCompletionPreview {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct RemoteCopyWarning {
+pub(super) struct RemoteCaptureNotes {
     #[serde(rename = "copy_warning", default, skip_serializing_if = "is_false")]
     pub(super) active: bool,
     #[serde(
@@ -372,6 +372,8 @@ pub(super) struct RemoteCopyWarning {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub(super) commands: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) worktree_include_report: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

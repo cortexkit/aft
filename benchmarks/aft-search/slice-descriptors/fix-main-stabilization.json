@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Main stabilization: process-group kill recheck, protected hard-link index built in the background (reads of multi-link files only), macOS archive target selection, and test-only timing fixes. No search code, ranking input or reference changes."
+}

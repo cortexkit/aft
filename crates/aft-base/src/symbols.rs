@@ -19,6 +19,8 @@ pub enum SymbolKind {
     Heading,
     /// Synthetic file-level summary chunk for generic entry-point files.
     FileSummary,
+    /// Rust `macro_rules!` definition.
+    Macro,
 }
 
 /// Location range within a source file (line/column, 0-indexed internally).

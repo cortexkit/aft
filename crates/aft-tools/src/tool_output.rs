@@ -1151,32 +1151,37 @@ mod tests {
                 )
             })
             .collect::<String>();
-        let envelope = crate::list_envelope::ListEnvelope::new(
-            1000,
-            crate::list_envelope::Total::Exact(2000),
-            crate::list_envelope::Unit::Results,
-            vec![crate::list_envelope::Reason::Cap],
-            &["topK"],
-        );
-        let response = Response::success(
-            "id",
-            json!({"results":results,"text":text,"results_list_envelope":envelope}),
-        );
-        let mut text = crate::subc_format::format_response("search", &response, false);
-        cap(&ctx, "owner", "search", &response, &mut text);
-        let shown = text
-            .split_once("\n[output cut")
-            .unwrap()
-            .0
-            .lines()
-            .filter(|line| line.starts_with("  shared ["))
-            .count();
-        assert!(shown > 0 && shown < 1000);
-        assert_eq!(
-            text.lines().last().unwrap(),
-            format!("shown {shown} of 2000 results (cap) · narrow: topK")
-        );
-        assert!(text.len() <= TEXT_LIMIT);
+        for (unit, label) in [
+            (crate::list_envelope::Unit::Results, "results"),
+            (crate::list_envelope::Unit::RankedResults, "ranked results"),
+        ] {
+            let envelope = crate::list_envelope::ListEnvelope::new(
+                1000,
+                crate::list_envelope::Total::Exact(2000),
+                unit,
+                vec![crate::list_envelope::Reason::Cap],
+                &["topK"],
+            );
+            let response = Response::success(
+                "id",
+                json!({"results":results,"text":text,"results_list_envelope":envelope}),
+            );
+            let mut text = crate::subc_format::format_response("search", &response, false);
+            cap(&ctx, "owner", "search", &response, &mut text);
+            let shown = text
+                .split_once("\n[output cut")
+                .unwrap()
+                .0
+                .lines()
+                .filter(|line| line.starts_with("  shared ["))
+                .count();
+            assert!(shown > 0 && shown < 1000);
+            assert_eq!(
+                text.lines().last().unwrap(),
+                format!("shown {shown} of 2000 {label} (cap) · narrow: topK")
+            );
+            assert!(text.len() <= TEXT_LIMIT);
+        }
     }
 
     #[test]

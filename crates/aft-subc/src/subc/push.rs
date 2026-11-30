@@ -2379,7 +2379,16 @@ pub(super) fn process_lossy_push_frame(
     root: ProjectRootId,
     frame: PushFrame,
 ) {
-    if should_drop_lossy_push(completed_tasks, &frame) {
+    // An inline result can finish a task without a completion Push reaching
+    // this connection. Check the registry before sending a queued reminder.
+    if should_drop_lossy_push(completed_tasks, &frame)
+        || long_running_task_id(&frame).is_some_and(|task_id| {
+            metrics
+                .completion_delivery
+                .registry(&root)
+                .is_some_and(|registry| registry.task_has_published_terminal(task_id))
+        })
+    {
         if let Some(task_id) = long_running_task_id(&frame) {
             log::debug!(
                 "subc attach: dropping stale BashLongRunning Push for completed task {task_id}"
@@ -4693,6 +4702,104 @@ mod tests {
             &completed_tasks,
             &long_running_frame("other-task", 200)
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_runon_reminder_is_not_dispatched_after_inline_result() {
+        use aft_engine::test_bridge::bash_remote::{
+            bash_background::registry::forbid_task_state_locks_for_test,
+            remote_support::{launch, registry, remote_worker_exited, start_with_launch},
+            remote_wire::{daemon, Script},
+        };
+
+        let server = daemon(Script::GatedStages { position: 1 }, "exec-remote/v1").await;
+        let (dir, root) = test_root("inline-runon-result");
+        let registry = registry();
+        let mut launch = launch(server.connection().clone());
+        launch.explicit_runon = true;
+        let id = start_with_launch(
+            &registry,
+            dir.path(),
+            launch,
+            crate::bash_background::HardKill::After(Duration::from_secs(30)),
+        );
+        server.wait_for_requests("exec.run", 1).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let metrics = DispatchPathMetrics::new();
+        metrics
+            .completion_delivery
+            .registries
+            .lock()
+            .unwrap()
+            .insert(root.clone(), registry.clone());
+        let route = route_identity(&root, "session");
+        let routes = HashMap::from([(route_key(1, 1), route.clone())]);
+        let roots = HashMap::from([(root.clone(), HashSet::from([route_key(1, 1)]))]);
+        let mut completed = CompletedTaskIds::default();
+        let deliver = |frame| {
+            let _no_task_state = forbid_task_state_locks_for_test();
+            process_lossy_push_frame(
+                &tx,
+                &metrics,
+                &routes,
+                &roots,
+                &completed,
+                root.clone(),
+                frame,
+            );
+        };
+        deliver(long_running_frame_with_session(&id, "session", 600_000));
+        assert!(
+            rx.try_recv().is_ok(),
+            "a reminder for a live runon task must reach its route"
+        );
+        let queued = long_running_frame_with_session(&id, "session", 1_200_000);
+
+        server.output_gate().notify_one();
+        server.completion_gate().notify_one();
+        remote_worker_exited(&id).await;
+        let result = registry.status(&id, "session", None, None, 8192).unwrap();
+        assert!(result.info.status.is_terminal());
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.output_preview.contains("started"));
+        // No completion Push has reached dispatch, so its completed-id cache is empty.
+        deliver(queued);
+        assert!(
+            rx.try_recv().is_err(),
+            "dispatch sent a queued reminder after the inline result"
+        );
+
+        let mut session_identities = SessionIdentities::default();
+        session_identities.remember(&route);
+        let mut pattern = pattern_match_frame("session");
+        if let PushFrame::BashPatternMatch(frame) = &mut pattern {
+            frame.task_id.clone_from(&id);
+        }
+        for frame in [completion_frame_with_session(&id, "session"), pattern] {
+            let expected = serde_json::to_value(&frame).unwrap();
+            let _no_task_state = forbid_task_state_locks_for_test();
+            let _ = process_reliable_push_frame(
+                &tx,
+                &metrics,
+                &routes,
+                &roots,
+                &session_identities,
+                &mut HashMap::new(),
+                &mut PushBuffer::default(),
+                &mut completed,
+                root.clone(),
+                frame,
+                None,
+            );
+            let delivered: Value = serde_json::from_slice(
+                rx.try_recv()
+                    .expect("terminal observations still dispatch")
+                    .body(),
+            )
+            .unwrap();
+            assert_eq!(delivered, expected);
+        }
     }
 
     #[test]

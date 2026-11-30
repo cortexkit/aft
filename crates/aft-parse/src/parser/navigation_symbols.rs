@@ -1,9 +1,9 @@
 use super::{
-    complete_rust_trait_members, extract_symbols_from_tree, AftError, Direct, LangId, Symbol, Tree,
+    complete_rust_trait_members, extract_tree_symbols_with, AftError, Direct, LangId, Symbol, Tree,
 };
 
 pub(super) fn extract(source: &str, tree: &Tree, lang: LangId) -> Result<Vec<Symbol>, AftError> {
-    let mut symbols = extract_symbols_from_tree(source, tree, lang)?;
+    let mut symbols = extract_tree_symbols_with(source, tree, lang, Direct, true)?;
     if lang == LangId::Rust {
         complete_rust_trait_members(
             &mut symbols,

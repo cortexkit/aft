@@ -24,7 +24,7 @@ export function conflictTools(ctx: PluginContext): Record<string, ToolDefinition
         path: z
           .string()
           .describe(
-            "Optional path inside the git repository or worktree to inspect (absolute or relative to project root). Conflicts are discovered from that repository's top level. Defaults to the session project root.",
+            "Use an absolute path or one relative to this session's project folder (the default). A repository or worktree root shows all its conflicts, while a file or folder narrows the results to that path; if the project folder is inside the selected repository or worktree, results stay within it.",
           )
           .optional(),
       },

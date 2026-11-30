@@ -873,8 +873,11 @@ fn write_user_config(config_home: &Path, connection_file: &Path) {
     fs::create_dir_all(&dir).expect("create config dir");
     fs::write(
         dir.join("aft.jsonc"),
-        serde_json::to_vec_pretty(&json!({ "subc": { "connection_file": connection_file } }))
-            .expect("serialize config"),
+        serde_json::to_vec_pretty(&json!({
+            "github": { "shim": true },
+            "subc": { "connection_file": connection_file },
+        }))
+        .expect("serialize config"),
     )
     .expect("write config");
 }

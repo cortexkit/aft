@@ -110,7 +110,7 @@ pub(super) fn captured_plan(
     cwd: &Path,
     now: u64,
 ) -> Result<(Manifest, Classification, AgentBinding, RungRecord), PlanError> {
-    if shim_disabled_by_operator() {
+    if enable_gate::operator_disabled() {
         return Err(Refusal::new(Code::PolicyDenied, "not_r3").into());
     }
     if operator_bypass_requested() || operator_credential_use(args).is_some() {

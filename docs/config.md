@@ -740,7 +740,7 @@ argument's behavior.
 
 ## GitHub integration
 
-The user-only `github` block controls the complete GitHub surface. `shim` defaults to `true`; `read` and `write` default to `false`. Set all three to `false` for zero AFT-originated `gh` traffic. GitHub capabilities never unregister host tools. Project `github` blocks are ignored with a configuration warning because repositories cannot grant themselves network-backed capabilities or vary host-wide tool descriptions.
+The user-only `github` block controls the AFT GitHub integrations. `shim`, `read`, and `write` all default to `false`. With the shim off, AFT does not put it on agent shells' `PATH`; commands use the real `gh` under your login. Set `github.shim: true` to opt in to [governed GitHub routing](gh-shim.md). GitHub capabilities never unregister host tools. Project `github` blocks are ignored with a configuration warning because repositories cannot grant themselves network-backed capabilities or vary host-wide tool descriptions.
 
 ```jsonc
 {

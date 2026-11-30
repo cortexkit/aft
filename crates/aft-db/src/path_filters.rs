@@ -3,6 +3,7 @@
 pub struct PathFilters {
     includes: Option<GlobSet>,
     excludes: Option<GlobSet>,
+    directory: Option<PathBuf>,
 }
 
 #[doc(hidden)]
@@ -10,6 +11,7 @@ pub fn build_path_filters(include: &[String], exclude: &[String]) -> Result<Path
     Ok(PathFilters {
         includes: build_globset(include)?,
         excludes: build_globset(exclude)?,
+        directory: None,
     })
 }
 
@@ -21,8 +23,26 @@ pub(crate) fn relative_to_root(root: &Path, path: &Path) -> PathBuf {
 
 impl PathFilters {
     #[doc(hidden)]
+    pub fn with_directory(mut self, directory: Option<&Path>) -> Self {
+        self.directory = directory.map(normalize_path);
+        self
+    }
+
+    /// Keep ancestors of the selected folder so a project-root walk can
+    /// reach it, but never admit files from those ancestors.
+    #[doc(hidden)]
+    pub fn admits_walk_entry(&self, path: &Path, is_dir: bool) -> bool {
+        self.directory.as_ref().is_none_or(|directory| {
+            // A Windows walk from a canonical root can return verbatim paths
+            // even though the selected folder has an ordinary drive prefix.
+            let path = normalize_path(path);
+            path.starts_with(directory) || (is_dir && directory.starts_with(&path))
+        })
+    }
+
+    #[doc(hidden)]
     pub fn matches(&self, root: &Path, path: &Path) -> bool {
-        if !crate::task_entry::safe_task_entry(path) {
+        if !self.admits_walk_entry(path, false) || !crate::task_entry::safe_task_entry(path) {
             return false;
         }
         if self.includes.is_none() && self.excludes.is_none() {
@@ -34,8 +54,8 @@ impl PathFilters {
         // indexed entries may carry the Windows `\\?\` form, and a raw
         // strip_prefix between the two forms fails, which read as "no match".
         let relative = to_glob_path(&relative_to_root(
-            &normalize_path(root),
-            &normalize_path(path),
+            &lexical_normalize(root),
+            &lexical_normalize(path),
         ));
         if self
             .includes
@@ -72,7 +92,7 @@ fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>, String> {
 pub fn to_glob_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
-use crate::path_identity::lexical_normalize as normalize_path;
+use crate::path_identity::{lexical_normalize, normalize_path};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::path::{Path, PathBuf};
 

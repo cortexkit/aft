@@ -626,6 +626,13 @@ async fn tool_provider_subc_e2e_role_versions_select_v1_and_leave_legacy_routes_
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect();
     assert!(names.iter().any(|name| name == "read"), "{names:?}");
+    assert!(names.iter().any(|name| name == "patch"), "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|name| name == "status" || name == "apply_patch"),
+        "{names:?}"
+    );
     names.sort();
     assert_eq!(catalog["system_text"]["tool_names"], json!(names));
     assert!(catalog["catalog_digest"]
@@ -634,18 +641,26 @@ async fn tool_provider_subc_e2e_role_versions_select_v1_and_leave_legacy_routes_
 
     // The v1 grammar runs: a plain call succeeds, and an argument outside the
     // served schema is refused before anything runs.
-    let status = request(&consumer, &v1, json!({"name": "status", "arguments": {}}))
-        .await
-        .expect("v1 status call");
-    assert!(!status.is_empty());
+    let glob = request(
+        &consumer,
+        &v1,
+        json!({"name": "glob", "arguments": {"pattern":"*"}}),
+    )
+    .await
+    .expect("v1 glob call");
+    assert!(!glob.is_empty());
     let refused = request(
         &consumer,
         &v1,
-        json!({"name": "status", "arguments": {"not_served": true}}),
+        json!({"name": "glob", "arguments": {"pattern":"*", "not_served": true}}),
     )
     .await
     .expect_err("v1 admission refuses an unserved argument");
     assert_eq!(refusal_code(&refused).as_deref(), Some("invalid_request"));
+    let status = request(&consumer, &v1, json!({"name":"status", "arguments":{}}))
+        .await
+        .expect_err("status is not an agent tool on v1 routes");
+    assert_eq!(refusal_code(&status).as_deref(), Some("unknown_tool"));
 
     // Legacy routes: no role versions, and a declaration for some other role.
     let legacy = open(&consumer, &project, "e2e-legacy", None)

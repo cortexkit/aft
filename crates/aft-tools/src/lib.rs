@@ -106,8 +106,6 @@ pub(crate) use aft_engine::context;
 pub(crate) use aft_engine::db;
 pub mod data_layer;
 pub(crate) use aft_base::developer_tools;
-#[cfg(all(test, feature = "wasm-grammars"))]
-pub(crate) use aft_base::disk_floor;
 pub(crate) use aft_base::durability;
 pub(crate) use aft_base::effective_path;
 pub(crate) use aft_base::environment;

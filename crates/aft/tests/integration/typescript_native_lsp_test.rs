@@ -21,7 +21,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::helpers::{link_cached_executable, AftProcess};
 
@@ -183,6 +183,132 @@ fn runtime_notes(aft: &mut AftProcess, file: &Path) -> Vec<String> {
     serde_json::from_value(response["lsp_runtime_notes"].clone()).unwrap()
 }
 
+#[derive(Default)]
+struct TypeScript5InspectReadiness {
+    timed_out: Vec<(String, String)>, // (root, file)
+}
+
+const TS5_SYNC_TIMEOUT: &str = "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"5.";
+
+impl TypeScript5InspectReadiness {
+    fn still_pending(&mut self, report: &Value) -> bool {
+        let Some(gaps) = report["gaps"].as_array() else {
+            return false;
+        };
+
+        // A timeout names the SDK in the file's cause, even when TS 4 and 5
+        // share a workspace root. The producer gap alone only names the root.
+        for gap in gaps {
+            let cause = &gap["cause"];
+            if gap["kind"] == "uncovered_file"
+                && cause["producer"] == "typescript"
+                && cause["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with(TS5_SYNC_TIMEOUT))
+            {
+                if let (Some(root), Some(file)) = (cause["root"].as_str(), gap["file"].as_str()) {
+                    let scope = (root.to_owned(), file.to_owned());
+                    if !self.timed_out.contains(&scope) {
+                        self.timed_out.push(scope);
+                    }
+                }
+            }
+        }
+
+        report["complete"] == false
+            && !gaps.is_empty()
+            && gaps.iter().all(|gap| match gap["kind"].as_str() {
+                Some("failed_producer") => {
+                    gap["producer"] == "typescript"
+                        && gap["reason"] == "server not responding"
+                        && self.timed_out.iter().any(|(root, _)| gap["root"] == *root)
+                }
+                Some("uncovered_file") => {
+                    let cause = &gap["cause"];
+                    cause["producer"] == "typescript"
+                        && self.timed_out.iter().any(|(root, file)| {
+                            cause["root"] == *root && gap["file"] == *file
+                        })
+                        && cause["reason"].as_str().is_some_and(|reason| {
+                            reason.starts_with(TS5_SYNC_TIMEOUT) || matches!(
+                                reason,
+                                "server not responding"
+                                    | "could not open the file for analysis: server not ready: server not responding"
+                                    | "typescript_sync_failed: server not ready: server not responding; retry aft_inspect"
+                            )
+                        })
+                }
+                _ => false,
+            })
+    }
+}
+
+fn inspect_waiting_for_typescript_5(test: &str, inspect: impl FnMut() -> Value) -> Value {
+    let mut readiness = TypeScript5InspectReadiness::default();
+    let mut retries = 0;
+    let result = crate::helpers::poll_inspect_until(inspect, test, |report| {
+        // A silent client refuses sends until its next LSP frame. Keep the
+        // first inspect responsible for opening the workspace, and re-ask only
+        // while the report shows the specific cold TS 5 diagnostic gap.
+        let pending = readiness.still_pending(report);
+        if pending {
+            retries += 1;
+        }
+        !pending
+    });
+    eprintln!("{test}: TS 5 cold inspect retries: {retries}");
+    result
+}
+
+#[test]
+fn typescript_5_inspect_readiness_retries_only_the_timed_out_files() {
+    let unresponsive = json!({
+        "kind": "failed_producer", "producer": "typescript", "root": ".",
+        "reason": "server not responding"
+    });
+    let uncovered = |file: &str, root: &str, reason: &str| {
+        json!({
+            "kind": "uncovered_file", "file": file,
+            "cause": { "producer": "typescript", "root": root, "reason": reason }
+        })
+    };
+    let report = |gaps: Vec<Value>| json!({ "complete": false, "gaps": gaps });
+    let mut readiness = TypeScript5InspectReadiness::default();
+    assert!(!readiness.still_pending(&report(vec![unresponsive.clone()])));
+
+    let timeout = "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"5.9.3\")); retry aft_inspect";
+    assert!(!readiness.still_pending(&report(vec![uncovered(
+        "old.ts",
+        ".",
+        &timeout.replace("5.9.3", "4.9.5"),
+    )])));
+    assert!(readiness.still_pending(&report(vec![
+        unresponsive.clone(),
+        uncovered("current.ts", ".", timeout),
+    ])));
+    for reason in [
+        "server not responding",
+        "could not open the file for analysis: server not ready: server not responding",
+        "typescript_sync_failed: server not ready: server not responding; retry aft_inspect",
+    ] {
+        assert!(readiness.still_pending(&report(vec![
+            unresponsive.clone(),
+            uncovered("current.ts", ".", reason),
+        ])));
+    }
+    for (file, root, reason) in [
+        ("old.ts", ".", "server not responding"),
+        ("current.ts", "other-root", "server not responding"),
+        ("current.ts", ".", "server exited"),
+    ] {
+        assert!(!readiness.still_pending(&report(vec![
+            unresponsive.clone(),
+            uncovered(file, root, reason),
+        ])));
+    }
+    assert!(!readiness.still_pending(&json!({ "complete": true })));
+}
+
 #[test]
 fn typescript_server_temp_directories_are_isolated() {
     use std::os::unix::fs::PermissionsExt;
@@ -303,10 +429,8 @@ fn typescript_5_inspect_resolves_module_created_by_aft_write() {
 
 #[test]
 fn typescript_5_inspect_outside_project_root_uses_external_workspace() {
-    let Some(ts5) = installed(
-        TS5_ENV,
-        "typescript_5_inspect_outside_project_root_uses_external_workspace",
-    ) else {
+    let test = "typescript_5_inspect_outside_project_root_uses_external_workspace";
+    let Some(ts5) = installed(TS5_ENV, test) else {
         return;
     };
     let temp = tempfile::tempdir().unwrap();
@@ -321,7 +445,7 @@ fn typescript_5_inspect_outside_project_root_uses_external_workspace() {
     // readable without an ask only because it sits under AFT's TMPDIR. This
     // fixture's own temp directory still gives its server a private temp dir.
     let mut aft = spawn_configured_with_tmp(&root, &[ts5.join(".bin")], &parent);
-    let response = crate::helpers::inspect_retrying_cold_deadline(|| {
+    let response = inspect_waiting_for_typescript_5(test, || {
         aft.send(
             &json!({
                 "id": "inspect-external", "command": "inspect", "scope": broken,
@@ -339,6 +463,10 @@ fn typescript_5_inspect_outside_project_root_uses_external_workspace() {
     );
     assert_eq!(
         response["scope_files"], 1,
+        "{response}\nAFT stderr:\n{stderr}"
+    );
+    assert_eq!(
+        response["complete"], true,
         "{response}\nAFT stderr:\n{stderr}"
     );
     assert_eq!(
@@ -608,7 +736,7 @@ fn typescript_4_and_5_shared_root_preserves_version_specific_diagnostics() {
         files.push(file);
     }
     let mut aft = spawn_configured(&root, &[ts5.join(".bin")]);
-    let response = crate::helpers::inspect_retrying_cold_deadline(|| {
+    let response = inspect_waiting_for_typescript_5(test, || {
         aft.send(&json!({
         "id": "sdk-parity", "command": "inspect", "scope": files, "sections": ["diagnostics"]
     }).to_string())

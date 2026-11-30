@@ -698,7 +698,7 @@ fn assert_artifact_search_main_bytes(ctx: &AppContext, path: &Path) {
     // Pin the complete wire response from before plain-folder scans existed,
     // including its message and the caller's original path spelling.
     let message = serde_json::to_string(&format!(
-        "aft_search path must be the root of (or inside) another Git project to search: {}. To filter a subfolder of the current project, use grep or glob with path.",
+        "aft_search path must be the root of (or inside) another Git project to search: {}.",
         path.display()
     ))
     .unwrap();

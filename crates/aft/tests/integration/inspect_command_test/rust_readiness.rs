@@ -1,5 +1,41 @@
 use super::*;
 
+/// An analyzer that drops its first check must report unknown at the deadline.
+/// The next inspect asks again, and the resulting check counts even if its
+/// BEGIN reaches the reader before the sender records the acknowledged input.
+#[test]
+fn scoped_rust_inspect_reports_an_unstarted_first_check_as_unknown_then_asks_again() {
+    let (_temp_dir, root, _lib) = single_crate_fixture("first-check-dropped");
+    write_file(
+        &root,
+        "src/lib.rs",
+        "// fake_compile_error\npub fn f() {}\n",
+    );
+    let ctx = configured_context_with_diagnostics_timeout(&root, 40_000);
+    configure_fake_rust_lsp(&ctx);
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "0");
+    ctx.lsp().set_extra_env("AFT_FAKE_LSP_CHECK_DROP", "load");
+    let trace = aft::lsp::CompletedRustCheckTrace::wait_for_run_flycheck_begin(&root);
+
+    let first = scoped_diagnostics_inspect(&ctx, "first-check-dropped", "src/lib.rs");
+    assert!(
+        reported_check_still_running(&first),
+        "no check has run, so the result must be unknown:\n{trace}\n{first:#}"
+    );
+
+    let retried = scoped_diagnostics_inspect(&ctx, "first-check-retried", "src/lib.rs");
+    assert!(
+        !reported_check_still_running(&retried),
+        "a check that began after runFlycheck was dispatched must count:\n{trace}\n{retried:#}"
+    );
+    assert!(
+        diagnostic_messages_for(&retried, "src/lib.rs")
+            .iter()
+            .any(|message| message == "fake compile error"),
+        "the check asked for again reports the error:\n{trace}\n{retried:#}"
+    );
+}
+
 /// A cold request can expire before rust-analyzer reports quiescence. Once
 /// the relay delivers that status, it delays compiler-check progress and
 /// diagnostic reports to exercise the separate wait for the first check.
@@ -58,10 +94,33 @@ fn scoped_rust_inspect_waits_for_a_late_first_cargo_check_with_real_rust_analyze
         "{cold:#}"
     );
 
-    wait_for_path_event(
-        &release.with_extension("ready"),
-        "proxy to hold quiescent status",
-    );
+    // The first quiescent status depends on the real server indexing the
+    // fixture. Give cold Windows runners time to reach the marker without
+    // changing either inspect request's deadline.
+    let ready = release.with_extension("ready");
+    let hang_limit = Duration::from_secs(if cfg!(windows) { 180 } else { 30 });
+    let hang_deadline = Instant::now() + hang_limit;
+    while !ready.try_exists().unwrap_or_else(|error| {
+        panic!(
+            "could not check proxy readiness marker {}: {error}",
+            ready.display()
+        )
+    }) {
+        if Instant::now() >= hang_deadline {
+            let mut lsp = ctx.lsp();
+            lsp.drain_events();
+            let stderr = lsp
+                .client_for_file_default(&root.join("src/lib.rs"))
+                .map(|client| client.stderr_tail());
+            panic!(
+                "timed out after {hang_limit:?} waiting for proxy to hold quiescent status: {}\n\
+                 server stderr: {stderr:?}\nserver exits: {:?}",
+                ready.display(),
+                lsp.recent_server_exit_log_lines(),
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
     fs::write(release, []).unwrap();
     let response = scoped_diagnostics_inspect(&ctx, "late-first-check", "src");
     if reported_check_still_running(&response) {
@@ -73,5 +132,182 @@ fn scoped_rust_inspect_waits_for_a_late_first_cargo_check_with_real_rust_analyze
             .iter()
             .any(|(_, message)| message.contains("moved value")),
         "the compiler error of the late check is missing: {response:#}"
+    );
+}
+
+/// A check whose status reply after END fails never settled, so it is never
+/// saved as a completed check.
+#[test]
+fn rust_check_without_a_successful_status_reply_is_never_saved() {
+    assert_unsuccessful_rust_check_is_not_persisted("AFT_FAKE_LSP_CHECK_BARRIER", "fail");
+}
+
+const END_MESSAGE: &str = "AFT_FAKE_LSP_CHECK_END_MESSAGE";
+fn assert_unsuccessful_rust_check_is_not_persisted(env: &str, value: &str) {
+    crate::helpers::disable_in_process_file_watcher();
+    let temp = tempfile::tempdir().unwrap();
+    let storage = temp.path().join("storage");
+    let records = || {
+        fs::read_dir(storage.join("rust-completed-checks"))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .count()
+    };
+    for (index, result) in [None, Some(value)].into_iter().enumerate() {
+        let root = temp.path().join(format!("checkout-{index}"));
+        write_file(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"saved-fake-check\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(&root, "src/lib.rs", "pub fn f() {}\n");
+        let ctx = AppContext::new(
+            Box::new(TreeSitterProvider::new()),
+            Config {
+                storage_dir: Some(storage.clone()),
+                ..Config::default()
+            },
+        )
+        .with_test_checkpoint_store();
+        ctx.isolate_cold_build_limiter_for_test(2);
+        let response = handle_configure(
+            &request(
+                json!({"id":"unsuccessful-configure", "command":"configure", "harness":"opencode", "project_root":root,"storage_dir":storage,
+            "config":crate::helpers::user_config(json!({"indexes":{"trigram":false,"semantic":false},"inspect":{"diagnostics_timeout_ms":40_000}}))}),
+            ),
+            &ctx,
+        );
+        assert!(response.success, "{response:?}");
+        configure_fake_rust_lsp(&ctx);
+        // Default fake startup is already quiescent; its check therefore begins
+        // after workspace load. The warming variant settles only on didOpen,
+        // which would leave a second compiler run owed after its first run.
+        // The successful control must begin after its freshly created inputs
+        // are outside the completed-check timestamp ambiguity window.
+        ctx.lsp()
+            .set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "3000");
+        if let Some(message) = result {
+            ctx.lsp().set_extra_env(env, message);
+        }
+        let response = scoped_diagnostics_inspect(&ctx, "unsuccessful-check", "src");
+        // A cancelled or failed check, or one without a status reply, cannot
+        // certify the files, so only the control's inspect reports its error.
+        let errors = result.is_none().then_some(1);
+        assert_eq!(
+            response["summary"]["diagnostics"]["errors"],
+            json!(errors),
+            "{response:#}"
+        );
+        if result.is_none() {
+            // The production library persists certified checks on a detached
+            // writer. Observe the successful control's record before using it
+            // as the baseline for the unsuccessful run.
+            // A positive wait: it ends as soon as the record appears. Slow
+            // hosted Windows runners have taken longer than 5 s to write it.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while records() == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(
+            records(),
+            1,
+            "control writes one record, but the {result:?} run must not write another"
+        );
+    }
+}
+
+#[test]
+fn cancelled_rust_check_is_never_saved() {
+    assert_unsuccessful_rust_check_is_not_persisted(END_MESSAGE, "cancelled");
+}
+
+#[test]
+fn failed_rust_check_is_never_saved() {
+    assert_unsuccessful_rust_check_is_not_persisted(END_MESSAGE, "failed");
+}
+
+#[test]
+fn scoped_rust_inspect_does_not_certify_a_cancelled_pull_with_a_saved_compiler_check() {
+    let (temp, root, _) = single_crate_fixture("cancelled-pull-saved-check");
+    let storage = temp.path().join("storage");
+    write_file(
+        &root,
+        "Cargo.lock",
+        "version = 4\n[[package]]\nname = \"cancelled-pull-saved-check\"\nversion = \"0.1.0\"\n",
+    );
+    // Compiler proof rejects inputs written within two seconds of check start
+    // to allow for coarse filesystem timestamps.
+    thread::sleep(Duration::from_secs(2));
+    crate::helpers::disable_in_process_file_watcher();
+    let ctx = AppContext::new(
+        Box::new(TreeSitterProvider::new()),
+        Config {
+            storage_dir: Some(storage.clone()),
+            ..Config::default()
+        },
+    )
+    .with_test_checkpoint_store();
+    ctx.isolate_cold_build_limiter_for_test(2);
+    let configured = handle_configure(
+        &request(json!({
+            "id": "configure", "command": "configure", "project_root": root,
+            "storage_dir": storage, "harness": "opencode",
+            "config": crate::helpers::user_config(json!({
+                "indexes": { "trigram": false, "semantic": false }
+            }))
+        })),
+        &ctx,
+    );
+    assert!(configured.success, "{configured:?}");
+    configure_fake_rust_lsp(&ctx);
+    let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
+    {
+        let mut lsp = ctx.lsp();
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL_CANCEL", "always-with-pending-check");
+    }
+
+    let response = scoped_diagnostics_inspect(&ctx, "cancelled-pull-saved-check", "src/lib.rs");
+    assert!(
+        response["text"]
+            .as_str()
+            .unwrap()
+            .contains("from the last completed check"),
+        "the compiler check must be saved before the cancelled retry: {response:#}\n{trace}"
+    );
+    let diagnostics = &response["summary"]["diagnostics"];
+    assert_eq!(diagnostics["coverage"]["files"], 1, "{response:#}");
+    assert_eq!(diagnostics["coverage"]["examined"], 1, "{response:#}");
+    assert_eq!(diagnostics["coverage"]["authoritative"], 0, "{response:#}");
+    assert_eq!(diagnostics["complete"], false, "{response:#}");
+    assert!(
+        uncovered_files(&response).iter().any(|(file, reason)| {
+            file == "src/lib.rs" && reason.contains("server cancelled the request")
+        }),
+        "the compiler result must not mask the native pull failure: {response:#}"
+    );
+    assert!(
+        response["details"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| {
+                item["file"] == "src/lib.rs"
+                    && item["source"] == "rustc"
+                    && item["message"]
+                        .as_str()
+                        .is_some_and(|message| message.starts_with("fake compile error"))
+                    && item["complete"] == false
+            }),
+        "the compiler result must remain visible without certifying the file: {response:#}"
     );
 }

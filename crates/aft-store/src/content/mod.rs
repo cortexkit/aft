@@ -286,6 +286,8 @@ pub struct Body {
     pub dead_code: Option<Vec<u8>>,
     /// Sparse static receiver evidence; its format belongs to the extractor.
     pub static_dispatch: Option<Vec<u8>>,
+    /// Scoped Rust declarations and imports; its format belongs to the extractor.
+    pub rust_scopes: Option<Vec<u8>>,
 }
 
 /// What a content record holds.
@@ -373,7 +375,9 @@ const MARKERS: u8 = 10;
 /// A parsed record whose body ends with static receiver facts, after the
 /// other optional parts. Its flags also say whether TODO markers follow.
 const PARSED_WITH_STATIC_DISPATCH: u8 = 11;
+const PARSED_WITH_RUST_SCOPES: u8 = 12;
 const STATIC_HAS_TODOS: u8 = 4;
+const HAS_STATIC_DISPATCH: u8 = 8;
 /// In a [`PARSED_WITH_TODOS`] record's flags: the body ends with an outline.
 const HAS_OUTLINE: u8 = 1;
 /// In a [`PARSED_WITH_TODOS`] record's flags: the body ends with dead-code
@@ -411,11 +415,18 @@ impl ContentRecord {
             }
             RecordBody::Parsed { surface, body } => {
                 match &self.todos {
-                    _ if body.static_dispatch.is_some() => {
-                        head.byte(PARSED_WITH_STATIC_DISPATCH);
+                    _ if body.static_dispatch.is_some() || body.rust_scopes.is_some() => {
+                        let rust_scopes = body.rust_scopes.is_some();
+                        head.byte(if rust_scopes {
+                            PARSED_WITH_RUST_SCOPES
+                        } else {
+                            PARSED_WITH_STATIC_DISPATCH
+                        });
                         let flags = (u8::from(body.outline.is_some()) * HAS_OUTLINE)
                             | (u8::from(body.dead_code.is_some()) * HAS_DEAD_CODE)
-                            | (u8::from(self.todos.is_some()) * STATIC_HAS_TODOS);
+                            | (u8::from(self.todos.is_some()) * STATIC_HAS_TODOS)
+                            | (u8::from(rust_scopes && body.static_dispatch.is_some())
+                                * HAS_STATIC_DISPATCH);
                         head.byte(flags);
                         if let Some(todos) = &self.todos {
                             encode_todos(&mut head, todos);
@@ -488,20 +499,24 @@ impl ContentRecord {
             | PARSED_WITH_ENTRIES_OUTLINE_AND_DEAD_CODE
             | PARSED_WITH_ENTRIES_AND_DEAD_CODE
             | PARSED_WITH_TODOS
+            | PARSED_WITH_RUST_SCOPES
             | PARSED_WITH_STATIC_DISPATCH) => {
                 // What the kind says follows: entry facts after the surface,
                 // and an outline and dead-code facts at the body's end.
-                let static_dispatch = kind == PARSED_WITH_STATIC_DISPATCH;
-                let (entries, outline, dead_code) = if kind == PARSED_WITH_TODOS || static_dispatch
-                {
+                let rust_scopes = kind == PARSED_WITH_RUST_SCOPES;
+                let mut static_dispatch = kind == PARSED_WITH_STATIC_DISPATCH;
+                let flagged_todos = static_dispatch || rust_scopes;
+                let (entries, outline, dead_code) = if kind == PARSED_WITH_TODOS || flagged_todos {
                     let flags = head.byte()?;
                     let allowed = HAS_OUTLINE
                         | HAS_DEAD_CODE
-                        | if static_dispatch { STATIC_HAS_TODOS } else { 0 };
+                        | if flagged_todos { STATIC_HAS_TODOS } else { 0 }
+                        | if rust_scopes { HAS_STATIC_DISPATCH } else { 0 };
                     if flags & !allowed != 0 {
                         return Err(DecodeError("parsed record flags"));
                     }
-                    if !static_dispatch || flags & STATIC_HAS_TODOS != 0 {
+                    static_dispatch |= flags & HAS_STATIC_DISPATCH != 0;
+                    if !flagged_todos || flags & STATIC_HAS_TODOS != 0 {
                         todos = Some(decode_todos(&mut head)?);
                     }
                     (true, flags & HAS_OUTLINE != 0, flags & HAS_DEAD_CODE != 0)
@@ -543,6 +558,9 @@ impl ContentRecord {
                 if static_dispatch {
                     body.static_dispatch = Some(tail.blob()?.to_vec());
                 }
+                if rust_scopes {
+                    body.rust_scopes = Some(tail.blob()?.to_vec());
+                }
                 tail.finish()?;
                 RecordBody::Parsed {
                     surface: Box::new(surface),
@@ -577,7 +595,7 @@ impl ContentRecord {
                 head.byte()?;
                 decode_todos(&mut head).map(Some)
             }
-            PARSED_WITH_STATIC_DISPATCH => {
+            PARSED_WITH_STATIC_DISPATCH | PARSED_WITH_RUST_SCOPES => {
                 if head.byte()? & STATIC_HAS_TODOS != 0 {
                     decode_todos(&mut head).map(Some)
                 } else {
@@ -866,6 +884,9 @@ fn encode_body(out: &mut Encoder, body: &Body) {
     if let Some(facts) = &body.static_dispatch {
         out.blob(facts);
     }
+    if let Some(scopes) = &body.rust_scopes {
+        out.blob(scopes);
+    }
 }
 
 fn decode_body(input: &mut Decoder<'_>) -> Result<Body, DecodeError> {
@@ -942,6 +963,7 @@ fn decode_body(input: &mut Decoder<'_>) -> Result<Body, DecodeError> {
         outline: None,
         dead_code: None,
         static_dispatch: None,
+        rust_scopes: None,
     })
 }
 
@@ -1074,6 +1096,7 @@ crate::heap_bytes_of_fields!(Body {
     outline,
     dead_code,
     static_dispatch,
+    rust_scopes,
 });
 crate::heap_bytes_of_fields!(TodoMarker {
     line,
@@ -1203,6 +1226,7 @@ mod tests {
                     outline: None,
                     dead_code: None,
                     static_dispatch: None,
+                    rust_scopes: None,
                 }),
             },
             todos: None,
@@ -1226,6 +1250,27 @@ mod tests {
                     text: String::new(),
                 },
             ]),
+        }
+    }
+
+    #[test]
+    fn rust_scopes_round_trip_with_optional_record_parts() {
+        for static_dispatch in [None, Some(b"dispatch".to_vec())] {
+            for markers in [None, Some(todos("rust"))] {
+                let mut record = sample();
+                let RecordBody::Parsed { body, .. } = &mut record.data else {
+                    unreachable!("the sample is parsed");
+                };
+                body.rust_scopes = Some(b"scope".to_vec());
+                body.static_dispatch = static_dispatch.clone();
+                body.outline = Some(outline());
+                body.dead_code = Some(b"dead code".to_vec());
+                record.todos = markers;
+                let (head, tail) = record.encode();
+                assert_eq!(ContentRecord::decode(&head, &tail).unwrap(), record);
+                assert_eq!(ContentRecord::todos_of(&head).unwrap(), record.todos);
+                assert!(ContentRecord::decode(&head, &tail[..tail.len() - 1]).is_err());
+            }
         }
     }
 

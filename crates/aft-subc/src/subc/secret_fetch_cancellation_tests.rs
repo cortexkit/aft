@@ -23,12 +23,29 @@ fn dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     response
 }
 
+const OUTLINE_IO_WINDOW: Duration = Duration::from_secs(5);
+
+fn dispatch_with_short_outline_budget(request: RawRequest, ctx: &AppContext) -> Response {
+    let budget = crate::bounded_io::Budget::after(OUTLINE_IO_WINDOW);
+    *PHONE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .outline_io_deadline
+        .lock()
+        .unwrap() = Some(budget.deadline);
+    let _io = crate::bounded_io::enter(Some(budget));
+    dispatch(request, ctx)
+}
+
 #[derive(Default)]
 struct Phone {
     requests: StdMutex<Vec<Value>>,
     awaiting: AtomicUsize,
     answers: StdMutex<HashMap<String, Value>>,
     withdrawals: StdMutex<Vec<String>>,
+    outline_io_deadline: StdMutex<Option<Instant>>,
 }
 impl ConsentTransport for Phone {
     fn call(&self, call: ConsentCall) -> ConsentFuture {
@@ -305,6 +322,136 @@ async fn foreground_fetch_cancel_during_tls_setup_never_hands_the_keyed_request_
 async fn foreground_fetch_reply_deadline_with_two_pending_labels_withdraws_both_and_cannot_send_after_late_allow(
 ) {
     held_foreground_fetch_late_allow(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outline_slow_approval_inside_reply_deadline_keeps_work_budget() {
+    outline_with_slow_approval(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outline_slow_approval_after_reply_deadline_still_times_out() {
+    outline_with_slow_approval(true).await;
+}
+
+async fn outline_with_slow_approval(after_reply_deadline: bool) {
+    let _consent_lock = CONSENT_TEST_LOCK.lock().await;
+    let _secret_lock = crate::secret::consent::TEST_TRANSPORT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let f = fixture(FakeCingulate::up());
+    let _restore = Restore;
+    let daemon = FakeClaustrum::start();
+    {
+        let mut state = daemon.state.lock().unwrap();
+        state.pending_expires_at_ms = Some(crate::secret::vault::now_ms() + 600_000);
+        state.records.push(Record {
+            name: "test".into(),
+            host: "api.secret.test".into(),
+            path: "/v1".into(),
+            location: "query:key".into(),
+            key: b"released-test-key-0000".to_vec(),
+        });
+    }
+    let transport = crate::secret::transport::SubcSecretUseTransport::for_test(
+        daemon.path.clone(),
+        subc_protocol::BindIdentity::new("test", "session"),
+        Duration::from_secs(2),
+        subc_client_rs::ConsumerIdentity {
+            module_id: "aft".into(),
+            launch_nonce: NONCE.into(),
+        },
+    );
+    let phone = Arc::new(Phone::default());
+    *PHONE.lock().unwrap() = Some(phone.clone());
+    super::super::secret_consent::install_subc_transport(phone.clone());
+    let (address, tls, sends, server) = server().await;
+    *FETCH_ENV.lock().unwrap() = Some((
+        Arc::new(SubcSecretVault::new(Arc::new(transport))),
+        UrlFetchOptions {
+            tls_config: Some(tls),
+            public_host_overrides: vec![(
+                "api.secret.test".into(),
+                vec!["93.184.216.34".parse().unwrap()],
+            )],
+            connect_overrides: vec![("api.secret.test".into(), address)],
+            ..Default::default()
+        },
+    ));
+    // Subc reserves half of a short transport window for reply delivery. The
+    // successful case needs room for work after the 5 s filesystem window.
+    let transport_window_ms = if after_reply_deadline { 10_000 } else { 20_000 };
+    let reply_deadline_ms = crate::secret::vault::now_ms() + transport_window_ms;
+    f.deadlines.lock().unwrap().insert(93, reply_deadline_ms);
+    let url = format!(
+        "https://api.secret.test:{}/v1/doc.md?key={{{{ck-secret:test}}}}",
+        address.port()
+    );
+    let mut replies = f
+        .send_tool(
+            &f.head,
+            "outline",
+            json!({"target":url}),
+            93,
+            dispatch_with_short_outline_budget,
+        )
+        .await;
+    wait_for(|| phone.awaiting.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+    if after_reply_deadline {
+        let remaining = reply_deadline_ms.saturating_sub(crate::secret::vault::now_ms());
+        tokio::time::sleep(Duration::from_millis(remaining + 50)).await;
+        assert!(crate::secret::vault::now_ms() > reply_deadline_ms);
+    } else {
+        let original_io_deadline = phone.outline_io_deadline.lock().unwrap().unwrap();
+        tokio::time::sleep_until(tokio::time::Instant::from_std(original_io_deadline)).await;
+        assert!(Instant::now() >= original_io_deadline);
+        assert!(crate::secret::vault::now_ms() < reply_deadline_ms - 1000);
+    }
+    let request = phone.requests.lock().unwrap()[0].clone();
+    let item = &request["secret_use"]["items"][0];
+    daemon
+        .state
+        .lock()
+        .unwrap()
+        .approve(item["statement_b64url"].as_str().unwrap());
+    phone.answers.lock().unwrap().insert(
+        "el_1".into(),
+        json!({
+            "kind":"secret_use", "state":"answered", "answered_choice_id":"allow", "secret_use_answer": {
+                "decision":"allow", "duration":"once", "envelope_sha256":"00".repeat(32),
+                "items":[{"request_id":item["request_id"],"decision":"allow"}]
+            }
+        }),
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        .await
+        .expect("outline finished")
+        .expect("outline replied");
+    let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+    if after_reply_deadline {
+        assert_eq!(
+            reply["structuredContent"]["code"], "read_deadline_exceeded",
+            "{reply}"
+        );
+        assert_eq!(
+            text(&reply),
+            "Outlining this URL ran past the call's time limit and was stopped.",
+            "{reply}"
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            daemon.state.lock().unwrap().calls,
+            1,
+            "late approval retried the vault"
+        );
+    } else {
+        assert_eq!(daemon.state.lock().unwrap().calls, 2, "{reply}");
+        assert_eq!(sends.load(Ordering::SeqCst), 1, "{reply}");
+        assert_eq!(reply["structuredContent"]["success"], true, "{reply}");
+        assert!(text(&reply).contains("  # Fetch 1:1"), "{reply}");
+    }
+    server.abort();
 }
 
 async fn held_foreground_fetch_late_allow(expire: bool) {

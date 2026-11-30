@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Test-only: a macOS TypeScript 5 inspect test retries only on its explicit cold-start timeout, and a Windows rebind test proves its ordering without a 2 s clock. No search code, ranking input or reference changes."
+}

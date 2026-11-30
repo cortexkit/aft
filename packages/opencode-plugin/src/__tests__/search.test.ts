@@ -357,32 +357,23 @@ describe("searchTools", () => {
     }
   });
 
-  test("grep forwards missing fragments and marks a partial server reply incomplete", async () => {
+  test("grep forwards missing fragments to the binary", async () => {
     const tmpRoot = makeSearchRoot();
     try {
       const project = path.join(tmpRoot, "project");
       const src = path.join(project, "src");
       const missing = path.join(project, "test");
       fs.mkdirSync(src, { recursive: true });
-      const bridgeResponse = {
+      const { toolCallCalls, tools } = createMockSearchHarness({ disabled_tools: [] }, () => ({
         success: true,
-        complete: true,
-        text: "src/hit.ts:1: const value = 'needle';\n\nFound 1 match across 1 file",
-      };
-      const { toolCallCalls, tools } = createMockSearchHarness(
-        { disabled_tools: [] },
-        () => bridgeResponse,
-      );
+      }));
 
-      const output = await tools.grep.execute(
+      await tools.grep.execute(
         { pattern: "needle", path: `${src} ${missing}` },
         createMockSdkContext(project),
       );
 
       expect(toolCallCalls[0]?.rawArgs.path).toEqual([src, missing]);
-      expect(resultText(output)).toContain("src/hit.ts:1");
-      expect(resultText(output)).toContain(`Skipped 1 path not found: ${missing}`);
-      expect(bridgeResponse.complete).toBe(false);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

@@ -8,6 +8,10 @@ use std::time::Duration;
 async fn notice_records_gate_opens_only_after_every_notice_view_put_is_acknowledged() {
     struct RejectLast(usize);
     impl Writer for RejectLast {
+        async fn get(&mut self, _key: &str) -> Result<Option<bytes::Bytes>, &'static str> {
+            unreachable!("sync without attachment verification does not read")
+        }
+
         async fn put(&mut self, _key: &str, _value: Vec<u8>) -> Result<(), &'static str> {
             self.0 -= 1;
             if self.0 == 0 {

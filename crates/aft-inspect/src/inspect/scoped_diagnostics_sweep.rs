@@ -86,19 +86,19 @@ pub(crate) struct ScopedSweep {
     /// store used by status and alert consumers.
     pub(crate) requested_reports:
         HashMap<(PathBuf, ServerKey), Result<Vec<StoredDiagnostic>, String>>,
-    /// Scoped files that at least one running producer handles.
-    pub(crate) eligible: usize,
-    /// The eligible files themselves, so the summary can count how many of
-    /// them ended up with authoritative diagnostics.
+    /// Scoped files that at least one running producer handles, including
+    /// files past the cap. Used to report coverage without counting any file
+    /// twice when a saved check also covers it.
     pub(crate) eligible_files: Vec<PathBuf>,
-    /// Eligible files the sweep asked a server to analyze (at most the cap).
-    pub(crate) examined: usize,
     /// Eligible files past the cap, with the producer that would have
     /// analyzed each.
     pub(crate) not_examined: HashMap<PathBuf, ServerKey>,
     /// Examined files for which no new diagnostic report arrived before the
     /// budget ran out, with the producer and the reason.
     pub(crate) unanswered: HashMap<PathBuf, (ServerKey, String)>,
+    /// Files whose rust-analyzer pull failed and no retry answered it. A
+    /// compiler check does not include the editor diagnostics from that pull.
+    pub(crate) failed_rust_pulls: HashSet<PathBuf>,
     /// rust-analyzer servers whose `cargo check` was still running (or had
     /// not started yet) when the budget ran out.
     pub(crate) still_checking: HashSet<ServerKey>,
@@ -221,8 +221,6 @@ pub(crate) fn sweep_scoped_files(
         involved.extend(keys.iter().cloned());
         sweep.not_examined.insert(file, keys[0].clone());
     }
-    sweep.examined = selected.len();
-    sweep.eligible = selected.len() + sweep.not_examined.len();
     sweep.eligible_files = selected
         .iter()
         .map(|(file, _)| file.clone())
@@ -465,6 +463,9 @@ pub(crate) fn sweep_scoped_files(
             match lsp.begin_document_pull(key, file, deadline) {
                 Ok(pull) => in_flight.push((file.clone(), key.clone(), *epoch_before, pull)),
                 Err(error) => {
+                    if key.kind == ServerKind::Rust {
+                        sweep.failed_rust_pulls.insert(file.clone());
+                    }
                     retry_pulls.push((file.clone(), key.clone(), *epoch_before, error.to_string()))
                 }
             }
@@ -518,6 +519,9 @@ pub(crate) fn sweep_scoped_files(
                 // may push nothing for the file, so waiting for a push is not
                 // enough: ask again once the wait below is over.
                 (PullFileOutcome::RequestFailed { reason }, _) => {
+                    if key.kind == ServerKind::Rust {
+                        sweep.failed_rust_pulls.insert(file.clone());
+                    }
                     retry_pulls.push((file, key, epoch_before, reason));
                 }
             }
@@ -643,9 +647,13 @@ pub(crate) fn sweep_scoped_files(
                 continue;
             }
         }
-        let failure = if Instant::now() < deadline && !cancellation_requested() {
+        let retried = Instant::now() < deadline && !cancellation_requested();
+        let failure = if retried {
             match pull_unlocked(ctx, &key, &file, deadline) {
                 Ok((PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged, diagnostics)) => {
+                    if key.kind == ServerKind::Rust {
+                        sweep.failed_rust_pulls.remove(&file);
+                    }
                     if let Some(diagnostics) = diagnostics {
                         pulled.push((file, key, diagnostics));
                     }
@@ -658,6 +666,9 @@ pub(crate) fn sweep_scoped_files(
         } else {
             first_failure
         };
+        if retried && key.kind == ServerKind::Rust {
+            sweep.failed_rust_pulls.insert(file.clone());
+        }
         let reason = if Instant::now() >= deadline {
             NO_PUBLISH_REASON.to_string()
         } else {

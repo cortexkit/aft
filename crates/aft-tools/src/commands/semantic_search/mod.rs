@@ -1,6 +1,7 @@
 pub mod anchored_lane;
 pub mod blocks;
 mod checkout_gaps;
+use super::symbol_render::search_symbol_kind_label as symbol_kind_label;
 pub mod comparator;
 pub mod confidence;
 pub mod data_file;
@@ -11,6 +12,7 @@ pub(crate) mod external_disk_check;
 mod external_exact;
 mod external_pattern;
 mod first_text_wait;
+mod folder_scope;
 pub use crate::search_state::generation_token;
 pub mod lexical_lane;
 pub use crate::search_state::memo;
@@ -124,7 +126,6 @@ use crate::context::{AppContext, SemanticIndexStatus};
 use crate::feature_status::{
     cause as feature_cause, observed_index_status, IndexEffective, IndexObservation, IndexPlane,
 };
-use crate::git_root_resolution::GitRootResolutionError;
 use crate::grep_executor::{self, GrepParams};
 use crate::inspect::job::{is_test_file, is_test_support_file};
 use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
@@ -688,103 +689,17 @@ fn handle_semantic_search_with_disk_fallback(
         .and_then(|value| value.as_str())
         .map(str::trim)
         .filter(|path| !path.is_empty());
-    let external_root = if let Some(requested_path) = requested_path {
-        let requested = project_root.join(crate::git_root_resolution::expand_tilde(requested_path));
-        let storage = crate::policy_path::policy_path(&ctx.storage_dir());
-        let scan_root_is_protected = |root: &Path| {
-            // Resolve both sides: storage may be configured through a parent
-            // symlink, including /var on macOS, while the candidate is canonical.
-            crate::policy_path::policy_path(root).starts_with(&storage)
-                || ctx
-                    .validate_search_path(
-                        &req.id,
-                        req.session(),
-                        root,
-                        crate::context::WorkerSearchTool::AftSearch,
-                    )
-                    .is_err_and(|response| response.data["code"] == "denied_floor")
-        };
-        if let Err(response) = ctx.validate_search_path(
-            &req.id,
-            req.session(),
-            &requested,
-            crate::context::WorkerSearchTool::AftSearch,
-        ) {
-            // Restricted external searches already have a public refusal message
-            // naming the Git root. Keep that spelling while enforcing read policy.
-            if response.data["code"] == "path_outside_root" {
-                if let Ok(root) = ctx.resolve_external_git_root(
-                    &project_root,
-                    requested_path,
-                    scan_root_is_protected,
-                ) {
-                    if root != project_root {
-                        return Response::error(
-                            &req.id,
-                            "path_outside_root",
-                            format!(
-                                "aft_search path is outside the configured project root while path restriction is enabled: {}",
-                                root.display()
-                            ),
-                        );
-                    }
-                }
-            }
-            return response;
-        }
-        match ctx.resolve_external_git_root(&project_root, requested_path, scan_root_is_protected) {
-            Ok(root) if root != project_root => {
-                if ctx.request_outside_roots(&req.id) == crate::access_policy::OutsideRoots::Deny {
-                    return Response::error(
-                        &req.id,
-                        "path_outside_root",
-                        format!(
-                            "aft_search path is outside the configured project root while path restriction is enabled: {}",
-                            root.display()
-                        ),
-                    );
-                }
-                // Searching a Git root reads more than the caller's exact file.
-                // An owned task artifact must not authorize the containing store.
-                if let Err(response) = ctx.validate_search_path(
-                    &req.id,
-                    req.session(),
-                    &root,
-                    crate::context::WorkerSearchTool::AftSearch,
-                ) {
-                    return response;
-                }
-                Some(root)
-            }
-            Ok(_) => None,
-            Err(GitRootResolutionError::PathNotFound(path)) => {
-                return Response::error(
-                    &req.id,
-                    "path_not_found",
-                    format!("path does not exist: {}", path.display()),
-                );
-            }
-            Err(GitRootResolutionError::NotAGitRoot) => {
-                return Response::error(
-                    &req.id,
-                    "not_a_git_root",
-                    format!("aft_search cannot run a bounded lexical scan at this root: {requested_path}. Choose a narrower folder, or use grep or glob with path."),
-                );
-            }
-            Err(GitRootResolutionError::ProtectedScanRoot) => {
-                return Response::error(
-                    &req.id,
-                    "not_a_git_root",
-                    format!("aft_search path must be the root of (or inside) another Git project to search: {requested_path}. To filter a subfolder of the current project, use grep or glob with path."),
-                );
-            }
-            Err(GitRootResolutionError::Other(error)) => {
-                return Response::error(&req.id, "path_resolution_failed", error);
-            }
-        }
-    } else {
-        None
+    use crate::git_root_resolution::SearchPath;
+    let (external_root, folder) = match requested_path
+        .map(|raw| folder_scope::resolve(req, ctx, &project_root, raw))
+        .transpose()
+    {
+        Ok(Some(SearchPath::Root(root))) if root != project_root => (Some(root), None),
+        Ok(Some(SearchPath::ProjectFolder(folder))) => (None, Some(folder)),
+        Ok(_) => (None, None),
+        Err(response) => return response,
     };
+    let _folder_scope = folder_scope::enter(folder);
     crate::bounded_io::name_walk_root(
         external_root.as_deref().unwrap_or(&project_root),
         requested_path.map(Path::new).unwrap_or(&project_root),
@@ -1169,7 +1084,7 @@ fn collect_pattern_list(
     };
     Ok(split_query::PatternList::from_bounded_scan(
         waits::timed(waits::SearchWait::Grep, || {
-            grep_executor::execute(ctx, compiled, &scope, &params)
+            folder_scope::grep(ctx, compiled, &scope, &params)
         }),
         project_root,
         pattern,
@@ -1294,9 +1209,11 @@ fn split_semantic_results(
                 .as_ref()
                 .map(|index| {
                     waits::timed(waits::SearchWait::VectorSearch, || {
-                        index.search_filtered(&query_vector, fetch_limit, |file| {
-                            path_allowed_by_include_tests(file, project_root, include_tests)
-                        })
+                        index.search_filtered(
+                            &query_vector,
+                            fetch_limit,
+                            folder_scope::candidates(project_root, include_tests),
+                        )
                     })
                 })
                 .unwrap_or_default(),
@@ -1356,10 +1273,12 @@ fn split_semantic_from_data(
     };
     let fetch_limit = SEMANTIC_ENUMERATION_LIMIT.saturating_add(1);
     let ann_cost = telemetry::CostPhase::start("ann");
-    let (mut results, checkout_gaps) =
-        data_meaning_search(&meaning, &query_vector, fetch_limit, &|file| {
-            path_allowed_by_include_tests(file, project_root, include_tests)
-        });
+    let (mut results, checkout_gaps) = data_meaning_search(
+        &meaning,
+        &query_vector,
+        fetch_limit,
+        &folder_scope::candidates(project_root, include_tests),
+    );
     if ctx.shared_artifacts_read_only() {
         results.retain(|result| result.file.is_file());
     }
@@ -1825,8 +1744,15 @@ impl SearchLaneStatus {
                 {
                     let backend = ctx.semantic_backend_health_snapshot();
                     if !backend.available && backend.paused_until_ms.is_some() {
-                        return paused_backend_detail(&backend);
+                        return trailer::paused_backend_detail(&backend);
                     }
+                }
+                if name == "semantic"
+                    && lane.effective == IndexEffective::Unavailable
+                    && lane.unavailable_reason.as_deref()
+                        == Some(crate::feature_status::cause::RUNTIME_NOT_OBSERVED)
+                {
+                    return "semantic: no index ready or building for this project; open it in a main session or use grep".into();
                 }
                 let state = lane.readiness_label();
                 let state = if name == "semantic" {
@@ -2909,7 +2835,7 @@ fn handle_grep_search(
             };
             (
                 waits::timed(waits::SearchWait::Grep, || {
-                    grep_executor::execute(ctx, &compiled, &scope, &params)
+                    folder_scope::grep(ctx, &compiled, &scope, &params)
                 }),
                 None,
                 None,
@@ -3026,7 +2952,12 @@ fn handle_grep_search(
                 *total,
             )
         }
-        _ => search_cut_envelope(result_values.len(), interval_has_more, result.engine_capped),
+        _ => fallback_search_envelope(
+            result_values.len(),
+            interval_has_more,
+            result.engine_capped,
+            false,
+        ),
     } {
         crate::list_surfaces::search::attach_projected_search_envelope(&mut extras, &envelope);
     }
@@ -3163,8 +3094,13 @@ fn data_layer_regex_candidates(
     compiled: &pattern_compile::CompiledPattern,
 ) -> Option<std::io::Result<crate::search_index::SearchIndexSnapshot>> {
     let view = crate::data_layer::text_scope::ready_view(ctx)?;
-    let scope =
-        crate::data_layer::text_scope::ViewScope::of(view, &grep_executor::project_root(ctx))?;
+    let folder = folder_scope::folder();
+    let scope = crate::data_layer::text_scope::ViewScope::of(
+        view,
+        folder
+            .as_deref()
+            .unwrap_or(&grep_executor::project_root(ctx)),
+    )?;
     Some(
         scope
             .candidates(compiled)
@@ -3324,7 +3260,7 @@ fn literal_presence(
     let normalized = exact_lane::normalize_exact_phrase(phrase);
     let key = (
         project_root.to_path_buf(),
-        generation.clone(),
+        folder_scope::memo_generation(generation.clone()),
         normalized.clone(),
     );
     let store = ctx.search_exact_memo();
@@ -3380,6 +3316,11 @@ fn literal_presence_still_holds(
             unchanged
                 && index
                     .files_possibly_holding_phrase(phrase, project_root)?
+                    .map(|mut files| {
+                        let in_folder = folder_scope::predicate();
+                        files.retain(|path| in_folder(path));
+                        files
+                    })
                     .as_ref()
                     == Some(&entry.candidates)
         }
@@ -3658,9 +3599,11 @@ fn settle_literal_presence(
     }
     #[cfg(test)]
     LITERAL_PRESENCE_CORPUS_SCANS.with(|count| count.set(count.get() + 1));
-    let Some(candidates) = index.files_possibly_holding_phrase(phrase, project_root)? else {
+    let Some(mut candidates) = index.files_possibly_holding_phrase(phrase, project_root)? else {
         return Ok(Settled::Entry(reads.entry(Undetermined, Vec::new())));
     };
+    let in_folder = folder_scope::predicate();
+    candidates.retain(|path| in_folder(path));
     for path in &candidates {
         match reads.holds(path) {
             Ok(Some(true)) => return Ok(Settled::Entry(reads.entry(Present, Vec::new()))),
@@ -4967,8 +4910,7 @@ fn run_engine_ranking(
     // exact lane accepts may promote a lexical candidate to exact evidence; a
     // hyphenated literal has none, so only a file holding the whole string can.
     let exactness_tokens = exact_lane::exact_verification_tokens(query);
-    let candidate_filter =
-        |path: &Path| path_allowed_by_include_tests(path, project_root, include_tests);
+    let candidate_filter = folder_scope::candidates(project_root, include_tests);
     let mut index_disclosures = split
         .map(|split| split.patterns.index_read_gaps.clone())
         .unwrap_or_default();
@@ -5190,8 +5132,10 @@ fn run_engine_ranking(
             // that only a test uses still exists, and the ordinary ranking says
             // more about it than a not-found answer would.
             identifiers.iter().all(|identifier| {
+                let in_folder = folder_scope::predicate();
+                let filter = folder_scope::folder().map(|_| &in_folder as &dyn Fn(&Path) -> bool);
                 text_index
-                    .whole_corpus_exact_pass(identifier, project_root, None)
+                    .whole_corpus_exact_pass(identifier, project_root, filter)
                     .map(|matches| matches.is_empty())
                     .unwrap_or_else(|error| {
                         index_disclosures.push(error.to_string());
@@ -5629,6 +5573,7 @@ fn run_engine_ranking(
 
     let key = CanonicalListKey {
         project_root: project_root.to_path_buf(),
+        search_folder: folder_scope::folder().as_deref().map(Path::to_path_buf),
         snapshot_generation: generation.as_str().to_string(),
         normalized_query: exact_lane::normalize_exact_phrase(query),
         include_tests,
@@ -6431,13 +6376,12 @@ fn handle_semantic_or_hybrid_search(
     // interval is cut from the same ranked tuple.
     let semantic_limit = SEMANTIC_ENUMERATION_LIMIT;
     let semantic_fetch_limit = semantic_limit.saturating_add(1);
+    let candidates = folder_scope::candidates(project_root, params.include_tests);
     let mut semantic_gaps = None;
     let mut semantic_results = if let Some(meaning) = data_meaning.as_deref() {
         meaning.note_read(&req.id);
         let (results, gaps) =
-            data_meaning_search(meaning, &query_vector, semantic_fetch_limit, &|file| {
-                path_allowed_by_include_tests(file, project_root, params.include_tests)
-            });
+            data_meaning_search(meaning, &query_vector, semantic_fetch_limit, &candidates);
         semantic_gaps = gaps;
         results
     } else {
@@ -6446,9 +6390,7 @@ fn handle_semantic_or_hybrid_search(
                 .as_ref()
                 .map(|index| {
                     waits::timed(waits::SearchWait::VectorSearch, || {
-                        index.search_filtered(&query_vector, semantic_fetch_limit, |file| {
-                            path_allowed_by_include_tests(file, project_root, params.include_tests)
-                        })
+                        index.search_filtered(&query_vector, semantic_fetch_limit, &candidates)
                     })
                 })
                 .unwrap_or_default(),
@@ -6824,6 +6766,7 @@ fn search_response(req: &RawRequest, mut parts: SearchResponseParts<'_>) -> Resp
             .sort_by_key(|reason| std::cmp::Reverse(reason.precedence()));
         envelope.causes.dedup();
         envelope.reason = envelope.causes.first().copied();
+        envelope.unit = Unit::Results;
         parts.extras.insert(
             key.to_owned(),
             serde_json::to_value(envelope).expect("list envelope"),
@@ -7228,19 +7171,6 @@ fn semantic_unavailable_grep_fallback_response(
             warnings,
             extras,
         },
-    )
-}
-
-fn search_cut_envelope(
-    shown: usize,
-    more_available: bool,
-    engine_capped: bool,
-) -> Option<ListEnvelope> {
-    crate::list_surfaces::search::build_fallback_search_envelope(
-        shown,
-        false,
-        more_available,
-        engine_capped,
     )
 }
 
@@ -7921,6 +7851,7 @@ fn collect_degraded_grep_files(
     // always admitted (depth 0).
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(project_root);
     let permission_root = project_root.to_path_buf();
+    let filters = folder_scope::filters();
     let mut builder = ignore::WalkBuilder::new(project_root);
     builder.same_file_system(true).hidden(false);
     let walker = crate::context::apply_project_ignore_rules(
@@ -7936,6 +7867,12 @@ fn collect_degraded_grep_files(
         let skipped_foreign_mounts = Arc::clone(&skipped_foreign_mounts);
         move |entry| {
             let file_type = entry.file_type();
+            if !filters.admits_walk_entry(
+                entry.path(),
+                file_type.as_ref().is_some_and(std::fs::FileType::is_dir),
+            ) {
+                return false;
+            }
             if entry.depth() > 0
                 && file_type.is_some_and(|file_type| file_type.is_dir())
                 && matches!(
@@ -8169,9 +8106,11 @@ fn recall_audit_full_semantic_from(
     query_vector: &[f32],
 ) -> Result<Vec<recall_audit::AuditChunk>, String> {
     Ok(index
-        .search_filtered(query_vector, usize::MAX, &|file| {
-            path_allowed_by_include_tests(file, project_root, include_tests)
-        })
+        .search_filtered(
+            query_vector,
+            usize::MAX,
+            &folder_scope::candidates(project_root, include_tests),
+        )
         .map_err(|error| error.to_string())?
         .iter()
         .map(recall_audit::AuditChunk::from_result)
@@ -8446,23 +8385,6 @@ fn warming_up_embedding_detail(ready_in_ms: Option<u64>) -> String {
     }
 }
 
-/// The detail for a backend health snapshot that records a pause: a warm-up
-/// names itself and when it should end, every other pause keeps the paused
-/// sentence.
-fn paused_backend_detail(backend: &crate::context::EmbeddingBackendHealthSnapshot) -> String {
-    if backend.pause_cause == Some(crate::synapse_embed::PauseCause::WarmingUp) {
-        let now = crate::semantic_index::unix_millis_now();
-        warming_up_embedding_detail(
-            backend
-                .paused_until_ms
-                .filter(|until| *until > now)
-                .map(|until| until - now),
-        )
-    } else {
-        PAUSED_EMBEDDING_DETAIL.to_string()
-    }
-}
-
 fn classify_embed_query_error(error: &str) -> ClassifiedEmbedQueryError {
     if let Some(pause) = crate::synapse_embed::LanePause::from_error(error) {
         if pause.cause == crate::synapse_embed::PauseCause::WarmingUp {
@@ -8574,7 +8496,7 @@ fn semantic_kind_multiplier(kind: &SymbolKind, strength: SemanticKindPriorStreng
             | SymbolKind::TypeAlias => 1.08,
             SymbolKind::Variable => 0.92,
             SymbolKind::FileSummary => 0.80,
-            SymbolKind::Heading => 1.0,
+            SymbolKind::Heading | SymbolKind::Macro => 1.0,
         },
         SemanticKindPriorStrength::Mixed => match kind {
             SymbolKind::Function
@@ -8586,7 +8508,7 @@ fn semantic_kind_multiplier(kind: &SymbolKind, strength: SemanticKindPriorStreng
             | SymbolKind::Enum
             | SymbolKind::TypeAlias => 1.03,
             SymbolKind::FileSummary => 0.90,
-            SymbolKind::Variable | SymbolKind::Heading => 1.0,
+            SymbolKind::Variable | SymbolKind::Heading | SymbolKind::Macro => 1.0,
         },
         SemanticKindPriorStrength::Inert => 1.0,
     }
@@ -8983,7 +8905,7 @@ fn semantic_lane_state(
     // embedding refused by the same pause, and no backend probe is started.
     let backend = ctx.semantic_backend_health_snapshot();
     if !backend.available && backend.paused_until_ms.is_some() {
-        let detail = paused_backend_detail(&backend);
+        let detail = trailer::paused_backend_detail(&backend);
         return SemanticLaneState {
             semantic_status: "unavailable",
             backend_unavailable: None,
@@ -9953,7 +9875,12 @@ const ABSENT_LITERAL_LINE: &str =
 const SIMILAR_RESULTS_FOOTER: &str = "Found {count} similar result(s).";
 
 fn absent_literal_line(literal: &str) -> String {
-    ABSENT_LITERAL_LINE.replace("{literal}", literal)
+    let text = if folder_scope::folder().is_some() {
+        "No file in the requested folder contains `{literal}`. The files below only share words with it; none of them is a match."
+    } else {
+        ABSENT_LITERAL_LINE
+    };
+    text.replace("{literal}", literal)
 }
 
 #[cfg(test)]
@@ -10329,22 +10256,6 @@ fn grep_match_to_json(grep_match: &GrepMatch, source: &'static str) -> serde_jso
 
 fn display_line_number(line: u32) -> u32 {
     line.saturating_add(1)
-}
-
-fn symbol_kind_label(kind: &SymbolKind) -> &'static str {
-    match kind {
-        SymbolKind::Function => "function",
-        SymbolKind::Kernel => "kernel",
-        SymbolKind::Class => "class",
-        SymbolKind::Method => "method",
-        SymbolKind::Struct => "struct",
-        SymbolKind::Interface => "interface",
-        SymbolKind::Enum => "enum",
-        SymbolKind::TypeAlias => "type_alias",
-        SymbolKind::Variable => "variable",
-        SymbolKind::Heading => "heading",
-        SymbolKind::FileSummary => "file-summary",
-    }
 }
 
 fn semantic_status_label(status: &SemanticIndexStatus) -> &'static str {
@@ -12145,6 +12056,37 @@ mod tests {
     }
 
     #[test]
+    fn scoped_path_lookup_finds_new_files_when_the_watcher_is_unavailable() {
+        let (_project, root, ctx) = path_lookup_fixture();
+        let text = crate::commands::data_search::DataText::ready(&ctx)
+            .expect("the checkout's text plane serves");
+        let folder = crate::path_identity::normalize_path(&root.join("src/a"));
+        let _scope = folder_scope::enter(Some(folder.clone()));
+        let filename = "after_publication.rs";
+        let lookup = |live| {
+            with_watcher_live_for_test(live, || {
+                path_lookup_paths(&ctx, Some(&text), &root, &[filename], &|_| true)
+                    .into_iter()
+                    .map(|path| crate::path_identity::normalize_path(&path))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        let inside = folder.join(filename);
+        std::fs::write(&inside, "pub fn new_inside() {}\n").unwrap();
+        std::fs::write(
+            root.join("src/b").join(filename),
+            "pub fn new_outside() {}\n",
+        )
+        .unwrap();
+        assert!(
+            lookup(true).is_empty(),
+            "the published view predates the writes"
+        );
+        assert_eq!(lookup(false), [inside]);
+    }
+
+    #[test]
     fn classify_embed_query_error_names_timeout_budget_and_knob() {
         // A query-embedding timeout carries the budget that fired. The
         // classified detail must name the mechanism, the budget value, and the
@@ -12393,6 +12335,259 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn subfolder_scope_fixture(root: &Path, git: bool) -> PathBuf {
+        let root = std::fs::canonicalize(root).expect("canonical root");
+        if git {
+            assert!(std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .expect("git init")
+                .success());
+        }
+        for directory in [
+            "a",
+            "b",
+            "c",
+            "scope-sibling",
+            "scope/one",
+            "scope/two",
+            "scope/three",
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::fs::write(
+                root.join(directory).join("scope_fixture.rs"),
+                "// Workers remove jobs in priority order.\npub fn scope_marker() {}\n",
+            )
+            .unwrap();
+        }
+        std::fs::create_dir(root.join("empty")).unwrap();
+        root
+    }
+
+    fn subfolder_scope_search(ctx: &AppContext, params: serde_json::Value) -> serde_json::Value {
+        let mut req = semantic_request_with_id("subfolder-scope-test", "", 2);
+        req.params = params;
+        response_value(handle_semantic_search(&req, ctx))
+    }
+
+    fn subfolder_scope_paths(reply: &serde_json::Value) -> Vec<PathBuf> {
+        assert_eq!(reply["success"], true, "{reply}");
+        reply["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .map(|row| PathBuf::from(row["file"].as_str().expect("file")))
+            .collect()
+    }
+
+    fn assert_subfolder_scope_page(reply: &serde_json::Value, root: &Path, count: usize) {
+        let paths = subfolder_scope_paths(reply);
+        assert_eq!(paths.len(), count, "{reply}");
+        let folder = crate::path_identity::normalize_path(&root.join("scope"));
+        assert!(
+            paths
+                .iter()
+                .all(|path| crate::path_identity::normalize_path(path).starts_with(&folder)),
+            "{reply}"
+        );
+        assert!(reply.get("external_root").is_none(), "{reply}");
+    }
+
+    #[test]
+    fn subfolder_scope_exact_pattern_split_regex_and_filename() {
+        let project = tempfile::tempdir().unwrap();
+        let root = subfolder_scope_fixture(project.path(), true);
+        let ctx = test_context(&root);
+        aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+        for (params, route, lane) in [
+            (
+                serde_json::json!({"query": "scope_marker"}),
+                None,
+                Some("exact"),
+            ),
+            (
+                serde_json::json!({"pattern": "scope_marker"}),
+                Some("regex"),
+                None,
+            ),
+            (
+                serde_json::json!({"query": "scope_marker", "pattern": "scope_marker"}),
+                Some("split"),
+                Some("pattern_definition"),
+            ),
+            (
+                serde_json::json!({"query": "^pub fn scope_marke[r]"}),
+                Some("regex"),
+                None,
+            ),
+            (
+                serde_json::json!({"query": "scope_fixture.rs"}),
+                None,
+                Some("path_lookup"),
+            ),
+        ] {
+            let mut params = params;
+            params["topK"] = serde_json::json!(2);
+            let full = subfolder_scope_search(&ctx, params.clone());
+            assert_eq!(subfolder_scope_paths(&full).len(), 2, "{full}");
+            params["path"] = serde_json::json!("scope");
+            let filtered = subfolder_scope_search(&ctx, params);
+            if let Some(route) = route {
+                assert_eq!(filtered["interpreted_as"], route, "{filtered}");
+            }
+            if let Some(lane) = lane {
+                assert!(
+                    filtered["structuredContent"]["plan"]["selected_lanes"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&serde_json::json!(lane)),
+                    "{filtered}"
+                );
+            }
+            assert_subfolder_scope_page(&filtered, &root, 2);
+        }
+    }
+
+    #[test]
+    fn subfolder_scope_plain_workspace_pages_and_empty_results() {
+        let project = tempfile::tempdir().unwrap();
+        let root = subfolder_scope_fixture(project.path(), false);
+        let ctx = test_context(&root);
+        aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+        let first = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({
+                "pattern": "scope_marker", "path": root.join("scope"), "topK": 2,
+            }),
+        );
+        assert_subfolder_scope_page(&first, &root, 2);
+        let next = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({
+                "pattern": "scope_marker", "path": "scope", "topK": 2, "offset": 2,
+            }),
+        );
+        assert_subfolder_scope_page(&next, &root, 1);
+        assert!(!subfolder_scope_paths(&first).contains(&subfolder_scope_paths(&next)[0]));
+        let empty = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({
+                "pattern": "scope_marker", "path": "empty", "topK": 2,
+            }),
+        );
+        assert_subfolder_scope_page(&empty, &root, 0);
+        assert!(
+            empty["text"]
+                .as_str()
+                .unwrap()
+                .contains("[pattern: no match]"),
+            "{empty}"
+        );
+    }
+
+    #[test]
+    fn subfolder_scope_leaves_project_root_files_and_external_roots_unchanged() {
+        let project = tempfile::tempdir().unwrap();
+        let root = subfolder_scope_fixture(project.path(), true);
+        let external = tempfile::tempdir().unwrap();
+        let external = subfolder_scope_fixture(external.path(), false);
+        let ctx = test_context(&root);
+        aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+        let baseline = subfolder_scope_search(&ctx, serde_json::json!({"pattern": "scope_marker"}));
+        let paths = subfolder_scope_paths(&baseline);
+        assert_eq!(paths.len(), 7, "{baseline}");
+        for path in [root.clone(), root.join("scope/one/scope_fixture.rs")] {
+            let reply = subfolder_scope_search(
+                &ctx,
+                serde_json::json!({
+                    "pattern": "scope_marker", "path": path,
+                }),
+            );
+            assert_eq!(subfolder_scope_paths(&reply), paths, "{reply}");
+        }
+        let external_scope = external.join("scope");
+        let reply = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({
+                "pattern": "scope_marker", "path": external_scope,
+            }),
+        );
+        // The fixture's canonical path can include a Windows verbatim prefix;
+        // the reply reports the normalized external root.
+        assert_eq!(
+            reply["external_root"],
+            serde_json::json!(crate::path_identity::normalize_path(&external_scope)),
+            "{reply}"
+        );
+        assert_eq!(subfolder_scope_paths(&reply).len(), 3, "{reply}");
+    }
+
+    #[test]
+    fn subfolder_scope_ready_meaning_index_supplies_a_full_page() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = subfolder_scope_fixture(project.path(), true);
+        let (root, ctx) = data_layer_context(&root, storage.path());
+        let _fill =
+            aft_engine::test_bridge::display_data::meaning::fill_with_constant_vectors_for_test(
+                &root, 2,
+            );
+        wait_for_data_semantic(&ctx, |data| {
+            data.serving()
+                .is_some_and(|meaning| meaning.coverage().pending.is_empty())
+        });
+        let query = "how does the scheduler drain the queue";
+        let reply = with_precomputed_query_vector(query, vec![1.0, 0.0], || {
+            subfolder_scope_search(
+                &ctx,
+                serde_json::json!({
+                    "query": query, "path": "scope", "topK": 2,
+                }),
+            )
+        });
+        assert_eq!(reply["semantic_status"], "ready", "{reply}");
+        assert!(
+            reply["structuredContent"]["plan"]["selected_lanes"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("semantic")),
+            "{reply}"
+        );
+        assert_subfolder_scope_page(&reply, &root, 2);
+        assert!(
+            reply["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["semantic_score"].is_number()),
+            "{reply}"
+        );
+    }
+
+    #[test]
+    fn subfolder_scope_during_semantic_indexing_keeps_lexical_fallback_labels() {
+        let project = tempfile::tempdir().unwrap();
+        let root = subfolder_scope_fixture(project.path(), true);
+        let ctx = lexical_ready_context_with_semantic(&root, building("embedding"));
+        let mut params = serde_json::json!({"query": "scope_marker", "topK": 2});
+        let unscoped = subfolder_scope_search(&ctx, params.clone());
+        params["path"] = serde_json::json!("scope");
+        let scoped = subfolder_scope_search(&ctx, params);
+        assert_subfolder_scope_page(&scoped, &root, 2);
+        assert_eq!(scoped["complete"], false, "{scoped}");
+        for key in ["status", "semantic_status", "complete", "fully_degraded"] {
+            assert_eq!(scoped[key], unscoped[key], "{key}: {scoped}");
+        }
+        assert!(
+            scoped["text"]
+                .as_str()
+                .unwrap()
+                .contains("lexical fallback"),
+            "{scoped}"
+        );
     }
 
     /// A file past `semantic.max_files` has no vectors, so the search cannot
@@ -12899,6 +13094,25 @@ mod tests {
         let response = lanes.refusal("loading-text", &ctx).unwrap();
         let rendered = crate::subc_format::format_response("search", &response, false);
         assert!(rendered.contains("semantic: loading"), "{rendered}");
+    }
+
+    #[test]
+    fn ckdesk_search_runtime_not_observed_keeps_reason_but_explains_it_in_text() {
+        let project = tempfile::tempdir().unwrap();
+        let ctx = test_context(project.path());
+        let lanes = SearchLaneStatus {
+            trigram: IndexObservation::building(),
+            semantic: IndexObservation::unavailable("runtime_not_observed"),
+            semantic_reload_started: false,
+        };
+        let response = lanes.refusal("lane-text", &ctx).unwrap();
+        assert_eq!(
+            response.data["lanes"]["semantic"]["reason"],
+            "runtime_not_observed"
+        );
+        let rendered = crate::subc_format::format_response("search", &response, false);
+        let footer = rendered.lines().find(|line| line.starts_with("semantic: "));
+        assert_eq!(footer, Some("semantic: no index ready or building for this project; open it in a main session or use grep"));
     }
 
     #[test]
@@ -16009,7 +16223,7 @@ mod split_request_tests {
             response["text"]
                 .as_str()
                 .unwrap()
-                .starts_with("[pattern `load_config`: 3 files matched"),
+                .starts_with("[pattern `load_config`: 3 files matched the regex"),
             "{response}"
         );
         for result in response["results"].as_array().unwrap() {
@@ -16221,6 +16435,41 @@ mod split_request_tests {
     }
 
     #[test]
+    fn external_unindexed_scan_cap_counts_unranked_results() {
+        let session = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let root = external.path();
+        git_init(root);
+        std::fs::write(root.join("notes.txt"), "load config sentinel\n".repeat(2)).unwrap();
+        let ctx = external_context(session.path(), storage.path(), false);
+        let response = search(
+            &ctx,
+            serde_json::json!({ "query": "load config sentinel", "path": root, "topK": 1 }),
+        );
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(
+            response["semantic_status"], "external_unindexed",
+            "{response}"
+        );
+        assert_eq!(
+            response["results_list_envelope"]["reason"], "cap",
+            "{response}"
+        );
+        let reply = crate::ndjson_text::build_ndjson_text(
+            response["text"].as_str().unwrap(),
+            &response,
+            Some(crate::list_surfaces::search::SEARCH_LIST_ID),
+            false,
+        );
+        let expected = "shown 1 of ≥2 results (cap) · narrow: offset, topK, path, includeTests";
+        assert_eq!(reply.lines().last(), Some(expected));
+        let response = Response::success("scan", response);
+        let reply = crate::subc_format::format_response("search", &response, false);
+        assert_eq!(reply.lines().last(), Some(expected));
+    }
+
+    #[test]
     fn pattern_alone_runs_the_ranked_regex_route_and_never_escalates() {
         let (_dir, root) = project();
         let ctx = context(&root);
@@ -16233,6 +16482,33 @@ mod split_request_tests {
             ["loader.rs", "cli.rs", "main.rs"],
             "the defining file first, one result per file"
         );
+        for (offset, expected) in ["loader.rs", "cli.rs", "main.rs"].into_iter().enumerate() {
+            let page = search(
+                &ctx,
+                serde_json::json!({ "pattern": "load_config", "topK": 1, "offset": offset }),
+            );
+            assert_eq!(file_names(&page), [expected]);
+            if offset == 2 {
+                assert!(page["results_list_envelope"].is_null(), "{page}");
+                continue;
+            }
+            assert_eq!(
+                page["results_list_envelope"]["unit"], "ranked results",
+                "{page}"
+            );
+            let rendered = crate::ndjson_text::build_ndjson_text(
+                page["text"].as_str().unwrap(),
+                &page,
+                Some(crate::list_surfaces::search::SEARCH_LIST_ID),
+                false,
+            );
+            assert_eq!(
+                rendered.lines().last(),
+                Some(
+                    "shown 1 of 3 ranked results (cap) · narrow: offset, topK, path, includeTests"
+                )
+            );
+        }
 
         // A pattern that matches nothing is reported as such; it is not re-run
         // as prose the way an auto-routed regex query is.
@@ -16289,7 +16565,7 @@ mod split_request_tests {
         let site = Path::new("src").join("loader.rs");
         assert!(
             text.starts_with(&format!(
-                "[pattern `load_config`: 3 files matched, 0 also found by the query; defined in {}:1]",
+                "[pattern `load_config`: 3 files matched the regex, 0 also found by the query; defined in {}:1]",
                 site.display()
             )),
             "{text}"

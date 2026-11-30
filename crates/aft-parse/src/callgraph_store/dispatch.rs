@@ -103,6 +103,7 @@ pub fn typescript_objects_from_data(
     let mut parse = ParseBlob {
         entry_point_symbols: Vec::new(),
         dispatch: DispatchFacts::default(),
+        rust_scopes: None,
         extractor_version: String::new(),
         language: if lang == LangId::Tsx {
             "tsx"
@@ -1354,6 +1355,10 @@ pub fn extract_with<'tree>(
     }
     facts.methods.sort_by(|a, b| a.symbol.cmp(&b.symbol));
     facts.methods.dedup();
+    if lang == LangId::Rust {
+        let generated = super::super::rust_literal_macros::declarations(source, root);
+        parse.rust_scopes = super::super::rust_scope::extract(source, root, &generated);
+    }
     Ok(facts)
 }
 
@@ -2130,6 +2135,13 @@ pub trait DispatchFiles<'a> {
     fn projections(&'a self) -> Option<&'a (dyn projected::Projections + 'a)> {
         None
     }
+}
+
+const RUST_SCOPE_TYPE_PREFIX: &str = "@rust-scope-type:";
+
+/// A module-scope proof is not an input to approximate dispatch.
+pub(super) fn rust_scope_type_key(name: &str) -> String {
+    format!("{RUST_SCOPE_TYPE_PREFIX}{name}")
 }
 
 /// The ruled resolver operates on a complete manifest's immutable hints. Unknown
@@ -3001,6 +3013,147 @@ impl<'a> Resolver<'a> {
     /// Resolve with the existing receiver rules, after checking static
     /// evidence separately. Unknown answers can then be shared across files.
     pub fn resolve_nonstatic(&self, file: &str, site: &SiteHint) -> Resolution {
+        let ordinary = self.resolve_nonstatic_legacy(file, site);
+        if !ordinary.targets.is_empty()
+            || site.dynamic
+            || !self
+                .lookup(file)
+                .is_some_and(|parse| parse.language == "rust")
+        {
+            return ordinary;
+        }
+        match self.resolve_rust_scope_exact(file, site) {
+            Some(target) => census_exit!(
+                self,
+                "exact",
+                Resolution {
+                    targets: BTreeSet::from([target]),
+                    ..Resolution::default()
+                }
+            ),
+            None => ordinary,
+        }
+    }
+
+    fn rust_scope_type(&self, file: &str, name: &str) -> Option<(String, String, bool)> {
+        if name.starts_with('@') && !name.starts_with("@return:") {
+            return None;
+        }
+        if let Some(projections) = self.projections() {
+            return self.replay_rust_scope_type(projections, file, &rust_scope_type_key(name));
+        }
+        self.compute_rust_scope_type(file, name, 0)
+    }
+
+    fn compute_rust_scope_type(
+        &self,
+        file: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<(String, String, bool)> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some(expr) = name.strip_prefix("@return:") {
+            let (target, symbol) = self
+                .type_target(file, expr)
+                .unwrap_or_else(|| (file.into(), expr.into()));
+            let returned = self.file(&target)?.return_hint(&symbol)?;
+            return self.compute_rust_scope_type(&target, &returned.ty, depth + 1);
+        }
+        if name.starts_with('@') {
+            return None;
+        }
+        let (target, symbol) = self.type_target(file, &rust_scope_type_key(name))?;
+        if let Some(literal) = super::super::rust_scope::literal_symbol(&symbol) {
+            return Some((target, literal.into(), false));
+        }
+        let ty = self.file(&target)?.type_named(&symbol)?;
+        Some((target, ty.name.clone(), ty.interface))
+    }
+
+    fn rust_type_identity(&self, file: &str, name: &str) -> Option<(String, String, bool)> {
+        self.project_type(file, name)
+            .map(|(file, ty)| (file, ty.name.clone(), ty.interface))
+    }
+
+    fn resolve_rust_scope_exact(&self, file: &str, site: &SiteHint) -> Option<Target> {
+        let member = site.member.as_deref()?;
+        let receiver = site.receiver.as_deref()?;
+        if receiver.starts_with(TEMPLATE_SELF_RECEIVER) {
+            return None;
+        }
+        let projection = receiver_projection("rust", receiver, member);
+        let scoped_receiver = self.rust_scope_type(file, &projection);
+        let (type_file, ty, interface) = scoped_receiver
+            .clone()
+            .or_else(|| self.rust_type_identity(file, &projection))?;
+        if interface {
+            return None;
+        }
+        let associated = self.associated_site(file, site.ordinal);
+        let mut inherent = BTreeMap::new();
+        let mut traits = BTreeMap::new();
+        let methods = self.methods_named(member);
+        for (candidate, facts, method) in methods.iter() {
+            if facts.language() != "rust"
+                || !method.has_body
+                || rust_receiver_shape(&method.shape) != Some(!associated)
+            {
+                continue;
+            }
+            let scoped_owner = self.rust_scope_type(candidate, &method.owner);
+            let owner = scoped_owner
+                .clone()
+                .or_else(|| self.rust_type_identity(candidate, &method.owner));
+            if !owner.is_some_and(|(owner_file, owner, _)| owner_file == type_file && owner == ty) {
+                continue;
+            }
+            let mut scoped = scoped_receiver.is_some() || scoped_owner.is_some();
+            let targets = if let Some(trait_name) = &method.trait_name {
+                let scoped_trait = self.rust_scope_type(candidate, trait_name);
+                let Some((trait_file, declaration, interface)) = scoped_trait
+                    .clone()
+                    .or_else(|| self.rust_type_identity(candidate, trait_name))
+                else {
+                    continue;
+                };
+                let local_name = trait_name.rsplit("::").next().unwrap_or(trait_name);
+                let scoped_at_site = self.rust_scope_type(file, local_name);
+                if !interface
+                    || !scoped_at_site
+                        .clone()
+                        .or_else(|| self.rust_type_identity(file, local_name))
+                        .is_some_and(|(scope_file, scope_ty, _)| {
+                            scope_file == trait_file && scope_ty == declaration
+                        })
+                {
+                    continue;
+                }
+                scoped |= scoped_trait.is_some() || scoped_at_site.is_some();
+                &mut traits
+            } else {
+                &mut inherent
+            };
+            targets.insert((candidate.as_str(), method.symbol.as_str()), scoped);
+        }
+        let targets = if inherent.is_empty() {
+            traits
+        } else {
+            inherent
+        };
+        if targets.len() != 1 {
+            return None;
+        }
+        let ((candidate, symbol), scoped) = targets.into_iter().next()?;
+        scoped.then(|| Target {
+            file: candidate.into(),
+            symbol: symbol.into(),
+            provenance: "exact",
+        })
+    }
+
+    fn resolve_nonstatic_legacy(&self, file: &str, site: &SiteHint) -> Resolution {
         let parse = self.lookup(file).expect("resolved file has facts");
         if site.dynamic {
             return census_exit!(

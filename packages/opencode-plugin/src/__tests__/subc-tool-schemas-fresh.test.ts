@@ -44,7 +44,7 @@ describe("subc tool schemas artifact", () => {
       expect((bash.properties as Record<string, unknown>).runon).toMatchObject({ type: "string" });
       expect((bash.properties as Record<string, unknown>).runon).toMatchObject({
         description:
-          'Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` for a Rust build.',
+          'Run on a remote build server: `linux` (2 vCPUs), or `linux,Nc` for N vCPUs such as `linux,8c`; add ",net" for outbound internet (offline by default). `windows` runs the command in Git Bash on a Windows build machine (no vCPU or network options). `macos` sends the command to a macOS machine for builds and tests that need macOS (no vCPU or network options). On Linux and Windows, add `,Ngb` to ask for N GiB of memory, for example `linux,2c,16gb` or `windows,16gb` for a Rust build.',
       });
       expect((bash.description as string).split(REMOTE_GUIDANCE)).toHaveLength(2);
     }
@@ -90,7 +90,7 @@ describe("subc tool schemas artifact", () => {
   });
 
   test("all bare names present with object schemas", () => {
-    expect(SUBC_BARE_TOOL_NAMES).toHaveLength(24);
+    expect(SUBC_BARE_TOOL_NAMES).toHaveLength(23);
     const parsed = JSON.parse(fs.readFileSync(ARTIFACT_PATH, "utf8")) as Record<
       string,
       Record<string, unknown>
@@ -102,23 +102,21 @@ describe("subc tool schemas artifact", () => {
       expect((parsed[name].description as string).length).toBeGreaterThan(0);
     }
     expect(Object.keys(parsed).sort()).toEqual([...SUBC_BARE_TOOL_NAMES].sort());
+    expect(parsed.patch.description).toStartWith("Use the `patch` tool to edit files.");
+    expect(parsed).not.toHaveProperty("apply_patch");
+    expect(parsed).not.toHaveProperty("status");
     // The manifest is shared by trusted and untrusted subc consumers, so it must
     // retain the global gate-off surface and never advertise denied GitHub reads.
     expect(parsed.read.description).not.toContain("issue://NUMBER");
   });
 
-  test("schemas are not bare placeholders (except status empty-object contract)", () => {
+  test("schemas are not bare placeholders", () => {
     const parsed = JSON.parse(fs.readFileSync(ARTIFACT_PATH, "utf8")) as Record<
       string,
       Record<string, unknown>
     >;
-    for (const [name, schema] of Object.entries(parsed)) {
+    for (const schema of Object.values(parsed)) {
       const serialized = JSON.stringify(schema);
-      if (name === "status") {
-        expect(schema.properties).toEqual({});
-        expect(schema.additionalProperties).toBe(false);
-        continue;
-      }
       expect(serialized).not.toBe(PLACEHOLDER);
       const props = schema.properties as Record<string, unknown> | undefined;
       expect(props && Object.keys(props).length).toBeGreaterThan(0);

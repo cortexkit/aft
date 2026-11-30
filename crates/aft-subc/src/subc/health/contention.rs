@@ -22,6 +22,23 @@ pub(super) fn scheduler_contention_degraded(snapshot_age_ms: Option<u64>) -> boo
     snapshot_age_ms.is_none_or(contention_is_degraded)
 }
 
+pub(super) fn delivery_warning(
+    gap_health: &serde_json::Value,
+    watch_gap_unresolved: bool,
+    scheduler_busy: bool,
+) -> Option<String> {
+    if watch_gap_unresolved {
+        Some(format!(
+            "watch delivery is degraded: {}",
+            gap_health["reason"].as_str().unwrap_or("retry_overflow")
+        ))
+    } else if scheduler_busy {
+        Some(EXECUTOR_SCHEDULER_CONTENTION_DETAIL.to_string())
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RootContention {
     // Last successful snapshot for each current root, on the health cache

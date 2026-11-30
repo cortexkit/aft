@@ -12,6 +12,7 @@ struct Fixture {
     _env: Vec<Env>,
     _home: tempfile::TempDir,
     _guard: crate::test_env::GhShimStateGuard,
+    _config: crate::gh_shim::user_config::fixture::OptIn,
 }
 
 impl Fixture {
@@ -65,6 +66,7 @@ impl Fixture {
             _env: env,
             _home: home,
             _guard: guard,
+            _config: crate::gh_shim::user_config::fixture::OptIn::new(),
         }
     }
 

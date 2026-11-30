@@ -116,13 +116,19 @@ thread_local! {
     static CONCURRENT_PLAN_PAUSED: Cell<bool> = const { Cell::new(false) };
 }
 
-fn count_migration_write_transactions(sql: &str) {
+fn count_migration_write_transactions(event: rusqlite::trace::TraceEvent<'_>) {
+    let rusqlite::trace::TraceEvent::Stmt(_, sql) = event else {
+        return;
+    };
     if sql.starts_with("BEGIN IMMEDIATE") {
         MIGRATION_WRITE_TRANSACTIONS.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-fn pause_stale_plan_before_first_write(sql: &str) {
+fn pause_stale_plan_before_first_write(event: rusqlite::trace::TraceEvent<'_>) {
+    let rusqlite::trace::TraceEvent::Stmt(_, sql) = event else {
+        return;
+    };
     if !sql.starts_with("BEGIN IMMEDIATE") {
         return;
     }
@@ -140,7 +146,10 @@ fn pause_stale_plan_before_first_write(sql: &str) {
     });
 }
 
-fn pause_concurrent_plans_before_first_write(sql: &str) {
+fn pause_concurrent_plans_before_first_write(event: rusqlite::trace::TraceEvent<'_>) {
+    let rusqlite::trace::TraceEvent::Stmt(_, sql) = event else {
+        return;
+    };
     if !sql.starts_with("BEGIN IMMEDIATE") {
         return;
     }
@@ -205,12 +214,22 @@ fn migration_fast_path_avoids_writes_and_v8_runs_one_step_per_missing_version() 
     let mut current = Connection::open(&current_database).expect("open current connection");
     aft::db::apply_pragmas(&current).expect("apply current connection pragmas");
     MIGRATION_WRITE_TRANSACTIONS.store(0, Ordering::SeqCst);
-    current.trace(Some(count_migration_write_transactions));
+    current
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_migration_write_transactions),
+        )
+        .unwrap();
 
     aft::db::run_migrations(&mut current).expect("open current schema");
 
     assert_eq!(MIGRATION_WRITE_TRANSACTIONS.load(Ordering::SeqCst), 0);
-    current.trace(None);
+    current
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
 
     let v8_storage = tempfile::tempdir().expect("v8 temporary storage");
     let v8_database = v8_storage.path().join("aft.db");
@@ -218,7 +237,11 @@ fn migration_fast_path_avoids_writes_and_v8_runs_one_step_per_missing_version() 
     let mut v8 = Connection::open(&v8_database).expect("open v8 connection");
     aft::db::apply_pragmas(&v8).expect("apply v8 connection pragmas");
     MIGRATION_WRITE_TRANSACTIONS.store(0, Ordering::SeqCst);
-    v8.trace(Some(count_migration_write_transactions));
+    v8.trace_v2(
+        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(count_migration_write_transactions),
+    )
+    .unwrap();
 
     aft::db::run_migrations(&mut v8).expect("migrate v8 schema");
 
@@ -243,7 +266,11 @@ fn stale_planned_migrations_cannot_regress_the_schema_or_wedge_open() {
     let stale_opener = thread::spawn(move || {
         let mut conn = Connection::open(database_for_stale_opener).expect("open stale connection");
         aft::db::apply_pragmas(&conn).expect("apply stale connection pragmas");
-        conn.trace(Some(pause_stale_plan_before_first_write));
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(pause_stale_plan_before_first_write),
+        )
+        .unwrap();
         aft::db::run_migrations(&mut conn).map_err(|error| error.to_string())
     });
 
@@ -319,7 +346,11 @@ fn eight_concurrent_v8_openers_converge_on_the_fresh_v10_schema() {
             thread::spawn(move || {
                 let mut conn = Connection::open(database).expect("open concurrent connection");
                 aft::db::apply_pragmas(&conn).expect("apply concurrent connection pragmas");
-                conn.trace(Some(pause_concurrent_plans_before_first_write));
+                conn.trace_v2(
+                    rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                    Some(pause_concurrent_plans_before_first_write),
+                )
+                .unwrap();
                 aft::db::run_migrations(&mut conn).map_err(|error| error.to_string())
             })
         })

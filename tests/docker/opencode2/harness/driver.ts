@@ -1252,7 +1252,7 @@ function v1ExitExclusion(
  * from the model id, inside its own tool registry and before any plugin is
  * consulted: a GPT-5-shaped id gets apply_patch and loses edit and write, and
  * every other id gets edit and write and loses apply_patch. The harness drives
- * a mock model, so the V1 leg of an apply_patch row is offered a catalogue
+ * a mock model, so the V1 leg of a patch row is offered a catalogue
  * that cannot contain the tool under test, and the host refuses the scripted
  * call before the plugin is reached. Renaming the mock to earn apply_patch
  * would flip the same switch the other way and take edit and write off the V1

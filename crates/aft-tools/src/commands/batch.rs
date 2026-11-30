@@ -180,7 +180,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
         tool_policy,
         &path,
         &content,
-        &ctx.config(),
+        edit::WriteConfig::for_target(&ctx.config()),
         &req.params,
         &source,
         &observation,

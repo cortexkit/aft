@@ -228,7 +228,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
-    let scope = match grep_executor::resolve_grep_scope(
+    let (scope, missing_roots) = match grep_executor::resolve_partial_grep_scope(
         ctx,
         req.params.get("path"),
         max_results,
@@ -362,7 +362,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let mut body = serde_json::json!({
         "text": text,
-        "complete": scope_presence.is_some() && !result.walk_truncated
+        "complete": missing_roots.is_empty() && scope_presence.is_some() && !result.walk_truncated
             && (scope_has_files || empty_counts.is_some())
             && !result.scan_deadline_reached
             && result.skipped_foreign_mounts == 0
@@ -495,6 +495,29 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     crate::parent_search::attach_search_gaps(&mut body, parent_gaps);
     crate::context::confinement::disclose_denied(&mut body);
+    if !missing_roots.is_empty() {
+        let count = missing_roots.len();
+        let noun = if count == 1 { "path" } else { "paths" };
+        let normalize = crate::path_identity::normalize_path;
+        let root = normalize(&project_root);
+        let configured_root = ctx.config().project_root.as_deref().map(normalize);
+        let names = missing_roots
+            .iter()
+            .map(|missing| {
+                let missing = normalize(missing);
+                let display_root = configured_root
+                    .as_deref()
+                    .filter(|configured| missing.starts_with(configured))
+                    .unwrap_or(&root);
+                display_path(&missing, display_root)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = body["text"].as_str().unwrap_or_default();
+        body["text"] = serde_json::json!(format!(
+            "{text}\n\nSkipped {count} {noun} not found: {names}"
+        ));
+    }
 
     if let Some(mut envelope) = crate::list_surfaces::grep::build_grep_envelope(&body) {
         // `offset` is a knob only while this page has a next one: after the

@@ -40,6 +40,7 @@ from search_quality_lib import (
     mean_metrics,
     profile_requests,
     row_metrics,
+    search_params_block,
     sha256_file,
     split_rows_not_applicable,
     validate_profile_score,
@@ -369,17 +370,6 @@ def live_model_env() -> dict[str, str]:
     return {key: str(value) for key, value in env.items() if value}
 
 
-def _schema_block(text: str) -> str:
-    marker = "const SearchParams = Type.Object("
-    start = text.find(marker)
-    if start < 0:
-        raise InputFault("capability_schema_invalid:SearchParams")
-    end = text.find("\n);", start)
-    if end < 0:
-        raise InputFault("capability_schema_invalid:SearchParams")
-    return text[start:end]
-
-
 def load_capability(path: Path) -> JsonObject:
     raw = path.read_bytes()
     try:
@@ -387,8 +377,7 @@ def load_capability(path: Path) -> JsonObject:
     except json.JSONDecodeError:
         # Renderer and implementation edits do not change the tool's parameters.
         # Preserve schema text exactly apart from platform-specific line endings.
-        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        block = _schema_block(text)
+        block = search_params_block(raw)
         digest = hashlib.sha256(block.encode("utf-8")).hexdigest()
         offset_match = re.search(r"(?m)^\s*offset\s*:", block)
         declared = offset_match is not None

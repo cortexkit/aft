@@ -8,11 +8,22 @@ struct Daemon {
 
 impl Daemon {
     async fn start(root: &Path, ctx: &Arc<AppContext>, ops: &[&str], dispatch: DispatchFn) -> Self {
+        Self::start_with_ack(root, ctx, json!({"subc_ops": ops}), dispatch, false).await
+    }
+
+    async fn start_with_ack(
+        root: &Path,
+        ctx: &Arc<AppContext>,
+        ack: Value,
+        dispatch: DispatchFn,
+        manage_settings: bool,
+    ) -> Self {
         let executor = Arc::new(Executor::new());
         assert!(executor.register_actor(ProjectRootId::from_path(root).unwrap(), ctx.clone()));
         let (socket, module) = tokio::io::duplex(128 * 1024);
         let root = root.to_owned();
         let app = ctx.app().clone();
+        let startup_ctx = manage_settings.then(|| ctx.clone());
         let workers = executor.clone();
         let module = std::thread::Builder::new()
             .stack_size(MODULE_RUNTIME_STACK_BYTES)
@@ -22,7 +33,7 @@ impl Daemon {
                     .build()
                     .unwrap();
                 let (read, write) = tokio::io::split(module);
-                runtime.block_on(run_module_loop(
+                runtime.block_on(run_module_loop_with_task_scopes(
                     read,
                     write,
                     &root.join("missing-subc.json"),
@@ -34,8 +45,10 @@ impl Daemon {
                     MAX_FRAME_BODY_LEN as usize,
                     None,
                     &root.join("storage"),
+                    startup_ctx,
                     QuiescedLsp::ReapInBackground,
                     None,
+                    false,
                     None,
                     None,
                 ))
@@ -47,9 +60,7 @@ impl Daemon {
             executor,
         };
         assert_eq!(daemon.recv().await.header.ty, FrameType::Hello);
-        daemon
-            .send(FrameType::HelloAck, 0, HELLO_CORR, json!({"subc_ops": ops}))
-            .await;
+        daemon.send(FrameType::HelloAck, 0, HELLO_CORR, ack).await;
         daemon
     }
 
@@ -151,6 +162,49 @@ fn dispatch(request: RawRequest, ctx: &AppContext) -> Response {
         "bash" => crate::commands::bash::handle(&request, ctx),
         _ => panic!("unexpected tool dispatch: {}", request.command),
     }
+}
+
+#[tokio::test]
+async fn fleet_health_names_missing_daemon_settings_capability() {
+    let (_dir, root) = test_support::test_root("fleet-health-missing-capability");
+    let ctx = test_support::test_ctx();
+    let mut daemon = Daemon::start_with_ack(
+        root.as_path(),
+        &ctx,
+        json!({
+            "negotiated_ver": PROTOCOL_VERSION,
+            "subc_ops": ["catalog.update", "scope.watch", "scope.describe"],
+            "subc_capabilities": [],
+        }),
+        dispatch,
+        true,
+    )
+    .await;
+    daemon
+        .send(
+            FrameType::Request,
+            0,
+            1001,
+            json!(ModuleControlRequest::HealthCheck {}),
+        )
+        .await;
+    let frame = daemon.reply(0, 1001).await;
+    daemon.finish().await;
+
+    assert_eq!(frame.header.ty, FrameType::Response);
+    let report = serde_json::from_slice::<ModuleControlResponse>(&frame.body)
+        .unwrap()
+        .health_report()
+        .unwrap();
+    assert!(
+        report
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("config.gate"),
+        "health did not name the missing capability: {report:?}"
+    );
+    assert_eq!(report.status, HealthStatus::Degraded);
 }
 
 #[tokio::test]

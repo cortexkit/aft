@@ -23,6 +23,10 @@ pub mod output;
 pub mod persistence;
 pub mod process;
 pub(crate) mod pty_input;
+#[cfg(unix)]
+pub(crate) mod pty_launch_gate;
+#[cfg(all(test, unix))]
+mod pty_launch_gate_tests;
 pub mod pty_process;
 pub mod pty_runtime;
 pub mod registry;
@@ -1192,6 +1196,7 @@ impl TaskSlot {
 pub fn spawn_with_secrets(
     request_id: &str,
     session_id: &str,
+    worker_session: bool,
     command: &str,
     shell: BashShell,
     shell_path: PathBuf,
@@ -1244,6 +1249,17 @@ pub fn spawn_with_secrets(
     let mut env = env.unwrap_or_default();
     let config = ctx.config();
     let child_storage_root = self::storage_dir(config.storage_dir.as_deref());
+    // Windows has no native `yes`; only Unix workers get these shims.
+    #[cfg(not(unix))]
+    let _ = worker_session;
+    #[cfg(unix)]
+    let worker_shims = match worker_session
+        .then(|| crate::agent_child_env::worker_shell::install(&child_storage_root))
+        .transpose()
+    {
+        Ok(shims) => shims,
+        Err(error) => return Response::error(request_id, "child_environment_unavailable", error),
+    };
     // The ticket lets this command's `gh` shim relay bot writes for the
     // session that spawned it. Dropping it on any early return revokes it; a
     // spawned task's terminal transition revokes it after `bind_task`.
@@ -1277,6 +1293,10 @@ pub fn spawn_with_secrets(
             env,
             gh_shim_ticket.value(),
         )?;
+        #[cfg(unix)]
+        if let Some(shims) = worker_shims.as_ref() {
+            shims.prepend_path(env)?;
+        }
         let view = crate::gh_shim_speech::start_view::inject(
             gh_shim_ticket.value(),
             env,
@@ -1393,6 +1413,13 @@ pub fn spawn_with_secrets(
                         let _ = persistence::delete_resolved_task(&task);
                         return Response::error(request_id, "child_environment_unavailable", error);
                     }
+                }
+            }
+            if let Some(shims) = worker_shims.as_ref() {
+                if let Err(error) = shims.grant_execution(&mut plan) {
+                    plan.cleanup_unspawned();
+                    let _ = persistence::delete_resolved_task(&task);
+                    return Response::error(request_id, "sandbox_unavailable", error);
                 }
             }
             let root = project_root.as_deref().unwrap_or(&workdir);
@@ -1558,6 +1585,7 @@ pub fn spawn_with_secrets(
             compressed,
             project_root.clone(),
             config.bash.linux_scope,
+            worker_shims.as_ref(),
         )
     });
     #[cfg(not(unix))]
@@ -1714,6 +1742,7 @@ pub(crate) fn spawn(
     spawn_with_secrets(
         request_id,
         session_id,
+        false,
         command,
         shell,
         shell_path,

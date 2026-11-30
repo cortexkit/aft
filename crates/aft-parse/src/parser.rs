@@ -19,13 +19,17 @@ use crate::symbols::{Range, Symbol, SymbolKind, SymbolMatch};
 
 use self::nix::extract_nix_symbols;
 
+mod data_langs;
 mod file_language;
 mod freshness;
 pub use file_language::dynamic_language_for_extension;
 mod grammar_selection;
 mod navigation_symbols;
+mod parse_deadline;
+mod rust_macro_bodies;
 pub use grammar_selection::grammar_for;
-mod data_langs;
+pub use parse_deadline::parse_with_parser;
+use rust_macro_bodies::{parse_rust_macro_body, rust_token_tree_interior};
 pub mod dead_code_facts;
 pub use data_langs::json_document_value;
 mod nix;
@@ -1035,51 +1039,6 @@ pub fn luau_parse_deadline() -> std::time::Duration {
     #[cfg(not(feature = "test-hooks"))]
     let deadline = LUAU_PARSE_DEADLINE;
     deadline
-}
-
-/// One parsing boundary for fresh and reused dynamic-language parsers.
-pub fn parse_with_parser(
-    parser: &mut tree_sitter::Parser,
-    path: &Path,
-    source: &str,
-    lang: LangId,
-    old_tree: Option<&Tree>,
-) -> Result<Tree, AftError> {
-    let no_tree = || AftError::ParseError {
-        message: format!("tree-sitter parse returned None for {}", path.display()),
-    };
-    let Some(language) = crate::grammar::extractor_name(lang) else {
-        return parser.parse(source, old_tree).ok_or_else(no_tree);
-    };
-    let deadline =
-        crate::grammar::parse_deadline(language).expect("extractor has a parse deadline");
-    let start = std::time::Instant::now();
-    let mut expired = false;
-    // This bounds host parsing, but cannot interrupt one lex or scanner call
-    // that never returns: Tree-sitter exposes no Wasmtime store-budget hook.
-    // Built-in native grammars have the same single-call interruption gap.
-    let mut progress = |_: &tree_sitter::ParseState| {
-        if start.elapsed() >= deadline {
-            expired = true;
-            std::ops::ControlFlow::Break(())
-        } else {
-            std::ops::ControlFlow::Continue(())
-        }
-    };
-    let bytes = source.as_bytes();
-    let tree = parser.parse_with_options(
-        &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
-        old_tree,
-        Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
-    );
-    if expired || start.elapsed() >= deadline {
-        return Err(AftError::GrammarParseTimeout {
-            path: path.display().to_string(),
-            language: language.into(),
-            timeout_ms: deadline.as_millis().min(u64::MAX as u128) as u64,
-        });
-    }
-    tree.ok_or_else(no_tree)
 }
 
 /// A Wasm language must have a store attached before set_language can run it.
@@ -2268,11 +2227,15 @@ impl FileParser {
                 // same file a second time.
                 let (tree, lang) =
                     self.parse_with_source(path, &source, current_mtime, size, content_hash)?;
+                parse_deadline::check_work_deadline()?;
                 let symbols = navigation_symbols::extract(&source, tree, lang)?;
+                parse_deadline::check_work_deadline()?;
+                let modules = (lang == LangId::Rust)
+                    .then(|| Arc::new(rust_modules(tree.root_node(), &source)));
+                parse_deadline::check_work_deadline()?;
                 (
                     Arc::new(symbols),
-                    (lang == LangId::Rust)
-                        .then(|| Arc::new(rust_modules(tree.root_node(), &source))),
+                    modules,
                     Some(tree.root_node().has_error()),
                 )
             };
@@ -2345,7 +2308,18 @@ pub fn extract_symbols_from_tree_with<'tree>(
     lang: LangId,
     nav: impl Nav<'tree>,
 ) -> Result<Vec<Symbol>, AftError> {
-    let mut symbols = extract_symbols_from_tree_unbounded(source, tree, lang, nav)?;
+    extract_tree_symbols_with(source, tree, lang, nav, false)
+}
+
+pub(crate) fn extract_tree_symbols_with<'tree>(
+    source: &str,
+    tree: &'tree Tree,
+    lang: LangId,
+    nav: impl Nav<'tree>,
+    include_macro_definitions: bool,
+) -> Result<Vec<Symbol>, AftError> {
+    let mut symbols =
+        extract_symbols_from_tree_unbounded(source, tree, lang, nav, include_macro_definitions)?;
     for symbol in &mut symbols {
         if let Some(signature) = symbol.signature.as_mut() {
             truncate_signature(signature);
@@ -2373,11 +2347,16 @@ fn extract_symbols_from_tree_unbounded<'tree>(
     tree: &'tree Tree,
     lang: LangId,
     nav: impl Nav<'tree>,
+    include_macro_definitions: bool,
 ) -> Result<Vec<Symbol>, AftError> {
     let root = tree.root_node();
 
     if lang == LangId::Rust {
-        return extract_rs_symbols(source, &root, nav);
+        return if include_macro_definitions {
+            extract_rs_symbols_impl(source, root, nav, true)
+        } else {
+            extract_rs_symbols(source, &root, nav)
+        };
     }
     if lang == LangId::Html {
         return extract_html_symbols(source, &root);
@@ -3977,13 +3956,6 @@ fn split_rust_use_items(inner: &str) -> Vec<&str> {
     items
 }
 
-thread_local! {
-    // Macro bodies are parsed with included ranges; keeping that parser apart
-    // from the shared per-language parsers means a leftover range restriction
-    // can never leak into an ordinary whole-file parse.
-    static RUST_MACRO_BODY_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
-}
-
 /// Navigation includes trait members already known to the call graph without
 /// changing the parser table persisted in content records. Both stored and
 /// freshly parsed tables use the same ownership and duplicate checks.
@@ -4051,15 +4023,33 @@ fn extract_rs_symbols<'tree>(
     root: &Node<'tree>,
     nav: impl Nav<'tree>,
 ) -> Result<Vec<Symbol>, AftError> {
+    extract_rs_symbols_impl(source, *root, nav, false)
+}
+}
+
+fn extract_rs_symbols_impl<'tree>(
+    source: &str,
+    root: Node<'tree>,
+    nav: impl Nav<'tree>,
+    include_macro_definitions: bool,
+) -> Result<Vec<Symbol>, AftError> {
     let mut symbols = Vec::new();
     let mut macro_bodies = Vec::new();
-    extract_rs_symbols_from_root(source, *root, &mut symbols, &mut macro_bodies, nav);
+    extract_rs_symbols_from_root(
+        source,
+        root,
+        &mut symbols,
+        &mut macro_bodies,
+        nav,
+        include_macro_definitions,
+    );
 
     // Bodies found inside a macro body are queued on the same worklist rather
     // than handled by recursion, so deeply nested macros cannot exhaust the
     // call stack.
     let mut found_macro_symbols = false;
     while let Some(body) = macro_bodies.pop() {
+        parse_deadline::check_work_deadline()?;
         let Some(tree) = parse_rust_macro_body(source, body) else {
             continue;
         };
@@ -4070,6 +4060,7 @@ fn extract_rs_symbols<'tree>(
             &mut symbols,
             &mut macro_bodies,
             Direct,
+            include_macro_definitions,
         );
         found_macro_symbols |= symbols.len() > before;
     }
@@ -4081,53 +4072,6 @@ fn extract_rs_symbols<'tree>(
     }
     dedup_symbols(&mut symbols);
     Ok(symbols)
-}
-}
-
-/// The byte span strictly inside a token tree's delimiters, or `None` when the
-/// tree holds nothing but whitespace.
-fn rust_token_tree_interior(source: &str, token_tree: &Node) -> Option<tree_sitter::Range> {
-    let open = token_tree.child(0)?;
-    let last = u32::try_from(token_tree.child_count().checked_sub(1)?).ok()?;
-    let close = token_tree.child(last)?;
-    if open.id() == close.id() || !matches!(open.kind(), "{" | "(" | "[") {
-        return None;
-    }
-    let start_byte = open.end_byte();
-    let end_byte = close.start_byte();
-    if source.get(start_byte..end_byte)?.trim().is_empty() {
-        return None;
-    }
-    Some(tree_sitter::Range {
-        start_byte,
-        end_byte,
-        start_point: open.end_position(),
-        end_point: close.start_position(),
-    })
-}
-
-/// Parse one macro body as Rust items. The parse is restricted to the body's
-/// byte range of the original source, so it costs only the body's size and
-/// every node position already refers to the original file; line ranges and
-/// symbol text need no remapping. A body that does not parse cleanly (for
-/// example a template using `$(...)*` repetitions) yields `None` and
-/// contributes nothing.
-fn parse_rust_macro_body(source: &str, body: tree_sitter::Range) -> Option<Tree> {
-    RUST_MACRO_BODY_PARSER.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            let mut parser = Parser::new();
-            parser.set_language(&grammar_for(LangId::Rust).ok()?).ok()?;
-            *slot = Some(parser);
-        }
-        let parser = slot.as_mut()?;
-        parser.set_included_ranges(&[body]).ok()?;
-        let tree = parser.parse(source, None)?;
-        if tree.root_node().has_error() {
-            return None;
-        }
-        Some(tree)
-    })
 }
 
 fn rust_value_or_type_kind(kind: &str) -> Option<SymbolKind> {
@@ -4146,6 +4090,7 @@ fn extract_rs_symbols_from_root<'tree>(
     symbols: &mut Vec<Symbol>,
     macro_bodies: &mut Vec<tree_sitter::Range>,
     nav: impl Nav<'tree>,
+    include_macro_definitions: bool,
 ) {
     let lang = LangId::Rust;
     let is_pub = |node: &Node| -> bool {
@@ -4192,6 +4137,14 @@ fn extract_rs_symbols_from_root<'tree>(
     nav.walk(root, |node, kind| {
         match kind {
             "macro_definition" => {
+                if include_macro_definitions {
+                    if let Some(mut symbol) = item_symbol(node, SymbolKind::Macro) {
+                        symbol.signature = Some(format!("macro_rules! {}", symbol.name));
+                        symbol.scope_chain = rust_mod_scope_chain(&node, source, nav);
+                        symbol.parent = symbol.scope_chain.last().cloned();
+                        symbols.push(symbol);
+                    }
+                }
                 let mut rule_cursor = node.walk();
                 for rule in node.children(&mut rule_cursor) {
                     if rule.kind() != "macro_rule" {
@@ -8461,6 +8414,7 @@ fn collect_headings(source: &str, node: &Node, headings: &mut Vec<RawHeading>) {
 fn extract_md_symbols(source: &str, root: &Node) -> Result<Vec<Symbol>, AftError> {
     let mut raw_headings = Vec::new();
     collect_headings(source, root, &mut raw_headings);
+    parse_deadline::check_work_deadline()?;
 
     let mut symbols = Vec::new();
     let end_cols = source_line_end_cols(source);
@@ -8469,6 +8423,7 @@ fn extract_md_symbols(source: &str, root: &Node) -> Result<Vec<Symbol>, AftError
     let mut active_headings: Vec<Option<String>> = vec![None; 7];
 
     for i in 0..raw_headings.len() {
+        parse_deadline::check_work_deadline()?;
         let h = &raw_headings[i];
         let level = h.level as usize;
 

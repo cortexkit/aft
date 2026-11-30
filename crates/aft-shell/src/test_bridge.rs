@@ -326,12 +326,16 @@ pub fn remote_running(job_id: String) -> background::scoped_tasks::scoped_tasks_
 pub struct StoreWriteTicket(background::store_writes::Ticket);
 
 pub fn store_write_ticket(storage: &Path) -> StoreWriteTicket {
-    StoreWriteTicket(background::store_writes::Ticket::new(storage))
+    StoreWriteTicket(background::store_writes::Ticket::new(
+        storage,
+        "unscoped-task",
+        None,
+    ))
 }
 
 impl StoreWriteTicket {
     pub fn resolved(self) {
-        self.0.resolved();
+        self.0.written();
     }
 }
 
@@ -342,6 +346,14 @@ impl BgTask {
 }
 
 impl registry::BgTaskRegistry {
+    pub fn mirror_task_for_test(
+        &self,
+        paths: &persistence::TaskPaths,
+        metadata: &persistence::PersistedTask,
+    ) {
+        self.dual_write_task(paths, metadata);
+    }
+
     pub fn test_task(&self, task_id: &str) -> Option<std::sync::Arc<BgTask>> {
         self.task_for_test(task_id)
     }

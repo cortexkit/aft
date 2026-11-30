@@ -207,13 +207,12 @@ impl Peer {
 }
 
 fn tool(name: &str, args: Value, corr: u64) -> Value {
-    request(
-        name,
-        "head",
-        args,
-        &format!("key-{corr}"),
-        pin(name, CatalogPreset::Head, false, false, None),
-    )
+    let schema_pin = if name == "apply_patch" {
+        "tp1:apply_patch:fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548:1".into()
+    } else {
+        pin(name, CatalogPreset::Head, false, false, None)
+    };
+    request(name, "head", args, &format!("key-{corr}"), schema_pin)
 }
 
 fn worker_bind(channel: u16, pairing: &str, scope_ref: &str) -> Value {
@@ -506,7 +505,7 @@ fn every_remote_edit_spelling_requires_read_write() {
     for (name, canonical) in [
         ("write", "write"),
         ("edit", "edit"),
-        ("apply_patch", "apply_patch"),
+        ("patch", "apply_patch"),
         ("delete", "aft_delete"),
         ("move", "aft_move"),
         ("import", "aft_import"),
@@ -681,24 +680,28 @@ async fn remote_edit_and_scope_end_enforce_attributed_authority() {
             peer.call(0, 705, remote_bind(5, "pairing-A", &[HELD, RESULT, YIELD]))
                 .await,
         );
-        for (corr, args, code) in [
+        for (corr, args, code, message) in [
             (
                 780,
                 json!({"command":"exit 9", "background":true}),
                 "invalid_request",
+                "Remote shells can't run in the background.",
             ),
             (
                 781,
                 json!({"command":"exit 9", "pty":true}),
                 "invalid_request",
+                "'pty' isn't available for shells on another computer.",
             ),
             (
                 782,
                 json!({"command":"exit 9", "sandbox":"host"}),
                 "remote_tool_not_available",
+                "'sandbox' isn't available for shells on another computer.",
             ),
         ] {
-            refusal(peer.call(4, corr, tool("bash", args, corr)).await, code);
+            let error = refusal(peer.call(4, corr, tool("bash", args, corr)).await, code);
+            assert_eq!(error.message, message);
         }
         let runon = request(
             "bash",
@@ -707,7 +710,11 @@ async fn remote_edit_and_scope_end_enforce_attributed_authority() {
             "forbidden-runon",
             pin("bash", CatalogPreset::Head, true, false, None),
         );
-        refusal(peer.call(4, 783, runon).await, "remote_tool_not_available");
+        let error = refusal(peer.call(4, 783, runon).await, "remote_tool_not_available");
+        assert_eq!(
+            error.message,
+            "'runon' isn't available for shells on another computer."
+        );
         #[cfg(target_os = "linux")]
         {
             std::os::unix::fs::symlink(storage.path(), root.as_path().join("outside-link"))
@@ -889,6 +896,18 @@ async fn remote_edit_and_scope_end_enforce_attributed_authority() {
         assert_eq!(
             std::fs::read_to_string(root.as_path().join("inside.txt")).unwrap(),
             "inside\n"
+        );
+        reply(peer.call(3, 731, tool("patch", json!({"patchText":"*** Begin Patch\n*** Add File: canonical.txt\n+canonical\n*** End Patch"}), 731)).await);
+        assert_eq!(
+            std::fs::read_to_string(root.as_path().join("canonical.txt")).unwrap(),
+            "canonical\n"
+        );
+        let dispatched_patch_calls: u32 = db.lock().unwrap().query_row(
+            "SELECT count(*) FROM remote_tool_audit WHERE pairing_id='pairing-saved' AND tool='patch' AND mode='read_write' AND decision='saved_grant'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(
+            dispatched_patch_calls, 2,
+            "both wire names must audit as patch"
         );
         reply(
             peer.call(

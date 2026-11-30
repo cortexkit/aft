@@ -18,16 +18,15 @@ use super::{legacy_file_path_digests, served_tools, CallerRole, CatalogPreset, S
 const PUBLISH_TOOL_VERSIONS: bool = true;
 const INITIAL: ToolVersion = ToolVersion::new(1, 0, 0);
 const VERSIONS: &[(&str, ToolVersion)] = &[
-    ("apply_patch", INITIAL),
     ("ast_replace", INITIAL),
     ("ast_search", INITIAL),
-    ("bash", ToolVersion::new(1, 1, 0)),
+    ("bash", ToolVersion::new(1, 3, 0)),
     ("bash_kill", INITIAL),
     ("bash_status", INITIAL),
     ("bash_watch", INITIAL),
     ("bash_write", INITIAL),
     ("callgraph", INITIAL),
-    ("conflicts", INITIAL),
+    ("conflicts", ToolVersion::new(1, 1, 0)),
     ("delete", INITIAL),
     ("edit", INITIAL),
     ("glob", INITIAL),
@@ -36,11 +35,11 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("inspect", INITIAL),
     ("move", INITIAL),
     ("outline", ToolVersion::new(1, 1, 0)),
+    ("patch", INITIAL),
     ("powershell", INITIAL),
     ("read", INITIAL),
     ("safety", INITIAL),
-    ("search", INITIAL),
-    ("status", INITIAL),
+    ("search", ToolVersion::new(1, 2, 0)),
     ("write", INITIAL),
     ("zoom", INITIAL),
 ];
@@ -53,6 +52,34 @@ static SHIPPED: LazyLock<BTreeMap<String, u64>> = LazyLock::new(|| {
 
 pub(in crate::subc) fn shipped_major(pin: &str) -> Option<u64> {
     SHIPPED.get(pin).copied()
+}
+
+pub(super) fn accepts_retired_status_pin(call: &ToolCallRequest) -> bool {
+    if call.name != "status" {
+        return false;
+    }
+    let Some(encoded) = call.schema_pin.as_deref() else {
+        return false;
+    };
+    match VersionedSchemaPin::parse(encoded) {
+        Ok(VersionedSchemaPin::Tp1(pin)) if pin.tool == "status" => {
+            shipped_major(encoded) == Some(1)
+        }
+        Ok(VersionedSchemaPin::Tp2(pin)) if pin.tool == "status" && pin.major == 1 => {
+            // Status was published with one schema and semantics version 1.
+            SchemaPin::new("status", pin.schema_digest, 1)
+                .encode()
+                .is_ok_and(|legacy| shipped_major(&legacy) == Some(pin.major))
+        }
+        _ => false,
+    }
+}
+
+fn legacy_admission_major(pin: &str) -> Option<u64> {
+    shipped_major(pin).or_else(|| {
+        let old_patch = rename_pin(pin, "patch", "apply_patch")?;
+        shipped_major(&old_patch)
+    })
 }
 
 /// Current schemas across presets, including schemas offered only on some routes.
@@ -200,7 +227,9 @@ pub(super) fn admit_pin(
                     && call.name == "edit"
                     && pin.schema_digest
                         == super::RUNNER_HEAD_TOOLS.hashline_edit.catalog.schema_digest);
-            match shipped_major(encoded).filter(|_| !other_grammar) {
+            // Admission has normalized the name, but the old tool's
+            // shipped pins remain the source of truth for their major.
+            match legacy_admission_major(encoded).filter(|_| !other_grammar) {
                 Some(major) => major,
                 None => {
                     return Err(legacy_refusal(

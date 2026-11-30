@@ -2,9 +2,8 @@
 //!
 //! The engine renders reply text that tells the agent which tool to call next
 //! ("Prefer `read` tool over bash.", "use apply_patch for this destructive
-//! change"). Most hosts register those two tools as `bash` and `apply_patch`,
-//! but OpenCode 2 registers them as `shell` and `patch`, the names its own
-//! timeline renders natively.
+//! change"). Runners use `bash` and `patch`. OpenCode 1 uses `bash` and
+//! `apply_patch`; OpenCode 2 uses `shell` and `patch` for its native timeline.
 //!
 //! The names belong to the caller, not to the project: one engine process (the
 //! subc daemon's module, or a standalone bridge) serves every head and session
@@ -58,6 +57,14 @@ fn valid_tool_name(name: &str) -> bool {
 pub const HOST_TOOL_NAMES_FIELD: &str = "host_tool_names";
 
 impl HostToolNames {
+    /// Tool names on versioned runner routes, regardless of the caller's pin.
+    pub fn runner() -> Self {
+        Self {
+            apply_patch: "patch".into(),
+            ..Self::default()
+        }
+    }
+
     /// Parse the `host_tool_names` envelope field of one request.
     ///
     /// Absent means the default names. The field is an object whose keys are
@@ -132,6 +139,7 @@ pub fn supports_tool(bare_name: &str) -> bool {
             | "read"
             | "write"
             | "edit"
+            | "patch"
             | "apply_patch"
             | "grep"
             | "glob"
@@ -259,7 +267,7 @@ use subc_protocol::manifest::ExecutionMode;
 /// classification when their operation is explicitly read-only.
 pub fn tool_execution_mode(name: &str) -> ExecutionMode {
     match crate::tool_gate::canonical_tool_name(name).unwrap_or(name) {
-        "bash" | "powershell" | "write" | "edit" | "apply_patch" | "ast_grep_replace"
+        "bash" | "powershell" | "write" | "edit" | "patch" | "apply_patch" | "ast_grep_replace"
         | "aft_delete" | "aft_move" | "aft_import" | "aft_safety" | "bash_kill" | "bash_write" => {
             ExecutionMode::Mutating
         }

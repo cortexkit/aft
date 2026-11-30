@@ -177,35 +177,6 @@ fn run_migration_after_repair_hook_for_tests(storage_dir: &Path) {
 #[cfg(test)]
 type NamespaceWaitHook = Box<dyn FnOnce() + Send>;
 
-/// Test seam run when a waiting namespace acquisition finds the namespace
-/// busy, immediately before it blocks. Keyed by storage directory so parallel
-/// tests do not observe each other's waits.
-#[cfg(test)]
-static BEFORE_NAMESPACE_WAIT_HOOKS: LazyLock<Mutex<HashMap<PathBuf, NamespaceWaitHook>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-#[cfg(test)]
-fn set_before_namespace_wait_hook_for_tests(
-    storage_dir: &Path,
-    hook: impl FnOnce() + Send + 'static,
-) {
-    BEFORE_NAMESPACE_WAIT_HOOKS
-        .lock()
-        .unwrap()
-        .insert(storage_dir.to_path_buf(), Box::new(hook));
-}
-
-#[cfg(test)]
-fn run_before_namespace_wait_hook_for_tests(storage_dir: &Path) {
-    let hook = BEFORE_NAMESPACE_WAIT_HOOKS
-        .lock()
-        .unwrap()
-        .remove(storage_dir);
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
 /// Test seam run while the default-session snapshot check holds the namespace
 /// shared, after it has looked in the harness backup directory and before it
 /// looks in the root one. Keyed by storage directory.
@@ -6823,6 +6794,8 @@ const NAMESPACE_WAIT_REPLY_MARGIN: Duration = Duration::from_millis(500);
 /// first.
 fn namespace_wait_deadline() -> Instant {
     let now = Instant::now();
+    #[cfg(test)]
+    let now = tests::namespace_wait_now(now);
     let capped = now + NAMESPACE_WAIT_CAP;
     match crate::bounded_io::current() {
         Some(budget) => budget
@@ -6887,6 +6860,8 @@ fn lock_backup_namespace_inner(
             return Ok(None);
         };
         let now = Instant::now();
+        #[cfg(test)]
+        let now = tests::namespace_wait_now(now);
         if now >= deadline {
             if announce_wait {
                 crate::slog_warn!(
@@ -6905,8 +6880,11 @@ fn lock_backup_namespace_inner(
                 );
             }
             #[cfg(test)]
-            run_before_namespace_wait_hook_for_tests(storage);
+            tests::run_before_namespace_wait_hook_for_tests(storage);
         }
+        #[cfg(test)]
+        tests::namespace_wait_sleep(pause.min(deadline - now));
+        #[cfg(not(test))]
         std::thread::sleep(pause.min(deadline - now));
         pause = (pause * 2).min(Duration::from_millis(50));
     }
@@ -8038,7 +8016,12 @@ mod tests {
     static MIRROR_SQL_TRACE: LazyLock<Mutex<Vec<String>>> =
         LazyLock::new(|| Mutex::new(Vec::new()));
 
-    fn capture_mirror_sql(sql: &str) {
+    fn capture_mirror_sql(event: rusqlite::trace::TraceEvent<'_>) {
+        let rusqlite::trace::TraceEvent::Stmt(stmt, sql) = event else {
+            return;
+        };
+        let expanded = stmt.expanded_sql();
+        let sql = expanded.as_deref().unwrap_or(sql);
         MIRROR_SQL_TRACE.lock().unwrap().push(sql.to_string());
     }
 
@@ -8402,12 +8385,26 @@ mod tests {
         }
 
         MIRROR_SQL_TRACE.lock().unwrap().clear();
-        shared.lock().unwrap().trace(Some(capture_mirror_sql));
+        shared
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(capture_mirror_sql),
+            )
+            .unwrap();
         fs::write(&file, "version-4").unwrap();
         store
             .snapshot(DB_MIRROR_SESSION, &file, "measured append")
             .unwrap();
-        shared.lock().unwrap().trace(None);
+        shared
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
 
         let traced = MIRROR_SQL_TRACE.lock().unwrap().clone();
         let dml = traced
@@ -9039,20 +9036,18 @@ mod tests {
 
         let next = project.path().join("next-edit.txt");
         fs::write(&next, b"another edit").unwrap();
-        let started = Instant::now();
+        let sleeps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (result, logs) = crate::logging::capture_log_lines(|| {
+            let _observer = crate::fs_lock::observe_retry_sleeps_for_test(Arc::clone(&sleeps));
             store.snapshot("next-edit", &next, "snapshot while cleanup is busy")
         });
-        let elapsed = started.elapsed();
         drop(held);
-        result.unwrap();
-        // The cleanup lock is held for the whole call, so a retry that waited
-        // for it would spend the full cleanup allowance. Comparing against the
-        // allowance rather than a fixed small bound keeps a slow disk (Windows
-        // CI took 824 ms for the snapshot's own writes) from failing it.
-        assert!(
-            elapsed < ROLLBACK_CLEANUP_ALLOWANCE,
-            "snapshot waited for queued cleanup: {elapsed:?}"
+        assert!(result.unwrap().is_some());
+        // Count waits for the filesystem lock, not time spent doing disk I/O.
+        assert_eq!(
+            sleeps.load(Ordering::SeqCst),
+            0,
+            "snapshot waited for queued cleanup: {logs:?}"
         );
         assert_eq!(store.pending_discards.len(), 1);
         assert_eq!(store.history(session, &path).len(), 2);
@@ -9063,7 +9058,8 @@ mod tests {
         );
         assert!(
             logs.iter().any(|line| line.starts_with("DEBUG ")
-                && line.contains("operation backup cleanup incomplete")),
+                && line.contains("operation backup cleanup incomplete")
+                && line.contains("timed out acquiring filesystem lock")),
             "{logs:?}"
         );
         assert_eq!(store.restore_last_operation(session).unwrap().op_id, "good");
@@ -10224,6 +10220,31 @@ mod tests {
         (store, project, path, key, root_entry)
     }
 
+    /// Runs when a waiting acquisition first finds the namespace busy. The
+    /// storage-directory key keeps parallel fixtures from sharing the hook.
+    static BEFORE_NAMESPACE_WAIT_HOOKS: LazyLock<Mutex<HashMap<PathBuf, NamespaceWaitHook>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn set_before_namespace_wait_hook_for_tests(
+        storage_dir: &Path,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        BEFORE_NAMESPACE_WAIT_HOOKS
+            .lock()
+            .unwrap()
+            .insert(storage_dir.to_path_buf(), Box::new(hook));
+    }
+
+    pub(super) fn run_before_namespace_wait_hook_for_tests(storage_dir: &Path) {
+        let hook = BEFORE_NAMESPACE_WAIT_HOOKS
+            .lock()
+            .unwrap()
+            .remove(storage_dir);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Another holder of the backup namespace, taken between root repair and
     /// the flat migration, as a concurrent backup operation can. It lets go when `release`
     /// is sent, or after a 10 s backstop so a test that never releases it
@@ -10300,28 +10321,83 @@ mod tests {
         assert!(store.history(DEFAULT_SESSION_ID, &path).is_empty());
     }
 
-    /// Run an undo while the namespace holder never lets go (until its 10 s
-    /// backstop), and return the undo's result and how long it took.
-    fn undo_against_held_namespace(
+    thread_local! {
+        static NAMESPACE_WAIT_CLOCK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn namespace_wait_now(real_now: Instant) -> Instant {
+        NAMESPACE_WAIT_CLOCK.get().unwrap_or(real_now)
+    }
+
+    pub(super) fn namespace_wait_sleep(delay: Duration) {
+        match NAMESPACE_WAIT_CLOCK.get() {
+            Some(now) => NAMESPACE_WAIT_CLOCK.set(Some(now + delay)),
+            None => std::thread::sleep(delay),
+        }
+    }
+
+    fn with_namespace_wait_clock<T>(now: Instant, run: impl FnOnce() -> T) -> (T, Instant) {
+        struct ResetClock;
+        impl Drop for ResetClock {
+            fn drop(&mut self) {
+                NAMESPACE_WAIT_CLOCK.set(None);
+            }
+        }
+
+        assert!(NAMESPACE_WAIT_CLOCK.replace(Some(now)).is_none());
+        let _reset = ResetClock;
+        (run(), NAMESPACE_WAIT_CLOCK.get().unwrap())
+    }
+
+    const UNDO_TIME_BEFORE_WAIT: Duration = Duration::from_millis(200);
+
+    fn assert_undo_against_held_namespace(
         budget: Option<Duration>,
-    ) -> (Result<(BackupEntry, Option<String>), AftError>, Duration) {
+        expected_deadline_from_start: Duration,
+    ) {
         let storage = tempfile::tempdir().unwrap();
         let (mut store, _project, path, _key, root_entry) =
             legacy_root_history_fixture(storage.path());
-        let holder = NamespaceHolderAfterRepair::install(storage.path());
-        let budget = budget.map(crate::bounded_io::Budget::after);
-        let started = Instant::now();
-        let restored = crate::bounded_io::with_budget(budget, || {
-            store.restore_latest(DEFAULT_SESSION_ID, &path)
+        let held_namespace = Arc::new(Mutex::new(None));
+        let lock_slot = Arc::clone(&held_namespace);
+        let storage_path = storage.path().to_path_buf();
+        set_migration_after_repair_hook_for_tests(storage.path(), move || {
+            *lock_slot.lock().unwrap() =
+                Some(backup_namespace_gate(&storage_path, None).unwrap().unwrap());
         });
-        let elapsed = started.elapsed();
-        holder.release_and_join();
+
+        let request_start = Instant::now();
+        let budget = budget.map(|duration| {
+            let mut budget = crate::bounded_io::Budget::after(duration);
+            budget.deadline = request_start + duration;
+            budget
+        });
+        // Spend part of the request before the wait; only namespace polling
+        // advances the clock after that, regardless of filesystem or runner latency.
+        let (restored, wait_finished) =
+            with_namespace_wait_clock(request_start + UNDO_TIME_BEFORE_WAIT, || {
+                crate::bounded_io::with_budget(budget, || {
+                    store.restore_latest(DEFAULT_SESSION_ID, &path)
+                })
+            });
+        assert_busy_namespace_undo_error(&restored);
+        assert_eq!(
+            wait_finished,
+            request_start + expected_deadline_from_start,
+            "undo must stop waiting at the namespace deadline"
+        );
+        drop(
+            held_namespace
+                .lock()
+                .unwrap()
+                .take()
+                .expect("maintenance ran the migration hook"),
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), "current content");
         assert!(
             !root_entry.exists(),
             "root repair ran before the namespace was taken"
         );
-        (restored, elapsed)
     }
 
     fn assert_busy_namespace_undo_error(
@@ -10340,42 +10416,20 @@ mod tests {
 
     #[test]
     fn default_session_undo_stops_waiting_for_busy_namespace_at_fixed_cap() {
-        let (restored, elapsed) = undo_against_held_namespace(None);
-        assert_busy_namespace_undo_error(&restored);
-        assert!(
-            elapsed >= NAMESPACE_WAIT_CAP && elapsed < NAMESPACE_WAIT_CAP + Duration::from_secs(3),
-            "outside a request the undo waits for the fixed cap, took {elapsed:?}"
-        );
+        assert_undo_against_held_namespace(None, UNDO_TIME_BEFORE_WAIT + NAMESPACE_WAIT_CAP);
     }
 
     #[test]
     fn default_session_undo_stops_waiting_for_busy_namespace_within_request_budget() {
         let budget = Duration::from_millis(1_500);
-        let (restored, elapsed) = undo_against_held_namespace(Some(budget));
-        assert_busy_namespace_undo_error(&restored);
-        assert!(
-            elapsed < budget,
-            "the undo must answer within the request budget, took {elapsed:?}"
-        );
-        assert!(
-            elapsed >= budget - NAMESPACE_WAIT_REPLY_MARGIN - Duration::from_millis(100),
-            "the undo waits until the budget less the reply margin, took {elapsed:?}"
-        );
+        assert_undo_against_held_namespace(Some(budget), budget - NAMESPACE_WAIT_REPLY_MARGIN);
     }
 
     #[test]
     fn default_session_undo_waits_no_longer_than_fixed_cap_under_long_request_budget() {
-        // A budget well past the cap: the cap, not the budget, must end the
-        // wait. Its deadline less the reply margin (7.5 s) stays short of the
-        // holder's 10 s backstop, so an uncapped wait still ends in the busy
-        // error, only later.
-        let budget = Duration::from_secs(8);
-        let (restored, elapsed) = undo_against_held_namespace(Some(budget));
-        assert_busy_namespace_undo_error(&restored);
-        assert!(
-            elapsed >= NAMESPACE_WAIT_CAP
-                && elapsed < NAMESPACE_WAIT_CAP + Duration::from_millis(1_500),
-            "a long request budget must not stretch the wait past the fixed cap, took {elapsed:?}"
+        assert_undo_against_held_namespace(
+            Some(Duration::from_secs(8)),
+            UNDO_TIME_BEFORE_WAIT + NAMESPACE_WAIT_CAP,
         );
     }
 

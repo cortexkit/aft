@@ -5,7 +5,7 @@ use subc_protocol::session::{HealthReport, HealthStatus, MODULE_CONTROL_OP_HEALT
 /// control failure.
 const FIRST_VIEW_RETRY_MIN: Duration = Duration::from_secs(1);
 const FIRST_VIEW_RETRY_MAX: Duration = Duration::from_secs(30);
-const PROJECT_SETTINGS_CAPABILITY: &str = "config.settings.projects/v1";
+pub(in crate::subc) const PROJECT_SETTINGS_CAPABILITY: &str = "config.settings.projects/v1";
 
 pub(in crate::subc) struct LegacySettings {
     _watch: Option<crate::config_live::ConfigFileWatch>,

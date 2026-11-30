@@ -1093,6 +1093,101 @@ fn case_insensitive_unicode_regex_agrees_between_indexed_and_fallback_grep() {
 }
 
 #[test]
+fn grep_tool_call_searches_existing_roots_when_another_is_missing() {
+    let project = setup_project(&[("src/hit.ts", "needle\n")]);
+    let mut aft = AftProcess::spawn();
+    let configured = send(
+        &mut aft,
+        json!({
+            "id": "configure",
+            "command": "configure",
+            "harness": "runner",
+            "project_root": project.path(),
+        }),
+    );
+    assert_eq!(configured["success"], true, "{configured}");
+
+    let response = send(
+        &mut aft,
+        json!({
+            "id": "new-wire",
+            "command": "tool_call",
+            "name": "grep",
+            "arguments": {
+                "pattern": "needle",
+                "path": [project.path().join("src"), project.path().join("missing-dir")],
+            },
+        }),
+    );
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["total_matches"], 1, "{response}");
+    assert_eq!(response["complete"], false, "{response}");
+    assert_eq!(
+        response["matches"][0]["file"],
+        canonical_path_string(&project.path().join("src/hit.ts"))
+    );
+    assert_eq!(response["matches"][0]["line"], 1);
+    let text = response["text"].as_str().expect("rendered grep response");
+    assert!(
+        text.lines()
+            .any(|line| line == "Skipped 1 path not found: missing-dir"),
+        "{text}"
+    );
+
+    let direct = send(
+        &mut aft,
+        json!({
+            "id": "direct-array",
+            "command": "grep",
+            "pattern": "needle",
+            "path": ["missing-first", "src", "missing-last"],
+        }),
+    );
+    assert_eq!(direct["success"], true, "{direct}");
+    assert_eq!(direct["total_matches"], 1, "{direct}");
+    assert_eq!(direct["complete"], false, "{direct}");
+    assert!(
+        direct["text"]
+            .as_str()
+            .expect("rendered grep response")
+            .lines()
+            .any(|line| line == "Skipped 2 paths not found: missing-first, missing-last"),
+        "{direct}"
+    );
+
+    let raw_string = send(
+        &mut aft,
+        json!({
+            "id": "direct-string",
+            "command": "grep",
+            "pattern": "needle",
+            "path": "src missing-dir",
+        }),
+    );
+    assert_eq!(raw_string["success"], false, "{raw_string}");
+    assert_eq!(raw_string["code"], "path_not_found", "{raw_string}");
+
+    for path in [
+        json!("missing-dir"),
+        json!(["missing-dir"]),
+        json!(["missing-dir", "also-missing"]),
+    ] {
+        let refused = send(
+            &mut aft,
+            json!({
+                "id": "missing-only",
+                "command": "tool_call",
+                "name": "grep",
+                "arguments": {"pattern": "needle", "path": path},
+            }),
+        );
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(refused["code"], "path_not_found", "{refused}");
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn tool_call_grep_case_is_honored_in_index_and_walk() {
     let project = setup_project(&[("src/cases.txt", "CaseNeedle\nCASENEEDLE\n")]);
     let request = |case_sensitive: Option<Value>| {

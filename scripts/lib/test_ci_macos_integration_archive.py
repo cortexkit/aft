@@ -52,6 +52,23 @@ class MacOSIntegrationArchiveTests(unittest.TestCase):
         data["packages"][0]["targets"].append({"name": "new_suite", "kind": ["test"]})
         self.assertIn("new_suite", plan.integration_targets(data))
 
+    def test_targets_whose_required_features_are_off_are_skipped(self):
+        data = metadata()
+        package = data["packages"][0]
+        package["features"] = {
+            "default": ["base"], "base": [], "test-hooks": ["hooks-inner", "dep:x"],
+            "hooks-inner": [], "census": ["other/census"], "wasm-grammars": [],
+        }
+        package["targets"] += [
+            {"name": "census", "kind": ["test"], "required-features": ["census"]},
+            {"name": "hooked", "kind": ["test"], "required-features": ["test-hooks", "hooks-inner"]},
+            {"name": "defaulted", "kind": ["test"], "required-features": ["base", "wasm-grammars"]},
+        ]
+        selected = plan.integration_targets(data)
+        self.assertNotIn("census", selected)
+        self.assertIn("hooked", selected)
+        self.assertIn("defaulted", selected)
+
     def test_empty_or_invalid_plans_fail_instead_of_archiving_nothing(self):
         with self.assertRaisesRegex(ValueError, "no enabled"):
             plan.integration_targets({"workspace_members": [], "packages": []})

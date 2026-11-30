@@ -2,6 +2,7 @@
 //! even if their session never binds a route after the provider restarts.
 
 use super::*;
+use aft_base::private_storage::sqlite_integer::bind_usize;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Session {
@@ -119,7 +120,7 @@ fn sessions(
                         cursor.2,
                         cursor.3,
                         cursor.4,
-                        RECOVERY_CHUNK
+                        bind_usize(RECOVERY_CHUNK)?
                     ],
                     |row| {
                         Ok((
@@ -172,16 +173,19 @@ fn sessions(
                 };
                 let mut stmt = conn.prepare(sql)?;
                 let rows = stmt
-                    .query_map(params![cursor.0, cursor.1, RECOVERY_CHUNK], |row| {
-                        Ok((
-                            row.get::<_, Option<i64>>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, Option<String>>(4)?,
-                            row.get::<_, bool>(5)?,
-                        ))
-                    })?
+                    .query_map(
+                        params![cursor.0, cursor.1, bind_usize(RECOVERY_CHUNK)?],
+                        |row| {
+                            Ok((
+                                row.get::<_, Option<i64>>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, Option<String>>(4)?,
+                                row.get::<_, bool>(5)?,
+                            ))
+                        },
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>();
                 rows
             })?;
@@ -201,15 +205,18 @@ fn sessions(
                             WHERE task_id=?1 AND (harness,session_id)>(?2,?3)
                             ORDER BY harness,session_id LIMIT ?4",
                         )?
-                        .query_map(params![task, owner.0, owner.1, RECOVERY_CHUNK], |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, String>(2)?,
-                                row.get::<_, String>(3)?,
-                                row.get::<_, String>(4)?,
-                            ))
-                        })?
+                        .query_map(
+                            params![task, owner.0, owner.1, bind_usize(RECOVERY_CHUNK)?],
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                    row.get::<_, String>(3)?,
+                                    row.get::<_, String>(4)?,
+                                ))
+                            },
+                        )?
                         .collect::<rusqlite::Result<Vec<_>>>()
                     })?;
                     if rows.is_empty() {
@@ -927,7 +934,14 @@ pub(crate) mod tests {
                 .prepare(&format!("EXPLAIN QUERY PLAN {RUNNER_PAGE}"))
                 .unwrap()
                 .query_map(
-                    rusqlite::params!["", "", i64::MIN, "", i64::MIN, RECOVERY_CHUNK],
+                    rusqlite::params![
+                        "",
+                        "",
+                        i64::MIN,
+                        "",
+                        i64::MIN,
+                        bind_usize(RECOVERY_CHUNK).unwrap()
+                    ],
                     |row| row.get::<_, String>(3),
                 )
                 .unwrap()

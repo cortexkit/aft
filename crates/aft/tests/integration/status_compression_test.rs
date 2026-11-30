@@ -12,7 +12,12 @@ use tempfile::tempdir;
 
 static STATUS_SQL_TRACE: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-fn capture_status_sql(sql: &str) {
+fn capture_status_sql(event: rusqlite::trace::TraceEvent<'_>) {
+    let rusqlite::trace::TraceEvent::Stmt(stmt, sql) = event else {
+        return;
+    };
+    let expanded = stmt.expanded_sql();
+    let sql = expanded.as_deref().unwrap_or(sql);
     STATUS_SQL_TRACE
         .lock()
         .expect("status SQL trace lock")
@@ -237,9 +242,19 @@ fn warm_status_snapshot_does_not_rescan_compression_aggregates() {
         .clear();
     conn.lock()
         .expect("DB lock")
-        .trace(Some(capture_status_sql));
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(capture_status_sql),
+        )
+        .unwrap();
     let status = ctx.build_status_snapshot_for_session("session-a");
-    conn.lock().expect("DB lock").trace(None);
+    conn.lock()
+        .expect("DB lock")
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
 
     assert_eq!(status["compression"]["project"]["events"], 1);
     let traced = STATUS_SQL_TRACE

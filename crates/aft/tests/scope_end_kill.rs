@@ -1451,7 +1451,7 @@ async fn explicit_cancel_kills_while_keyless_and_legacy_create_no_ledger_rows() 
     let conn = rusqlite::Connection::open(database(&root).unwrap()).unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM call_ledger", [], |row| row
-            .get::<_, usize>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         0
     );
@@ -1554,6 +1554,13 @@ async fn connection_loss_preserves_pin_until_delayed_sandbox_and_shim_run() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("module");
     std::fs::create_dir_all(&root).unwrap();
+    let user_config_dir = root.join("config/cortexkit");
+    std::fs::create_dir_all(&user_config_dir).unwrap();
+    std::fs::write(
+        user_config_dir.join("aft.jsonc"),
+        br#"{"github":{"shim":true}}"#,
+    )
+    .unwrap();
     std::fs::write(root.join("hold-sandbox-start"), b"hold").unwrap();
     let mut daemon = Daemon::spawn(&root, &["scope.describe"]).await;
     // Broca is admitted for observation. Select strict explicitly so the head

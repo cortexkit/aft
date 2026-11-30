@@ -24,7 +24,7 @@
   ],
   "files_list_envelope": {
     "causes": ["walk", "cap"],
-    "narrow": ["path"],
+    "narrow": ["path", "pattern"],
     "reason": "walk",
     "shown": 5,
     "total": {

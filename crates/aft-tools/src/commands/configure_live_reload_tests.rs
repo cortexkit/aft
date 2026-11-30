@@ -74,6 +74,46 @@ impl Fixture {
 }
 
 #[test]
+fn format_outside_root_local_reload_publishes_only_accepted_user_settings() {
+    let fixture = Fixture::new(
+        r#"{"format_on_edit":false,"formatter":{"typescript":"prettier"}}"#,
+        Some(r#"{"format_on_edit":true,"formatter":{"typescript":"biome"}}"#),
+    );
+    let before = fixture.ctx.config();
+    assert!(before.format_on_edit);
+    assert!(!before.user_formatting.format_on_edit);
+    assert_eq!(before.user_formatting.formatter["typescript"], "prettier");
+
+    write(
+        &fixture.user_path,
+        r#"{"harnesses":{"opencode":{"format_on_edit":true,"formatter":{"typescript":"oxfmt"}}}}"#,
+    );
+    assert!(matches!(fixture.reload(), ReloadOutcome::Reloaded { .. }));
+    let reloaded = fixture.ctx.config();
+    assert!(reloaded.format_on_edit);
+    assert_eq!(reloaded.formatter["typescript"], "biome");
+    assert!(reloaded.user_formatting.format_on_edit);
+    assert_eq!(reloaded.user_formatting.formatter["typescript"], "oxfmt");
+
+    write(&fixture.user_path, r#"{"format_on_edit": false,"#);
+    assert!(matches!(fixture.reload(), ReloadOutcome::Kept { .. }));
+    assert_eq!(
+        fixture.ctx.config().user_formatting,
+        reloaded.user_formatting
+    );
+
+    write(
+        &fixture.user_path,
+        r#"{"format_on_edit":false,"formatter":{"typescript":"prettier"}}"#,
+    );
+    fixture.configure();
+    let rebound = fixture.ctx.config();
+    assert!(rebound.format_on_edit);
+    assert_eq!(rebound.formatter["typescript"], "biome");
+    assert_eq!(rebound.user_formatting, before.user_formatting);
+}
+
+#[test]
 fn staged_sources_are_cleared_at_entry_and_on_unwind() {
     // Observe staging directly rather than a later configure's successful overwrite.
     let fixture = Fixture::new("{}", None);

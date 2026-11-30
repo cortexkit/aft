@@ -2,9 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use super::folder_scope;
 use crate::commands::data_search::DataText;
 use crate::context::AppContext;
-use crate::search_index::{walk_project_files_from_matching, PathFilters};
+use crate::search_index::walk_project_files_from_matching;
 use crate::search_state::waits;
 
 /// Return files that the candidate filter admits and whose name or relative
@@ -21,7 +22,11 @@ pub(super) fn path_lookup_paths(
         .iter()
         .map(|token| token.replace('\\', "/"))
         .collect::<Vec<_>>();
+    let in_folder = folder_scope::predicate();
     let matches = |path: &Path| {
+        if !in_folder(path) {
+            return false;
+        }
         let relative = path
             .strip_prefix(project_root)
             .unwrap_or(path)
@@ -49,7 +54,12 @@ pub(super) fn path_lookup_paths(
     // Reject unrelated filenames before the walker builds metadata and
     // canonical display keys for sorting; the surviving order is unchanged.
     let _walk = waits::time(waits::SearchWait::Walk);
-    walk_project_files_from_matching(project_root, project_root, &PathFilters::default(), matches)
+    walk_project_files_from_matching(
+        project_root,
+        project_root,
+        &folder_scope::filters(),
+        matches,
+    )
 }
 
 pub(super) fn disclose_excluded_test_match(excluded: bool, text: &mut String) {

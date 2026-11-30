@@ -3,25 +3,6 @@
   "platform": "linux",
   "rows": [
     {
-      "tool": "apply_patch",
-      "trajectories": {
-        "T1": "applicable",
-        "T2": "applicable",
-        "T3": "applicable",
-        "T4": "n/a:no-abortable-operation",
-        "T5": "n/a:no-background-capability",
-        "T6": "n/a:no-list-surface",
-        "T7": "applicable"
-      },
-      "verdict_exclusions": {
-        "T7": {
-          "subject": "v1_host_edit_family_gate",
-          "host_source": "contract/host1-edit-family-gate.json",
-          "reason": "The pinned OpenCode 1 host picks one edit family from the model id inside its own tool registry, before any plugin is consulted. V1 parity retains its captured mock/mock-model selector, which withholds apply_patch, so this row's V1 leg and cross-host comparison remain excluded. V2 apply_patch scenarios explicitly select openai/gpt-5-mock through scenario.model, with the host patch plugin disabled and AFT's model gate supplying apply_patch instead of edit/write. The V2 leg decides the row: the tool must be registered, called, and its result must match what the scenario declares."
-        }
-      }
-    },
-    {
       "tool": "ast_replace",
       "trajectories": {
         "T1": "applicable",
@@ -181,7 +162,7 @@
         "T3": "n/a:no-permission-operation",
         "T4": "n/a:no-abortable-operation",
         "T5": "n/a:no-background-capability",
-        "T6": "n/a:no-list-surface",
+        "T6": "applicable",
         "T7": "applicable"
       },
       "verdict_exclusions": {
@@ -345,6 +326,25 @@
       }
     },
     {
+      "tool": "patch",
+      "trajectories": {
+        "T1": "applicable",
+        "T2": "applicable",
+        "T3": "applicable",
+        "T4": "n/a:no-abortable-operation",
+        "T5": "n/a:no-background-capability",
+        "T6": "n/a:no-list-surface",
+        "T7": "applicable"
+      },
+      "verdict_exclusions": {
+        "T7": {
+          "subject": "v1_host_edit_family_gate",
+          "host_source": "contract/host1-edit-family-gate.json",
+          "reason": "The pinned OpenCode 1 host picks one edit family from the model id inside its own tool registry, before any plugin is consulted. V1 parity retains its captured mock/mock-model selector, which withholds apply_patch, so this row's V1 leg and cross-host comparison remain excluded. V2 patch scenarios select openai/gpt-5-mock through scenario.model, with the host patch plugin disabled and AFT's model gate supplying patch instead of edit/write. The V2 leg decides the row: the tool must be registered, called, and its result must match what the scenario declares."
+        }
+      }
+    },
+    {
       "tool": "powershell",
       "trajectories": {
         "T1": "n/a:platform",
@@ -411,18 +411,6 @@
           "issue": "https://github.com/anomalyco/opencode/issues/48340",
           "reason": "The pinned OpenCode 1 host serves the whole scenario and then never terminates inside a git repository, which every scenario project is, so the harness kills it at the row timeout. This row compares tool behaviour across the two host generations, and the served scenario answers that in full, so the V1 process exit and the kill that follows it are left out of the verdict. Serving is still required: both turns must be delivered and the tool result must arrive and match the other host, or the row fails."
         }
-      }
-    },
-    {
-      "tool": "status",
-      "trajectories": {
-        "T1": "n/a:host-catalog-transcript-no-model-callable-status-tool",
-        "T2": "n/a:host-catalog-transcript-no-model-callable-status-tool",
-        "T3": "n/a:host-catalog-transcript-no-model-callable-status-tool",
-        "T4": "n/a:host-catalog-transcript-no-model-callable-status-tool",
-        "T5": "n/a:host-catalog-transcript-no-model-callable-status-tool",
-        "T6": "n/a:no-list-surface",
-        "T7": "n/a:host-catalog-transcript-no-model-callable-status-tool"
       }
     },
     {

@@ -55,7 +55,11 @@ fn fixture_search_envelope(
     Some(ListEnvelope::new(
         shown,
         Total::AtLeast(if more_available { shown + 1 } else { shown }),
-        Unit::Results,
+        if engine_capped {
+            Unit::Results
+        } else {
+            Unit::RankedResults
+        },
         causes,
         &["offset", "topK", "path", "includeTests"],
     ))
@@ -341,11 +345,23 @@ pub const SURFACE_SPECS: &[SurfaceSpec] = &[
     },
     SurfaceSpec {
         requires: None,
+        command: "conflicts",
+        mode: "",
+        list_id: "payload.lines",
+        unit: Unit::Lines,
+        narrow: &["path"],
+        reasons: &[ReasonSpec {
+            reason: Reason::Budget,
+            kind: ReasonKind::Selecting,
+        }],
+    },
+    SurfaceSpec {
+        requires: None,
         command: "glob",
         mode: "",
         list_id: "payload.files",
         unit: Unit::Files,
-        narrow: &["path"],
+        narrow: &["path", "pattern"],
         reasons: GLOB_REASONS,
     },
     SurfaceSpec {
@@ -531,6 +547,7 @@ fn build_case_envelope(surface: SurfaceSpec, fired: &[Reason]) -> Option<ListEnv
                 build_grep_envelope_with_counted(page(2, 2), false, false, 0)
             }
         }
+        ("conflicts", "") => aft::list_surfaces::conflicts::build_conflict_lines_envelope(15, 21),
         ("glob", "") if has(Reason::TimeLimit) => {
             let total = if has(Reason::Cap) { 2 } else { 1 };
             build_glob_envelope_with_time_limit(
@@ -635,6 +652,7 @@ fn expected_total(surface: SurfaceSpec, fired: &[Reason]) -> Total {
                 Total::Exact(2 + counted)
             }
         }
+        ("conflicts", "") => Total::Exact(21),
         ("glob", "") if has(Reason::TimeLimit) => {
             Total::AtLeast(if has(Reason::Cap) { 2 } else { 1 })
         }
@@ -828,6 +846,13 @@ pub fn validate_registry() -> Vec<String> {
     errors
 }
 
+fn is_surface_unit(surface: SurfaceSpec, unit: Unit) -> bool {
+    unit == surface.unit
+        || (surface.command == "search"
+            && surface.list_id == "payload.results"
+            && unit == Unit::RankedResults)
+}
+
 pub fn validate_kind_bound_case(case: &KindBoundCase) -> Vec<String> {
     let mut errors = Vec::new();
     let Some(envelope) = &case.envelope else {
@@ -855,7 +880,7 @@ pub fn validate_kind_bound_case(case: &KindBoundCase) -> Vec<String> {
             case.name, case.expected_total, envelope.total
         ));
     }
-    if envelope.unit != case.surface.unit {
+    if !is_surface_unit(case.surface, envelope.unit) {
         errors.push(format!(
             "{}: unit expected {:?}, got {:?}",
             case.name, case.surface.unit, envelope.unit
@@ -1029,6 +1054,15 @@ fn ignored_entries_fixture() -> Value {
     )
     .unwrap();
     reply
+}
+
+fn conflict_lines_fixture() -> Value {
+    let envelope = aft::list_surfaces::conflicts::build_conflict_lines_envelope(5, 8).unwrap();
+    let trailer = aft::list_surfaces::render_envelope_trailer(&envelope).unwrap();
+    json!({
+        "text": format!("── src/lib.rs [1 conflict] ──\n   1: <<<<<<< HEAD\n   2: ours\n   5: =======\n   6: theirs\n   8: >>>>>>> branch\n\n{trailer}"),
+        "lines_list_envelope": envelope,
+    })
 }
 
 pub fn capped_fixtures() -> Vec<FixtureRecord> {
@@ -1213,6 +1247,16 @@ pub fn capped_fixtures() -> Vec<FixtureRecord> {
         "bash_output_list_envelope",
     );
 
+    push_root_fixture(
+        &mut fixtures,
+        "conflicts/line_budget",
+        "conflicts",
+        "",
+        "payload.lines",
+        conflict_lines_fixture(),
+        "lines_list_envelope",
+    );
+
     for case in kind_bound_cases()
         .into_iter()
         .filter(|case| matches!(case.surface.command, "callgraph" | "ast_search"))
@@ -1362,7 +1406,7 @@ pub fn validate_fixture_schema(fixture: &FixtureRecord) -> Vec<String> {
             ));
         }
     }
-    if envelope.unit != fixture.surface.unit {
+    if !is_surface_unit(fixture.surface, envelope.unit) {
         errors.push(format!(
             "{}: envelope unit expected {:?}, got {:?}",
             fixture.name, fixture.surface.unit, envelope.unit
@@ -1417,8 +1461,10 @@ pub fn validate_trailer(fixture: &FixtureRecord) -> Vec<String> {
             fixture.name, expected
         ));
     }
-    let words = expected.split_whitespace().collect::<Vec<_>>();
-    if words.get(4).copied() != Some(envelope.unit.as_str()) {
+    let rendered_unit = expected
+        .split_once(" (")
+        .and_then(|(prefix, _)| prefix.splitn(5, ' ').nth(4));
+    if rendered_unit != Some(envelope.unit.as_str()) {
         errors.push(format!(
             "{}: rendered unit does not equal envelope unit {:?}",
             fixture.name, envelope.unit
@@ -1917,6 +1963,13 @@ fn changed_files_fixture(mode: &str) -> Value {
 pub fn capped_parity_fixtures() -> Vec<CappedParityFixture> {
     vec![
         CappedParityFixture {
+            name: "conflicts/line_budget",
+            command: "conflicts",
+            mode: "",
+            list_id: "payload.lines",
+            reply: conflict_lines_fixture(),
+        },
+        CappedParityFixture {
             name: "grep/ignored_entries",
             command: "grep",
             mode: "",
@@ -2143,7 +2196,10 @@ pub fn render_transports(fixture: &CappedParityFixture) -> (String, String) {
             .unwrap_or("")
             .replace(&format!("\n\n{GLOB_TRUNCATED_MESSAGE}"), "")
             .replace(GLOB_TRUNCATED_MESSAGE, "")
-    } else if matches!(fixture.command, "callgraph" | "read" | "ast_search") {
+    } else if matches!(
+        fixture.command,
+        "callgraph" | "read" | "ast_search" | "conflicts"
+    ) {
         let wire_key = derive_wire_key(fixture.list_id, false);
         let env: Option<ListEnvelope> = fixture
             .reply
@@ -2712,6 +2768,7 @@ fn surface_matches_file(command: &str, file: &str) -> bool {
     match command {
         "grep" => file == "commands/grep.rs" || file == "subc_format.rs",
         "glob" => file == "commands/glob.rs" || file == "subc_format.rs",
+        "conflicts" => file == "commands/conflicts/render.rs",
         "callgraph" => file == "data_layer/callgraph_store_adapter.rs" || file == "subc_format.rs",
         "search" => {
             file == "commands/semantic_search/mod.rs"

@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Test code only: the bounded I/O abandoned-helper test waits for each helper to start instead of fitting helper startup inside a 200 ms deadline. No search code, ranking input or reference changes."
+}

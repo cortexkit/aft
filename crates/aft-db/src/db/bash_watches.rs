@@ -1,3 +1,4 @@
+use aft_base::private_storage::sqlite_integer::read_usize;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 /// Durable async pattern-watch registration (bash_notify / bash_watch background).
@@ -196,7 +197,7 @@ pub fn count_pending_bash_pattern_watches_for_session(
          FROM bash_pattern_watches
          WHERE harness = ?1 AND session_id = ?2 AND pending_match = 1) + (SELECT COUNT(*) FROM bash_watch_delivery_gaps WHERE harness=?1 AND session_id=?2)",
         params![harness, session_id],
-        |row| row.get(0),
+        |row| read_usize(row, 0),
     )
 }
 
@@ -209,7 +210,7 @@ pub fn count_pending_bash_pattern_watches(
          FROM bash_pattern_watches
          WHERE harness = ?1 AND pending_match = 1) + (SELECT COUNT(*) FROM bash_watch_delivery_gaps WHERE harness=?1)",
         params![harness],
-        |row| row.get(0),
+        |row| read_usize(row, 0),
     )
 }
 

@@ -631,6 +631,120 @@ fn applicability_walk_log_names_only_a_matched_trigger_path() {
     );
 }
 
+fn capture_applicability_walk_miss<T>(root: &Path, run: impl FnOnce() -> T) -> (T, String, String) {
+    let (result, lines) = crate::logging::capture_log_lines(run);
+    let prefix = format!("DEBUG LSP applicability walk miss root={root:?} cause=");
+    let mut walks = lines.iter().filter_map(|line| line.strip_prefix(&prefix));
+    let line = walks.next().unwrap_or_else(|| panic!("{lines:?}"));
+    assert_eq!(walks.next(), None, "{lines:?}");
+    let (cause, work) = line.split_once(" entries=").unwrap();
+    let (entries, elapsed) = work.split_once(" elapsed_ms=").unwrap();
+    assert!(elapsed.parse::<f64>().unwrap().is_finite());
+    (result, cause.into(), entries.into())
+}
+
+#[test]
+fn applicability_walk_debug_names_checkout_config_and_watcher_causes() {
+    let fixture = WatcherWalkFixture::new();
+    let root = &fixture.root;
+    let (first, cause, entries) = capture_applicability_walk_miss(root, || fixture.walk());
+    assert_eq!(cause, "new_checkout");
+    assert_eq!(entries, first.entries().to_string());
+
+    let (_, lines) = crate::logging::capture_log_lines(|| fixture.walk());
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("LSP applicability walk miss ")),
+        "{lines:?}"
+    );
+
+    let mut changed = fixture.config.clone();
+    changed.storage_dir = Some(root.join("different-storage"));
+    let (_, cause, _) = capture_applicability_walk_miss(root, || {
+        fixture
+            .cache
+            .walk(
+                root,
+                &changed,
+                Instant::now() + Duration::from_secs(10),
+                || Ok(scan(root, &changed)),
+            )
+            .unwrap()
+    });
+    let printed_key = cause.strip_prefix("config_key_changed key=").unwrap();
+    assert_eq!(printed_key.len(), 16);
+    assert!(printed_key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+    fixture.batch(&[root.join("go.mod")], data_modify());
+    let (_, cause, _) = capture_applicability_walk_miss(root, || fixture.walk());
+    assert_eq!(
+        cause,
+        "watcher_event watcher_reason=marker_ignore_config_or_ts_install"
+    );
+}
+
+#[test]
+fn applicability_walk_debug_names_dependency_pruning_and_retry_causes() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = crate::path_identity::canonicalize_normalized(temp.path());
+    let root = parent.join("checkout");
+    std::fs::create_dir(&root).unwrap();
+    let config = config(&root);
+    let cache = ApplicabilityCache::default();
+    let deadline = || Instant::now() + Duration::from_secs(10);
+    let walk = || cache.walk(&root, &config, deadline(), || Ok(scan(&root, &config)));
+    walk().unwrap();
+
+    std::fs::write(parent.join(".gitignore"), "# new ancestor input\n").unwrap();
+    let (_, cause, _) = capture_applicability_walk_miss(&root, || walk().unwrap());
+    assert_eq!(cause, "dependency_validation");
+
+    cache.invalidate(&root, InvalidationCause::OverflowLostEvents);
+    cache.invalidate_batch(&root, &[root.join("missing.py")], false);
+    let (_, cause, _) = capture_applicability_walk_miss(&root, || {
+        cache
+            .walk(&root, &config, deadline(), || {
+                Err(ApplicabilityResolutionError::RequestDeadline { root: root.clone() })
+            })
+            .unwrap_err()
+    });
+    assert_eq!(cause, "cache_entry_missing");
+
+    let clock = Instant::now();
+    let (_, cause, entries) = capture_applicability_walk_miss(&root, || {
+        cache
+            .walk_with_clock(
+                &root,
+                &config,
+                deadline(),
+                || clock,
+                || {
+                    Err(ApplicabilityResolutionError::EntryLimitReached {
+                        root: root.clone(),
+                        entries: 5,
+                    })
+                },
+            )
+            .unwrap_err()
+    });
+    assert_eq!(cause, "unknown");
+    assert_eq!(entries, "5");
+
+    let (_, cause, _) = capture_applicability_walk_miss(&root, || {
+        cache
+            .walk_with_clock(
+                &root,
+                &config,
+                deadline(),
+                || clock + Duration::from_secs(60),
+                || Ok(scan(&root, &config)),
+            )
+            .unwrap()
+    });
+    assert_eq!(cause, "incomplete_retry");
+}
+
 #[test]
 fn applicability_walk_gitignore_content_invalidates() {
     let fixture = WatcherWalkFixture::new();
