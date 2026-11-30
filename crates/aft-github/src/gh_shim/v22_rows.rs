@@ -139,7 +139,7 @@ pub(super) fn canonicalize_pr_edit_from<R: Read>(
     })?;
     Ok(GovernedRequest {
         action: "pr edit".to_string(),
-        target: Map::from_iter([("number".into(), json!(number))]),
+        target: Map::from_iter([("number".into(), Value::String(number.to_string()))]),
         body,
         repository,
         manifest_version,

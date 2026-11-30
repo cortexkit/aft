@@ -16,7 +16,7 @@
     },
     {
       "on_route_channel": true,
-      "body": "{\"operation\":\"gh.route\",\"gh_route_schema\":1,\"action\":\"issue comment\",\"target\":{\"number\":42},\"body\":{\"body\":\"A governed issue comment.\"},\"repository\":\"cortexkit/aft\",\"manifest_version\":14,\"rung_as_of_unix_secs\":1790303485,\"metadata\":{\"agent_id\":\"alfonso-aft\",\"pid\":<pid>}}"
+      "body": "{\"operation\":\"gh.route\",\"gh_route_schema\":1,\"action\":\"issue comment\",\"target\":{\"number\":\"42\"},\"body\":{\"body\":\"A governed issue comment.\"},\"repository\":\"cortexkit/aft\",\"manifest_version\":14,\"rung_as_of_unix_secs\":1790303485,\"metadata\":{\"agent_id\":\"alfonso-aft\",\"pid\":<pid>}}"
     }
   ]
 }

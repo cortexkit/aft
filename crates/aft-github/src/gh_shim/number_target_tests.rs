@@ -83,9 +83,11 @@ fn every_governed_number_tuple_sends_the_same_wire_for_equivalent_targets() {
         };
         let plain = wire("12");
         let number = plain.get("number").unwrap_or(&plain["target"]["number"]);
-        assert_eq!(*number, json!(12), "{expected_action}: {plain}");
+        let queue = matches!(expected_action, "pr enqueue" | "pr dequeue");
+        let expected = if queue { json!(12) } else { json!("12") };
+        assert_eq!(*number, expected, "{expected_action}: {plain}");
         let segment = if head[0] == "pr" { "pull" } else { "issues" };
-        for target in [" \t12 ", "0012", "#12"] {
+        for target in [" \t12 ", "#12"] {
             assert_eq!(wire(target), plain, "{expected_action} {target:?}");
         }
         for suffix in [
@@ -97,6 +99,14 @@ fn every_governed_number_tuple_sends_the_same_wire_for_equivalent_targets() {
         ] {
             let url = format!("https://github.com/CortexKit/AFT/{segment}/12{suffix}");
             assert_eq!(wire(&url), plain, "{expected_action} {url}");
+        }
+        let padded = wire("0012");
+        let number = padded.get("number").unwrap_or(&padded["target"]["number"]);
+        let expected = if queue { json!(12) } else { json!("0012") };
+        assert_eq!(*number, expected, "{expected_action}: {padded}");
+        let url = format!("https://github.com/cortexkit/aft/{segment}/0012");
+        for target in [" \t0012 ", "#0012", &url] {
+            assert_eq!(wire(target), padded, "{expected_action} {target:?}");
         }
     }
 }
@@ -163,7 +173,7 @@ fn invalid_number_targets_are_refused_in_dispatch_before_relay() {
             ("issues", "pull")
         };
         for target in [
-            "feature/name".into(),
+            "check/1.23.9".into(),
             format!("https://github.com/cortexkit/aft/{other}/12"),
             format!("https://example.com/cortexkit/aft/{segment}/12"),
             format!("http://github.com/cortexkit/aft/{segment}/12"),
