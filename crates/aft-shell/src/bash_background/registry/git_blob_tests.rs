@@ -17,6 +17,13 @@ fn render(command: &str, text: &str) -> String {
     )
 }
 
+fn terminal_blob_fixture() -> (tempfile::TempDir, BgTaskRegistry, Arc<BgTask>) {
+    let (dir, registry, task) = super::super::test_support::terminal_fixture();
+    *task.completion_secrets.lock().unwrap() = Some(crate::log_redact::SecretValues::default());
+    task.lock_state().unwrap().metadata.command = "git show HEAD:document".into();
+    (dir, registry, task)
+}
+
 #[test]
 fn ckdesk_git_show_blob_fits_without_rewriting_file_text() {
     let blob = "diff --git a/document b/document\n@@ -0,0 +1,3 @@\n+example\r\n  \n\n";
@@ -50,6 +57,27 @@ fn ckdesk_git_show_blob_cap_keeps_contiguous_prefix_and_recovery_line() {
     assert!(blob.starts_with(preview));
     assert!((1..531).contains(&shown));
     assert_eq!(footer, format!("\nshown {shown} of 531 lines (cap)"));
+}
+
+#[test]
+fn ckdesk_git_show_blob_crlf_ticket_masks_without_withholding_reply() {
+    const TICKET: &str = "d34db33f89ab01cd7654ef2098ac1357";
+    let (_dir, registry, task) = terminal_blob_fixture();
+    let line = "abcdef ordinary file text\r\n";
+    let blob = format!("{TICKET}\r\n{}", line.repeat(2_000));
+    std::fs::write(&task.paths.stdout, &blob).unwrap();
+    let metadata = {
+        let mut state = task.lock_state().unwrap();
+        state.metadata.completion_ticket_digest =
+            Some(blake3::hash(TICKET.as_bytes()).to_hex().to_string());
+        state.metadata.clone()
+    };
+    let cache = registry.ensure_terminal_output_cache(&task).unwrap();
+    let (preview, truncated) = registry.terminal_preview_for_reply(&metadata, &cache, None);
+    assert!(truncated);
+    let expected = format!("{}\r\n{line}", crate::log_redact::SECRET_PLACEHOLDER);
+    assert!(preview.starts_with(&expected), "reply: {preview:.200}");
+    assert!(!preview.contains(TICKET));
 }
 
 #[test]

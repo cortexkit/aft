@@ -599,10 +599,11 @@ impl BgTaskRegistry {
             return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
         };
         let buffer = BgBuffer::registered(paths, BgMode::Pipes);
+        let plain_blob = matches!(cache.kind, TerminalOutputKind::PlainBlob { .. });
         // Most captures hold nothing to mask. A scan of bounded windows proves
         // that without holding the whole capture in memory; only a capture
         // that may hold a credential is read whole and masked as one text.
-        let mut full = match capture_reads::capture_needs_full_mask(&buffer, secrets) {
+        let mut full = match capture_reads::capture_needs_full_mask(&buffer, secrets, plain_blob) {
             None => return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache),
             Some(false) => None,
             Some(true) => match buffer.read_complete_for_notice() {
@@ -615,7 +616,6 @@ impl BgTaskRegistry {
             .as_ref()
             .map(|(stdout, stderr)| combine_streams(stdout, stderr))
             .unwrap_or_default();
-        let plain_blob = matches!(cache.kind, TerminalOutputKind::PlainBlob { .. });
         if !plain_blob {
             normalize_piped_display_output(&mut raw);
         }
@@ -705,9 +705,15 @@ impl BgTaskRegistry {
         // Ticket masking compares the preview with the capture's two ends. A
         // capture the scan found clean is unchanged by masking, so its ends
         // are read alone rather than the whole capture.
-        let width = preview.text.len() + crate::log_redact::TICKET_HALO_BYTES;
+        // A notice can show the end of the blob's cached prefix, not the end
+        // of the capture. Read through that prefix, including its masking halo.
+        let width = if plain_blob {
+            safe_cache.output_preview.len()
+        } else {
+            preview.text.len()
+        } + crate::log_redact::TICKET_HALO_BYTES;
         let edges = scanned_clean
-            .then(|| capture_reads::read_raw_edges(&buffer, width))
+            .then(|| capture_reads::read_raw_edges(&buffer, width, plain_blob))
             .flatten();
         let mut whole = String::new();
         if scanned_clean && edges.is_none() {
@@ -715,7 +721,9 @@ impl BgTaskRegistry {
                 return withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache);
             };
             whole = combine_streams(&stdout, &stderr);
-            normalize_piped_display_output(&mut whole);
+            if !plain_blob {
+                normalize_piped_display_output(&mut whole);
+            }
         }
         let raw = match &edges {
             Some(capture_reads::RawEdges::Ends { head, tail }) => RawSlices {
@@ -739,6 +747,7 @@ impl BgTaskRegistry {
                 .unwrap_or(&[]),
             &preview,
             digest,
+            plain_blob,
         ) {
             Ok(preview) => (preview, truncated),
             Err(RenderedTicketPreviewError::UnmappedEdge(remaining)) if notice && scanned_clean => {
@@ -1052,7 +1061,7 @@ impl From<crate::log_redact::TicketRedactionBudgetExceeded> for RenderedTicketPr
     }
 }
 
-/// The start and end of the normalized capture that ticket masking locates in
+/// The start and end of the displayed capture that ticket masking locates in
 /// a rendered preview, and whether more of the capture lies past each.
 struct RawSlices<'a> {
     head: &'a str,
@@ -1083,6 +1092,7 @@ fn mask_rendered_ticket_preview(
     final_lines: &[String],
     preview: &super::super::output::PiecedText,
     digest: &str,
+    plain_blob: bool,
 ) -> Result<String, RenderedTicketPreviewError> {
     use super::super::output::CapPiece;
     use crate::log_redact::{
@@ -1101,11 +1111,26 @@ fn mask_rendered_ticket_preview(
         (raw.head, false, raw.more_after_head),
         (raw.tail, raw.more_before_tail, false),
     ];
-    let mappings = sources.map(|(source, cut_start, cut_end)| {
-        cache
-            .find(source)
-            .map(|start| (source, start, cut_start, cut_end))
-    });
+    let mappings = if plain_blob {
+        // The cache starts at capture byte zero, but the capture head extends
+        // past the cache's recovery marker to supply the undisplayed halo.
+        let common = raw
+            .head
+            .bytes()
+            .zip(cache.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        [
+            Some((raw.head, 0, common, false, raw.more_after_head)),
+            None,
+        ]
+    } else {
+        sources.map(|(source, cut_start, cut_end)| {
+            cache
+                .find(source)
+                .map(|start| (source, start, source.len(), cut_start, cut_end))
+        })
+    };
     let mut remaining = TICKET_REDACTION_WINDOWS;
     let mut output = String::new();
     let mut mask = |slice: &str,
@@ -1144,10 +1169,10 @@ fn mask_rendered_ticket_preview(
                 let edge_hex = line.as_bytes()[0].is_ascii_hexdigit()
                     || line.as_bytes()[line.len() - 1].is_ascii_hexdigit();
                 let origin = mappings.iter().flatten().find_map(
-                    |(source, mapped_start, cut_start, cut_end)| {
+                    |(source, mapped_start, mapped_len, cut_start, cut_end)| {
                         let start = line_start.checked_sub(*mapped_start)?;
                         let end = start + line.len();
-                        if end > source.len()
+                        if end > *mapped_len
                             || (*cut_start && start < TICKET_HALO_BYTES)
                             || (*cut_end && end + TICKET_HALO_BYTES > source.len())
                         {
@@ -1272,7 +1297,8 @@ mod ticket_preview_tests {
             false,
             &[],
             &preview,
-            &digest
+            &digest,
+            false
         )
         .is_err());
     }
@@ -1309,7 +1335,8 @@ mod ticket_preview_tests {
                 true,
                 &[],
                 &copied_from(in_ticket),
-                &digest
+                &digest,
+                false
             )
             .unwrap(),
             crate::log_redact::SECRET_PLACEHOLDER
@@ -1321,7 +1348,8 @@ mod ticket_preview_tests {
                 true,
                 &[],
                 &copied_from(0),
-                &digest
+                &digest,
+                false
             )
             .unwrap(),
             fragment
