@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Test-only: gate a Unix-only gh shim test helper so the Windows deny-warnings build compiles. No ranking input changes."
+}
