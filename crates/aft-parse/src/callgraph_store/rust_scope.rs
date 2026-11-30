@@ -349,9 +349,24 @@ pub(super) fn bind(
     } else {
         resolve(index, &location, name, module)
     };
-    target
-        .filter(|(file, symbol)| index.node_for_symbol(file, symbol).is_some())
-        .or(legacy)
+    let target = target.filter(|(file, symbol)| index.node_for_symbol(file, symbol).is_some());
+    if let (Some(old), Some(new)) = (&legacy, &target) {
+        // A function- or block-local named import can shadow a declaration in
+        // its enclosing module. The scope surface doesn't model those blocks;
+        // keep the old answer if a visible named binding agrees with it.
+        if old != new
+            && data.import_block.imports.iter().any(|import| {
+                let path = super::rust_use_body(&import.raw_text).unwrap_or(&import.module_path);
+                !path.contains('*')
+                    && super::rust_import_is_visible_to_call(import, raw)
+                    && super::rust_target_for_use(index, file, import, name, data, raw).as_ref()
+                        == Some(old)
+            })
+        {
+            return legacy;
+        }
+    }
+    target.or(legacy)
 }
 
 fn explicit_type(

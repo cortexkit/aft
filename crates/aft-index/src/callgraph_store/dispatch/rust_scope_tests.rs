@@ -370,6 +370,7 @@ fn rust_function_local_named_type_still_resolves_inside_closure() {
             caller,
             "mod heap; #[cfg(test)] mod tests {
             use super::*;
+            type Seen = u8;
             #[test] fn check() {
                 use crate::heap::{HeapBytes, Seen};
                 let retained = |current: &u8| {
