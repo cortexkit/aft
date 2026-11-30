@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "OpenCode plugin only: the OpenCode 2 shell tool gives the existing reload answer instead of the raw lease error. No search code, ranking input or reference changes."
+}
