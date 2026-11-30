@@ -3197,12 +3197,34 @@ fn lsp_diagnostics_recovers_after_external_cargo_update_with_real_rust_analyzer(
     );
 }
 
-/// `lsp_diagnostics` after an AFT write removes a struct field that
-/// `src/user.rs` still sets. rust-analyzer's pull answers with its own
-/// analysis; the compiler's errors come from a `cargo check` that only a save
-/// starts. The answer must carry the compiler's error for the new contents,
-/// or say the check is still running; a complete answer without it is built
-/// from a check of the files before the write.
+fn wait_for_rust_check_end(
+    ctx: &AppContext,
+    file: &std::path::Path,
+    previous: u64,
+    trace: &aft::lsp::CompletedRustCheckTrace,
+) -> u64 {
+    let config = ctx.config();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let completed = {
+            let mut lsp = ctx.lsp();
+            lsp.drain_events();
+            lsp.client_for_file(file, &config)
+                .and_then(aft::lsp::test_support::completed_rust_check_ordinal)
+        };
+        if let Some(ordinal) = completed.filter(|ordinal| *ordinal > previous) {
+            return ordinal;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no cargo check finished after check {previous}\nRust check timeline:\n{trace}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Once the check triggered by an AFT write finishes, the use site's diagnostics
+/// must include rustc's error, not just rust-analyzer's own analysis.
 #[test]
 fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyzer() {
     if !crate::helpers::real_rust_analyzer_available(
@@ -3236,16 +3258,21 @@ fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyze
     assert!(generated.status.success(), "{generated:?}");
     let ctx = configured_rust_context(&root);
     enable_automatic_rust_checks(&ctx);
+    let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
 
     let clean = poll_lsp_diagnostics(&ctx, &user, Duration::from_secs(60), |response| {
         response["complete"] == true
     });
-    assert_eq!(clean["complete"], true, "{clean:#}");
+    assert_eq!(
+        clean["complete"], true,
+        "control: no complete diagnostics before the write: {clean:#}\nRust check timeline:\n{trace}"
+    );
     assert_eq!(
         error_lines_for(&clean),
         Vec::<u64>::new(),
         "control: the use site compiles before the removal: {clean:#}"
     );
+    let clean_check = wait_for_rust_check_end(&ctx, &user, 0, &trace);
 
     let req: RawRequest = serde_json::from_value(serde_json::json!({
         "id": "write-field-removal",
@@ -3257,22 +3284,10 @@ fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyze
     let written = serde_json::to_value(handle_write(&req, &ctx)).expect("response serializes");
     assert_eq!(written["success"], true, "write failed: {written:#}");
 
-    let req: RawRequest = serde_json::from_value(serde_json::json!({
-        "id": "diag-after-removal",
-        "command": "lsp_diagnostics",
-        "file": user.display().to_string(),
-        "wait_ms": 10_000
-    }))
-    .expect("request parses");
-    let after =
-        serde_json::to_value(handle_lsp_diagnostics(&req, &ctx)).expect("response serializes");
-    if after["complete"] == false && after["note"].as_str().is_some() {
-        assert_eq!(
-            after["note"], "rust-analyzer: cargo check still running; retry",
-            "{after:#}"
-        );
-        return;
-    }
+    // Wait for a newer settled check; the client rejects a check that began
+    // before the pending save. Readiness must not depend on the rustc error.
+    wait_for_rust_check_end(&ctx, &user, clean_check, &trace);
+    let after = lsp_diagnostics_for(&ctx, "diag-after-removal", &user);
     let compiler_error = after["diagnostics"]
         .as_array()
         .into_iter()
@@ -3285,7 +3300,11 @@ fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyze
         });
     assert!(
         compiler_error,
-        "cargo check's error for the removed field is missing: {after:#}"
+        "cargo check's error for the removed field is missing: {after:#}\nRust check timeline:\n{trace}"
+    );
+    assert_eq!(
+        after["complete"], true,
+        "diagnostics after the check are incomplete: {after:#}\nRust check timeline:\n{trace}"
     );
 }
 

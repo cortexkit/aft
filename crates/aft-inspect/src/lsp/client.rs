@@ -2493,6 +2493,12 @@ impl LspClient {
             && self.rust_check_state(now, publish_settle) == RustCheckState::Current
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn completed_rust_check_ordinal(&self) -> Option<u64> {
+        self.rust_completed_check_begin
+            .filter(|_| self.rust_check_completed_current(Instant::now(), FLYCHECK_PUBLISH_SETTLE))
+    }
+
     /// When a check was expected and did not begin by its deadline
     /// ([`Self::rust_check_state`] reports [`RustCheckState::Unreported`]),
     /// ask rust-analyzer for it again, so a new caller waits with a fresh
