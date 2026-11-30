@@ -656,15 +656,27 @@ fn move_file(destination: &Path, replacement: &Path, reason: &str) -> io::Result
         retries += 1;
         std::thread::sleep(std::time::Duration::from_millis(1));
     };
-    record_with_detail(
-        if matches!(result, Ok(false)) {
-            Method::InPlace
-        } else {
-            Method::MoveFile
-        },
-        reason,
-        format_args!("; MoveFileExW outcome={outcome} last_errno={last_errno:?} retries={retries}"),
-    );
+    match result {
+        Ok(replaced) => {
+            let method = if replaced {
+                Method::MoveFile
+            } else {
+                Method::InPlace
+            };
+            record_with_detail(
+                method,
+                reason,
+                format_args!(
+                    "; MoveFileExW outcome={outcome} last_errno={last_errno:?} retries={retries}"
+                ),
+            );
+        }
+        // A failed replacement used no method, so it is logged but not recorded.
+        Err(_) => crate::slog_debug!(
+            "source_replace failed reason={reason}; MoveFileExW outcome={outcome} \
+             last_errno={last_errno:?} retries={retries}"
+        ),
+    }
     result
 }
 
