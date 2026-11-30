@@ -442,8 +442,10 @@ maybeDescribe("e2e bash command (Pi adapter + bridge + Rust)", () => {
 
   test("bash_status reports running then completed output", async () => {
     const h = await harness({ background: true });
+    // The command must still be running when the first bash_status arrives;
+    // 0.3 s was shorter than a slow hosted runner's round trip.
     const spawned = await h.bridge.send("bash", {
-      command: "sleep 0.3 && echo done",
+      command: "sleep 2 && echo done",
       description: "Print a background completion marker",
       background: true,
     });
