@@ -45,7 +45,38 @@ pub(super) fn is_worker_reply(response: &JsonRpcResponse) -> bool {
 }
 
 impl LspClient {
+    /// Ask for the status reply that lets the check that just ended settle.
     pub(super) fn start_rust_check_barrier(&mut self) {
+        self.rust_check_barrier_retried = false;
+        self.send_rust_check_barrier();
+    }
+
+    /// After the status request for the latest check failed or timed out on
+    /// a server that has nothing else owed or running, ask once more instead
+    /// of starting another check: every publish queued before the first
+    /// request was also queued before this one. Returns whether it did.
+    pub(super) fn retry_failed_rust_check_barrier(&mut self) -> bool {
+        if self.rust_check_barrier_retried
+            || !matches!(self.rust_check_barrier, Some(RustCheckBarrier::Failed))
+            || self.rust_save.is_some()
+            || self.rust_workspace_check_owed_since.is_some()
+            || !self.rust_flycheck_running.is_empty()
+            || self.rust_flycheck_lost
+            || self.rust_completed_check_begin.is_none()
+        {
+            return false;
+        }
+        #[cfg(feature = "test-hooks")]
+        super::super::completed_rust_check::trace::record(
+            &self.root,
+            format_args!("flycheck barrier retried"),
+        );
+        self.rust_check_barrier_retried = true;
+        self.send_rust_check_barrier();
+        true
+    }
+
+    fn send_rust_check_barrier(&mut self) {
         self.discard_rust_check_barrier();
         self.rust_flycheck_finished_at = None;
         self.rust_check_barrier = Some(RustCheckBarrier::Failed);

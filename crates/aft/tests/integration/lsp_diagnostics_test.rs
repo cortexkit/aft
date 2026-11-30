@@ -3424,6 +3424,54 @@ fn rust_check_barrier_failure_keeps_diagnostics_incomplete() {
     );
 }
 
+/// A transient failure of the status request after END is retried once by
+/// the next query, which then settles without starting another check.
+#[test]
+fn failed_rust_check_barrier_is_retried_once_without_a_new_check() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("project");
+    let file = root.join("src/lib.rs");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"check-barrier\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(&file, "pub fn clean() {}\n").unwrap();
+    let check_log = temp.path().join("checks");
+    let status_log = temp.path().join("status-requests");
+    let ctx = configured_rust_context(&root);
+    enable_automatic_rust_checks(&ctx);
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::Rust, fake_server_path());
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "10");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_BARRIER", "fail-once");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_LOG", check_log.to_str().unwrap());
+        lsp.set_extra_env("AFT_FAKE_LSP_BARRIER_LOG", status_log.to_str().unwrap());
+    }
+    let failed = lsp_diagnostics_for(&ctx, "diag-barrier-failed", &file);
+    assert_eq!(failed["complete"], false, "{failed:#}");
+    assert_eq!(
+        failed["note"], "rust-analyzer: cargo check still running; retry",
+        "{failed:#}"
+    );
+    let checks = fs::read_to_string(&check_log).unwrap();
+    let retried = lsp_diagnostics_for(&ctx, "diag-barrier-retried", &file);
+    assert_eq!(retried["complete"], true, "{retried:#}");
+    assert_eq!(
+        fs::read_to_string(&check_log).unwrap(),
+        checks,
+        "retrying the status request must not start another check"
+    );
+    assert_eq!(
+        fs::read_to_string(&status_log).unwrap().lines().count(),
+        2,
+        "one failed status request and one retry"
+    );
+}
+
 fn wait_for_rust_check_end(
     ctx: &AppContext,
     file: &std::path::Path,

@@ -667,7 +667,8 @@ pub(crate) fn main() -> io::Result<()> {
     //   sending them. "late-publish" answers a status request only after the
     //   held publishes; "overtake" answers it at once, as a second Worker can
     //   while the first is still stalled.
-    // - "fail": every status request gets an error reply.
+    // - "fail": every status request gets an error reply; "fail-once": only
+    //   the first does.
     // AFT_FAKE_LSP_BARRIER_LOG appends a line per status request, and
     // AFT_FAKE_LSP_CHECK_REFRESH_ACK is written when AFT answers the refresh.
     let check_barrier_mode = std::env::var("AFT_FAKE_LSP_CHECK_BARRIER").ok();
@@ -682,6 +683,7 @@ pub(crate) fn main() -> io::Result<()> {
     }
     let mut held_check: Option<std::collections::VecDeque<HeldCheckOutput>> = None;
     let mut held_check_poll_at: Option<std::time::Instant> = None;
+    let mut status_failed_once = false;
     // Open documents with their latest version and the diagnostics the fake
     // last published for them from its own analysis, for the emulated check.
     let mut analysis_opens = 0usize;
@@ -1553,7 +1555,10 @@ pub(crate) fn main() -> io::Result<()> {
                         .filter(|_| check_barrier_mode.as_deref() == Some("late-publish"))
                     {
                         held.push_back(HeldCheckOutput::Barrier(id));
-                    } else if check_barrier_mode.as_deref() == Some("fail") {
+                    } else if check_barrier_mode.as_deref() == Some("fail")
+                        || (check_barrier_mode.as_deref() == Some("fail-once")
+                            && !std::mem::replace(&mut status_failed_once, true))
+                    {
                         write_json_message(&mut writer, &json!({
                             "jsonrpc": "2.0", "id": id,
                             "error": {"code": -32802, "message": "worker request cancelled"}

@@ -1218,6 +1218,9 @@ pub struct LspClient {
     /// When the Worker reply after the latest matched check end was handled.
     rust_flycheck_finished_at: Option<Instant>,
     rust_check_barrier: Option<RustCheckBarrier>,
+    /// Whether the barrier for the latest check END was already asked for a
+    /// second time; see `retry_failed_rust_check_barrier`.
+    rust_check_barrier_retried: bool,
     /// When the most recent rust-analyzer check run began.
     rust_flycheck_started_at: Option<Instant>,
     /// The latest save AFT asked rust-analyzer to check, until a check run
@@ -1688,6 +1691,7 @@ impl LspClient {
             rust_check_begins_at_load: 0,
             rust_flycheck_finished_at: None,
             rust_check_barrier: None,
+            rust_check_barrier_retried: false,
             rust_flycheck_started_at: None,
             rust_save: None,
             rust_inputs_sent_at_read: 0,
@@ -2612,8 +2616,13 @@ impl LspClient {
     /// never succeed. A save is queued to be sent again by
     /// [`Self::take_rust_save_to_send`]. For the workspace check this returns
     /// true: the caller sends [`RustAnalyzerRunFlycheck`], which starts one.
+    /// When only the status reply after the latest END failed or timed out,
+    /// the status request is retried once instead and this returns false.
     pub(crate) fn rearm_unreported_rust_check(&mut self, now: Instant) -> bool {
         if self.rust_check_state(now, Duration::ZERO) != RustCheckState::Unreported {
+            return false;
+        }
+        if self.retry_failed_rust_check_barrier() {
             return false;
         }
         if let Some(save) = self.rust_save.as_mut() {
