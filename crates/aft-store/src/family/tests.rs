@@ -563,6 +563,29 @@ fn publication_refuses_what_the_session_did_not_stage() {
     }
 }
 
+#[test]
+fn manifest_crash_before_install_keeps_old_publication_and_sweeps_temp() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    publish(&family, b"base", b"base state");
+    let mut session = family.try_write().unwrap().unwrap();
+    // The temp is created, written and synced, including its directory entry.
+    // The next step, installing it at the public name, is interrupted.
+    crate::fault::fail_after(4);
+    let result = session.publish(&Publication::default());
+    crate::fault::disarm();
+    assert!(result.unwrap_err().to_string().contains("crash at rename"));
+    drop(session);
+    assert!(!family.layout.manifest(Generation::new(2)).exists());
+    let snapshot = family.snapshot().unwrap();
+    assert_eq!(snapshot.generation(), Generation::new(1));
+    assert_eq!(read_section(&snapshot), b"base");
+    let tmp = family.layout.tmp_dir();
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1);
+    drop(family.try_write().unwrap().unwrap());
+    assert_eq!(std::fs::read_dir(tmp).unwrap().count(), 0);
+}
+
 /// Crashes a writer at every file step in turn and checks, after each, that
 /// the family reopens to its newest complete generation with every file it
 /// names intact, that the next writer publishes normally, and that a full
