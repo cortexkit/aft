@@ -301,6 +301,30 @@ fn refusal_explanation(reply: Value) -> String {
 }
 
 #[test]
+fn plexus_numeric_field_refusals_keep_the_field_and_do_not_retry() {
+    for field in ["number", "comment_id"] {
+        let expected = format!("request_field_forbidden{{field: {field}}}");
+        for retry in [None, Some(false)] {
+            let mut result = json!({"status": "refused", "refusal_code": expected});
+            if let Some(retry) = retry {
+                result["retry_same_nonce"] = json!(retry);
+            }
+            let reply = parse_reply(&ok_envelope(json!({"result": result})));
+            let Reply::Refused { code, facts, .. } = reply else {
+                panic!("expected a Plexus refusal, got {reply:?}");
+            };
+            assert_eq!(code, expected);
+            assert_eq!(facts.retry_same_nonce, retry);
+            assert_eq!(classify_code(&code), CodeClass::Terminal);
+            assert_eq!(
+                plexus_refusal_text(&code, &facts),
+                format!("Plexus refused the bot write: {expected}. The request contains a forbidden field. Nothing reached GitHub. The agent must change the request.")
+            );
+        }
+    }
+}
+
+#[test]
 fn refusal_explanation_preserves_plexus_detail_message_verbatim() {
     let refusal = json!({"status":"refused","refusal_code":"pr_edit_not_own","code":"pr_edit_not_own","detail":{"message":"'pr edit' changes only pull requests this repository's bot opened (<bot>); #<n> was opened by <author>. Ask the author, or run it as the operator with GH_SHIM_BYPASS=operator."},"retry_same_nonce":false});
     assert_eq!(refusal_explanation(json!({"result": refusal.clone()})), "Plexus refused the bot write: pr_edit_not_own. 'pr edit' changes only pull requests this repository's bot opened (<bot>); #<n> was opened by <author>. Ask the author, or run it as the operator with GH_SHIM_BYPASS=operator. GitHub received only reads; nothing was written. The agent must change the request.");

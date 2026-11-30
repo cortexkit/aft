@@ -122,7 +122,8 @@ pub(super) fn canonicalize_pr_edit_from<R: Read>(
             "pr edit through the shim needs --title or --body (or --body-file)",
         ));
     }
-    let url_repository = thread_url_repository(&positional[0]);
+    let (url_repository, number) = governed_thread_target(&positional[0], "pull")
+        .ok_or_else(|| invalid_thread_target(&positional[0], "pull"))?;
     let explicit = explicit_repo(args).or(explicit_repository);
     if let (Some(explicit), Some(from_url)) = (&explicit, &url_repository) {
         if canonical_repository_key(explicit).as_ref() != Some(from_url) {
@@ -136,16 +137,9 @@ pub(super) fn canonicalize_pr_edit_from<R: Read>(
         url: url_repository,
         gh_repo: gh_repo_env(),
     })?;
-    let mut target = Map::new();
-    // The route holder routes on the bare thread number, so a URL positional
-    // contributes its digits, not the URL (the repository half resolved
-    // above). Anything else passes through unchanged.
-    let number = positional.remove(0);
-    let number = thread_url_number(&number).unwrap_or(number);
-    target.insert("number".into(), Value::String(number));
     Ok(GovernedRequest {
         action: "pr edit".to_string(),
-        target,
+        target: Map::from_iter([("number".into(), json!(number))]),
         body,
         repository,
         manifest_version,

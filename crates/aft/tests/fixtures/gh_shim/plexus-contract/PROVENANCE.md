@@ -9,9 +9,10 @@ Copied byte-for-byte from the Plexus repository (`cortexkit/plexus`),
   `pr-dequeue-own.json` and `pr-dequeue-graphql-errors.json` changed since
   the previous import from `4afa4f9e`: their GitHub-side query now names the
   dequeue input field `id`.
-- `requests-contract/` (159 vectors): commit
+- `requests-contract/` (162 vectors): base import of 159 vectors from commit
   `3a702b4dc39eca2013407c8bed82b2adc5bc968b` (2026-10-29,
-  "mason: add owned bot pull request merge queue operations").
+  "mason: add owned bot pull request merge queue operations"), with four
+  numeric-refusal vectors replaced and three added from commit `d99c317f`.
 
 The README and reply vectors replace the earlier contract import from Plexus
 commit `0025bdf6cdca8c2d9c6aa10409df9424260d7b5e`
@@ -102,8 +103,10 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/refused-close-title-field.json` | `a703f191f33c8a7e2806af4aa42ebda1695e5b49a91fe7e9e8194e5f46ca50bd` |
 | `requests-contract/refused-comment-body-issue-number.json` | `5f234ba12e51705da26aa49ea6bc51a9b2bf65876b8e0417330a9a194fa35024` |
 | `requests-contract/refused-comment-body-wrong-type.json` | `61f2c8412569bfa7f0dd602eefba1e978de8aaaae220fc39332e1327d90dbbe9` |
-| `requests-contract/refused-comment-edit-comment-id-not-numeric.json` | `67367030f39d009525d5a4d75727ac31178046b1dc334b41315be26c52f939e2` |
-| `requests-contract/refused-comment-number-not-numeric.json` | `c64b1b7f8f6e9dfb11374a20309f869afb50d332cc6213e70aa37d92c6039db8` |
+| `requests-contract/refused-comment-edit-comment-id-not-numeric.json` | `298644713688f8b0bad7cefeb29a6043424f80257621d0a0b7bdb82a86786836` |
+| `requests-contract/refused-comment-edit-comment-id-url.json` | `5ba3e74249dd41a3fa964800e9407ab180f9369afdbf9d4342945140b1f41f8b` |
+| `requests-contract/refused-comment-number-not-numeric.json` | `5f0f425ee1847127bb8fa3e8b2b87078fee96b3d0c22e02e1295c9eb025cdf08` |
+| `requests-contract/refused-issue-comment-number-hash.json` | `d0bfa1704ab1541efb2586e7d8e1f3c172d2c0e04c071ca8ff9fdb4726947c4d` |
 | `requests-contract/refused-issue-create-body-wrong-type.json` | `8513194a53f9399dabac53db641dc52b204cc38310290a2c77dfd0d728cc701d` |
 | `requests-contract/refused-issue-edit-add-labels-not-array.json` | `568945433b7bec35417937943ac41037887996089d7e6c364c3a0cf4886247c4` |
 | `requests-contract/refused-issue-edit-labels-non-string.json` | `269cc2aac5b64eb51c42987c199007e2c7be29b46fff22293bf0e47b44a2d610` |
@@ -115,6 +118,7 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/refused-missing-number-pr-enqueue.json` | `a0d4fae2955e3c56cdcbab17a4adba9bcaa9a99d9bbc0a375ca692068fd5c959` |
 | `requests-contract/refused-missing-sha-pr-enqueue.json` | `f0f07b4698403b1885ce64021166391956c0df27fd6d2bd4d7e6d5ab2e1ae036` |
 | `requests-contract/refused-nonhex-sha-pr-enqueue.json` | `76f55df61a7496407957e8923199b5dcb7e6a73d1e6d5125990b3b9382a8bc52` |
+| `requests-contract/refused-pr-close-number-url.json` | `fffb00f3fa555625dd437b1a26a0e80700441910321c7348e3d35ceacaa751b8` |
 | `requests-contract/refused-pr-create-body-wrong-type.json` | `ac6e5c150a41f30edf7702ccc27911cb47b5a1f6c6bc6b4995b52070e36d62e4` |
 | `requests-contract/refused-pr-create-empty-head.json` | `862660e0a5aff1f29d21b5e0ccc06ec1b9503beea4745e13b4b75b67dac7b2c1` |
 | `requests-contract/refused-pr-create-head-cross-repository.json` | `8f6c8d33b0b64e9415513e2e12e953ffb45c6e1ea9459aa3bd88536765ade409` |
@@ -130,7 +134,7 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/refused-pr-draft-body-field.json` | `28cc1083383a1d50163e557f963ba5719702387cce47f963cbf585aa7ecc31a7` |
 | `requests-contract/refused-pr-draft-missing-number.json` | `f98ef8ea1b03b6447a0e1c14abb744206f7d8b96257377a4d7ccf16bdcb11396` |
 | `requests-contract/refused-pr-draft-missing-undo.json` | `16483a91f0eba886ae92d97a0f699bd2737f35106c9915bb99860e7161145da5` |
-| `requests-contract/refused-pr-draft-number-not-numeric.json` | `cabb61f2b238ffea18eb0fb1b0115860793048ee86bc059b389a3884000e8296` |
+| `requests-contract/refused-pr-draft-number-not-numeric.json` | `0d02471ac17f4a4926f92779fa6741f04f8c53ffdf93578607e54a1818b43098` |
 | `requests-contract/refused-pr-draft-target-field.json` | `89c36bdfde2dd5f0870b59fdd092e509983567908fb227af4fa91ca33fdc10a3` |
 | `requests-contract/refused-pr-draft-undo-wrong-type.json` | `414bd85b442671fc376447160ab45d4c489373090453aad3083a0729aa0b7487` |
 | `requests-contract/refused-pr-draft-unknown-top-level-field.json` | `45924231b538349090a7ecef79fe903ec213dc4acc2e174e3be1098db4e3476a` |
@@ -154,7 +158,7 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/refused-pr-ready-body-field.json` | `e893c5ce866c552a04d5129c015462330e0b1bd7e3117d75ae310d1b2c80644a` |
 | `requests-contract/refused-pr-ready-missing-number.json` | `94f766df03494cd5f24b6a98de3d8715585a466f1fcedbfa8ff76784fb7408cd` |
 | `requests-contract/refused-pr-ready-missing-undo.json` | `21f1b81a06516e54e156f70415fbf9d4f307b724097dbd44f3efe9d2e13ebd7f` |
-| `requests-contract/refused-pr-ready-number-not-numeric.json` | `2c2f1675ee691bf2dd9d379bff7ab1c2f781920be5bed7c27438ec1562ec0471` |
+| `requests-contract/refused-pr-ready-number-not-numeric.json` | `0e08067ddf72a9dfb859c66086aab38c8b7e9d9612241e0395f76a4a66433a84` |
 | `requests-contract/refused-pr-ready-repositories.json` | `edf22ba68a0363dcca374f3f2feae712a466f78760a4696db3f29a119fa8b0f8` |
 | `requests-contract/refused-pr-ready-target-field.json` | `b0ce3e3cf1bbac52324d0a4e0d28b5fd1e81254df78aa8bcbd50a8eccd1b00c7` |
 | `requests-contract/refused-pr-ready-undo-wrong-type.json` | `e4cfec07ba965e3b258f0e6d2d279da30ca1280f337266439c3d1d71f672b6b8` |
