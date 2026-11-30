@@ -4,7 +4,7 @@ use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
 use super::paging::{SearchPage, StopState};
 
-/// Distinguish a backend warming up from other pauses in the semantic footer.
+/// Distinguish a backend warming up from other pauses in the `semantic:` status line that aft_search prints after its results.
 pub(super) fn paused_backend_detail(
     backend: &crate::context::EmbeddingBackendHealthSnapshot,
 ) -> String {
