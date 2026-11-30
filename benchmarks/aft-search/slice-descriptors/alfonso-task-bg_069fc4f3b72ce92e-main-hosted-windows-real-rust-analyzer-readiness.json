@@ -3,6 +3,6 @@
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": ["harness-goldens"],
-  "slices": ["hosted-windows-rust-analyzer-readiness"],
-  "note": "Only the real rust-analyzer integration test's readiness wait and timeout reporting change; search behavior is unchanged."
+  "slices": ["hosted-windows-rust-analyzer-readiness", "rust-inspect-cancelled-pull-coverage"],
+  "note": "Rust inspect readiness and diagnostic coverage changes only; search behavior is unchanged."
 }
