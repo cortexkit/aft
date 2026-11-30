@@ -929,6 +929,7 @@ mod tests {
         let before_wait = registry.reap_orphans_at(now + grace);
         // Close stdin even on a missed escalation so the fixture always exits.
         let status = child.wait().unwrap();
+        crate::lsp::test_support::wait_for_process_group_gone(pid);
         let confirmed = registry.reap_children_without_client();
 
         assert!(ready.is_ok());
