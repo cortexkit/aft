@@ -100,6 +100,25 @@ fn integration_tests_do_not_embed_aft_binary_path() {
 }
 
 #[test]
+fn integration_tests_do_not_embed_target_tmpdir() {
+    let tests = crate::test_helpers::cargo_manifest_dir().join("tests");
+    let forbidden =
+        regex::Regex::new(r#"\b(?:env|option_env)\s*!\s*\(\s*"CARGO_TARGET_TMPDIR""#).unwrap();
+    let mut sources = Vec::new();
+    rust_sources(&tests, &mut sources);
+    let mut violations: Vec<_> = sources
+        .into_iter()
+        .filter(|source| forbidden.is_match(&std::fs::read_to_string(source).unwrap()))
+        .map(|source| source.strip_prefix(&tests).unwrap().to_path_buf())
+        .collect();
+    violations.sort();
+    assert!(
+        violations.is_empty(),
+        "use test_helpers::test_target_tmpdir() instead: {violations:?}"
+    );
+}
+
+#[test]
 fn binary_path_guard_detects_macros_except_in_shared_helper() {
     let root = tempfile::tempdir().unwrap();
     let tests = root.path();

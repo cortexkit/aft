@@ -612,8 +612,8 @@ impl AftProcess {
 
         let (stdout_trace_log_path, stdout_trace_log, stderr_log_path, stderr_capture_thread) =
             if diag_enabled {
-                let target_tmpdir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-                std::fs::create_dir_all(&target_tmpdir).expect("create CARGO_TARGET_TMPDIR");
+                let target_tmpdir = test_target_tmpdir();
+                std::fs::create_dir_all(&target_tmpdir).expect("create test target temp directory");
 
                 let stdout_trace_log_path =
                     target_tmpdir.join(format!("aft-test-stdout-trace-{child_pid}.log"));
@@ -1331,9 +1331,8 @@ pub(crate) fn assert_child_storage_isolated(command: &Command) {
     let temporary = std::env::temp_dir()
         .canonicalize()
         .unwrap_or_else(|_| std::env::temp_dir());
-    let target = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_TARGET_TMPDIR")));
+    let target = test_target_tmpdir();
+    let target = target.canonicalize().unwrap_or(target);
     assert!(
         path.starts_with(&temporary)
             || path.starts_with(&target)
@@ -1635,6 +1634,22 @@ pub use manifest_dir::manifest_dir;
 
 pub fn cargo_manifest_dir() -> PathBuf {
     manifest_dir().to_path_buf()
+}
+
+pub(crate) fn test_target_tmpdir() -> PathBuf {
+    // Archive runs can move to another drive, and nextest remaps the manifest
+    // directory but does not set CARGO_TARGET_TMPDIR. Keep logs in the test
+    // checkout so they survive cleanup of nextest's temporary extraction.
+    std::env::var_os("CARGO_TARGET_TMPDIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| {
+            manifest_dir()
+                .parent()
+                .and_then(Path::parent)
+                .expect("AFT package must be under the workspace's crates directory")
+                .join("target/tmp")
+        })
 }
 
 /// Resolve a fixture file path relative to the project root.
