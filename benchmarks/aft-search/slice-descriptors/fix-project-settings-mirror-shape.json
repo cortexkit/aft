@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Project settings only: .cortexkit/aft.jsonc writes inspect.duplicates.expected_mirrors in the {source, mirror} object form, which the daemon's settings check requires. No search code or ranking input changes."
+}
