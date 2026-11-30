@@ -967,7 +967,7 @@ fn parent_session_search_accepts_pattern_only_and_split_requests() {
         split.data
     );
     assert!(split.data["text"].as_str().unwrap().starts_with(&format!(
-        "[pattern `cross_parent`: 2 files matched, 0 also found by the query; defined in {definition}:1]\n\n"
+        "[pattern `cross_parent`: 2 files matched the regex, 0 also found by the query; defined in {definition}:1]\n\n"
     )), "{}", split.data["text"]);
 
     let empty = search(json!({}));

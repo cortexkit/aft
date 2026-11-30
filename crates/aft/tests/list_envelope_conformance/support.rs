@@ -1436,6 +1436,14 @@ pub fn validate_trailer(fixture: &FixtureRecord) -> Vec<String> {
             fixture.name, expected, actual
         ));
     }
+    let surface_trailer = if fixture.surface.command == "search"
+        && fixture.surface.list_id == "payload.results"
+        && envelope.reason == Some(Reason::Cap)
+    {
+        expected.replacen(" results (cap)", " ranked results (cap)", 1)
+    } else {
+        expected.clone()
+    };
     if fixture.surface.list_id == "payload.ignored_entries" {
         let sentence = "Not searched (ignore rules): a/, b/, c/ and 3 more in this folder. Name a path inside one to search it.";
         if !fixture.rendered.contains(sentence) || fixture.rendered.contains(&expected) {
@@ -1444,10 +1452,10 @@ pub fn validate_trailer(fixture: &FixtureRecord) -> Vec<String> {
                 fixture.name
             ));
         }
-    } else if !fixture.rendered.contains(&expected) {
+    } else if !fixture.rendered.contains(&surface_trailer) {
         errors.push(format!(
             "{}: surface text omitted canonical trailer {:?}",
-            fixture.name, expected
+            fixture.name, surface_trailer
         ));
     }
     let words = expected.split_whitespace().collect::<Vec<_>>();

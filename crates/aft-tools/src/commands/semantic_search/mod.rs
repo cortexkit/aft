@@ -15992,7 +15992,7 @@ mod tests {
             .expect("a stopped fallback walk has an envelope");
         assert_eq!(envelope.reason, Some(crate::list_envelope::Reason::Walk));
         assert_eq!(
-            crate::list_envelope::render_trailer(&envelope).as_deref(),
+            crate::list_surfaces::search::render_search_trailer(&envelope).as_deref(),
             Some("shown 0 of ≥1 results (walk) · narrow: offset, topK, path, includeTests")
         );
 
@@ -16000,8 +16000,8 @@ mod tests {
             .expect("a complete fallback page with more results has an envelope");
         assert_eq!(page_cut.reason, Some(crate::list_envelope::Reason::Cap));
         assert_eq!(
-            crate::list_envelope::render_trailer(&page_cut).as_deref(),
-            Some("shown 3 of ≥4 results (cap) · narrow: offset, topK, path, includeTests")
+            crate::list_surfaces::search::render_search_trailer(&page_cut).as_deref(),
+            Some("shown 3 of ≥4 ranked results (cap) · narrow: offset, topK, path, includeTests")
         );
     }
 }
@@ -16221,7 +16221,7 @@ mod split_request_tests {
             response["text"]
                 .as_str()
                 .unwrap()
-                .starts_with("[pattern `load_config`: 3 files matched"),
+                .starts_with("[pattern `load_config`: 3 files matched the regex"),
             "{response}"
         );
         for result in response["results"].as_array().unwrap() {
@@ -16445,6 +16445,30 @@ mod split_request_tests {
             ["loader.rs", "cli.rs", "main.rs"],
             "the defining file first, one result per file"
         );
+        for (offset, expected) in ["loader.rs", "cli.rs", "main.rs"].into_iter().enumerate() {
+            let page = search(
+                &ctx,
+                serde_json::json!({ "pattern": "load_config", "topK": 1, "offset": offset }),
+            );
+            assert_eq!(file_names(&page), [expected]);
+            if offset == 2 {
+                assert!(page["results_list_envelope"].is_null(), "{page}");
+                continue;
+            }
+            assert_eq!(page["results_list_envelope"]["unit"], "results", "{page}");
+            let rendered = crate::ndjson_text::build_ndjson_text(
+                page["text"].as_str().unwrap(),
+                &page,
+                Some(crate::list_surfaces::search::SEARCH_LIST_ID),
+                false,
+            );
+            assert_eq!(
+                rendered.lines().last(),
+                Some(
+                    "shown 1 of 3 ranked results (cap) · narrow: offset, topK, path, includeTests"
+                )
+            );
+        }
 
         // A pattern that matches nothing is reported as such; it is not re-run
         // as prose the way an auto-routed regex query is.
@@ -16501,7 +16525,7 @@ mod split_request_tests {
         let site = Path::new("src").join("loader.rs");
         assert!(
             text.starts_with(&format!(
-                "[pattern `load_config`: 3 files matched, 0 also found by the query; defined in {}:1]",
+                "[pattern `load_config`: 3 files matched the regex, 0 also found by the query; defined in {}:1]",
                 site.display()
             )),
             "{text}"

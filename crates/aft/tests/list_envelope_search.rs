@@ -126,7 +126,7 @@ fn surface_registry_search_entry() {
 fn search_envelope_more_available_only_shown_10() {
     // Acceptance criteria:
     // `more_available` only, shown 10:
-    // `shown 10 of ≥11 results (cap) · narrow: offset, topK, path, includeTests`,
+    // `shown 10 of ≥11 ranked results (cap) · narrow: offset, topK, path, includeTests`,
     // `total = {"kind":"at_least","value":11}`, `causes: ["cap"]`.
     let envelope = fixture_search_envelope(10, true, false).expect("envelope produced");
     assert_eq!(envelope.shown, 10);
@@ -139,10 +139,11 @@ fn search_envelope_more_available_only_shown_10() {
         vec!["offset", "topK", "path", "includeTests"]
     );
 
-    let rendered = render_trailer(&envelope).expect("trailer rendered");
+    let rendered =
+        aft::list_surfaces::search::render_search_trailer(&envelope).expect("trailer rendered");
     assert_eq!(
         rendered,
-        "shown 10 of ≥11 results (cap) · narrow: offset, topK, path, includeTests"
+        "shown 10 of ≥11 ranked results (cap) · narrow: offset, topK, path, includeTests"
     );
 
     let serialized = serde_json::to_value(&envelope).expect("serialize envelope");
@@ -280,8 +281,9 @@ fn subc_format_search_more_available_only_suppresses_legacy_and_renders_trailer(
     let formatted = format_response_with_context(SEARCH_COMMAND, &resp, &ctx);
 
     assert!(
-        formatted
-            .contains("shown 10 of ≥11 results (cap) · narrow: offset, topK, path, includeTests"),
+        formatted.contains(
+            "shown 10 of ≥11 ranked results (cap) · narrow: offset, topK, path, includeTests"
+        ),
         "expected trailer in formatted output: {formatted}"
     );
     // Legacy honesty notes must be suppressed

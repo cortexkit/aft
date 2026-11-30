@@ -30,7 +30,7 @@ pub fn cap(ctx: &AppContext, session: &str, tool: &str, response: &Response, tex
 /// Cap rendered text using the caller's existing output-retention scope.
 pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text: &mut String) {
     if text.len() <= TEXT_LIMIT {
-        if let Some((start, envelope)) = native_envelope_line(&response.data, text) {
+        if let Some((start, envelope)) = native_envelope_line(tool, &response.data, text) {
             if start + envelope.len() < text.trim_end_matches('\n').len() {
                 text.replace_range(start..start + envelope.len(), "");
                 text.truncate(text.trim_end_matches('\n').len());
@@ -80,7 +80,7 @@ pub fn cap_with_scope(scope: &OutputScope, tool: &str, response: &Response, text
         .chain(response.data.get("details"))
         .filter_map(serde_json::Value::as_object)
         .any(|object| object.keys().any(|key| key.ends_with("_list_envelope")));
-    let envelope = native_envelope_line(&response.data, text)
+    let envelope = native_envelope_line(tool, &response.data, text)
         .or_else(|| url_recovery_line(text))
         .map(|(_, line)| line)
         .unwrap_or_else(|| {
@@ -279,19 +279,29 @@ fn url_recovery_line(text: &str) -> Option<(usize, String)> {
         })
 }
 
-fn native_envelope_line(data: &serde_json::Value, text: &str) -> Option<(usize, String)> {
+fn native_envelope_line(
+    tool: &str,
+    data: &serde_json::Value,
+    text: &str,
+) -> Option<(usize, String)> {
+    use crate::list_surfaces::search::{render_search_trailer, SEARCH_COMMAND, SEARCH_WIRE_KEY};
+
     std::iter::once(data)
         .chain(data.get("details"))
         .filter_map(serde_json::Value::as_object)
         .flat_map(|object| object.iter())
         .filter(|(key, _)| key.ends_with("_list_envelope"))
-        .filter_map(|(_, value)| {
+        .filter_map(|(key, value)| {
             if value.get("reason").is_none_or(serde_json::Value::is_null) {
                 return None;
             }
             let envelope =
                 serde_json::from_value::<crate::list_envelope::ListEnvelope>(value.clone()).ok()?;
-            let line = crate::list_surfaces::render_envelope_trailer(&envelope)?;
+            let line = if matches!(tool, SEARCH_COMMAND | "aft_search") && key == SEARCH_WIRE_KEY {
+                render_search_trailer(&envelope)
+            } else {
+                crate::list_surfaces::render_envelope_trailer(&envelope)
+            }?;
             let start = text
                 .match_indices(line.as_str())
                 .filter(|(start, _)| {
@@ -1174,7 +1184,7 @@ mod tests {
         assert!(shown > 0 && shown < 1000);
         assert_eq!(
             text.lines().last().unwrap(),
-            format!("shown {shown} of 2000 results (cap) · narrow: topK")
+            format!("shown {shown} of 2000 ranked results (cap) · narrow: topK")
         );
         assert!(text.len() <= TEXT_LIMIT);
     }

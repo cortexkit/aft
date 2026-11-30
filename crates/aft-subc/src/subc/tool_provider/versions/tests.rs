@@ -182,7 +182,7 @@ fn search_minor_bump_keeps_major_one_pins_live() {
         .find(|tool| tool.catalog.name == "search")
         .unwrap()
         .catalog;
-    assert_eq!(tool.version, Some(ToolVersion::new(1, 1, 0)));
+    assert_eq!(tool.version, Some(ToolVersion::new(1, 2, 0)));
     let previous = ToolMajorPin::new("search", "0".repeat(64), 1)
         .encode()
         .unwrap();

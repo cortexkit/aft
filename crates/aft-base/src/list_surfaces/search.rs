@@ -17,6 +17,16 @@ pub const SEARCH_NARROW: &[&str] = &["offset", "topK", "path", "includeTests"];
 /// Wire key for the search results envelope beside `results` in the payload.
 pub const SEARCH_WIRE_KEY: &str = "results_list_envelope";
 
+/// Page caps count ranked entries, not files that matched the query's regex.
+pub fn render_search_trailer(envelope: &ListEnvelope) -> Option<String> {
+    let unit = if envelope.reason == Some(Reason::Cap) && envelope.unit == SEARCH_UNIT {
+        "ranked results"
+    } else {
+        envelope.unit.as_str()
+    };
+    crate::list_envelope::render_trailer_with_unit(envelope, unit)
+}
+
 /// The named files skipped by the read ceiling, with an exact omitted count.
 pub fn skipped_files_envelope(shown: usize, total: usize) -> ListEnvelope {
     ListEnvelope::new(

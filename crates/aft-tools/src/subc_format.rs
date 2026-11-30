@@ -2597,7 +2597,7 @@ fn format_search(data: &Value) -> String {
 
     let base = crate::bounded_io::append_skipped_files_text(base, data);
     if let Some(env) = envelope {
-        if let Some(trailer) = render_envelope_trailer(&env) {
+        if let Some(trailer) = crate::list_surfaces::search::render_search_trailer(&env) {
             if base.is_empty() {
                 trailer
             } else {

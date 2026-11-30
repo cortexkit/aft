@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
-use aft::list_envelope::{render_trailer, Reason};
+use aft::list_envelope::Reason;
 use aft::list_surfaces::find_surface;
+use aft::list_surfaces::search::render_search_trailer;
 
 use aft::commands::semantic_search::{
     blocks, evidence_descriptor, paging, plan_table, scoring, trailer,
@@ -55,7 +56,7 @@ fn page(label: &str, candidate_count: usize, offset: usize, top_k: usize) -> Sea
 }
 
 fn render_shared(trailer: &SearchTrailer) -> String {
-    render_trailer(&trailer.shared_envelope_projection())
+    render_search_trailer(&trailer.shared_envelope_projection())
         .expect("search stop always has a shared envelope reason")
 }
 
@@ -92,7 +93,7 @@ fn named_stop_forms_use_exhaustion_then_cap_then_more_precedence() {
     assert_eq!(ordinary.total, SearchTotal::AtLeast(200));
     assert_eq!(
         render_shared(&ordinary),
-        "shown 10 of ≥200 results (cap) · narrow: offset, topK, path, includeTests"
+        "shown 10 of ≥200 ranked results (cap) · narrow: offset, topK, path, includeTests"
     );
 
     let exhausted =
@@ -102,7 +103,7 @@ fn named_stop_forms_use_exhaustion_then_cap_then_more_precedence() {
     assert_eq!(exhausted.total, SearchTotal::Exact(8));
     assert_eq!(
         render_shared(&exhausted),
-        "shown 0 of 8 results (cap) · narrow: offset, topK, path, includeTests"
+        "shown 0 of 8 ranked results (cap) · narrow: offset, topK, path, includeTests"
     );
 
     let depth_cap =
@@ -127,12 +128,12 @@ fn coincidence_forms_print_exactly_one_agreeing_reason() {
         (
             page("c2-exhaustion-wins-over-satisfied", 210, 200, 10),
             StopState::S2Exhausted,
-            "shown 10 of 210 results (cap) · narrow: offset, topK, path, includeTests",
+            "shown 10 of 210 ranked results (cap) · narrow: offset, topK, path, includeTests",
         ),
         (
             page("c3-exhaustion-wins-over-cap", 3200, 3190, 10),
             StopState::S2Exhausted,
-            "shown 10 of 3200 results (cap) · narrow: offset, topK, path, includeTests",
+            "shown 10 of 3200 ranked results (cap) · narrow: offset, topK, path, includeTests",
         ),
     ];
 
@@ -197,7 +198,7 @@ fn shared_projection_is_the_only_trailer_grammar() {
                 total: SearchTotal::AtLeast(200),
                 stop_state: StopState::S1MoreAtDepth,
             },
-            "shown 10 of ≥200 results (cap) · narrow: offset, topK, path, includeTests",
+            "shown 10 of ≥200 ranked results (cap) · narrow: offset, topK, path, includeTests",
         ),
         (
             SearchTrailer {
@@ -205,7 +206,7 @@ fn shared_projection_is_the_only_trailer_grammar() {
                 total: SearchTotal::Exact(8),
                 stop_state: StopState::S2Exhausted,
             },
-            "shown 0 of 8 results (cap) · narrow: offset, topK, path, includeTests",
+            "shown 0 of 8 ranked results (cap) · narrow: offset, topK, path, includeTests",
         ),
         (
             SearchTrailer {
@@ -234,14 +235,17 @@ fn exhausted_list_shown_whole_is_complete_and_renders_no_trailer() {
     let envelope = trailer.shared_envelope_projection();
     assert_eq!(envelope.reason, None);
     assert!(envelope.causes.is_empty());
-    assert_eq!(render_trailer(&envelope), None);
+    assert_eq!(render_search_trailer(&envelope), None);
 
     let empty = SearchTrailer {
         shown: 0,
         total: SearchTotal::Exact(0),
         stop_state: StopState::S2Exhausted,
     };
-    assert_eq!(render_trailer(&empty.shared_envelope_projection()), None);
+    assert_eq!(
+        render_search_trailer(&empty.shared_envelope_projection()),
+        None
+    );
 }
 
 #[test]

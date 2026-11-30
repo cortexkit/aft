@@ -44,7 +44,12 @@ pub fn build_ndjson_text(
         return base_text.to_string();
     };
 
-    if let Some(trailer) = render_trailer(&envelope) {
+    let trailer = if id == crate::list_surfaces::search::SEARCH_LIST_ID {
+        crate::list_surfaces::search::render_search_trailer(&envelope)
+    } else {
+        render_trailer(&envelope)
+    };
+    if let Some(trailer) = trailer {
         if base_text.is_empty() {
             trailer
         } else {

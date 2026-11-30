@@ -39,7 +39,7 @@ const VERSIONS: &[(&str, ToolVersion)] = &[
     ("powershell", INITIAL),
     ("read", INITIAL),
     ("safety", INITIAL),
-    ("search", ToolVersion::new(1, 1, 0)),
+    ("search", ToolVersion::new(1, 2, 0)),
     ("write", INITIAL),
     ("zoom", INITIAL),
 ];
