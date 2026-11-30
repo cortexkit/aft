@@ -3364,6 +3364,55 @@ fn rust_check_barrier_reply_overtaking_a_held_publish_is_a_known_residual() {
     assert!(has_rustc_row(&after), "{after:#}");
 }
 
+/// Directory and global replies apply file mode's Rust check gate: while the
+/// status reply after a check's END is outstanding, neither is complete, even
+/// when every file under the directory has a stored report.
+#[test]
+fn directory_and_global_diagnostics_apply_the_rust_check_gate() {
+    let check = HeldRustCheck::start("late-publish");
+    let root = check.file.parent().unwrap().parent().unwrap().to_path_buf();
+    let query = |params: serde_json::Value| {
+        let mut request = serde_json::json!({"id": "scope", "command": "lsp_diagnostics"});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(params.as_object().unwrap().clone());
+        let request: RawRequest = serde_json::from_value(request).unwrap();
+        serde_json::to_value(handle_lsp_diagnostics(&request, &check.ctx)).unwrap()
+    };
+    let directory = serde_json::json!({"directory": root.display().to_string()});
+    // Opening the file stores its analysis report, so directory mode has no
+    // unchecked file left to make it incomplete on its own.
+    let config = check.ctx.config();
+    crate::test_helpers::settled_lsp(&mut check.ctx.lsp(), |manager| {
+        manager.ensure_file_open(&check.file, &config)
+    })
+    .expect("open the file");
+    drop(config);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut held = query(directory.clone());
+    while held.get("unchecked_files").is_some() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        held = query(directory.clone());
+    }
+    assert!(held.get("unchecked_files").is_none(), "{held:#}");
+    for response in [held, query(serde_json::json!({}))] {
+        assert_eq!(response["complete"], false, "{response:#}");
+        assert_eq!(
+            response["note"], "rust-analyzer: cargo check still running; retry",
+            "{response:#}"
+        );
+    }
+    check.release_publishes();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut settled = query(serde_json::json!({}));
+    while settled["complete"] != true && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+        settled = query(serde_json::json!({}));
+    }
+    assert_eq!(settled["complete"], true, "{settled:#}");
+}
+
 #[test]
 fn rust_check_barrier_failure_keeps_diagnostics_incomplete() {
     let after = diagnostics_with_fake_check_barrier("fail", "pub fn clean() {}\n");

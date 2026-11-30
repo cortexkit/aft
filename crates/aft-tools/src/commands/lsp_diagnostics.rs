@@ -407,8 +407,19 @@ fn handle_directory_mode(
         }
     }
 
-    // Now read the cache for the directory.
-    let diagnostics = collect_directory_diagnostics(ctx, &canonical, severity_filter);
+    // Read the cache and apply file mode's Rust check gate under one lock: a
+    // check running, owed, waiting for its status reply or unreported means
+    // the cached compiler rows may describe older files.
+    let mut still_checking = Vec::new();
+    let diagnostics = {
+        let mut lsp = ctx.lsp();
+        lsp.drain_events();
+        let rust_servers = active_rust_servers(&lsp, |root| {
+            root.starts_with(&canonical) || canonical.starts_with(root)
+        });
+        rust_check_gate(&lsp, None, &rust_servers, &mut still_checking);
+        collect_directory_diagnostics(&lsp, &canonical, severity_filter)
+    };
 
     // Compute unchecked_files: walk the directory (capped) and list any
     // file that has no entry in the diagnostic cache. We cap at
@@ -437,8 +448,9 @@ fn handle_directory_mode(
     if walk_truncated || !unchecked_files.is_empty() {
         all_complete = false;
     }
+    all_complete &= note_rust_checks_pending(&still_checking, &mut pending_servers);
 
-    let response = build_response(
+    let mut response = build_response(
         &diagnostics,
         server_status,
         all_complete,
@@ -446,18 +458,26 @@ fn handle_directory_mode(
         Some(walk_truncated),
         pending_servers,
     );
+    if let Some((_, reason)) = still_checking.first() {
+        response["note"] = serde_json::Value::from(*reason);
+    }
     Response::success(&req.id, response)
 }
 
-/// Global mode: just return everything in the cache.
+/// Global mode: everything in the cache, complete only when no server is
+/// starting and every Rust server passes file mode's Rust check gate.
 fn handle_global_mode(
     req: &RawRequest,
     ctx: &AppContext,
     severity_filter: SeverityFilter,
     _wait_ms: u64,
 ) -> Response {
+    let mut still_checking = Vec::new();
     let diagnostics: Vec<StoredDiagnostic> = {
-        let lsp = ctx.lsp();
+        let mut lsp = ctx.lsp();
+        lsp.drain_events();
+        let rust_servers = active_rust_servers(&lsp, |_| true);
+        rust_check_gate(&lsp, None, &rust_servers, &mut still_checking);
         lsp.get_all_diagnostics()
             .into_iter()
             .filter(|diagnostic| severity_filter.matches(diagnostic.severity))
@@ -473,7 +493,7 @@ fn handle_global_mode(
             status: crate::lsp::manager::START_IN_PROGRESS_STATUS.into(),
         })
         .collect();
-    let pending = pending_starts
+    let mut pending: Vec<String> = pending_starts
         .iter()
         .map(|(key, _)| key.kind.id_str().to_string())
         .collect();
@@ -481,15 +501,36 @@ fn handle_global_mode(
         .iter()
         .map(|(_, file)| file.display().to_string())
         .collect();
-    let response = build_response(
-        &diagnostics,
-        statuses,
-        pending_starts.is_empty(),
-        unchecked,
-        None,
-        pending,
-    );
+    let rust_current = note_rust_checks_pending(&still_checking, &mut pending);
+    let complete = pending_starts.is_empty() && rust_current;
+    let mut response = build_response(&diagnostics, statuses, complete, unchecked, None, pending);
+    if let Some((_, reason)) = still_checking.first() {
+        response["note"] = serde_json::Value::from(*reason);
+    }
     Response::success(&req.id, response)
+}
+
+/// The active Rust servers whose root `in_scope` accepts.
+fn active_rust_servers(lsp: &LspManager, in_scope: impl Fn(&Path) -> bool) -> Vec<ServerKey> {
+    lsp.active_server_keys()
+        .into_iter()
+        .filter(|key| key.kind == ServerKind::Rust && in_scope(&key.root))
+        .collect()
+}
+
+/// List each server the Rust check gate held back as pending, once; returns
+/// whether none was held back.
+fn note_rust_checks_pending(
+    still_checking: &[(ServerKey, &'static str)],
+    pending_servers: &mut Vec<String>,
+) -> bool {
+    for (key, _) in still_checking {
+        let id = key.kind.id_str().to_string();
+        if !pending_servers.contains(&id) {
+            pending_servers.push(id);
+        }
+    }
+    still_checking.is_empty()
 }
 
 fn collect_file_diagnostics_for_servers(
@@ -513,11 +554,10 @@ fn collect_file_diagnostics_for_servers(
 }
 
 fn collect_directory_diagnostics(
-    ctx: &AppContext,
+    lsp: &LspManager,
     canonical: &Path,
     severity_filter: SeverityFilter,
 ) -> Vec<StoredDiagnostic> {
-    let lsp = ctx.lsp();
     lsp.get_diagnostics_for_directory(canonical)
         .into_iter()
         .filter(|diagnostic| severity_filter.matches(diagnostic.severity))
