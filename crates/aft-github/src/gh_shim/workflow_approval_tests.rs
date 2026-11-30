@@ -61,6 +61,13 @@ fn replies(event: &str, status: &str, workflow: Result<&'static str, &'static st
     }
 }
 
+/// The shape GitHub returns today for a fork run held for approval.
+fn completed_replies(conclusion: &str, workflow: Result<&'static str, &'static str>) -> Replies {
+    let mut replies = replies("pull_request", "completed", workflow);
+    replies.run["conclusion"] = json!(conclusion);
+    replies
+}
+
 struct Fixture {
     paths: StatePaths,
     _env: Vec<Env>,
@@ -252,6 +259,11 @@ fn missing_workflow_wrong_event_and_wrong_status_refuse_before_post() {
             1,
             "run status \"queued\" is not \"action_required\"",
         ),
+        (
+            completed_replies("success", Ok(HOSTED)),
+            1,
+            "run status \"completed\" is not \"action_required\"",
+        ),
     ] {
         fixture.refuses(
             &["api", "--method", "POST", ENDPOINT],
@@ -339,4 +351,18 @@ fn windows_refuses_fork_run_approval_as_unclassified_before_preflight() {
         0,
         "gh_shim_unclassified: api POST /repos/test-org/unbound/actions/runs/42/approve is not declared in manifest 30",
     );
+}
+
+// GitHub lists a held fork run as status "completed", conclusion
+// "action_required" (seen on PR #1370's runs on 30 Nov 2026).
+#[cfg(not(windows))]
+#[test]
+fn a_completed_run_held_for_approval_is_approved() {
+    let fixture = Fixture::new(30, true);
+    let (status, reads, lines) = fixture.run(
+        &["api", "--method", "POST", ENDPOINT],
+        completed_replies("action_required", Ok(HOSTED)),
+        |_| 0,
+    );
+    assert_eq!((status, reads, lines), (0, 2, Vec::new()));
 }
