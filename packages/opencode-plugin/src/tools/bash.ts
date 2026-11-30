@@ -1,4 +1,5 @@
 import {
+  adaptToolError,
   BASH_DESCRIPTION,
   BASH_HOST_FALLBACK_REFUSAL,
   BASH_RETURN_PATHS_DESCRIPTION,
@@ -6,6 +7,7 @@ import {
   BASH_RUNON_GUIDANCE,
   type BashPermissionAsk,
   type BridgeRequestOptions,
+  BridgeTransportUnavailableError,
   bashHostFallbackAskPattern,
   classifyBashHostFallbackError,
   coerceBoolean,
@@ -35,7 +37,13 @@ import { normalizeToolArgSchemas } from "../normalize-schemas.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import type { PluginContext } from "../types.js";
 import { trackV2BackgroundTask, v2StopEpoch } from "../v2-session-lifecycle.js";
-import { callBashBridge, coerceOptionalInt, optionalInt, projectRootFor } from "./_shared.js";
+import {
+  callBashBridge,
+  coerceOptionalInt,
+  optionalInt,
+  projectRootFor,
+  type ToolRuntime,
+} from "./_shared.js";
 import { metadataUpdater } from "./metadata.js";
 import { withHostPermissionGrants } from "./outside-permissions.js";
 import { runAsk } from "./permissions.js";
@@ -697,6 +705,15 @@ export function createBashTool(
           },
         );
       } catch (error) {
+        // This Location was disposed before dispatch, not disconnected from a
+        // live daemon. Give shell the same retry guidance as other V2 tools.
+        if (
+          (context as ToolRuntime).hostVersion === 2 &&
+          error instanceof BridgeTransportUnavailableError &&
+          error.message === "AFT bridge Location lease has already been released"
+        ) {
+          throw adaptToolError("shell", error);
+        }
         const fallbackCause = classifyBashHostFallbackError(error);
         if (fallbackCause === undefined) throw error;
         if (command.includes("{{ck-secret:")) {
