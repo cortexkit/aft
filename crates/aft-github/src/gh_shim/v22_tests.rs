@@ -613,7 +613,7 @@ fn v22_pr_edit_routes_title_and_body_as_own_pull_request_speech() {
     assert_eq!(mutation.resource_kind, GithubReadResourceKind::PullRequest);
     let wire = wire_of(request);
     assert_eq!(wire["action"], "pr edit");
-    assert_eq!(wire["target"], json!({ "number": "7" }));
+    assert_eq!(wire["target"], json!({ "number": 7 }));
     assert_eq!(
         wire["body"],
         json!({ "title": "New title", "body": "Body from stdin" })
@@ -700,8 +700,11 @@ fn pr_close_github_url_sends_an_integer_number() {
     };
     let request = canonicalize_governed(&argv, &tuple, &canonical, manifest.manifest_version)
         .expect("a pull request URL should canonicalize");
-    let determination =
-        RungDetermination::r3(100, manifest.manifest_version, &tests::test_rung_provenance());
+    let determination = RungDetermination::r3(
+        100,
+        manifest.manifest_version,
+        &tests::test_rung_provenance(),
+    );
     let wire = governed_wire_request(&determination.record, "alfonso-aft", request);
     assert_eq!(wire["repository"], "cortexkit/openai-auth");
     assert_eq!(wire["number"], json!(12));

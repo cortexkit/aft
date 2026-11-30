@@ -57,6 +57,7 @@ pub mod read_contract;
 mod rename_guard;
 mod repo_scope;
 mod secret_list;
+mod thread_target;
 mod ticket_repository;
 #[doc(hidden)]
 pub mod trust_root;
@@ -73,6 +74,7 @@ use captured_dispatch::{captured_plan, captured_rung_refusal};
 use repo_scope::{canonical_repository_key, valid_repository_component};
 
 use prefrontal_route::select_route_holder;
+use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};
 
 use v22_rows::{
     canonicalize_pr_edit_from, canonicalize_review_thread, canonicalize_v22_api_from,
@@ -5645,27 +5647,21 @@ fn canonicalize_governed_from<R: Read>(
             Value::Array(values.into_iter().map(Value::String).collect()),
         );
     }
-    // A thread URL positional names its own repository.
-    let url_repository = positional
-        .iter()
-        .find_map(|value| thread_url_repository(value));
-    // ... and its own number: the route holder routes on the bare thread
-    // number, so a URL positional contributes its digits, not the URL.
-    // Anything else (a bare number, a non-URL) passes through unchanged.
-    let target = canonical
-        .target_fields
-        .iter()
-        .cloned()
-        .zip(positional)
-        .map(|(field, value)| {
-            let value = if field == "number" {
-                thread_url_number(&value).unwrap_or(value)
-            } else {
-                value
-            };
-            (field, Value::String(value))
-        })
-        .collect::<Map<_, _>>();
+    let mut url_repository = None;
+    let mut target = Map::new();
+    for (field, value) in canonical.target_fields.iter().zip(positional) {
+        let value = match (field.as_str(), tuple.split_once(' ')) {
+            ("number", Some((kind @ ("pr" | "issue"), _))) => {
+                let segment = if kind == "pr" { "pull" } else { "issues" };
+                let (url, number) = governed_thread_target(&value, segment)
+                    .ok_or_else(|| invalid_thread_target(&value, segment))?;
+                url_repository = url;
+                json!(number)
+            }
+            _ => Value::String(value),
+        };
+        target.insert(field.clone(), value);
+    }
     // A global `--repo` may precede the command head, so inspect the original
     // argv before a command-local flag. The shared resolver then falls back
     // to the URL, GH_REPO, and the working directory's origin.
@@ -6321,46 +6317,6 @@ impl TargetRepository {
     }
 }
 
-/// The repository and thread number named by a
-/// `https://github.com/<owner>/<repo>/issues/<n>` or `.../pull/<n>` URL.
-/// Trailing path segments, a query, or a fragment (`#issuecomment-1`) do not
-/// change which repository or thread the URL names; they are not forwarded.
-fn thread_url_parts(value: &str) -> Option<(String, String)> {
-    let path = ["https://github.com/", "http://github.com/"]
-        .iter()
-        .find_map(|prefix| value.strip_prefix(prefix))?;
-    let mut segments = path.split('/');
-    let owner = segments.next()?;
-    let name = segments.next()?;
-    if !matches!(segments.next()?, "issues" | "pull") {
-        return None;
-    }
-    let number = segments.next()?;
-    let digits = number.split(['#', '?']).next().unwrap_or("");
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some((
-        canonical_repository_key(&format!("{owner}/{name}"))?,
-        digits.to_string(),
-    ))
-}
-
-/// Canonical `owner/name` of a `https://github.com/<owner>/<repo>/issues/<n>`
-/// or `.../pull/<n>` URL. Trailing path segments, a query, or a fragment
-/// (`#issuecomment-1`) do not change which repository the URL names.
-fn thread_url_repository(value: &str) -> Option<String> {
-    thread_url_parts(value).map(|(repository, _)| repository)
-}
-
-/// The bare thread number of a GitHub issue/pull URL, for the
-/// `target.number` the route holder routes on. Anything that is not such a
-/// URL (a bare number, a non-GitHub host, a malformed URL) returns `None`
-/// and is left to the existing handling unchanged.
-fn thread_url_number(value: &str) -> Option<String> {
-    thread_url_parts(value).map(|(_, number)| number)
-}
-
 /// Canonical `owner/name` of a `/repos/<owner>/<repo>/...` API endpoint. The
 /// `{owner}`/`{repo}` placeholders are filled by upstream `gh` from the other
 /// sources, so an endpoint using them names nothing itself.
@@ -6642,11 +6598,8 @@ fn parse_operator_label_edit(
         CanonicalizeError::unclassified(format!("no {noun} number or URL: {row_text}"))
     })?;
     let segment = target_kind.url_segment();
-    let (url_repository, number) = parse_thread_target(target, segment).ok_or_else(|| {
-        CanonicalizeError::unclassified(format!(
-            "{target}: not a number or https://github.com/<owner>/<repo>/{segment}/<number> URL"
-        ))
-    })?;
+    let (url_repository, number) = parse_thread_target(target, segment)
+        .ok_or_else(|| invalid_thread_target(target, segment))?;
     let explicit_repository = explicit_repository
         .map(|repository| canonical_repository_key(&repository).unwrap_or(repository));
     // A URL names its own repository. If --repo names a different one the
@@ -7975,6 +7928,10 @@ mod v22_tests;
 mod v23_tests;
 
 #[cfg(test)]
+#[path = "gh_shim/number_target_tests.rs"]
+mod number_target_tests;
+
+#[cfg(test)]
 #[path = "gh_shim/workflow_approval_tests.rs"]
 mod workflow_approval_tests;
 
@@ -9191,7 +9148,7 @@ pub(crate) mod tests {
         let close_wire = governed_wire_request(&determination.record, "alfonso-aft", close_request);
         assert_eq!(close_wire["verb"], "issue close");
         assert_eq!(close_wire["repository"], "cortexkit/aft");
-        assert_eq!(close_wire["number"], "42");
+        assert_eq!(close_wire["number"], 42);
         assert_eq!(close_wire["reason"], "completed");
         assert!(close_wire.get("comment").is_none());
         assert!(close_wire.get("action").is_none());
@@ -9243,7 +9200,7 @@ pub(crate) mod tests {
             governed_wire_request(&determination.record, "alfonso-aft", reopen_request);
         assert_eq!(reopen_wire["verb"], "pr reopen");
         assert_eq!(reopen_wire["repository"], "cortexkit/aft");
-        assert_eq!(reopen_wire["number"], "7");
+        assert_eq!(reopen_wire["number"], 7);
         assert!(reopen_wire.get("reason").is_none());
         assert!(reopen_wire.get("comment").is_none());
         assert!(reopen_wire.get("delete-branch").is_none());
@@ -9657,7 +9614,7 @@ pub(crate) mod tests {
         // intentionally different for this consumer command or process.
         let mut expected = happy_request;
         expected["action"] = json!("pr comment");
-        expected["target"] = json!({"number": "372"});
+        expected["target"] = json!({"number": 372});
         expected["body"] = wire["body"].clone();
         expected["manifest_version"] = json!(manifest.manifest_version);
         expected["rung_as_of_unix_secs"] = json!(determination.record.as_of_unix_secs);
@@ -10628,7 +10585,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(request.repository.as_deref(), Some("owner/explicit"));
-        assert_eq!(request.target["number"], "42");
+        assert_eq!(request.target["number"], 42);
         assert_eq!(request.body["body"], "hello");
     }
 
@@ -11913,7 +11870,7 @@ pub(crate) mod tests {
         let determination = RungDetermination::r3(1, 14, &test_rung_provenance());
         let wire = governed_wire_request(&determination.record, "agent-7", request);
         assert_eq!(wire["action"], "issue edit");
-        assert_eq!(wire["target"]["number"], "42");
+        assert_eq!(wire["target"]["number"], 42);
         assert_eq!(wire["body"]["title"], "T");
         assert_eq!(wire["body"]["body"], "B");
         assert_eq!(wire["author_scope"], "own");
@@ -13495,47 +13452,6 @@ INHERITED FLAGS
             ..TargetRepository::default()
         };
         assert_eq!(foreign.repository_key(Path::new(".")), None);
-    }
-
-    #[test]
-    fn thread_url_number_extracts_the_bare_thread_number() {
-        // Issues and pull forms, with and without trailing path, query and
-        // fragment: the route holder routes on the digits, not the URL.
-        for (url, number) in [
-            ("https://github.com/o/r/issues/42", "42"),
-            ("https://github.com/o/r/pull/7", "7"),
-            ("http://github.com/o/r/issues/42", "42"),
-            ("https://github.com/o/r/pull/7/files/abc", "7"),
-            ("https://github.com/o/r/issues/42?foo=bar", "42"),
-            ("https://github.com/o/r/pull/7#issuecomment-123", "7"),
-            ("https://github.com/Owner/Repo/issues/5#issuecomment-1", "5"),
-        ] {
-            assert_eq!(thread_url_number(url).as_deref(), Some(number), "{url}");
-            // The repository half still resolves from the same URL.
-            assert!(thread_url_repository(url).is_some(), "{url}");
-        }
-        assert_eq!(
-            thread_url_parts("https://github.com/Owner/Repo/pull/7#issuecomment-123"),
-            Some(("owner/repo".to_string(), "7".to_string()))
-        );
-        // Anything else is left alone: a bare number, a non-GitHub host, a
-        // malformed URL, a non-thread path, or a non-numeric segment.
-        for value in [
-            "42",
-            "#42",
-            "o/r",
-            "https://example.com/o/r/issues/42",
-            "https://github.com/o/r",
-            "https://github.com/o/r/issues",
-            "https://github.com/o/r/issues/",
-            "https://github.com/o/r/issues/abc",
-            "https://github.com/o/r/issues/0x2a",
-            "https://github.com/o/r/blob/main/README.md",
-            "https://github.com/o/r/pull",
-            "ghe.example.com/o/r/issues/42",
-        ] {
-            assert_eq!(thread_url_number(value), None, "{value}");
-        }
     }
 
     #[test]

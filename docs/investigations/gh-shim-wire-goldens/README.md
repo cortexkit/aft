@@ -99,8 +99,9 @@ opened with `route.open` to `management_surface` `prefrontal-core` under the
 identity `{project_root, harness: "aft-gh-shim", session: "gh-shim:<agent_id>"}`
 (see the session record).
 
-Target values are strings even when numeric (`"number":"42"`,
-`"comment_id":"123"`). `issue create` sends `"target":{}` and collects repeated
+Positional issue and pull request numbers are JSON integers (`"number":42`).
+API endpoint targets such as `"comment_id":"123"` remain strings.
+`issue create` sends `"target":{}` and collects repeated
 `--label` flags into a `labels` array. `pr review` carries the event in
 `body.event` (`COMMENT`, `APPROVE`, `REQUEST_CHANGES`). `issue close --reason
 "not planned"` goes out as `not_planned`. `issue edit` sends the issue number
