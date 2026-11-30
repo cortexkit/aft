@@ -204,7 +204,8 @@ fn framed(header: &Header, body: &[u8]) -> io::Result<Vec<u8>> {
 
 /// How many bytes [`write_framed`] writes for `header` and `body_len`
 /// bytes of body, for disk admission before writing.
-pub(crate) fn framed_len(header: &Header, body_len: usize) -> u64 {
+#[cfg(test)]
+fn framed_len(header: &Header, body_len: usize) -> u64 {
     let header = header.encode().map_or(0, |bytes| bytes.len());
     (MAGIC.len() + 4 + header + body_len + TRAILER) as u64
 }
@@ -344,9 +345,8 @@ pub(crate) fn write_marker(
         body.extend_from_slice(&sum.len.to_le_bytes());
         body.extend_from_slice(&sum.checksum);
     }
-    workspace.check_space(framed_len(&header, body.len()))?;
     write_framed(&marker_path(workspace.path(), stage), &header, &body)
-        .map_err(|error| DataError::Store(format!("the {stage} checkpoint: {error}")))?;
+        .map_err(DataError::store)?;
     Ok(())
 }
 
@@ -780,9 +780,8 @@ pub(crate) struct Claimed {
 }
 
 impl Claimed {
-    /// Records that this attempt ended without dying: it failed, paused
-    /// for lack of disk, or was cancelled. A pause also marks the workspace
-    /// paused, so reclaiming disk deletes it after every dead one.
+    /// Records that this attempt ended without dying. Discard a workspace
+    /// after a full-disk write so its partial files do not keep space pinned.
     ///
     /// An attempt that failed for any other reason may have failed on what
     /// it adopted: a file that passed its whole-file checks can still fail
@@ -794,8 +793,9 @@ impl Claimed {
             return;
         }
         match error {
-            DataError::DiskFloor(_) => {
-                let _ = self.scratch.mark_paused();
+            DataError::DiskFull => {
+                self.finished();
+                return;
             }
             DataError::Cancelled | DataError::Busy(_) | DataError::NewerFormat(_) => {}
             _ => {
@@ -909,7 +909,7 @@ fn tidy(workspace: &Path, keep: &HashSet<PathBuf>) -> io::Result<()> {
                 && path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| [ws::IDENTITY, ws::ADOPTED, ws::PAUSED].contains(&name));
+                    .is_some_and(|name| [ws::IDENTITY, ws::ADOPTED].contains(&name));
             if keep.contains(&path) || own {
                 empty = false;
             } else if path.is_dir() && !path.is_symlink() {
@@ -951,19 +951,13 @@ fn complete_stages(workspace: &Path, identity: &BuildIdentity) -> (Option<Marker
 
 /// Claims the checkout's build workspace for a cold build: adopts the one
 /// an earlier build left when its identity equals `identity`, keeping
-/// whatever complete stages pass every check, or starts a new one. `admit`
-/// is the build's disk admission; a new workspace is made only once it
-/// admits the identity file, so a refusal writes nothing.
+/// whatever complete stages pass every check, or starts a new one.
 ///
 /// # Errors
 ///
-/// When admission refuses, or a folder cannot be made, listed or deleted.
-pub(crate) fn claim(
-    claim: ScratchClaim,
-    identity: BuildIdentity,
-    admit: impl Fn(u64) -> Result<(), DataError> + Send + Sync + 'static,
-) -> Result<Claimed, DataError> {
-    let store = |error: aft_store::family::FamilyError| DataError::Store(error.to_string());
+/// When a folder cannot be made, listed or deleted, or its identity cannot be written.
+pub(crate) fn claim(claim: ScratchClaim, identity: BuildIdentity) -> Result<Claimed, DataError> {
+    let store = DataError::store;
     let attempts_dir = claim.dir().to_path_buf();
     let leftovers = claim.leftovers().map_err(store)?;
     let names = leftovers
@@ -1062,7 +1056,7 @@ pub(crate) fn claim(
     }
     let (scratch, records, passes, build) = match adopted {
         Some((path, name, records, passes)) => (
-            claim.adopt(&path, admit).map_err(store)?,
+            claim.adopt(&path, |_| Ok(())).map_err(store)?,
             records,
             passes,
             name,
@@ -1071,11 +1065,11 @@ pub(crate) fn claim(
             for leftover in claim.leftovers().map_err(store)? {
                 claim.remove(&leftover).map_err(store)?;
             }
-            admit(ws::IDENTITY.len() as u64 + identity.payload.len() as u64 + 256)?;
-            let scratch = claim.fresh(admit).map_err(store)?;
-            ws::write_identity(scratch.path(), &identity.workspace_identity()).map_err(
-                |error| DataError::Store(format!("the build workspace's identity: {error}")),
-            )?;
+            let scratch = claim.fresh(|_| Ok(())).map_err(store)?;
+            if let Err(error) = ws::write_identity(scratch.path(), &identity.workspace_identity()) {
+                let _ = scratch.remove();
+                return Err(DataError::store(error));
+            }
             if attempts.restarting {
                 kill_point("claim.restarting");
             }

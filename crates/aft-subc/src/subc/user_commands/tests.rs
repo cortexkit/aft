@@ -579,7 +579,7 @@ fn user_commands_preview_shapes_progress_versions_and_low_disk() {
     let mut counts = snapshot(false);
     counts["status_bar_values"]["errors"] = json!(0);
     assert!(preview(&counts, None).facts.unwrap()[2].data.tone.is_none());
-    counts["search_index"] = json!({"status":"unavailable","reason":"disk_reserve"});
+    counts["search_index"] = json!({"status":"unavailable","reason":"disk_full"});
     let paused = preview(&counts, Some(0));
     paused.check().unwrap();
     assert!(!paused.available);

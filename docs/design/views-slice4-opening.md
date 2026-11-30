@@ -193,6 +193,8 @@ No slice changes a family-limit or budget constant. The 3a namespace budget is
 capacity)**, not the older proposed 2 GiB floor. Charge reservations before
 writing, retain committed charges until a covering measurement, and refuse a
 hard-limit breach with the named G4c storage gap, never a legacy fallback.
+This is a historical design rule; current AFT index writes have no free-disk
+floor.
 
 ## Pre-slice-4 ruling (2026-10-25)
 

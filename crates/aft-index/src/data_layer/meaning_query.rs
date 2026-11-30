@@ -202,7 +202,7 @@ impl DataSemantic {
             MeaningState::Unpublished => Self::NotServing(match build_failure() {
                 Some(failure)
                     if failure.stage == "build"
-                        && crate::view_storage_reserve::is_message(&failure.error) =>
+                        && crate::view_disk_full::is_message(&failure.error) =>
                 {
                     SemanticIndexStatus::Failed(failure.error)
                 }
