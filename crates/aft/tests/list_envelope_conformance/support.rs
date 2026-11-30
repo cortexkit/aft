@@ -55,7 +55,11 @@ fn fixture_search_envelope(
     Some(ListEnvelope::new(
         shown,
         Total::AtLeast(if more_available { shown + 1 } else { shown }),
-        Unit::Results,
+        if engine_capped {
+            Unit::Results
+        } else {
+            Unit::RankedResults
+        },
         causes,
         &["offset", "topK", "path", "includeTests"],
     ))
@@ -842,6 +846,13 @@ pub fn validate_registry() -> Vec<String> {
     errors
 }
 
+fn is_surface_unit(surface: SurfaceSpec, unit: Unit) -> bool {
+    unit == surface.unit
+        || (surface.command == "search"
+            && surface.list_id == "payload.results"
+            && unit == Unit::RankedResults)
+}
+
 pub fn validate_kind_bound_case(case: &KindBoundCase) -> Vec<String> {
     let mut errors = Vec::new();
     let Some(envelope) = &case.envelope else {
@@ -869,7 +880,7 @@ pub fn validate_kind_bound_case(case: &KindBoundCase) -> Vec<String> {
             case.name, case.expected_total, envelope.total
         ));
     }
-    if envelope.unit != case.surface.unit {
+    if !is_surface_unit(case.surface, envelope.unit) {
         errors.push(format!(
             "{}: unit expected {:?}, got {:?}",
             case.name, case.surface.unit, envelope.unit
@@ -1395,7 +1406,7 @@ pub fn validate_fixture_schema(fixture: &FixtureRecord) -> Vec<String> {
             ));
         }
     }
-    if envelope.unit != fixture.surface.unit {
+    if !is_surface_unit(fixture.surface, envelope.unit) {
         errors.push(format!(
             "{}: envelope unit expected {:?}, got {:?}",
             fixture.name, fixture.surface.unit, envelope.unit
@@ -1436,14 +1447,6 @@ pub fn validate_trailer(fixture: &FixtureRecord) -> Vec<String> {
             fixture.name, expected, actual
         ));
     }
-    let surface_trailer = if fixture.surface.command == "search"
-        && fixture.surface.list_id == "payload.results"
-        && envelope.reason == Some(Reason::Cap)
-    {
-        expected.replacen(" results (cap)", " ranked results (cap)", 1)
-    } else {
-        expected.clone()
-    };
     if fixture.surface.list_id == "payload.ignored_entries" {
         let sentence = "Not searched (ignore rules): a/, b/, c/ and 3 more in this folder. Name a path inside one to search it.";
         if !fixture.rendered.contains(sentence) || fixture.rendered.contains(&expected) {
@@ -1452,14 +1455,16 @@ pub fn validate_trailer(fixture: &FixtureRecord) -> Vec<String> {
                 fixture.name
             ));
         }
-    } else if !fixture.rendered.contains(&surface_trailer) {
+    } else if !fixture.rendered.contains(&expected) {
         errors.push(format!(
             "{}: surface text omitted canonical trailer {:?}",
-            fixture.name, surface_trailer
+            fixture.name, expected
         ));
     }
-    let words = expected.split_whitespace().collect::<Vec<_>>();
-    if words.get(4).copied() != Some(envelope.unit.as_str()) {
+    let rendered_unit = expected
+        .split_once(" (")
+        .and_then(|(prefix, _)| prefix.splitn(5, ' ').nth(4));
+    if rendered_unit != Some(envelope.unit.as_str()) {
         errors.push(format!(
             "{}: rendered unit does not equal envelope unit {:?}",
             fixture.name, envelope.unit

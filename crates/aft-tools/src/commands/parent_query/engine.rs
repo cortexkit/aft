@@ -598,6 +598,11 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
 
     let total = lists.iter().map(VecDeque::len).sum::<usize>();
     let merged = merge(lists, wanted);
+    let ranked = merged.iter().any(|row| {
+        row.regex_rank().is_some()
+            || row.wire["score"].is_number()
+            || row.wire["semantic_score"].is_number()
+    });
     more_available |= total > wanted;
     let (page, display_rows): (Vec<_>, Vec<_>) = merged
         .into_iter()
@@ -611,7 +616,11 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         } else {
             crate::list_envelope::Total::Exact(total)
         },
-        crate::list_surfaces::search::SEARCH_UNIT,
+        if more_available && ranked {
+            crate::list_envelope::Unit::RankedResults
+        } else {
+            crate::list_surfaces::search::SEARCH_UNIT
+        },
         if more_available {
             vec![crate::list_envelope::Reason::Cap]
         } else {

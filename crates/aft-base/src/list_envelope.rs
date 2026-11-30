@@ -53,6 +53,8 @@ pub enum Unit {
     Paths,
     Files,
     Results,
+    #[serde(rename = "ranked results")]
+    RankedResults,
     Rows,
     Lines,
     Items,
@@ -67,6 +69,7 @@ impl Unit {
             Self::Paths => "paths",
             Self::Files => "files",
             Self::Results => "results",
+            Self::RankedResults => "ranked results",
             Self::Rows => "rows",
             Self::Lines => "lines",
             Self::Items => "items",
@@ -164,12 +167,9 @@ pub fn render_total(total: &Total) -> String {
 /// - Emitted iff `reason.is_some()`
 /// - Clamped to `≥999999999` at render time if `total.value >= 1e9`
 pub fn render_trailer(envelope: &ListEnvelope) -> Option<String> {
-    render_trailer_with_unit(envelope, envelope.unit.as_str())
-}
-
-pub(crate) fn render_trailer_with_unit(envelope: &ListEnvelope, unit_str: &str) -> Option<String> {
     let reason = envelope.reason?;
     let shown = envelope.shown;
+    let unit_str = envelope.unit.as_str();
 
     let total_str = render_total(&envelope.total);
 

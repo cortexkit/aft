@@ -2952,7 +2952,12 @@ fn handle_grep_search(
                 *total,
             )
         }
-        _ => search_cut_envelope(result_values.len(), interval_has_more, result.engine_capped),
+        _ => fallback_search_envelope(
+            result_values.len(),
+            interval_has_more,
+            result.engine_capped,
+            false,
+        ),
     } {
         crate::list_surfaces::search::attach_projected_search_envelope(&mut extras, &envelope);
     }
@@ -6761,6 +6766,7 @@ fn search_response(req: &RawRequest, mut parts: SearchResponseParts<'_>) -> Resp
             .sort_by_key(|reason| std::cmp::Reverse(reason.precedence()));
         envelope.causes.dedup();
         envelope.reason = envelope.causes.first().copied();
+        envelope.unit = Unit::Results;
         parts.extras.insert(
             key.to_owned(),
             serde_json::to_value(envelope).expect("list envelope"),
@@ -7165,19 +7171,6 @@ fn semantic_unavailable_grep_fallback_response(
             warnings,
             extras,
         },
-    )
-}
-
-fn search_cut_envelope(
-    shown: usize,
-    more_available: bool,
-    engine_capped: bool,
-) -> Option<ListEnvelope> {
-    crate::list_surfaces::search::build_fallback_search_envelope(
-        shown,
-        false,
-        more_available,
-        engine_capped,
     )
 }
 
@@ -16001,7 +15994,7 @@ mod tests {
             .expect("a stopped fallback walk has an envelope");
         assert_eq!(envelope.reason, Some(crate::list_envelope::Reason::Walk));
         assert_eq!(
-            crate::list_surfaces::search::render_search_trailer(&envelope).as_deref(),
+            crate::list_envelope::render_trailer(&envelope).as_deref(),
             Some("shown 0 of ≥1 results (walk) · narrow: offset, topK, path, includeTests")
         );
 
@@ -16009,8 +16002,8 @@ mod tests {
             .expect("a complete fallback page with more results has an envelope");
         assert_eq!(page_cut.reason, Some(crate::list_envelope::Reason::Cap));
         assert_eq!(
-            crate::list_surfaces::search::render_search_trailer(&page_cut).as_deref(),
-            Some("shown 3 of ≥4 ranked results (cap) · narrow: offset, topK, path, includeTests")
+            crate::list_envelope::render_trailer(&page_cut).as_deref(),
+            Some("shown 3 of ≥4 results (cap) · narrow: offset, topK, path, includeTests")
         );
     }
 }
@@ -16442,6 +16435,41 @@ mod split_request_tests {
     }
 
     #[test]
+    fn external_unindexed_scan_cap_counts_unranked_results() {
+        let session = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let root = external.path();
+        git_init(root);
+        std::fs::write(root.join("notes.txt"), "load config sentinel\n".repeat(2)).unwrap();
+        let ctx = external_context(session.path(), storage.path(), false);
+        let response = search(
+            &ctx,
+            serde_json::json!({ "query": "load config sentinel", "path": root, "topK": 1 }),
+        );
+        assert_eq!(response["success"], true, "{response}");
+        assert_eq!(
+            response["semantic_status"], "external_unindexed",
+            "{response}"
+        );
+        assert_eq!(
+            response["results_list_envelope"]["reason"], "cap",
+            "{response}"
+        );
+        let reply = crate::ndjson_text::build_ndjson_text(
+            response["text"].as_str().unwrap(),
+            &response,
+            Some(crate::list_surfaces::search::SEARCH_LIST_ID),
+            false,
+        );
+        let expected = "shown 1 of ≥2 results (cap) · narrow: offset, topK, path, includeTests";
+        assert_eq!(reply.lines().last(), Some(expected));
+        let response = Response::success("scan", response);
+        let reply = crate::subc_format::format_response("search", &response, false);
+        assert_eq!(reply.lines().last(), Some(expected));
+    }
+
+    #[test]
     fn pattern_alone_runs_the_ranked_regex_route_and_never_escalates() {
         let (_dir, root) = project();
         let ctx = context(&root);
@@ -16464,7 +16492,10 @@ mod split_request_tests {
                 assert!(page["results_list_envelope"].is_null(), "{page}");
                 continue;
             }
-            assert_eq!(page["results_list_envelope"]["unit"], "results", "{page}");
+            assert_eq!(
+                page["results_list_envelope"]["unit"], "ranked results",
+                "{page}"
+            );
             let rendered = crate::ndjson_text::build_ndjson_text(
                 page["text"].as_str().unwrap(),
                 &page,

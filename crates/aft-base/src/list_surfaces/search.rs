@@ -17,16 +17,6 @@ pub const SEARCH_NARROW: &[&str] = &["offset", "topK", "path", "includeTests"];
 /// Wire key for the search results envelope beside `results` in the payload.
 pub const SEARCH_WIRE_KEY: &str = "results_list_envelope";
 
-/// Page caps count ranked entries, not files that matched the query's regex.
-pub fn render_search_trailer(envelope: &ListEnvelope) -> Option<String> {
-    let unit = if envelope.reason == Some(Reason::Cap) && envelope.unit == SEARCH_UNIT {
-        "ranked results"
-    } else {
-        envelope.unit.as_str()
-    };
-    crate::list_envelope::render_trailer_with_unit(envelope, unit)
-}
-
 /// The named files skipped by the read ceiling, with an exact omitted count.
 pub fn skipped_files_envelope(shown: usize, total: usize) -> ListEnvelope {
     ListEnvelope::new(
@@ -90,7 +80,7 @@ pub fn build_exact_total_search_envelope(shown: usize, total: usize) -> Option<L
     Some(ListEnvelope::new(
         shown,
         Total::Exact(total),
-        Unit::Results,
+        Unit::RankedResults,
         vec![Reason::Cap],
         SEARCH_NARROW,
     ))
@@ -104,4 +94,29 @@ pub fn attach_projected_search_envelope(
     let value = serde_json::to_value(envelope)
         .expect("the concrete ListEnvelope representation is serializable");
     map.insert(SEARCH_WIRE_KEY.to_string(), value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::list_envelope::render_trailer;
+
+    #[test]
+    fn capped_search_trailer_keeps_the_producer_unit() {
+        let mut scan = build_fallback_search_envelope(1, false, true, false).unwrap();
+        let ranked = build_exact_total_search_envelope(1, 2).unwrap();
+        // Give both replies the same total so only the producer's unit differs.
+        scan.total = ranked.total.clone();
+        let suffix = "(cap) · narrow: offset, topK, path, includeTests";
+        for (envelope, label) in [(scan, "results"), (ranked, "ranked results")] {
+            assert_eq!(envelope.reason, Some(Reason::Cap));
+            let wire = serde_json::to_value(envelope).unwrap();
+            assert_eq!(wire["unit"], label);
+            let decoded: ListEnvelope = serde_json::from_value(wire).unwrap();
+            assert_eq!(
+                render_trailer(&decoded).unwrap(),
+                format!("shown 1 of 2 {label} {suffix}")
+            );
+        }
+    }
 }

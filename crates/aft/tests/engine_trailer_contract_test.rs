@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 
-use aft::list_envelope::Reason;
+use aft::list_envelope::{render_trailer, Reason};
 use aft::list_surfaces::find_surface;
-use aft::list_surfaces::search::render_search_trailer;
 
 use aft::commands::semantic_search::{
     blocks, evidence_descriptor, paging, plan_table, scoring, trailer,
@@ -56,7 +55,7 @@ fn page(label: &str, candidate_count: usize, offset: usize, top_k: usize) -> Sea
 }
 
 fn render_shared(trailer: &SearchTrailer) -> String {
-    render_search_trailer(&trailer.shared_envelope_projection())
+    render_trailer(&trailer.shared_envelope_projection())
         .expect("search stop always has a shared envelope reason")
 }
 
@@ -235,17 +234,14 @@ fn exhausted_list_shown_whole_is_complete_and_renders_no_trailer() {
     let envelope = trailer.shared_envelope_projection();
     assert_eq!(envelope.reason, None);
     assert!(envelope.causes.is_empty());
-    assert_eq!(render_search_trailer(&envelope), None);
+    assert_eq!(render_trailer(&envelope), None);
 
     let empty = SearchTrailer {
         shown: 0,
         total: SearchTotal::Exact(0),
         stop_state: StopState::S2Exhausted,
     };
-    assert_eq!(
-        render_search_trailer(&empty.shared_envelope_projection()),
-        None
-    );
+    assert_eq!(render_trailer(&empty.shared_envelope_projection()), None);
 }
 
 #[test]

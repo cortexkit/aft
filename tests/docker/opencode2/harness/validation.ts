@@ -911,9 +911,13 @@ export function validateT6(
         if (!match || match[0] !== expectedTrailer) {
           fail("matrix_invalid", `${fixture.scenario.id} expected trailer is not canonical`);
         }
+        const unit = match.groups?.unit;
+        const unitMatches =
+          unit === surface.unit ||
+          (surface.id === "search..payload.results" && unit === "ranked results");
         if (
           match.groups?.reason !== reason ||
-          match.groups?.unit !== surface.unit ||
+          !unitMatches ||
           (match.groups?.narrow ?? "") !== surface.narrow.join(", ")
         ) {
           fail("matrix_invalid", `${fixture.scenario.id} expected trailer disagrees with the registry`);

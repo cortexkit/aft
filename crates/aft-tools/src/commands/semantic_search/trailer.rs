@@ -128,7 +128,11 @@ impl SearchTrailer {
         ListEnvelope::new(
             self.shown,
             self.total.shared_total(),
-            Unit::Results,
+            if causes == [Reason::Cap] {
+                Unit::RankedResults
+            } else {
+                Unit::Results
+            },
             causes,
             SEARCH_NARROW_FIELDS,
         )
