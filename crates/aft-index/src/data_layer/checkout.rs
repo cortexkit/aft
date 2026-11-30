@@ -403,7 +403,7 @@ pub struct Checkout {
     planes: Planes,
     root: PathBuf,
     family: Family,
-    disk_retry: disk_retry::DiskRetry,
+    disk_retry: Arc<disk_retry::DiskRetry>,
     checkout: CheckoutId,
     /// The last published generation, and the changes made since. Shared
     /// with the data layer's list of bound checkouts, which only reads it.
@@ -1006,8 +1006,8 @@ impl Checkout {
             layer,
             planes,
             root: root.to_path_buf(),
+            disk_retry: disk_retry::DiskRetry::for_family(&family),
             family,
-            disk_retry: disk_retry::DiskRetry::default(),
             checkout,
             live,
             engine,
@@ -2161,19 +2161,6 @@ impl Checkout {
         Ok(TextBuild::new(self.build_scratch()?, self.family.id()))
     }
 
-    /// Scans the checkout's text only, then publishes and serves a state
-    /// that names no call-graph fragments, so text queries can start while
-    /// the call graph builds. Returns `false` when another process published
-    /// this checkout first; the checkout then serves that publication.
-    #[doc(hidden)]
-    pub fn publish_text_first(&self) -> Result<bool, DataError> {
-        let result = self.disk_write(|| self.publish_text(&mut BuildReport::default()));
-        if matches!(result, Err(DataError::DiskFull)) {
-            self.note_outcome("build", &result);
-        }
-        result
-    }
-
     /// [`Self::publish_text_first`], filling in what it did in `report`.
     fn publish_text(&self, report: &mut BuildReport) -> Result<bool, DataError> {
         let scratch = self.build_scratch()?;
@@ -2762,7 +2749,7 @@ impl Checkout {
     /// When stored call-graph data is damaged or the store cannot be written;
     /// nothing is published then.
     pub fn publish_changes(&self) -> Result<Option<DeltaReport>, DataError> {
-        let result = self.disk_write(|| self.publish_changes_as(false));
+        let result = self.disk_write_if(|| self.publish_changes_as(false), Option::is_some);
         if !matches!(result, Ok(None)) {
             self.note_write_pause("publish", &result);
         }
@@ -8576,7 +8563,7 @@ pub fn other() { callee(); }
 
     #[test]
     fn disk_full_checkout_waits_for_more_space_before_any_other_write() {
-        for start in [Some(100), None] {
+        {
             let root = tempfile::tempdir().unwrap();
             let store = tempfile::tempdir().unwrap();
             demo(root.path());
@@ -8589,7 +8576,7 @@ pub fn other() { callee(); }
             .unwrap();
             checkout.build().unwrap();
             let generation = checkout.family.newest_generation().unwrap();
-            let space = crate::disk_full::free_bytes_for_test(store.path(), start);
+            let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
             let full = crate::disk_full::fail_write_for_test(store.path(), "publish");
             assert!(matches!(checkout.build(), Err(DataError::DiskFull)));
             drop(full);
@@ -8608,6 +8595,124 @@ pub fn other() { callee(); }
             assert!(checkout.family.newest_generation().unwrap() > generation);
             assert!(checkout.last_failure().is_none());
         }
+    }
+
+    fn disk_retry_checkout(store: &Path, root: &Path, id: FamilyId) -> Checkout {
+        demo(root);
+        Checkout::bind(Arc::new(DataLayer::new(8 << 20, 2)), store, id, root).unwrap()
+    }
+
+    #[test]
+    fn disk_full_retry_uses_the_smaller_post_cleanup_sample() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        let ample = 100 << 30;
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(ample));
+        let result = checkout.disk_write(|| {
+            // A different writer used space during this attempt and kept it.
+            space.set(Some(0));
+            Err::<(), _>(DataError::DiskFull)
+        });
+        assert!(matches!(result, Err(DataError::DiskFull)));
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+        space.set(Some(ample - 1));
+        checkout.build().unwrap();
+    }
+
+    #[test]
+    fn disk_full_retry_uses_backoff_when_a_sample_cannot_be_measured() {
+        let fixtures = [Some(100), None].map(|start| {
+            let store = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let checkout = disk_retry_checkout(store.path(), root.path(), family());
+            checkout.build().unwrap();
+            let space = crate::disk_full::free_bytes_for_test(store.path(), start);
+            assert!(matches!(
+                checkout.disk_write(|| Err::<(), _>(DataError::DiskFull)),
+                Err(DataError::DiskFull)
+            ));
+            space.set(None);
+            assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+            (store, root, checkout, space)
+        });
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        for (_store, _root, checkout, _space) in fixtures {
+            checkout.build().unwrap();
+        }
+    }
+
+    #[test]
+    fn disk_full_retry_reopens_after_a_panicking_attempt() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+        assert!(matches!(
+            checkout.disk_write(|| Err::<(), _>(DataError::DiskFull)),
+            Err(DataError::DiskFull)
+        ));
+        space.set(Some(101));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            checkout.disk_write(|| -> Result<(), DataError> { panic!("bug in a retry") })
+        }));
+        assert!(panicked.is_err());
+        space.set(Some(200));
+        checkout.build().unwrap();
+    }
+
+    #[test]
+    fn disk_full_family_gate_survives_eviction_and_is_shared_only_by_its_worktrees() {
+        let store = tempfile::tempdir().unwrap();
+        let roots = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let first = disk_retry_checkout(store.path(), roots[0].path(), family());
+        let sibling = disk_retry_checkout(store.path(), roots[1].path(), family());
+        let other = disk_retry_checkout(
+            &store.path().join("another-family"),
+            roots[2].path(),
+            FamilyId::from_digest(Digest128::of(b"other-family")),
+        );
+        first.build().unwrap();
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+        assert!(matches!(
+            first.disk_write(|| Err::<(), _>(DataError::DiskFull)),
+            Err(DataError::DiskFull)
+        ));
+        assert!(matches!(
+            sibling.fold_other(),
+            Err(DataError::DiskFullWaiting)
+        ));
+        assert_eq!(
+            sibling.last_failure().unwrap().error,
+            crate::view_disk_full::MESSAGE
+        );
+        other.build().unwrap();
+        drop(first);
+        drop(sibling);
+        let rebound = disk_retry_checkout(store.path(), roots[0].path(), family());
+        assert!(matches!(rebound.build(), Err(DataError::DiskFullWaiting)));
+        space.set(Some(101));
+        rebound.build().unwrap();
+    }
+
+    #[test]
+    fn disk_full_pause_clears_after_a_write_admitted_before_the_failure() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        let _space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+        checkout
+            .disk_write(|| {
+                let failure = checkout.disk_write(|| Err::<(), _>(DataError::DiskFull));
+                checkout.note_outcome("fold", &failure);
+                assert!(checkout.last_failure().is_some());
+                Ok(())
+            })
+            .unwrap();
+        assert!(checkout.last_failure().is_none());
+        checkout.build().unwrap();
     }
 
     /// Rewrites the segment format version of every segment the newest

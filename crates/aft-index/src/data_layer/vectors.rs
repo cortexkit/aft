@@ -1830,6 +1830,20 @@ impl VectorPlane {
         wait: bool,
         progress: &mut dyn FnMut(FillProgress),
     ) -> Result<FillReport, DataError> {
+        self.checkout.disk_write_if(
+            || self.fill_rounds_inner(embed, budget, rounds, wait, progress),
+            |report| report.segments_published != 0 || report.merges != 0,
+        )
+    }
+
+    fn fill_rounds_inner(
+        &self,
+        embed: &mut dyn FnMut(Vec<String>) -> Result<Vec<Vec<f32>>, String>,
+        budget: FillBudget,
+        rounds: usize,
+        wait: bool,
+        progress: &mut dyn FnMut(FillProgress),
+    ) -> Result<FillReport, DataError> {
         check_cancelled()?;
         let mut report = FillReport::default();
         let Some(view) = self.checkout.view() else {
@@ -2197,7 +2211,7 @@ impl VectorPlane {
             None
         };
         if round_lock.is_some() || taken.is_some() {
-            match self.merge_segments() {
+            match self.merge_segments_inner() {
                 Ok(Some(merged)) => {
                     report.merges += 1;
                     report.merged_segments += merged.merged;
@@ -2205,6 +2219,7 @@ impl VectorPlane {
                     *loaded = self.load()?;
                 }
                 Ok(None) => {}
+                Err(error @ DataError::DiskFull) => return Err(error),
                 Err(error) => crate::slog_warn!(
                     "data layer could not merge the vector segments of {}: {error}",
                     self.checkout.root().display(),
@@ -2255,6 +2270,9 @@ impl VectorPlane {
         builder.write(pending.writer()).map_err(store_error)?;
         let id = session.finish_segment(pending).map_err(store_error)?;
         check_cancelled()?;
+        #[cfg(test)]
+        crate::disk_full::inject_for_test(parts.family.dir(), "vector publish")
+            .map_err(store_error)?;
         let generation = session
             .publish(&Publication {
                 add_segments: vec![id],
@@ -2279,6 +2297,11 @@ impl VectorPlane {
     ///
     /// When the store cannot be read or written. Nothing is published then.
     pub fn merge_segments(&self) -> Result<Option<MergeReport>, DataError> {
+        self.checkout
+            .disk_write_if(|| self.merge_segments_inner(), Option::is_some)
+    }
+
+    fn merge_segments_inner(&self) -> Result<Option<MergeReport>, DataError> {
         let bound = self.checkout.bound_states();
         let merged = merge_vector_segments(
             &self.checkout.vector_parts(),
@@ -2837,6 +2860,67 @@ mod tests {
                 &mut |_| {},
             )
             .unwrap()
+    }
+
+    #[test]
+    fn disk_full_vector_publication_reclaims_and_defers_fills_and_merges_until_growth() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        project(root.path());
+        let checkout = bind(store.path(), root.path());
+        let parts = checkout.vector_parts();
+        let before = parts.family.snapshot().unwrap();
+        let generation = before.generation();
+        let live = before
+            .manifest()
+            .segments()
+            .iter()
+            .map(|entry| format!("{}.seg", entry.id))
+            .collect::<BTreeSet<_>>();
+        drop(before);
+        let retired = std::fs::read_dir(parts.family.dir().join("segments"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| !live.contains(path.file_name().unwrap().to_str().unwrap()))
+            .collect::<Vec<_>>();
+        assert!(
+            !retired.is_empty(),
+            "the text-first generation left a retired segment"
+        );
+        let plane = VectorPlane::new(Arc::clone(&checkout), producer(), 100);
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+        let full = crate::disk_full::fail_write_for_test(store.path(), "vector publish");
+        let mut recorder = Recorder::default();
+        let budget = FillBudget {
+            max_batch: 5,
+            files_per_round: 100,
+        };
+        let error = plane
+            .fill(&mut |texts| recorder.embed(texts), budget, &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(error, DataError::DiskFull));
+        assert!(
+            retired.iter().all(|path| !path.exists()),
+            "the failed vector publication ran reclaim"
+        );
+        assert_eq!(parts.family.newest_generation().unwrap(), generation);
+        drop(full);
+        recorder.texts.clear();
+        for _ in 0..3 {
+            assert!(matches!(
+                plane.fill(&mut |texts| recorder.embed(texts), budget, &mut |_| {}),
+                Err(DataError::DiskFullWaiting)
+            ));
+            assert!(matches!(
+                plane.merge_segments(),
+                Err(DataError::DiskFullWaiting)
+            ));
+        }
+        assert!(recorder.texts.is_empty());
+        assert!(checkout.last_failure().is_some());
+        space.set(Some(101));
+        assert!(fill(&plane, &mut recorder, 100).segments_published > 0);
+        assert!(checkout.last_failure().is_none());
     }
 
     /// A round that may not wait, finding another fill of the repository

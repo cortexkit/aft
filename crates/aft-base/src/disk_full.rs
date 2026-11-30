@@ -12,19 +12,7 @@ pub use free_space::support::{free_bytes_for_test, FreeBytesForTest};
 pub fn is_disk_full(mut error: &(dyn Error + 'static)) -> bool {
     loop {
         if let Some(io_error) = error.downcast_ref::<io::Error>() {
-            if matches!(
-                io_error.kind(),
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-            ) {
-                return true;
-            }
-            #[cfg(unix)]
-            if matches!(io_error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
-                return true;
-            }
-            #[cfg(windows)]
-            if matches!(io_error.raw_os_error(), Some(112 | 39)) {
-                // ERROR_DISK_FULL or ERROR_HANDLE_DISK_FULL.
+            if aft_store::is_disk_full_io(io_error) {
                 return true;
             }
             if let Some(inner) = io_error.get_ref() {

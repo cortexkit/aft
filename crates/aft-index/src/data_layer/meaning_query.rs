@@ -272,6 +272,7 @@ fn blocked(failure: &FillFailure, coverage: Option<&Coverage>) -> SemanticIndexS
             coverage,
         ),
         FillFailure::Failed(message) => SemanticIndexStatus::Failed(message.clone()),
+        FillFailure::DiskFull => SemanticIndexStatus::Failed(crate::view_disk_full::MESSAGE.into()),
     }
 }
 
