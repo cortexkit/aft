@@ -2,7 +2,10 @@ use super::{canonical_repository_key, valid_repository_component, CanonicalizeEr
 
 /// A governed CLI call cannot look up a branch on GitHub to discover its PR.
 /// Require a positive thread number, optionally named by a URL of the right kind.
-pub(super) fn governed_thread_target(target: &str, segment: &str) -> Option<(Option<String>, u64)> {
+pub(super) fn governed_thread_target<'a>(
+    target: &'a str,
+    segment: &str,
+) -> Option<(Option<String>, &'a str)> {
     if let Some(path) = target.strip_prefix("https://github.com/") {
         let (owner, name, kind, digits) = thread_url_parts(path)?;
         if kind != segment
@@ -12,10 +15,10 @@ pub(super) fn governed_thread_target(target: &str, segment: &str) -> Option<(Opt
             return None;
         }
         let repository = canonical_repository_key(&format!("{owner}/{name}"))?;
-        return Some((Some(repository), positive_number(digits)?));
+        return Some((Some(repository), positive_digits(digits)?));
     }
     let digits = target.strip_prefix('#').unwrap_or_else(|| target.trim());
-    Some((None, positive_number(digits)?))
+    Some((None, positive_digits(digits)?))
 }
 
 pub(super) fn invalid_thread_target(target: &str, segment: &str) -> CanonicalizeError {
@@ -24,11 +27,11 @@ pub(super) fn invalid_thread_target(target: &str, segment: &str) -> Canonicalize
     ))
 }
 
-fn positive_number(digits: &str) -> Option<u64> {
+fn positive_digits(digits: &str) -> Option<&str> {
     if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    digits.parse().ok().filter(|number| *number > 0)
+    (digits.parse::<u64>().ok()? > 0).then_some(digits)
 }
 
 /// Trailing path segments, a query, or a fragment do not change the thread

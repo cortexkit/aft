@@ -613,7 +613,7 @@ fn v22_pr_edit_routes_title_and_body_as_own_pull_request_speech() {
     assert_eq!(mutation.resource_kind, GithubReadResourceKind::PullRequest);
     let wire = wire_of(request);
     assert_eq!(wire["action"], "pr edit");
-    assert_eq!(wire["target"], json!({ "number": 7 }));
+    assert_eq!(wire["target"], json!({ "number": "7" }));
     assert_eq!(
         wire["body"],
         json!({ "title": "New title", "body": "Body from stdin" })
@@ -686,7 +686,7 @@ fn api_request(raw: &[&str], stdin: &str) -> Result<GovernedRequest, Canonicaliz
 }
 
 #[test]
-fn pr_close_github_url_sends_an_integer_number() {
+fn pr_close_github_url_sends_number_digits() {
     let manifest = manifest();
     let argv = args(&[
         "pr",
@@ -707,7 +707,23 @@ fn pr_close_github_url_sends_an_integer_number() {
     );
     let wire = governed_wire_request(&determination.record, "alfonso-aft", request);
     assert_eq!(wire["repository"], "cortexkit/openai-auth");
-    assert_eq!(wire["number"], json!(12));
+    assert_eq!(wire["number"], "12");
+}
+
+#[test]
+fn pr_close_branch_refuses_instead_of_building_wire() {
+    let manifest = manifest();
+    let argv = args(&["pr", "close", "check/1.23.9", "-R", "cortexkit/openai-auth"]);
+    let Classification::Governed { tuple, canonical } = classify(&argv, &manifest, "linux") else {
+        panic!("pr close must be governed");
+    };
+    let error = canonicalize_governed(&argv, &tuple, &canonical, manifest.manifest_version)
+        .expect_err("a branch name cannot be a governed PR number");
+    assert_eq!(error.code, RefusalCode::Unclassified);
+    assert_eq!(
+        error.text,
+        "check/1.23.9: not a number or https://github.com/<owner>/<repo>/pull/<number> URL"
+    );
 }
 
 /// Every governed request shape the shim can emit, judged the way Plexus's

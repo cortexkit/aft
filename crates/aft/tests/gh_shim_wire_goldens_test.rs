@@ -1463,10 +1463,11 @@ fn speech_with_a_thread_url_naming_a_bound_repository_routes_as_its_bot_from_out
         Governance::Available,
     );
     assert_routed_as(&run, OTHER_BOUND_REPOSITORY, OTHER_BOUND_AGENT);
-    // The route holder gets the issue number as a JSON integer, not the URL.
+    // The route holder routes on the bare thread number: the shim sends the
+    // URL's digits, not the URL.
     assert_eq!(
         run.route_request.as_ref().unwrap()["target"]["number"],
-        json!(513)
+        json!("513")
     );
 }
 
@@ -1690,7 +1691,7 @@ fn v22_rows() -> Vec<V22Row> {
             argv: vec!["pr", "edit", "1", "--title", "v22 round-trip probe"],
             expect: routed(
                 "pr edit",
-                json!({"number": 1}),
+                json!({"number": "1"}),
                 json!({"title": "v22 round-trip probe"}),
                 true,
             ),
@@ -1700,7 +1701,7 @@ fn v22_rows() -> Vec<V22Row> {
             argv: vec!["pr", "edit", "1", "-t", "probe", "--body", "v22 body"],
             expect: routed(
                 "pr edit",
-                json!({"number": 1}),
+                json!({"number": "1"}),
                 json!({"title": "probe", "body": "v22 body"}),
                 true,
             ),
@@ -2454,18 +2455,6 @@ fn every_plexus_reply_vector_round_trips_through_the_real_shim() {
             // Plexus vectors pin the facade contract, not manifest activation.
             expected["manifest_version"] = json!(23);
         }
-        // Plexus accepts the digit strings in these vectors; the CLI
-        // sends the same PR number as a JSON integer.
-        let cli_number = if expected["verb"] == "pr ready" {
-            Some(&mut expected["number"])
-        } else if expected["action"] == "pr edit" {
-            Some(&mut expected["target"]["number"])
-        } else {
-            None
-        };
-        if let Some(number) = cli_number {
-            *number = json!(number.as_str().unwrap().parse::<u64>().unwrap());
-        }
         if row.name == "comment-edit-pre-read-unknown" {
             // Plexus accepts comment edits without author_scope, but the signed
             // shim manifest requires own-comment targeting and stamps it explicitly.
@@ -3085,14 +3074,14 @@ fn command_body_file_wire_goldens_read_paths_and_stdin_not_api_fields() {
         (
             vec!["issue", "comment", "1"],
             "issue comment",
-            json!({"number": 1}),
+            json!({"number": "1"}),
             false,
             json!({}),
         ),
         (
             vec!["pr", "comment", "1"],
             "pr comment",
-            json!({"number": 1}),
+            json!({"number": "1"}),
             false,
             json!({}),
         ),
@@ -3106,7 +3095,7 @@ fn command_body_file_wire_goldens_read_paths_and_stdin_not_api_fields() {
         (
             vec!["issue", "edit", "1"],
             "issue edit",
-            json!({"number": 1}),
+            json!({"number": "1"}),
             true,
             json!({}),
         ),
@@ -3122,14 +3111,14 @@ fn command_body_file_wire_goldens_read_paths_and_stdin_not_api_fields() {
         (
             vec!["pr", "edit", "1"],
             "pr edit",
-            json!({"number": 1}),
+            json!({"number": "1"}),
             true,
             json!({}),
         ),
         (
             vec!["pr", "review", "1", "--comment"],
             "pr review",
-            json!({"number": 1}),
+            json!({"number": "1"}),
             false,
             json!({"event": "COMMENT"}),
         ),
