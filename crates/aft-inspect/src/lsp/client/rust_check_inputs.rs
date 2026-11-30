@@ -2,7 +2,7 @@ use super::*;
 
 /// Notifications that can change what rust-analyzer's next check reads, or
 /// restart a check that is running. In rust-analyzer 1.100, `didSave` (with
-/// check on save) and `runFlycheck` restart flycheck: the actor cancels the
+/// check on save) and `runFlycheck` restart flycheck: rust-analyzer cancels the
 /// running `cargo check`, which sends the same unlabelled `$/progress` END as
 /// a finished one, then sends BEGIN only if the replacement starts. A document
 /// change does not restart a check, but AFT sends one when it has changed the

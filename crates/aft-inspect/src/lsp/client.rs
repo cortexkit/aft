@@ -2250,7 +2250,7 @@ impl LspClient {
     }
 
     /// [`Self::record_rust_progress_with_message`] without an END message.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(super) fn record_rust_progress(
         &mut self,
         token: &str,
@@ -4373,6 +4373,8 @@ with open(sys.argv[1], 'w') as output:
         let mut old = spawn();
         let mut replacement = spawn();
         assert_ne!(old.instance, replacement.instance);
+        // The replacement has not reported quiescence yet.
+        replacement.rust_analyzer_quiescent = false;
         old.rust_analyzer_quiescent = true;
         let previous = old.begin_rust_workspace_reload(SystemTime::now());
         replacement.restore_rust_workspace_state(previous);

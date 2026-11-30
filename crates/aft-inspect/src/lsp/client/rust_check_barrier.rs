@@ -51,7 +51,7 @@ impl RustCheckBarrier {
 
 pub(super) fn is_worker_reply(response: &JsonRpcResponse) -> bool {
     // rust-analyzer answers from the main thread, with an empty string,
-    // before its VFS is ready; only the Worker handler prints a workspace
+    // before its virtual file system (VFS) is ready; only the Worker handler prints a workspace
     // header (even with no workspace or document). Only a Worker reply took
     // a turn on the Worker pool, so only it counts.
     response.error.is_none()

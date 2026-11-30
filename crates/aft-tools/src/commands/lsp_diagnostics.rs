@@ -408,7 +408,7 @@ fn handle_directory_mode(
     }
 
     // Read the cache and apply file mode's Rust check gate under one lock: a
-    // check running, owed, waiting for its status reply or unreported means
+    // check running or expected, or one still without its status reply, means
     // the cached compiler rows may describe older files.
     let mut still_checking = Vec::new();
     let diagnostics = {
@@ -597,9 +597,11 @@ fn repair_unproven_rust_checks(
 }
 
 /// Add each Rust server in `servers` whose compiler results are not current
-/// in this manager state: it is gone, still indexing, has a check running,
-/// owed, waiting for its status reply or unreported, or (with `file`) has
-/// compiler rows for the file that no check of its current contents proved.
+/// in this manager state: it is gone, still indexing, has a check running or
+/// expected but not yet begun, is waiting for the status reply after a check,
+/// or reached a deadline without one (`RustCheckState::Unreported`), or (with
+/// `file`) has compiler rows for the file that no check of its current
+/// contents proved.
 /// Progress and a status reply can arrive after any earlier wait, so callers
 /// run this under the same lock they read diagnostics with.
 fn rust_check_gate(
