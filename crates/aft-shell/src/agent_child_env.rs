@@ -2654,6 +2654,7 @@ mod tests {
         );
 
         let mut config = Config::default();
+        config.github.shim = true;
         config.gh_shim.binary_path = Some(verified.clone());
         maintain(&config, temp.path()).unwrap();
         let entry = temp.path().join("shims/gh");
@@ -2732,6 +2733,7 @@ mod tests {
             &format!("#!/bin/sh\n: > '{}'\n", marker.display()),
         );
         let mut config = Config::default();
+        config.github.shim = true;
         config.git.co_author = "off".to_string();
         config.gh_shim.binary_path = Some(candidate);
         let mut environment =
@@ -3335,6 +3337,7 @@ mod tests {
         let slow = temp.path().join("slow-probe");
         write_executable(&slow, "#!/bin/sh\nexec /bin/sleep 60\n");
         let mut config = Config::default();
+        config.github.shim = true;
         config.git.co_author = "off".to_string();
         config.gh_shim.binary_path = Some(binary.clone());
         let mut budgets = Vec::new();
@@ -3368,6 +3371,7 @@ mod tests {
         let binary = temp.path().join("aft-probe");
         write_self_reporting_shim(&binary);
         let mut config = Config::default();
+        config.github.shim = true;
         config.git.co_author = "off".to_string();
         config.gh_shim.binary_path = Some(binary.clone());
         let mut calls = 0;
