@@ -4,6 +4,25 @@ use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
 use super::paging::{SearchPage, StopState};
 
+pub(super) fn observe_trigram(
+    ctx: &crate::context::AppContext,
+    ready: bool,
+) -> crate::feature_status::IndexObservation {
+    use crate::feature_status::{observed_index_status, IndexObservation, IndexPlane};
+    let observed = observed_index_status(ctx, ctx, IndexPlane::Trigram);
+    if observed.disk_paused() {
+        return observed;
+    }
+    if ready {
+        IndexObservation::ready()
+    } else if observed.is_ready() {
+        // The persisted index was usable but did not load in time to answer.
+        IndexObservation::building()
+    } else {
+        observed
+    }
+}
+
 /// Distinguish a backend warming up from other pauses in the `semantic:` status line that aft_search prints after its results.
 pub(super) fn paused_backend_detail(
     backend: &crate::context::EmbeddingBackendHealthSnapshot,

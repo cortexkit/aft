@@ -755,7 +755,10 @@ impl MeaningReport {
             } => {
                 // After its first fill a plane refreshing edited files stays
                 // ready; its pending files are the refreshing count.
-                let ready = *complete || *refreshing;
+                let disk_full = error
+                    .as_deref()
+                    .is_some_and(crate::view_disk_full::is_message);
+                let ready = *complete || *refreshing || disk_full;
                 let mut value = json!({
                     "status": if ready { READY } else { BUILDING },
                     "files": coverage.files,
@@ -780,6 +783,9 @@ impl MeaningReport {
                 }
                 if let Some(error) = error {
                     value["error"] = json!(error);
+                }
+                if disk_full {
+                    value["reason"] = json!(reason::DISK_FULL);
                 }
                 value
             }

@@ -119,7 +119,7 @@ disable requires editing the base list):
 
 ## Storage Root Environment Override
 
-AFT does not reserve a minimum amount of free disk space for index writes. You manage the available space on the storage or cache volume. If a write runs out of space or exceeds a filesystem quota, indexing pauses and retries later. AFT keeps the last complete index available, but it may not include the newest changes.
+AFT does not reserve a minimum amount of free disk space for index writes. You manage the available space on the storage or cache volume. If a write runs out of space or exceeds a filesystem quota, indexing pauses. AFT waits until the volume has more space available than it had when the failed attempt started before trying again. The last complete index stays available, but it may not include the newest changes.
 
 On Unix, AFT storage is owner-only (0700 directories and executables, 0600 files), and existing loose storage directories are tightened when opened without walking their contents.
 
