@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Bridge test only: the stdin-death test's host wait goes from 5 s to 30 s. No product or ranking change."
+}
