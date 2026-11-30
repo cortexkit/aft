@@ -8,9 +8,12 @@ the shim will speak.
 
 The shim is off by default. Set `github.shim: true` in your user `aft.jsonc`
 to enable it for agent shells. With the shim off, AFT leaves it off the
-shell's `PATH`, so `gh` runs under your own GitHub login. Changes to the
+main agent shell's `PATH`, so `gh` runs under your own GitHub login. Changes to the
 effective setting apply to the next command AFT launches without a restart;
 an already-running governed shell stays governed until it exits.
+Workers can read GitHub through AFT's read broker only with `github.shim: true`
+and the signed setup below; with the shim off, a jailed worker's `gh` refuses
+GitHub commands rather than running under your login.
 
 ## Signing root
 
