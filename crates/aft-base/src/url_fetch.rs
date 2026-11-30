@@ -1126,6 +1126,12 @@ fn fetch_with_secrets(
         let waited = waiting.elapsed();
         deadline.at += waited;
         crate::bounded_io::exclude_secret_approval_wait(waited);
+        if crate::work_deadline::current().is_some() {
+            // Credit the approval wait to the active work budget without
+            // extending the absolute reply window or an enclosing deadline.
+            crate::work_deadline::exclude_wait(waited, document_work_deadline());
+            check_document_work_deadline()?;
+        }
         let sent = send_request(
             &client,
             &current,
