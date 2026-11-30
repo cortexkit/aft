@@ -77,6 +77,15 @@ mod tests {
         r#"{"github":{"shim":false},"harnesses":{"opencode":{"github":{"shim":true}}}}"#;
 
     #[test]
+    fn gh_shim_default_off_without_a_governed_launch() {
+        for config in [None, Some("{}"), Some(r#"{"github":{"read":true}}"#)] {
+            assert!(switched_off(config, None), "{config:?}");
+            assert!(switched_off(config, Some(OsStr::new("0"))), "{config:?}");
+            assert!(!switched_off(config, Some(OsStr::new("1"))), "{config:?}");
+        }
+    }
+
+    #[test]
     fn launch_marker_overrides_a_top_level_off_the_harness_turned_on() {
         assert!(!switched_off(
             Some(HARNESS_ON_OVER_BASE_OFF),

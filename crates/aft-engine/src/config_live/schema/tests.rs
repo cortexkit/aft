@@ -317,6 +317,15 @@ fn config_settings_layer_policy_golden() {
 }
 
 #[test]
+fn gh_shim_default_off_in_settings_declaration() {
+    let declaration = settings_declaration();
+    assert_eq!(
+        declaration["properties"]["github"]["properties"]["shim"]["default"],
+        false
+    );
+}
+
+#[test]
 fn gh_shim_settings_declaration_applies_live() {
     let declaration = settings_declaration();
     let github = &declaration["properties"]["github"]["properties"];
