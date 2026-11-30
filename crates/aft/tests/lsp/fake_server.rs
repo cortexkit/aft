@@ -656,6 +656,16 @@ pub(crate) fn main() -> io::Result<()> {
     };
     let mut check_begins_at: Option<std::time::Instant> = None;
     let mut check_completed = false;
+    let check_barrier_mode = std::env::var("AFT_FAKE_LSP_CHECK_BARRIER").ok();
+    // An overloaded worker can have diagnostics queued after the main loop
+    // sends END. The barrier reply queues behind that work; a native pull can
+    // complete on another worker before an earlier publish has sent its reply.
+    enum CheckWorkerOutput {
+        Publish(Value, Value, Value),
+        Barrier(RequestId),
+    }
+    let mut check_worker = std::collections::VecDeque::new();
+    let mut check_worker_ready_at: Option<std::time::Instant> = None;
     // Open documents with their latest version and the diagnostics the fake
     // last published for them from its own analysis, for the emulated check.
     let mut analysis_opens = 0usize;
@@ -693,7 +703,7 @@ pub(crate) fn main() -> io::Result<()> {
         == Some("1");
 
     loop {
-        let next_timer = [reload_finishes_at, check_begins_at]
+        let next_timer = [reload_finishes_at, check_begins_at, check_worker_ready_at]
             .into_iter()
             .flatten()
             .min();
@@ -712,6 +722,8 @@ pub(crate) fn main() -> io::Result<()> {
                     if check_begins_at.is_some_and(|at| at <= now) {
                         check_begins_at = None;
                         write_flycheck_progress(&mut writer, "begin")?;
+                        let hold = !check_completed
+                            && check_barrier_mode.as_deref() == Some("late-publish");
                         // Like `cargo check`, read every Rust file from disk
                         // and publish for each file it reported on before
                         // or reports on now, and for every open document.
@@ -749,17 +761,33 @@ pub(crate) fn main() -> io::Result<()> {
                                     .expect("diagnostics are an array")
                                     .push(fake_compile_error());
                             }
-                            write_publish_diagnostics_versioned(
-                                &mut writer,
-                                Value::String(uri.clone()),
-                                checked,
-                                version,
-                            )?;
+                            let uri = Value::String(uri.clone());
+                            if hold {
+                                check_worker.push_back(CheckWorkerOutput::Publish(uri, checked, version));
+                            } else {
+                                write_publish_diagnostics_versioned(&mut writer, uri, checked, version)?;
+                            }
                         }
                         write_flycheck_progress(&mut writer, "end")?;
+                        if hold {
+                            check_worker_ready_at = Some(now + std::time::Duration::from_secs(2));
+                        }
                         check_completed = true;
                         if let Some(path) = std::env::var_os("AFT_FAKE_LSP_CHECK_COMPLETED_SIGNAL") {
                             std::fs::write(path, b"completed")?;
+                        }
+                    }
+                    if check_worker_ready_at.is_some_and(|at| at <= now) {
+                        check_worker_ready_at = None;
+                        while let Some(message) = check_worker.pop_front() {
+                            match message {
+                                CheckWorkerOutput::Publish(uri, diagnostics, version) => {
+                                    write_publish_diagnostics_versioned(&mut writer, uri, diagnostics, version)?;
+                                }
+                                CheckWorkerOutput::Barrier(id) => {
+                                    write_response(&mut writer, id, Value::Null)?;
+                                }
+                            }
                         }
                     }
                     continue;
@@ -1490,6 +1518,18 @@ pub(crate) fn main() -> io::Result<()> {
 
                     write_response(&mut writer, id, json!({ "items": items }))?;
                 }
+                "textDocument/documentSymbol" => {
+                    if check_worker_ready_at.is_some() {
+                        check_worker.push_back(CheckWorkerOutput::Barrier(id));
+                    } else if check_barrier_mode.as_deref() == Some("fail") {
+                        write_json_message(&mut writer, &json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": {"code": -32802, "message": "worker request cancelled"}
+                        }))?;
+                    } else {
+                        write_response(&mut writer, id, Value::Null)?;
+                    }
+                }
                 "textDocument/rename" => {
                     let uri_key = request_document_uri_string(&params);
                     let new_name = request_new_name(&params);
@@ -1773,7 +1813,9 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                     if push_diagnostics_enabled() {
                         let mut diagnostics = opened_diagnostics();
-                        if uri.as_str().is_some_and(|uri| check_errors.contains(uri)) {
+                        if check_worker_ready_at.is_none()
+                            && uri.as_str().is_some_and(|uri| check_errors.contains(uri))
+                        {
                             diagnostics
                                 .as_array_mut()
                                 .expect("diagnostics are an array")

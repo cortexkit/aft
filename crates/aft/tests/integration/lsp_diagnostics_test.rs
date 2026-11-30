@@ -3197,6 +3197,55 @@ fn lsp_diagnostics_recovers_after_external_cargo_update_with_real_rust_analyzer(
     );
 }
 
+fn diagnostics_with_fake_check_barrier(mode: &str, source: &str) -> serde_json::Value {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("project");
+    let file = root.join("src/lib.rs");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"check-barrier\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(&file, source).unwrap();
+    let ctx = configured_rust_context(&root);
+    enable_automatic_rust_checks(&ctx);
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::Rust, fake_server_path());
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "10");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_BARRIER", mode);
+    }
+    lsp_diagnostics_for(&ctx, "diag-check-barrier", &file)
+}
+
+#[test]
+fn rust_check_barrier_keeps_late_closed_file_report_from_reading_clean() {
+    let after = diagnostics_with_fake_check_barrier("late-publish", "// fake_compile_error\n");
+    assert_eq!(after["success"], true, "{after:#}");
+    let rustc = after["diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|row| row["source"] == "rustc");
+    assert!(
+        rustc || after["complete"] == false,
+        "complete reply lost the compiler report: {after:#}"
+    );
+}
+
+#[test]
+fn rust_check_barrier_failure_keeps_diagnostics_incomplete() {
+    let after = diagnostics_with_fake_check_barrier("fail", "pub fn clean() {}\n");
+    assert_eq!(after["success"], true, "{after:#}");
+    assert_eq!(after["complete"], false, "{after:#}");
+    assert_eq!(
+        after["note"], "rust-analyzer: cargo check still running; retry",
+        "{after:#}"
+    );
+}
+
 fn wait_for_rust_check_end(
     ctx: &AppContext,
     file: &std::path::Path,
