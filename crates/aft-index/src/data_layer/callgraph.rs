@@ -1789,7 +1789,7 @@ pub(crate) fn resolve_checkout_bounded(
             &std::env::temp_dir().join("aft-callgraph-builds"),
             |_| Ok::<_, super::checkout::DataError>(()),
         )
-        .map_err(|error| ManifestJoinError::Parse(format!("spooled resolutions: {error}")))?,
+        .map_err(|error| super::checkout::DataError::store(error).join())?,
     );
     let result = resolve_checkout_into(
         &mut copy,

@@ -385,7 +385,7 @@ fn a_manifest_or_horizon_still_being_written_is_skipped_like_a_torn_one() {
     let mut manifest =
         crate::fs::create_new_private(&family.layout.manifest(Generation::new(2))).unwrap();
     manifest.write_all(b"half a manifest").unwrap();
-    let mut horizon = crate::fs::create_new_private(&family.layout.horizon(1)).unwrap();
+    let mut horizon = crate::fs::create_new_private(&family.layout.horizon(2)).unwrap();
     horizon.write_all(b"half").unwrap();
 
     let snapshot = family.snapshot().unwrap();
@@ -622,6 +622,100 @@ fn disk_full_during_manifest_install_removes_all_unpublished_files() {
         Generation::new(2)
     );
     assert_eq!(read_section(&family.snapshot().unwrap()), b"retry");
+}
+
+#[test]
+fn disk_full_reclaim_uses_a_spare_horizon_after_failed_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    publish(&family, b"old", b"old state");
+    let old = family.snapshot().unwrap().manifest().segments()[0].id;
+    publish(&family, b"new", b"new state");
+    assert!(family.layout.segment(old).exists());
+    let mut session = family.try_write().unwrap().unwrap();
+    let staged = segment(&mut session, b"failed").unwrap();
+    crate::fault::disk_full_at("rename", 1);
+    assert!(
+        session
+            .publish(&Publication {
+                add_segments: vec![staged],
+                ..Publication::default()
+            })
+            .is_err()
+    );
+    drop(session);
+    let mut session = family.try_write().unwrap().unwrap();
+    crate::fault::disk_full_at("create", 0);
+    let result = session.reclaim();
+    crate::fault::disarm_disk_full();
+    assert_eq!(result.unwrap().removed_segments, 1);
+    assert!(!family.layout.segment(old).exists());
+    assert_eq!(read_section(&family.snapshot().unwrap()), b"new");
+}
+
+#[test]
+fn blank_spare_horizon_uses_the_existing_invalid_record_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    let generation = publish(&family, b"base", b"state");
+    for _ in 0..3 {
+        let mut session = family.try_write().unwrap().unwrap();
+        session.reclaim().unwrap();
+        drop(session);
+        let horizons = super::numbered_desc(family.dir(), super::HORIZON_PREFIX).unwrap();
+        assert_eq!(horizons.len(), 2, "one valid record and one spare");
+        let (number, spare) = &horizons[0];
+        assert!(matches!(
+            super::read_horizon(spare, family.id(), *number),
+            Err(RecordError::Invalid("no record magic"))
+        ));
+        assert_eq!(family.newest_horizon().unwrap().unwrap().1, generation);
+        let snapshot = family.snapshot().unwrap();
+        assert_eq!(snapshot.generation(), generation);
+        assert_eq!(snapshot.skipped_manifests(), 0);
+        assert_eq!(read_section(&snapshot), b"base");
+    }
+}
+
+#[test]
+fn disk_full_sync_after_install_is_reported_as_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    publish(&family, b"base", b"base state");
+    let old = family.snapshot().unwrap().manifest().segments()[0].id;
+    let mut session = family.try_write().unwrap().unwrap();
+    let id = segment(&mut session, b"next").unwrap();
+    let state = session.write_state(checkout("main"), b"next").unwrap();
+    crate::fault::disk_full_at("sync_dir", 2);
+    let generation = session
+        .publish(&Publication {
+            add_segments: vec![id],
+            remove_segments: vec![old],
+            states: vec![state],
+            ..Publication::default()
+        })
+        .unwrap();
+    assert_eq!(family.snapshot().unwrap().generation(), generation);
+    crate::fault::disk_full_at("sync_dir", 0);
+    assert!(
+        session.reclaim().is_err(),
+        "reclamation cannot pass a failed durability barrier"
+    );
+    assert!(family.layout.segment(old).exists());
+    assert_eq!(session.reclaim().unwrap().removed_segments, 1);
+    assert!(!family.layout.segment(old).exists());
+}
+
+#[test]
+fn an_undeletable_leftover_manifest_does_not_block_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    let leftover = family.layout.tmp_dir().join("manifest");
+    // remove_file cannot remove a directory, even when tests run as root.
+    std::fs::create_dir(&leftover).unwrap();
+    assert_eq!(publish(&family, b"new", b"state"), Generation::new(1));
+    assert_eq!(read_section(&family.snapshot().unwrap()), b"new");
+    assert!(leftover.exists());
 }
 
 /// Crashes a writer at every file step in turn and checks, after each, that

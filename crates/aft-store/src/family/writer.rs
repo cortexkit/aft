@@ -2,6 +2,7 @@
 //! reclaiming files nothing can read any more.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,6 +36,7 @@ pub struct WriteSession<'f> {
     staged_segments: BTreeMap<SegmentId, u64>,
     /// Segments moved out of tmp/, but not yet named by a manifest.
     moved_segments: BTreeSet<SegmentId>,
+    temporary_manifest: Option<PathBuf>,
     /// State files written and not published yet.
     staged_states: BTreeMap<(CheckoutId, u64), StateRef>,
     poisoned: bool,
@@ -52,8 +54,8 @@ impl Drop for WriteSession<'_> {
         for &(checkout, number) in self.staged_states.keys() {
             let _ = crate::fs::remove_file(&layout.state(checkout, number));
         }
-        if self.poisoned {
-            let _ = crate::fs::remove_file(&layout.tmp_dir().join("manifest"));
+        if let Some(path) = &self.temporary_manifest {
+            let _ = crate::fs::remove_file(path);
         }
     }
 }
@@ -244,6 +246,43 @@ mod build_scratch_tests {
 
     fn checkout(name: &[u8]) -> CheckoutId {
         CheckoutId::from_digest(Digest128::of(name))
+    }
+
+    #[test]
+    fn disk_full_workspace_reclaim_keeps_live_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let family =
+            Family::open(dir.path(), FamilyId::from_digest(Digest128::of(b"reclaim"))).unwrap();
+        let mut session = family.try_write().unwrap().unwrap();
+        let dead = session
+            .create_scratch(checkout(b"dead"), |_| Ok::<_, ()>(()))
+            .unwrap();
+        let live = session
+            .create_scratch(checkout(b"live"), |_| Ok::<_, ()>(()))
+            .unwrap();
+        crate::family::workspace::write_identity(
+            dead.path(),
+            &crate::family::workspace::WorkspaceIdentity {
+                root: dir.path().to_path_buf(),
+                payload: vec![],
+            },
+        )
+        .unwrap();
+        let abandoned = dead.path().to_path_buf();
+        drop(dead);
+        drop(session);
+
+        let session = family.try_write().unwrap().unwrap();
+        assert!(
+            abandoned.exists(),
+            "normal startup kept the recent resumable workspace"
+        );
+        assert_eq!(session.reclaim_dead_build_workspaces(), 1);
+        assert!(!abandoned.exists());
+        assert!(
+            live.path().exists(),
+            "a held checkout claim protects its work"
+        );
     }
 
     #[test]
@@ -749,7 +788,14 @@ impl<'f> WriteSession<'f> {
             if let Some(id) = segment_id_of(&entry) {
                 next_segment = next_segment.max(id + 1);
             }
-            crate::fs::remove_file(&entry).map_err(FamilyError::io(&entry))?;
+            let removed = crate::fs::remove_file(&entry);
+            if !entry
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "manifest" || name.starts_with("manifest-"))
+            {
+                removed.map_err(FamilyError::io(&entry))?;
+            }
         }
         for entry in read_dir(&layout.segments_dir())? {
             if let Some(id) = segment_id_of(&entry) {
@@ -770,9 +816,7 @@ impl<'f> WriteSession<'f> {
                 crate::fs::remove_file(path).map_err(FamilyError::io(path))?;
             }
         }
-        let next_horizon = numbered_desc(&layout.dir, HORIZON_PREFIX)?
-            .first()
-            .map_or(1, |(number, _)| number + 1);
+        let next_horizon = prepare_horizon_slot(family)?;
         Ok(Self {
             family,
             _lock: lock,
@@ -788,6 +832,7 @@ impl<'f> WriteSession<'f> {
             open_segments: BTreeSet::new(),
             staged_segments: BTreeMap::new(),
             moved_segments: BTreeSet::new(),
+            temporary_manifest: None,
             staged_states: BTreeMap::new(),
             poisoned: false,
         })
@@ -1032,7 +1077,9 @@ impl<'f> WriteSession<'f> {
         let path = layout.manifest(generation);
         // Readers only discover final names. A writer interrupted before the
         // rename leaves its temp for the next writer's normal tmp/ sweep.
-        let temporary = layout.tmp_dir().join("manifest");
+        let temporary = layout
+            .tmp_dir()
+            .join(format!("manifest-{generation}-{}", self.incarnation.get()));
         record::write(
             &temporary,
             Kind::Manifest,
@@ -1041,7 +1088,9 @@ impl<'f> WriteSession<'f> {
             &manifest.encode(),
         )
         .map_err(FamilyError::io(&temporary))?;
+        self.temporary_manifest = Some(temporary.clone());
         crate::fs::rename_new(&temporary, &path).map_err(FamilyError::io(&path))?;
+        self.temporary_manifest = None;
         // The rename commits the generation, even if the subsequent sync
         // fails. A reader may have already opened it.
         for id in &change.add_segments {
@@ -1053,9 +1102,49 @@ impl<'f> WriteSession<'f> {
         }
         self.base = manifest;
         self.next_generation = generation.next();
-        crate::fs::sync_parent(&path).map_err(FamilyError::io(&path))?;
+        if let Err(error) = crate::fs::sync_parent(&path) {
+            log::warn!(
+                "index manifest {} is visible but its directory sync failed: {error}",
+                path.display()
+            );
+        }
         self.poisoned = false;
         Ok(generation)
+    }
+
+    /// Under disk pressure, discard even recent workspaces that no build
+    /// holds. Normal startup still keeps resumable workspaces for seven days.
+    pub fn reclaim_dead_build_workspaces(&self) -> usize {
+        let Ok(checkouts) = read_dir(&self.family.layout.dir.join("builds")) else {
+            return 0;
+        };
+        let mut workspaces = Vec::new();
+        for checkout in checkouts {
+            if !checkout.is_dir() {
+                continue;
+            }
+            if let Ok(entries) = read_dir(&checkout) {
+                for path in entries.into_iter().filter(|path| path.is_dir()) {
+                    workspaces.push((
+                        crate::family::workspace::last_used(&path),
+                        checkout.clone(),
+                        path,
+                    ));
+                }
+            }
+        }
+        workspaces.sort();
+        let mut removed = 0;
+        for (_, checkout, path) in workspaces {
+            // The listing can include a live build. Acquire its claim lock
+            // before touching its files and hold it through deletion.
+            if let Ok(Some(_claim)) = try_checkout_lock(&checkout) {
+                if path.is_dir() && remove_workspace_dir(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 
     /// Removes every file no reader can reach: segments, states, manifests
@@ -1090,6 +1179,10 @@ impl<'f> WriteSession<'f> {
             return Ok(report);
         }
 
+        // A manifest rename may be visible even if its directory sync failed.
+        // Never delete the previous publication until the newer name is durable.
+        crate::fs::sync_dir(&layout.dir).map_err(FamilyError::io(&layout.dir))?;
+
         // The newest generation always survives, so with no lease at all
         // the horizon is the newest generation, never beyond it.
         let newest = self.base.generation();
@@ -1105,15 +1198,18 @@ impl<'f> WriteSession<'f> {
                 return Ok(report);
             }
             let path = layout.horizon(self.next_horizon);
-            record::write(
-                &path,
-                Kind::Horizon,
-                family,
-                self.next_horizon,
-                &horizon.get().to_le_bytes(),
-            )
-            .map_err(FamilyError::io(&path))?;
+            if let Err(error) = write_horizon(&path, family, self.next_horizon, horizon) {
+                // A retry must not overwrite a now-visible record or a
+                // torn slot that we can no longer recognize as reserved.
+                self.next_horizon = self.next_horizon.saturating_add(1);
+                return Err(FamilyError::io(&path)(error));
+            }
             self.next_horizon += 1;
+        } else if let Some((number, _)) = current {
+            // A previous writer may have written the whole record but failed
+            // to sync it. Re-establish durability before using it for deletion.
+            let path = layout.horizon(number);
+            sync_horizon(&path).map_err(FamilyError::io(&path))?;
         }
         report.horizon = horizon;
 
@@ -1197,13 +1293,79 @@ impl<'f> WriteSession<'f> {
         // Only the newest valid horizon is ever read.
         let newest_horizon = self.family.newest_horizon()?.map(|(number, _)| number);
         for (number, path) in numbered_desc(&layout.dir, HORIZON_PREFIX)? {
-            if Some(number) != newest_horizon && remove(&path, &mut report) {
+            if Some(number) != newest_horizon
+                && number != self.next_horizon
+                && remove(&path, &mut report)
+            {
                 report.removed_horizons += 1;
             }
         }
         remove_dead(&mut rescan, &mut report);
+        self.next_horizon = prepare_horizon_slot(self.family)?;
         Ok(report)
     }
+}
+
+const SPARE_HORIZON: [u8; record::encoded_len(8) as usize] = [0; record::encoded_len(8) as usize];
+
+fn is_spare_horizon(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        && crate::fs::read_at_most(path, SPARE_HORIZON.len() as u64)
+            .is_ok_and(|bytes| bytes.as_deref() == Some(&SPARE_HORIZON))
+}
+
+/// Allocate the next record's bytes while writes can still succeed. The
+/// zero-filled file has no record magic, so readers (including older builds)
+/// skip it and continue to the last valid horizon. Only a writer may fill it.
+fn prepare_horizon_slot(family: &Family) -> Result<u64, FamilyError> {
+    let current = family.newest_horizon()?.map_or(0, |(number, _)| number);
+    let found = numbered_desc(&family.layout.dir, HORIZON_PREFIX)?;
+    let next = match found.first() {
+        Some((number, path)) if *number > current && is_spare_horizon(path) => *number,
+        Some((number, _)) => number + 1,
+        None => 1,
+    };
+    let path = family.layout.horizon(next);
+    if !path.exists() {
+        // Legacy families may have no spare yet and already be full. That
+        // must not stop the writer from cleaning up anything it can.
+        let _ = crate::fs::write_new_durable(&path, &SPARE_HORIZON);
+    }
+    for (number, path) in found {
+        if number > current && number != next {
+            // newest_horizon skipped these invalid records while the writer
+            // was held. The current, valid record is never removed here.
+            let _ = crate::fs::remove_file(&path);
+        }
+    }
+    Ok(next)
+}
+
+fn write_horizon(
+    path: &Path,
+    family: crate::ids::FamilyId,
+    number: u64,
+    horizon: Generation,
+) -> io::Result<()> {
+    let payload = horizon.get().to_le_bytes();
+    if !is_spare_horizon(path) {
+        return record::write(path, Kind::Horizon, family, number, &payload);
+    }
+    // Overwrite without truncation or growth. Keep the preceding valid
+    // horizon until the new checksum and contents have been synced. A torn
+    // update falls back to the old barrier; the second lease scan still
+    // fences any reader that saw that old barrier during the overwrite.
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    crate::fault::point("write")?;
+    file.write_all(&record::encode(Kind::Horizon, family, number, &payload))?;
+    crate::fault::point("sync")?;
+    crate::sync::sync_all(&file, path)?;
+    crate::fs::sync_parent(path)
+}
+
+fn sync_horizon(path: &Path) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    crate::sync::sync_all(&file, path)
 }
 
 /// Removes one file nothing can reach. A failure is counted, not returned:

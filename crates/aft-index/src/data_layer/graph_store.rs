@@ -198,11 +198,10 @@ pub fn write_segment(
     inputs: &CheckoutInputs,
     resolved: &BTreeMap<String, FileResolution>,
     records: &HashMap<String, (RecordKey, Arc<ContentRecord>)>,
-) -> Result<BTreeMap<String, FragmentKey>, String> {
-    let mut writer = SegmentWriter::create(path, meta).map_err(|error| error.to_string())?;
-    let keys = write_sections(&mut writer, inputs, resolved, records, true, None, None)
-        .map_err(|error| error.to_string())?;
-    writer.finish().map_err(|error| error.to_string())?;
+) -> Result<BTreeMap<String, FragmentKey>, DataError> {
+    let mut writer = SegmentWriter::create(path, meta).map_err(DataError::store)?;
+    let keys = write_sections(&mut writer, inputs, resolved, records, true, None, None)?;
+    writer.finish().map_err(DataError::store)?;
     Ok(keys)
 }
 
