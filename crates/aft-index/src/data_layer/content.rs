@@ -62,8 +62,9 @@ use crate::parser::LangId;
 /// 25 adds Rust constants, statics, and type aliases to the outline table.
 /// The TypeScript extractor marks only exported declarations and records each
 /// exported destructuring binding as a symbol. 26 adds Rust `macro_rules!`
-/// definitions to the outline table and stores Rust module scope and
-/// invocation-site literal macro declarations for the call graph.
+/// definitions to the outline table. For call resolution, it also records
+/// Rust module scope and types that macro invocations declare without
+/// substituting arguments into the type names.
 pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v14-resolver-precision+record-26";
 
 /// The language of a resolver configuration file the call graph reads raw,

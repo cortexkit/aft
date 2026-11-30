@@ -3574,8 +3574,8 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "7b7ae487e9fe164270ceb5047ba414ac15198d929fe444a54d64c9b3beb51523",
-      "catalog_digest": "7b7ae487e9fe164270ceb5047ba414ac15198d929fe444a54d64c9b3beb51523",
+      "generation": "9518b9c458e024e812ed4daf6afbc50e166c27530b39de33979e0867b6022344",
+      "catalog_digest": "9518b9c458e024e812ed4daf6afbc50e166c27530b39de33979e0867b6022344",
       "tools": [
         {
           "remote": true,
@@ -4864,8 +4864,8 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "c7b4613fe7f131b76989a10e95de4cb2512090866869bdd74d7d93684f937481",
-      "catalog_digest": "c7b4613fe7f131b76989a10e95de4cb2512090866869bdd74d7d93684f937481",
+      "generation": "22c9b6d7623f7ad9205a283bedbd29028867079d713fbce4ce1d5e3145a8941a",
+      "catalog_digest": "22c9b6d7623f7ad9205a283bedbd29028867079d713fbce4ce1d5e3145a8941a",
       "tools": [
         {
           "remote": true,
