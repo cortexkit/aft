@@ -1037,7 +1037,7 @@ fn publication_retry() {
         .iter()
         .any(|path| path == "source.luau"));
     drop(low);
-    space.set(Some(101));
+    space.set(Some(100 + (1 << 30)));
     // Observe only: neither view() nor has_unpublished_grammar_changes() starts
     // refresh work. The failed publication must have armed its own retry.
     until(

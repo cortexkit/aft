@@ -95,7 +95,7 @@ mod tests {
         assert_eq!(response.data["enrichment"]["index"]["reason"], "disk_full");
 
         drop(full);
-        space.set(Some(101));
+        space.set(Some(100 + (1 << 30)));
         retry().unwrap();
         let assert_serving = |snapshot: &Value| {
             for plane in ["search_index", "callgraph_store"] {
