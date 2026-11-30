@@ -42,12 +42,9 @@ impl PtyRuntime {
         self.bootstrap_release.take();
         self.was_killed
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.master.take();
-        *self
-            .input
-            .writer()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Box::new(std::io::sink());
+        // Signal the child before closing anything that reaches its terminal.
+        // Dropping portable-pty's writer sends a newline and VEOF to the
+        // child's start gate; the child must already be stopping by then.
         if !self.exit_observed.load(std::sync::atomic::Ordering::SeqCst) {
             super::registry::log_bash_kill(
                 &self.coordinator.task_id,
@@ -57,6 +54,12 @@ impl PtyRuntime {
             );
             let _ = self.killer.kill();
         }
+        self.master.take();
+        *self
+            .input
+            .writer()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Box::new(std::io::sink());
     }
 }
 

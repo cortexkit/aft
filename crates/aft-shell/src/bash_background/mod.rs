@@ -23,6 +23,10 @@ pub mod output;
 pub mod persistence;
 pub mod process;
 pub(crate) mod pty_input;
+#[cfg(unix)]
+pub(crate) mod pty_launch_gate;
+#[cfg(all(test, unix))]
+mod pty_launch_gate_tests;
 pub mod pty_process;
 pub mod pty_runtime;
 pub mod registry;
