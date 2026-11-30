@@ -209,7 +209,9 @@ fn assert_unsuccessful_rust_check_is_not_persisted(env: &str, value: &str) {
             // The production library persists certified checks on a detached
             // writer. Observe the successful control's record before using it
             // as the baseline for the unsuccessful run.
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            // A positive wait: it ends as soon as the record appears. Slow
+            // hosted Windows runners have taken longer than 5 s to write it.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
             while records() == 0 && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
