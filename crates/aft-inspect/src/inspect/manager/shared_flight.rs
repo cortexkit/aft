@@ -20,6 +20,14 @@ use crate::inspect::job::{InspectSnapshot, JobKey, JobOutcome, JobScope};
 type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 type FlightMapGuard<'a> = MutexGuard<'a, HashMap<JobKey, InFlightRegistration>>;
 
+fn registration_now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = super::shared_flight_cancellation_tests::registration_clock() {
+        return now;
+    }
+    Instant::now()
+}
+
 thread_local! {
     /// Set on the thread running a shared flight: true once every joined
     /// caller has been cancelled.
@@ -50,7 +58,7 @@ impl InspectManager {
         super::shared_flight_cancellation_tests::notify_registration_attempt();
         while in_flight.get(key).is_some_and(|flight| flight.cancelling) {
             in_flight = if let Some(deadline) = deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let remaining = deadline.saturating_duration_since(registration_now());
                 if remaining.is_zero() {
                     return Ok(None);
                 }
@@ -67,6 +75,20 @@ impl InspectManager {
                     .wait(in_flight)
                     .map_err(|_| lock_error())?
             };
+            #[cfg(test)]
+            {
+                if !in_flight.get(key).is_some_and(|flight| flight.cancelling) {
+                    if let Some(pause) =
+                        super::shared_flight_cancellation_tests::take_registration_wake()
+                    {
+                        // Give a competitor the lock before the notified caller can
+                        // inspect the registration, as in a delayed reacquisition.
+                        drop(in_flight);
+                        pause();
+                        in_flight = self.in_flight.lock().map_err(|_| lock_error())?;
+                    }
+                }
+            }
         }
         Ok(Some(in_flight))
     }
