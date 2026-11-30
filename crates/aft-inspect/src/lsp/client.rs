@@ -410,6 +410,7 @@ fn spawn_lsp_child(
 }
 
 mod rust_check_barrier;
+mod rust_check_inputs;
 use rust_check_barrier::RustCheckBarrier;
 
 enum PendingResponse {
@@ -1224,6 +1225,11 @@ pub struct LspClient {
     /// while this is set the published compiler errors describe the files as
     /// they were before the save.
     rust_save: Option<RustSaveRequest>,
+    /// [`Self::rust_check_begins_read`] just after AFT last sent rust-analyzer
+    /// a save, a document change or `runFlycheck`. A check run read at or
+    /// before this count began before those inputs; see
+    /// [`Self::rust_check_end_certifies`].
+    rust_inputs_sent_at_read: u64,
     /// How many check-run begin notifications the reader thread has read from
     /// the server so far, counted as they arrive rather than when events are
     /// drained. Events wait in the channel until a caller drains them, so a
@@ -1684,6 +1690,7 @@ impl LspClient {
             rust_check_barrier: None,
             rust_flycheck_started_at: None,
             rust_save: None,
+            rust_inputs_sent_at_read: 0,
             rust_check_begins_read,
             rust_check_begin_receipts,
             completed_rust_check: None,
@@ -2227,16 +2234,31 @@ impl LspClient {
         true
     }
 
-    /// Record one rust-analyzer `$/progress` notification. Only check runs
-    /// are tracked: rust-analyzer names their token `rust-analyzer/flycheck/N`
-    /// and titles them with the check command (`cargo check`, `cargo clippy`).
-    /// Returns true only when an END matches a tracked run.
+    /// [`Self::record_rust_progress_with_message`] without an END message.
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn record_rust_progress(
         &mut self,
         token: &str,
         kind: &str,
         title: Option<&str>,
         order: Option<u64>,
+    ) -> bool {
+        self.record_rust_progress_with_message(token, kind, title, order, None)
+    }
+
+    /// Record one rust-analyzer `$/progress` notification. Only check runs
+    /// are tracked: rust-analyzer names their token `rust-analyzer/flycheck/N`
+    /// and titles them with the check command (`cargo check`, `cargo clippy`).
+    /// Returns true only when an END matches a tracked run. A matched END that
+    /// cannot certify the current inputs (see [`Self::rust_check_end_certifies`])
+    /// leaves a check owed instead of starting the barrier.
+    pub(super) fn record_rust_progress_with_message(
+        &mut self,
+        token: &str,
+        kind: &str,
+        title: Option<&str>,
+        order: Option<u64>,
+        end_message: Option<&str>,
     ) -> bool {
         if !matches!(&self.kind, ServerKind::Rust) {
             return false;
@@ -2291,6 +2313,10 @@ impl LspClient {
             }
             "end" => {
                 if let Some(begin) = self.rust_flycheck_running.remove(token) {
+                    if !self.rust_check_end_certifies(begin, end_message) {
+                        self.owe_rust_check_after_uncertified_end();
+                        return true;
+                    }
                     if let Some(cache) = self.completed_rust_check.as_mut() {
                         cache.finished = true;
                     }
@@ -2803,7 +2829,11 @@ impl LspClient {
         }
         let order = self
             .writer
-            .send_ordered(serde_json::to_string(&notification)?)?;
+            .send_ordered(serde_json::to_string(&notification)?);
+        if rust_check_inputs::is_rust_check_input(N::METHOD) {
+            self.note_rust_check_input();
+        }
+        let order = order?;
         if matches!(
             N::METHOD,
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave"
@@ -2885,7 +2915,9 @@ impl LspClient {
         self.ensure_can_send()?;
         let json = full_did_change_message(uri, version, text)?;
         self.note_diagnostic_input();
-        let order = self.writer.send_ordered(json)?;
+        let order = self.writer.send_ordered(json);
+        self.note_rust_check_input();
+        let order = order?;
         // A document change is use: it keeps this server from the per-server
         // idle stop, like every other didOpen/didChange/didSave sender.
         self.last_used_at = Instant::now();
@@ -2906,7 +2938,9 @@ impl LspClient {
         self.ensure_can_send()?;
         let json = did_save_message(uri, text)?;
         self.note_diagnostic_input();
-        self.send_serialized_notification(&json)
+        let sent = self.send_serialized_notification(&json);
+        self.note_rust_check_input();
+        sent
     }
 
     /// Graceful shutdown: send shutdown request, then exit notification.
@@ -4289,6 +4323,112 @@ with open(sys.argv[1], 'w') as output:
         client.record_rust_progress("rust-analyzer/flycheck/4", "end", None, None);
         client.complete_rust_check_barrier_for_test();
         assert!(client.rust_check_completed_current(Instant::now(), Duration::ZERO));
+    }
+
+    /// rust-analyzer sends the same unlabelled END when a save or
+    /// `runFlycheck` restarts (and so cancels) the running check as when the
+    /// check finishes, and sends no BEGIN if the replacement fails to start.
+    /// An END for a run that began before AFT's latest check input cannot
+    /// certify that input: the check stays owed, with no barrier and no
+    /// completed check, until a run that began afterwards ends.
+    #[cfg(unix)]
+    #[test]
+    fn unlabelled_end_after_a_mid_check_input_does_not_certify_the_check() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = spawn_long_lived_client(
+            "exec sleep 60",
+            tx,
+            LspChildRegistry::new(),
+            tmp.path().to_path_buf(),
+        );
+        client.kind = ServerKind::Rust;
+        client.rust_analyzer_quiescent = true;
+        client.rust_checks_on_save = true;
+        client.rust_checks_on_load = true;
+        let uri: lsp_types::Uri = "file:///test/lib.rs".parse().unwrap();
+        let begin = |client: &mut LspClient, ordinal: u64| {
+            client
+                .rust_check_begins_read
+                .store(ordinal, Ordering::SeqCst);
+            client.record_rust_progress(
+                "rust-analyzer/flycheck/0",
+                "begin",
+                Some("cargo check"),
+                None,
+            );
+        };
+        let end = |client: &mut LspClient| {
+            assert!(client.record_rust_progress("rust-analyzer/flycheck/0", "end", None, None));
+        };
+        let uncertified = |client: &LspClient, label: &str| {
+            assert!(
+                client.rust_check_barrier.is_none(),
+                "{label}: barrier started"
+            );
+            assert_eq!(client.rust_completed_check_begin, None, "{label}");
+            assert_eq!(
+                client.rust_check_state(Instant::now(), Duration::ZERO),
+                RustCheckState::Running,
+                "{label}"
+            );
+            let later = Instant::now() + Duration::from_secs(60);
+            assert_ne!(
+                client.rust_check_state(later, Duration::ZERO),
+                RustCheckState::Current,
+                "{label}: an owed check that never begins must not read as current"
+            );
+        };
+
+        // A save sent while the run is in progress.
+        begin(&mut client, 1);
+        client.send_did_save_borrowed(&uri, None).unwrap();
+        client.record_save_sent(&uri);
+        end(&mut client);
+        uncertified(&client, "save");
+        begin(&mut client, 2);
+        end(&mut client);
+        assert!(!client.rust_check_completed_current(Instant::now(), Duration::ZERO));
+        client.complete_rust_check_barrier_for_test();
+        assert!(client.rust_check_completed_current(Instant::now(), Duration::ZERO));
+
+        // A document change with no save owed: nothing else keeps the check owed.
+        client.rust_completed_check_begin = None;
+        begin(&mut client, 3);
+        client
+            .send_full_did_change(&uri, 2, "pub fn changed() {}\n")
+            .unwrap();
+        end(&mut client);
+        uncertified(&client, "change");
+        assert!(
+            client.rearm_unreported_rust_check(Instant::now() + Duration::from_secs(60)),
+            "an owed check that never begins is asked for again"
+        );
+        begin(&mut client, 4);
+        end(&mut client);
+        client.complete_rust_check_barrier_for_test();
+        assert!(client.rust_check_completed_current(Instant::now(), Duration::ZERO));
+
+        // runFlycheck sent while a BEGIN read before it is still undrained.
+        client.rust_completed_check_begin = None;
+        client.rust_check_begins_read.store(5, Ordering::SeqCst);
+        client
+            .send_notification::<RustAnalyzerRunFlycheck>(json!({ "textDocument": null }))
+            .unwrap();
+        begin(&mut client, 5);
+        end(&mut client);
+        uncertified(&client, "runFlycheck");
+
+        // An END whose message names a cancel never certifies.
+        begin(&mut client, 6);
+        assert!(client.record_rust_progress_with_message(
+            "rust-analyzer/flycheck/0",
+            "end",
+            None,
+            None,
+            Some("cancelled"),
+        ));
+        uncertified(&client, "cancel message");
     }
 
     #[cfg(unix)]
