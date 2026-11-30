@@ -1517,8 +1517,8 @@ impl WriteTarget {
     }
 }
 
-/// True when the user turned the shim off (`github.shim: false`), the same
-/// operator hard-off the rung determination honours.
+/// Use the same enable gate as rung determination: a governed launch or an
+/// opt-in in user settings can enable the shim.
 fn shim_disabled_by_operator() -> bool {
     enable_gate::shim_switched_off(read_user_config_doc().as_deref())
 }
@@ -8652,6 +8652,7 @@ pub(crate) mod tests {
         let paths = StatePaths::from_root(directory.path().to_path_buf());
         let connection_file = directory.path().join("missing-connection.json");
         let doc = serde_json::json!({
+            "github": { "shim": true },
             "subc": { "connection_file": connection_file }
         })
         .to_string();
@@ -8730,16 +8731,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn enabled_default_keeps_structural_rungs() {
+    fn explicit_enable_keeps_structural_rungs() {
         let directory = tempfile::tempdir().unwrap();
         let paths = StatePaths::from_root(directory.path().to_path_buf());
-        // No gh_shim key (default true) and no connection file → structural R1.
+        // An enabled shim with no connection file reaches structural R1.
         let record = determine_rung_from_doc(
             &paths,
             Path::new("/cwd"),
             1,
             std::time::Instant::now() + TEST_DISCOVERY_DEADLINE,
-            Some("{}"),
+            Some(r#"{"github":{"shim":true}}"#),
         );
         assert_eq!(record.record.rung, Rung::R1);
         assert_eq!(
@@ -10914,10 +10915,12 @@ pub(crate) mod tests {
         })
         .to_string();
         let unreachable_doc = serde_json::json!({
+            "github": { "shim": true },
             "subc": { "connection_file": directory.path().join("still-missing.json") }
         })
         .to_string();
         let budget_doc = serde_json::json!({
+            "github": { "shim": true },
             "subc": { "connection_file": connection_file }
         })
         .to_string();
@@ -10935,7 +10938,13 @@ pub(crate) mod tests {
             ),
             (
                 R1Reason::AbsentOrUnparseable,
-                determine_rung_from_doc(&paths, directory.path(), 1, future_deadline(), Some("{}")),
+                determine_rung_from_doc(
+                    &paths,
+                    directory.path(),
+                    1,
+                    future_deadline(),
+                    Some(r#"{"github":{"shim":true}}"#),
+                ),
             ),
             (
                 R1Reason::Unreachable,
@@ -13711,7 +13720,11 @@ INHERITED FLAGS
             let paths = StatePaths::from_root(directory.path().join("state"));
             let connection_file = directory.path().join("subc-connection.json");
             fs::write(&connection_file, b"{}").expect("write placeholder connection file");
-            let config_doc = json!({ "subc": { "connection_file": connection_file } }).to_string();
+            let config_doc = json!({
+                "github": { "shim": true },
+                "subc": { "connection_file": connection_file },
+            })
+            .to_string();
             Self {
                 _directory: directory,
                 paths,
@@ -13877,7 +13890,7 @@ INHERITED FLAGS
             &os_args(&["auth", "status"]),
             &fixture.paths,
             TEST_NOW,
-            Some("{}"),
+            Some(r#"{"github":{"shim":true}}"#),
             || Some("cortexkit/aft".to_string()),
         ));
         assert_eq!(exit_code, 1);
@@ -15608,7 +15621,11 @@ INHERITED FLAGS
         let paths = StatePaths::from_root(temp.path().join("state"));
         let connection = temp.path().join("connection.json");
         fs::write(&connection, "{}").unwrap();
-        let doc = json!({ "subc": { "connection_file": connection } }).to_string();
+        let doc = json!({
+            "github": { "shim": true },
+            "subc": { "connection_file": connection },
+        })
+        .to_string();
         let project = write_test_project_repo(temp.path(), "cortexkit/motor");
         write_signed_manifest(&paths, v12_fixture_manifest(), TEST_NOW);
         let provenance = RungRecordProvenance::for_target(&TargetRepository::default(), &project);
@@ -15661,7 +15678,11 @@ INHERITED FLAGS
         let paths = StatePaths::from_root(temp.path().join("state"));
         let connection = temp.path().join("connection.json");
         fs::write(&connection, "{}").unwrap();
-        let doc = json!({ "subc": { "connection_file": connection } }).to_string();
+        let doc = json!({
+            "github": { "shim": true },
+            "subc": { "connection_file": connection },
+        })
+        .to_string();
         let project = write_test_project_repo(temp.path(), "cortexkit/aft");
 
         for (rung, age) in [(Rung::R2, 1), (Rung::R3, 1), (Rung::R3, 30)] {
@@ -15699,7 +15720,11 @@ INHERITED FLAGS
         let paths = StatePaths::from_root(temp.path().join("state"));
         let connection = temp.path().join("connection.json");
         daemon.write_connection_file(&connection);
-        let doc = json!({ "subc": { "connection_file": connection } }).to_string();
+        let doc = json!({
+            "github": { "shim": true },
+            "subc": { "connection_file": connection },
+        })
+        .to_string();
         let unbound = write_test_project_repo(&temp.path().join("unbound"), "cortexkit/motor");
         let bound = write_test_project_repo(&temp.path().join("bound"), "cortexkit/aft");
         let manifest = v12_fixture_manifest();
@@ -15792,6 +15817,7 @@ INHERITED FLAGS
         write_signed_manifest(&paths, manifest, now);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -15843,6 +15869,7 @@ INHERITED FLAGS
         write_signed_manifest(&paths, manifest, now);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -15895,6 +15922,7 @@ INHERITED FLAGS
         write_signed_manifest(&paths, manifest, now);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -15944,6 +15972,7 @@ INHERITED FLAGS
         write_signed_manifest(&paths, manifest, now);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -16001,6 +16030,7 @@ INHERITED FLAGS
         write_signed_manifest(&paths, manifest, now);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -16051,6 +16081,7 @@ INHERITED FLAGS
         write_rung_record_silently(&paths, &cached_record);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -16101,6 +16132,7 @@ INHERITED FLAGS
         write_rung_record_silently(&paths, &cached_record);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -16152,6 +16184,7 @@ INHERITED FLAGS
         write_rung_record_silently(&paths, &cached_record);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -16202,6 +16235,7 @@ INHERITED FLAGS
         write_rung_record_silently(&paths, &cached_record);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();
@@ -16253,6 +16287,7 @@ INHERITED FLAGS
         write_rung_record_silently(&paths, &cached_record);
 
         let doc = json!({
+            "github": { "shim": true },
             "subc": { "connection_file": conn_file.to_str().unwrap() }
         })
         .to_string();

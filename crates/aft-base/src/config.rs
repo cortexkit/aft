@@ -474,7 +474,7 @@ pub struct GhShimConfig {
 }
 
 /// GitHub integration gates resolved from the user-only `github` block.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct GithubConfig {
     /// Whether AFT interposes the governed `gh` shim in agent child PATHs.
@@ -483,16 +483,6 @@ pub struct GithubConfig {
     pub read: bool,
     /// Whether issue and pull-request comment writes are enabled.
     pub write: bool,
-}
-
-impl Default for GithubConfig {
-    fn default() -> Self {
-        Self {
-            shim: true,
-            read: false,
-            write: false,
-        }
-    }
 }
 
 /// Which background indexes are switched on. Each defaults on and builds

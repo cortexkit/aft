@@ -6,7 +6,8 @@
 //! `PATH` only when that resolved value is on; it then marks the child with
 //! `AFT_GH_SHIM_ENABLED=1`. Without that marker (a shim started outside an AFT
 //! child), the shim falls back to reading the raw user file, which only knows
-//! the top-level keys.
+//! the top-level keys. With neither a marker nor a setting that enables it,
+//! the shim is off.
 //!
 //! The marker can only turn the shim on. The child's own shell can set any
 //! variable, so a value other than `1` is ignored rather than treated as "off":
@@ -42,13 +43,15 @@ fn switched_off(config_doc: Option<&str>, marker: Option<&OsStr>) -> bool {
     if marker == Some(OsStr::new("1")) {
         return false;
     }
-    gh_shim_enabled_from_config_doc(config_doc.unwrap_or("")) == Some(false)
+    !config_doc.is_some_and(gh_shim_enabled_from_config_doc)
 }
 
-/// Read the effective `github.enabled && github.shim` gate from user config.
-/// The deprecated `gh_shim.enabled` alias remains a fallback for one minor.
-pub(super) fn gh_shim_enabled_from_config_doc(doc: &str) -> Option<bool> {
-    let value: Value = serde_json::from_str(&crate::jsonc::strip_jsonc(doc)).ok()?;
+/// Read the shim gate from user config, preserving the legacy master switch
+/// and enable alias for direct shim invocations.
+fn gh_shim_enabled_from_config_doc(doc: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(&crate::jsonc::strip_jsonc(doc)) else {
+        return false;
+    };
     let github = value.get("github");
     let master = github
         .and_then(|config| config.get("enabled"))
@@ -63,8 +66,8 @@ pub(super) fn gh_shim_enabled_from_config_doc(doc: &str) -> Option<bool> {
                 .and_then(|config| config.get("enabled"))
                 .and_then(Value::as_bool)
         })
-        .unwrap_or(true);
-    Some(master && shim)
+        .unwrap_or(false);
+    master && shim
 }
 
 #[cfg(test)]
@@ -102,7 +105,6 @@ mod tests {
                 "marker {marker:?} must not disable the shim"
             );
         }
-        assert!(!switched_off(None, Some(OsStr::new("0"))));
     }
 
     #[test]
@@ -113,6 +115,5 @@ mod tests {
             Some(OsStr::new("0"))
         ));
         assert!(!switched_off(Some(r#"{"github":{"shim":true}}"#), None));
-        assert!(!switched_off(None, None));
     }
 }

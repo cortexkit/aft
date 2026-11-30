@@ -6,6 +6,12 @@ BOTH the signed manifest declares it AND this build's classifier allowlist
 admits it at that manifest version, so a signed artifact alone cannot widen what
 the shim will speak.
 
+The shim is off by default. Set `github.shim: true` in your user `aft.jsonc`
+to enable it for agent shells. With the shim off, AFT leaves it off the
+shell's `PATH`, so `gh` runs under your own GitHub login. Changes to the
+effective setting apply to the next command AFT launches without a restart;
+an already-running governed shell stays governed until it exits.
+
 ## Signing root
 
 The shim verifies lists only against this installation's policy root. The
@@ -226,10 +232,10 @@ after an earlier one verified (a regressed manifest) already refuses every
 command that is not a read. Destructive forms keep their own refusal, and
 `github.shim: false` turns the whole shim off.
 
-The operator's own terminal is not affected. The shim runs only where AFT puts
-its `shims` directory first on `PATH`, which it does for the bash and PTY
-children it spawns for agents; it never edits shell startup files or the
-terminal's `PATH`, so a `gh` the operator types reaches upstream `gh` directly.
+The operator's own terminal is not affected. When the shim is enabled, AFT puts
+its `shims` directory first on `PATH` for the bash and PTY children it spawns for
+agents. It never edits shell startup files or the terminal's `PATH`, so a `gh`
+the operator types reaches upstream `gh` directly.
 
 ## Rows
 

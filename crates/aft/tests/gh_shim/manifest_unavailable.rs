@@ -26,6 +26,7 @@ impl Fixture {
         for dir in [&home, &state, &config, &bin] {
             fs::create_dir_all(dir).unwrap();
         }
+        write_config(&config, json!({"github":{"shim":true}}));
         let record = root.path().join("upstream-record");
         let gh = bin.join("gh");
         fs::write(

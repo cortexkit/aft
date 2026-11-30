@@ -32,8 +32,8 @@ fn connection_file_from_user_config(config_path: &Path) -> Option<PathBuf> {
 }
 
 /// Read the raw user-tier `aft.jsonc` document for the shim's config gates.
-/// `None` means the config file was absent or unreadable, which the rung
-/// determination treats as "no user config" (structural rungs decide).
+/// `None` means the config file was absent or unreadable. It cannot opt the
+/// shim in; an existing governed launch still takes precedence.
 pub(super) fn read_user_config_doc() -> Option<String> {
     let config_path = crate::subc_config::cortexkit_user_config_path()?;
     fs::read_to_string(config_path).ok()
