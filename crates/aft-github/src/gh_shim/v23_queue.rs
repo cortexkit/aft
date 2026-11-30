@@ -89,7 +89,7 @@ pub(super) fn canonicalize(
     }
     let (url, number) = target
         .as_deref()
-        .and_then(|target| parse_thread_target(target, "pull"))
+        .and_then(|target| governed_thread_target(target, "pull"))
         .filter(|(_, number)| *number <= i32::MAX as u64)
         .ok_or_else(|| CanonicalizeError::unclassified(TARGET_REQUIRED))?;
     let explicit = explicit_repo(args);

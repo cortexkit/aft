@@ -449,10 +449,7 @@ pub fn judge(request: &Value) -> Result<&'static str, String> {
             }
         }
     }
-    // `map` lines 376-410: the target numbers. A number that is not a number
-    // refuses as unmapped on the speech and `pr ready` kinds — the facade
-    // cannot tell which issue or pull request is meant — but as a forbidden
-    // number field on the closed nested kinds, whose target shape is fixed.
+    // Non-numeric thread selectors are forbidden fields, not unknown actions.
     if let Some(number) = request
         .pointer("/target/number")
         .or_else(|| object.get("number"))
@@ -460,12 +457,12 @@ pub fn judge(request: &Value) -> Result<&'static str, String> {
         number
             .as_u64()
             .or_else(|| number.as_str()?.parse().ok())
-            .ok_or("request_kind_unmapped")?;
+            .ok_or_else(|| forbidden("number"))?;
     }
     if let Some(id) = request.pointer("/target/comment_id") {
         id.as_u64()
             .or_else(|| id.as_str()?.parse().ok())
-            .ok_or("request_kind_unmapped")?;
+            .ok_or_else(|| forbidden("comment_id"))?;
     }
     // A thread id is carried through unchecked (`map` lines 402-404); the
     // closed kinds already required a non-empty string above.
