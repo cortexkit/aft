@@ -637,9 +637,10 @@ pub(crate) fn main() -> io::Result<()> {
     // every check asked for (with " dropped" when it starts none), so a test
     // can count them.
     let check_log = std::env::var_os("AFT_FAKE_LSP_CHECK_LOG");
-    let schedule_check = |trigger: &str| -> Option<std::time::Instant> {
+    let mut check_workspace = true;
+    let schedule_check = |trigger: &str, allowed: bool| -> Option<std::time::Instant> {
         let delay = check_on_save_delay?;
-        let scheduled = !dropped_checks
+        let scheduled = allowed && !dropped_checks
             .split(',')
             .any(|dropped| dropped.trim() == trigger);
         if let Some(path) = &check_log {
@@ -667,8 +668,8 @@ pub(crate) fn main() -> io::Result<()> {
     //   sending them. "late-publish" answers a status request only after the
     //   held publishes; "overtake" answers it at once, as a second Worker can
     //   while the first is still stalled.
-    // - "fail": every status request gets an error reply; "fail-once": only
-    //   the first does.
+    // - "fail": every status request gets an error reply; "fail-once" or
+    //   "fail-twice": only the first one or two do.
     // AFT_FAKE_LSP_BARRIER_LOG appends a line per status request, and
     // AFT_FAKE_LSP_CHECK_REFRESH_ACK is written when AFT answers the refresh.
     let check_barrier_mode = std::env::var("AFT_FAKE_LSP_CHECK_BARRIER").ok();
@@ -683,7 +684,11 @@ pub(crate) fn main() -> io::Result<()> {
     }
     let mut held_check: Option<std::collections::VecDeque<HeldCheckOutput>> = None;
     let mut held_check_poll_at: Option<std::time::Instant> = None;
-    let mut status_failed_once = false;
+    let mut status_failures_remaining: u8 = match check_barrier_mode.as_deref() {
+        Some("fail-once") => 1,
+        Some("fail-twice") => 2,
+        _ => 0,
+    };
     // Open documents with their latest version and the diagnostics the fake
     // last published for them from its own analysis, for the emulated check.
     let mut analysis_opens = 0usize;
@@ -942,6 +947,7 @@ pub(crate) fn main() -> io::Result<()> {
                     let pull_enabled =
                         std::env::var("AFT_FAKE_LSP_PULL").ok().as_deref() == Some("1");
                     client_disables_pull = params.as_ref().and_then(|p| p.pointer("/initializationOptions/disablePullDiagnostics")).and_then(Value::as_bool) == Some(true);
+                    check_workspace = params.as_ref().and_then(|p| p.pointer("/initializationOptions/check/workspace")).and_then(Value::as_bool) != Some(false);
                     client_dynamic_pull = !client_disables_pull && params.as_ref().and_then(|p| p.pointer("/capabilities/textDocument/diagnostic/dynamicRegistration")).and_then(Value::as_bool) == Some(true);
                     if dynamic_pull { record_pull_event(&format!("initialize dynamic={client_dynamic_pull} disabled={client_disables_pull}"))?; }
                     workspace_root = params
@@ -1556,9 +1562,9 @@ pub(crate) fn main() -> io::Result<()> {
                     {
                         held.push_back(HeldCheckOutput::Barrier(id));
                     } else if check_barrier_mode.as_deref() == Some("fail")
-                        || (check_barrier_mode.as_deref() == Some("fail-once")
-                            && !std::mem::replace(&mut status_failed_once, true))
+                        || status_failures_remaining > 0
                     {
+                        status_failures_remaining = status_failures_remaining.saturating_sub(1);
                         write_json_message(&mut writer, &json!({
                             "jsonrpc": "2.0", "id": id,
                             "error": {"code": -32802, "message": "worker request cancelled"}
@@ -1695,7 +1701,7 @@ pub(crate) fn main() -> io::Result<()> {
                         write_flycheck_progress(&mut writer, "begin")?;
                         flycheck_running = mode != "never";
                     }
-                    if let Some(at) = schedule_check("load") {
+                    if let Some(at) = schedule_check("load", check_workspace) {
                         check_begins_at = Some(at);
                     }
                     if should_register_watched_files {
@@ -2002,12 +2008,13 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                 }
                 "textDocument/didSave" => {
-                    if let Some(at) = schedule_check("save") {
+                    if let Some(at) = schedule_check("save", true) {
                         check_begins_at = Some(at);
                     }
                 }
                 "rust-analyzer/runFlycheck" => {
-                    if let Some(at) = schedule_check("run") {
+                    let has_document = params.as_ref().and_then(|p| p.pointer("/textDocument/uri")).and_then(Value::as_str).is_some();
+                    if let Some(at) = schedule_check("run", check_workspace || has_document) {
                         check_begins_at = Some(at);
                     }
                 }

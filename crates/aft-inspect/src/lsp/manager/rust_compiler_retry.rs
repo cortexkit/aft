@@ -1,6 +1,47 @@
 use super::*;
+use crate::lsp::client::RustCheckRetryTarget;
 
 impl LspManager {
+    /// Ask again when a check did not report by its deadline, so a new caller
+    /// can wait for it rather than returning unknown at once. When only
+    /// package checks are enabled, rust-analyzer needs a document URI.
+    pub fn rearm_unreported_rust_check(&mut self, server_key: &ServerKey) {
+        let Some(client) = self.clients.get_mut(server_key) else {
+            return;
+        };
+        let documents = &self.documents;
+        let open_rust_document = || {
+            documents
+                .get(server_key)?
+                .open_documents()
+                .into_iter()
+                .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+                .filter(|path| path.is_file())
+                .min()
+                .and_then(|path| uri_for_path(path).ok())
+        };
+        if let Some(target) = client.rearm_unreported_rust_check(Instant::now(), open_rust_document)
+        {
+            let text_document = match target {
+                RustCheckRetryTarget::Workspace => None,
+                RustCheckRetryTarget::Document(uri) => Some(TextDocumentIdentifier::new(uri)),
+            };
+            let sent = client.send_notification::<RustAnalyzerRunFlycheck>(
+                serde_json::json!({ "textDocument": text_document }),
+            );
+            match sent {
+                Ok(()) => slog_info!(
+                    "lsp_protocol server=rust root={} method=rust-analyzer/runFlycheck event=sent",
+                    server_key.root.display()
+                ),
+                Err(error) => {
+                    crate::slog_warn!("rust-analyzer/runFlycheck failed: {error}")
+                }
+            }
+        }
+        self.send_due_rust_saves();
+    }
+
     #[doc(hidden)]
     pub fn recheck_unproven_rust_file(&mut self, key: &ServerKey, file: &Path) -> bool {
         let lookup = (key.clone(), normalize_lookup_path(file));

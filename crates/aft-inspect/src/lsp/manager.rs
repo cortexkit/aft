@@ -3973,33 +3973,6 @@ impl LspManager {
                 .is_some_and(|cache| cache.automatic_checks_disabled())
     }
 
-    /// Ask rust-analyzer again for a check that was expected and did not
-    /// begin by its deadline (see
-    /// [`LspClient::rearm_unreported_rust_check`]). Callers do this when they
-    /// start waiting, so each new request waits for the check with a fresh
-    /// deadline instead of answering "unknown" at once because an earlier
-    /// request's check never began.
-    pub fn rearm_unreported_rust_check(&mut self, server_key: &ServerKey) {
-        let Some(client) = self.clients.get_mut(server_key) else {
-            return;
-        };
-        if client.rearm_unreported_rust_check(Instant::now()) {
-            let sent = client.send_notification::<RustAnalyzerRunFlycheck>(
-                serde_json::json!({ "textDocument": null }),
-            );
-            match sent {
-                Ok(()) => slog_info!(
-                    "lsp_protocol server=rust root={} method=rust-analyzer/runFlycheck event=sent",
-                    server_key.root.display()
-                ),
-                Err(error) => {
-                    crate::slog_warn!("rust-analyzer/runFlycheck failed: {error}")
-                }
-            }
-        }
-        self.send_due_rust_saves();
-    }
-
     /// Whether any client carries a raw note, including notes hidden by text rendering.
     pub fn has_runtime_notes(&self) -> bool {
         self.clients
@@ -4080,7 +4053,7 @@ impl LspManager {
             });
             match sent {
                 Ok(()) => {
-                    client.mark_rust_save_sent(now);
+                    client.mark_rust_save_sent(now, true);
                     slog_info!(
                         "lsp_protocol server=rust root={} method=textDocument/didSave event=sent-deferred uri={}",
                         client.root().display(),
@@ -4091,7 +4064,7 @@ impl LspManager {
                     crate::slog_warn!("deferred didSave for {} failed: {error}", uri.as_str());
                     // Count the attempt so a broken pipe cannot be retried
                     // on every drain.
-                    client.mark_rust_save_sent(now);
+                    client.mark_rust_save_sent(now, false);
                 }
             }
         }

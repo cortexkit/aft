@@ -335,12 +335,17 @@ pub enum RustCheckState {
 }
 
 /// rust-analyzer's own notification (not part of the LSP specification)
-/// that starts a `cargo check`; with no document it checks the workspace.
+/// that starts a `cargo check` for a document's package or the workspace.
 pub(crate) enum RustAnalyzerRunFlycheck {}
 
 impl lsp_types::notification::Notification for RustAnalyzerRunFlycheck {
     type Params = Value;
     const METHOD: &'static str = "rust-analyzer/runFlycheck";
+}
+
+pub(super) enum RustCheckRetryTarget {
+    Workspace,
+    Document(lsp_types::Uri),
 }
 
 #[cfg(target_os = "linux")]
@@ -1200,8 +1205,8 @@ pub struct LspClient {
     /// Non-fatal analyzer health warning; published diagnostics remain usable.
     pub(crate) rust_analyzer_warning: Option<String>,
     /// Since when AFT has been expecting rust-analyzer to begin a `cargo
-    /// check` of the whole workspace: the one it starts on becoming
-    /// quiescent after loading the workspace, or one AFT asked for again with
+    /// check`: the workspace check it starts on becoming quiescent after
+    /// loading the workspace, or one AFT asked for again with
     /// `rust-analyzer/runFlycheck` (see
     /// [`LspClient::rearm_unreported_rust_check`]). Cleared when any check
     /// begins. While set, the published diagnostics lack the compiler's
@@ -1234,6 +1239,9 @@ pub struct LspClient {
     /// while this is set the published compiler errors describe the files as
     /// they were before the save.
     rust_save: Option<RustSaveRequest>,
+    /// Last successful save notification, kept after its check begins so a
+    /// package check can be restarted even if the document has closed.
+    rust_last_saved: Option<lsp_types::Uri>,
     /// Send boundary of the latest save, document change or `runFlycheck`.
     rust_check_input_fence: RustCheckInputFence,
     /// How many check-run begin notifications the reader thread has read from
@@ -1699,6 +1707,7 @@ impl LspClient {
             rust_check_barrier_retried: false,
             rust_flycheck_started_at: None,
             rust_save: None,
+            rust_last_saved: None,
             rust_check_input_fence: RustCheckInputFence::default(),
             rust_check_begins_read,
             rust_check_begin_receipts,
@@ -2430,6 +2439,7 @@ impl LspClient {
 
     fn record_save_sent_at(&mut self, uri: &lsp_types::Uri, at: Instant, begins_read: u64) {
         if self.rust_checks_on_save {
+            self.rust_last_saved = Some(uri.clone());
             self.rust_save = Some(RustSaveRequest {
                 allow_resend: true,
                 uri: uri.clone(),
@@ -2488,11 +2498,14 @@ impl LspClient {
         due.then(|| save.uri.clone())
     }
 
-    /// Record that the save returned by [`Self::take_rust_save_to_send`]
-    /// was sent.
-    pub(crate) fn mark_rust_save_sent(&mut self, now: Instant) {
+    /// Record a deferred save or resend attempt, remembering the document
+    /// when the notification was sent.
+    pub(crate) fn mark_rust_save_sent(&mut self, now: Instant, sent: bool) {
         let begins_read = self.rust_check_begins_read.load(Ordering::SeqCst);
         if let Some(save) = self.rust_save.as_mut() {
+            if sent {
+                self.rust_last_saved = Some(save.uri.clone());
+            }
             save.due_at = None;
             save.last_sent_at = Some(now);
             save.sends = save.sends.saturating_add(1);
@@ -2630,28 +2643,46 @@ impl LspClient {
     /// deadline. Without this, a check that never began would leave every
     /// later request unknown, and the "retry" each of them suggests could
     /// never succeed. A save is queued to be sent again by
-    /// [`Self::take_rust_save_to_send`]. For the workspace check this returns
-    /// true: the caller sends [`RustAnalyzerRunFlycheck`], which starts one.
-    /// When only the status reply after the latest END failed or timed out,
-    /// the status request is retried once instead and this returns false.
-    pub(crate) fn rearm_unreported_rust_check(&mut self, now: Instant) -> bool {
+    /// [`Self::take_rust_save_to_send`]. The caller sends
+    /// [`RustAnalyzerRunFlycheck`] for the returned target, if any. When only
+    /// the status reply after the latest END failed or timed out, the status
+    /// request is retried once instead.
+    pub(super) fn rearm_unreported_rust_check(
+        &mut self,
+        now: Instant,
+        open_rust_document: impl FnOnce() -> Option<lsp_types::Uri>,
+    ) -> Option<RustCheckRetryTarget> {
         if self.rust_check_state(now, Duration::ZERO) != RustCheckState::Unreported {
-            return false;
+            return None;
         }
         if self.retry_failed_rust_check_barrier() {
-            return false;
+            return None;
         }
         if let Some(save) = self.rust_save.as_mut() {
             if !save.allow_resend {
-                return false;
+                return None;
             }
             save.due_at = Some(now);
             save.last_sent_at = None;
             save.sends = 0;
-            return false;
+            return None;
         }
+        let target = if self.rust_checks_on_save && !self.rust_checks_on_load {
+            // With check.workspace off, rust-analyzer ignores a document-less
+            // runFlycheck. Without a package document keep the result unknown
+            // rather than wait on a check the server will never start.
+            let uri = self
+                .rust_last_saved
+                .as_ref()
+                .filter(|uri| super::position::uri_to_path(uri).is_some_and(|path| path.is_file()))
+                .cloned()
+                .or_else(open_rust_document)?;
+            RustCheckRetryTarget::Document(uri)
+        } else {
+            RustCheckRetryTarget::Workspace
+        };
         self.rust_workspace_check_owed_since = Some(now);
-        true
+        Some(target)
     }
 
     /// Whether the server has registered for watched-file notifications.
@@ -4577,7 +4608,11 @@ with open(sys.argv[1], 'w') as output:
         end(&mut client);
         uncertified(&client, "change");
         assert!(
-            client.rearm_unreported_rust_check(Instant::now() + Duration::from_secs(60)),
+            matches!(
+                client
+                    .rearm_unreported_rust_check(Instant::now() + Duration::from_secs(60), || None),
+                Some(RustCheckRetryTarget::Workspace)
+            ),
             "an owed check that never begins is asked for again"
         );
         begin(&mut client, 4);
@@ -4616,6 +4651,38 @@ with open(sys.argv[1], 'w') as output:
             Some("cancelled"),
         ));
         uncertified(&client, "cancel message");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_package_check_retry_requires_a_document() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut client = spawn_long_lived_client(
+            "exec sleep 60",
+            tx,
+            LspChildRegistry::new(),
+            tmp.path().to_path_buf(),
+        );
+        client.kind = ServerKind::Rust;
+        client.rust_analyzer_quiescent = true;
+        client.rust_checks_on_save = true;
+        client.rust_check_barrier = Some(RustCheckBarrier::Failed);
+        let now = Instant::now();
+        assert!(client.rearm_unreported_rust_check(now, || None).is_none());
+        assert_eq!(
+            client.rust_check_state(now, Duration::ZERO),
+            RustCheckState::Unreported
+        );
+        let uri: lsp_types::Uri = "file:///test/lib.rs".parse().unwrap();
+        assert!(matches!(
+            client.rearm_unreported_rust_check(now, || Some(uri.clone())),
+            Some(RustCheckRetryTarget::Document(target)) if target == uri
+        ));
+        assert_eq!(
+            client.rust_check_state(now, Duration::ZERO),
+            RustCheckState::Running
+        );
     }
 
     #[cfg(unix)]

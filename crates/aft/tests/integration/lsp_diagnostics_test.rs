@@ -3396,13 +3396,19 @@ fn directory_and_global_diagnostics_apply_the_rust_check_gate() {
         held = query(directory.clone());
     }
     assert!(held.get("unchecked_files").is_none(), "{held:#}");
-    for response in [held, query(serde_json::json!({}))] {
+    // Re-query after the old END-only settle, with the fake still holding
+    // both compiler publishes and the status reply. The earlier query only
+    // observes whether the ordinary analysis report has arrived.
+    thread::sleep(Duration::from_millis(600));
+    for response in [query(directory), query(serde_json::json!({}))] {
+        assert!(response.get("unchecked_files").is_none(), "{response:#}");
         assert_eq!(response["complete"], false, "{response:#}");
         assert_eq!(
             response["note"], "rust-analyzer: cargo check still running; retry",
             "{response:#}"
         );
     }
+    assert_eq!(check.status_requests(), 1, "status reply still held");
     check.release_publishes();
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut settled = query(serde_json::json!({}));
@@ -3470,6 +3476,74 @@ fn failed_rust_check_barrier_is_retried_once_without_a_new_check() {
         2,
         "one failed status request and one retry"
     );
+}
+
+/// With workspace checks disabled, a save runs a package check. After two
+/// failed status replies, a retry must name the saved document even if it
+/// has since been closed: rust-analyzer ignores document-less retries here.
+#[test]
+fn rust_check_barrier_retries_the_last_saved_package_without_workspace_checks() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("project");
+    let file = root.join("src/lib.rs");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"package-check\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let content = "// fake_compile_error\npub fn f() {}\n";
+    fs::write(&file, content).unwrap();
+    let check_log = temp.path().join("checks");
+    let status_log = temp.path().join("status-requests");
+    let ctx = configured_rust_context(&root);
+    ctx.update_config(|config| {
+        config.lsp_servers.push(aft::config::UserServerDef {
+            id: "rust".into(),
+            initialization_options: Some(serde_json::json!({
+                "checkOnSave": true, "check": {"workspace": false}
+            })),
+            ..Default::default()
+        });
+    });
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::Rust, fake_server_path());
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_ON_SAVE", "100");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_BARRIER", "fail-twice");
+        lsp.set_extra_env("AFT_FAKE_LSP_CHECK_LOG", check_log.to_str().unwrap());
+        lsp.set_extra_env("AFT_FAKE_LSP_BARRIER_LOG", status_log.to_str().unwrap());
+        let config = ctx.config();
+        crate::test_helpers::settled_lsp(&mut lsp, |manager| {
+            manager.ensure_server_for_file(&file, &config)
+        });
+        lsp.notify_file_changed(&file, content, &config)
+            .expect("open and save the file");
+    }
+
+    for (count, phase) in [(1, "first-barrier"), (2, "retried-barrier")] {
+        let failed = lsp_diagnostics_for(&ctx, phase, &file);
+        assert_eq!(failed["complete"], false, "{failed:#}");
+        assert_eq!(
+            fs::read_to_string(&status_log).unwrap().lines().count(),
+            count
+        );
+        assert_eq!(
+            fs::read_to_string(&check_log).unwrap(),
+            "load dropped\nsave\n"
+        );
+    }
+    ctx.lsp().notify_file_closed(&file).unwrap();
+
+    let retried = lsp_diagnostics_for(&ctx, "retried-package-check", &file);
+    assert_eq!(
+        fs::read_to_string(&check_log).unwrap(),
+        "load dropped\nsave\nrun\n",
+        "the recheck must target a package: {retried:#}"
+    );
+    assert_eq!(retried["complete"], true, "{retried:#}");
+    assert!(has_rustc_row(&retried), "{retried:#}");
 }
 
 /// Wait until a check newer than `previous` has settled: it ended and its
