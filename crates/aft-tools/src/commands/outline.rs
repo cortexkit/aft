@@ -252,9 +252,16 @@ fn outline_single_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Resp
     }
     if is_http_url(file) {
         if let Some(deadline) = crate::url_fetch::document_work_deadline() {
-            return aft_base::work_deadline::run(deadline, || {
-                outline_resolved_target(req, ctx, file)
-            })
+            return aft_base::work_deadline::run_with_late_result(
+                deadline,
+                || outline_resolved_target(req, ctx, file),
+                |response| {
+                    // A secret refusal is already fail closed and carries no
+                    // document. Preserve its specific cause when it finishes
+                    // late instead of replacing it with an outline timeout.
+                    !response.success && response.data["code"] == crate::secret::SECRET_REFUSED
+                },
+            )
             .unwrap_or_else(|_| url_outline_deadline_response(&req.id));
         }
     }

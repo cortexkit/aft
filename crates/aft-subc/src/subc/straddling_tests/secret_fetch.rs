@@ -1745,6 +1745,47 @@ fn an_expired_residual_check_refuses_the_document() {
     assert_eq!(server.targets().len(), 1);
 }
 
+#[test]
+fn outline_keeps_the_body_residual_refusal_after_the_work_deadline() {
+    use std::time::{Duration, Instant};
+
+    let fixture = fixture(Default::default());
+    let body = b"# Title\n\nPlain text.\n";
+    let server = serve(&fixture.tls, move |_| Some(markdown(body)));
+    let port = server.addr.port();
+    let url = format!("https://api.secret.test:{port}/v1/doc.md?key={PLACEHOLDER}");
+    let vault = granted_vault(rule("api.secret.test", port, "/v1"));
+    let _io = crate::bounded_io::enter_if_absent(Duration::from_secs(5));
+    let _pause = crate::url_fetch::before_secret_document_residual_check_for_test(|| {
+        let deadline = aft_base::work_deadline::current().expect("outline work deadline");
+        // Model the scanner resuming after its own deadline and the outline deadline.
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::sleep(left);
+        }
+    });
+    let timing = crate::url_fetch::timing::begin();
+    let started = Instant::now();
+    let (run, documents) = run_with(
+        &fixture,
+        &vault,
+        &[("api.secret.test", server.addr)],
+        &request("outline", &url, serde_json::json!({})),
+        no_extra,
+    );
+    let elapsed = started.elapsed();
+
+    let fetched = timing.finish().expect("secret fetch timing");
+    assert_eq!(fetched.body_bytes, body.len() as u64);
+    assert_eq!(fetched.error, Some((crate::secret::SECRET_REFUSED, None)));
+    assert!(documents.is_empty());
+    assert_eq!(server.targets().len(), 1);
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the refusal took {elapsed:?}"
+    );
+    assert_refused_for(&run, "residual_check_timeout");
+}
+
 /// A text/html response is converted whatever its path says: an
 /// ordinary PHP page succeeds, and an HTML page under a `.md` path is
 /// still checked after conversion.

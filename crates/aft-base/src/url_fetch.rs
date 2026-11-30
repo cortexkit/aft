@@ -1298,8 +1298,15 @@ fn fetch_with_secrets(
     // key after those is refused, never written; so is one the check could
     // not finish, within its work budget or before its share of the call's
     // read-back reserve ran out.
+    let scan_deadline = residual_check_deadline(&deadline);
+    #[cfg(any(test, feature = "test-support"))]
+    TEST_BEFORE_DOCUMENT_RESIDUAL_CHECK.with(|slot| {
+        if let Some(hook) = slot.get() {
+            hook();
+        }
+    });
     refuse_unless_clean(
-        held.reveal(&body, residual_check_deadline(&deadline)),
+        held.reveal(&body, scan_deadline),
         "document_discloses_key",
         logical_url,
     )?;
@@ -1417,6 +1424,20 @@ thread_local! {
     /// redirect URLs, the document) stops this long after it starts, so a
     /// test can reach the timeout without a slow document.
     static TEST_RESIDUAL_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    static TEST_BEFORE_DOCUMENT_RESIDUAL_CHECK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
+}
+
+/// Call `hook` just before scanning the document, after the scan deadline has
+/// been computed. Header and redirect checks are not affected.
+#[cfg(any(test, feature = "test-support"))]
+pub fn before_secret_document_residual_check_for_test(hook: fn()) -> impl Drop {
+    struct Restore(Option<fn()>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_BEFORE_DOCUMENT_RESIDUAL_CHECK.set(self.0);
+        }
+    }
+    Restore(TEST_BEFORE_DOCUMENT_RESIDUAL_CHECK.replace(Some(hook)))
 }
 
 /// Make this thread's placeholder fetches stop their residual check `limit`

@@ -40,6 +40,17 @@ pub(crate) fn exclude_wait(elapsed: Duration, limit: Option<Instant>) {
 /// Apply a deadline without extending any enclosing deadline. CPU stages may
 /// check it between units of work; it cannot interrupt an arbitrary call.
 pub fn run<T>(deadline: Instant, work: impl FnOnce() -> T) -> Result<T, WorkDeadlineExceeded> {
+    run_with_late_result(deadline, work, |_| false)
+}
+
+/// Apply a work deadline, retaining a result selected by `keep_late` even when
+/// the deadline passed. This lets an inner bounded operation return its own
+/// more specific failure instead of having the outer deadline replace it.
+pub fn run_with_late_result<T>(
+    deadline: Instant,
+    work: impl FnOnce() -> T,
+    keep_late: impl FnOnce(&T) -> bool,
+) -> Result<T, WorkDeadlineExceeded> {
     struct Restore(Option<Deadline>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -56,7 +67,7 @@ pub fn run<T>(deadline: Instant, work: impl FnOnce() -> T) -> Result<T, WorkDead
         return Err(WorkDeadlineExceeded);
     }
     let result = work();
-    if expired() {
+    if expired() && !keep_late(&result) {
         return Err(WorkDeadlineExceeded);
     }
     Ok(result)
@@ -102,6 +113,26 @@ mod tests {
             assert_eq!(current(), Some(at(15)));
         })
         .unwrap();
+        assert_eq!(current(), None);
+    }
+
+    #[test]
+    fn work_deadline_only_preserves_selected_late_results() {
+        let finish_late = |deadline: Instant| {
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                std::thread::sleep(left);
+            }
+            "residual_check_timeout"
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(5);
+        let kept = run_with_late_result(deadline, || finish_late(deadline), |_| true);
+        assert_eq!(kept, Ok("residual_check_timeout"));
+        assert_eq!(current(), None);
+
+        let deadline = Instant::now() + Duration::from_millis(5);
+        let discarded = run(deadline, || finish_late(deadline));
+        assert_eq!(discarded, Err(WorkDeadlineExceeded));
         assert_eq!(current(), None);
     }
 }

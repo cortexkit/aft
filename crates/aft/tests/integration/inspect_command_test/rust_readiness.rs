@@ -58,10 +58,33 @@ fn scoped_rust_inspect_waits_for_a_late_first_cargo_check_with_real_rust_analyze
         "{cold:#}"
     );
 
-    wait_for_path_event(
-        &release.with_extension("ready"),
-        "proxy to hold quiescent status",
-    );
+    // The first quiescent status depends on the real server indexing the
+    // fixture. Give cold Windows runners time to reach the marker without
+    // changing either inspect request's deadline.
+    let ready = release.with_extension("ready");
+    let hang_limit = Duration::from_secs(if cfg!(windows) { 180 } else { 30 });
+    let hang_deadline = Instant::now() + hang_limit;
+    while !ready.try_exists().unwrap_or_else(|error| {
+        panic!(
+            "could not check proxy readiness marker {}: {error}",
+            ready.display()
+        )
+    }) {
+        if Instant::now() >= hang_deadline {
+            let mut lsp = ctx.lsp();
+            lsp.drain_events();
+            let stderr = lsp
+                .client_for_file_default(&root.join("src/lib.rs"))
+                .map(|client| client.stderr_tail());
+            panic!(
+                "timed out after {hang_limit:?} waiting for proxy to hold quiescent status: {}\n\
+                 server stderr: {stderr:?}\nserver exits: {:?}",
+                ready.display(),
+                lsp.recent_server_exit_log_lines(),
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
     fs::write(release, []).unwrap();
     let response = scoped_diagnostics_inspect(&ctx, "late-first-check", "src");
     if reported_check_still_running(&response) {
