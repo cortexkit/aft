@@ -155,7 +155,7 @@ fn v19_pr_ready_undo_reaches_the_daemon_wire() {
         assert_eq!(mutation.resource_number, 7);
         let wire = governed_wire_request(&rung(), "alfonso-aft", request);
         assert_eq!(wire["verb"], "pr ready");
-        assert_eq!(wire["number"], 7);
+        assert_eq!(wire["number"], "7");
         assert_eq!(wire["repository"], "cortexkit/aft");
         assert_eq!(wire["undo"], undo);
         assert!(wire.get("action").is_none());

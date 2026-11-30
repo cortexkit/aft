@@ -5656,7 +5656,7 @@ fn canonicalize_governed_from<R: Read>(
                 let (url, number) = governed_thread_target(&value, segment)
                     .ok_or_else(|| invalid_thread_target(&value, segment))?;
                 url_repository = url;
-                json!(number)
+                Value::String(number.to_string())
             }
             _ => Value::String(value),
         };
@@ -9148,7 +9148,7 @@ pub(crate) mod tests {
         let close_wire = governed_wire_request(&determination.record, "alfonso-aft", close_request);
         assert_eq!(close_wire["verb"], "issue close");
         assert_eq!(close_wire["repository"], "cortexkit/aft");
-        assert_eq!(close_wire["number"], 42);
+        assert_eq!(close_wire["number"], "42");
         assert_eq!(close_wire["reason"], "completed");
         assert!(close_wire.get("comment").is_none());
         assert!(close_wire.get("action").is_none());
@@ -9200,7 +9200,7 @@ pub(crate) mod tests {
             governed_wire_request(&determination.record, "alfonso-aft", reopen_request);
         assert_eq!(reopen_wire["verb"], "pr reopen");
         assert_eq!(reopen_wire["repository"], "cortexkit/aft");
-        assert_eq!(reopen_wire["number"], 7);
+        assert_eq!(reopen_wire["number"], "7");
         assert!(reopen_wire.get("reason").is_none());
         assert!(reopen_wire.get("comment").is_none());
         assert!(reopen_wire.get("delete-branch").is_none());
@@ -9614,7 +9614,7 @@ pub(crate) mod tests {
         // intentionally different for this consumer command or process.
         let mut expected = happy_request;
         expected["action"] = json!("pr comment");
-        expected["target"] = json!({"number": 372});
+        expected["target"] = json!({"number": "372"});
         expected["body"] = wire["body"].clone();
         expected["manifest_version"] = json!(manifest.manifest_version);
         expected["rung_as_of_unix_secs"] = json!(determination.record.as_of_unix_secs);
@@ -10585,7 +10585,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(request.repository.as_deref(), Some("owner/explicit"));
-        assert_eq!(request.target["number"], 42);
+        assert_eq!(request.target["number"], "42");
         assert_eq!(request.body["body"], "hello");
     }
 
@@ -11870,7 +11870,7 @@ pub(crate) mod tests {
         let determination = RungDetermination::r3(1, 14, &test_rung_provenance());
         let wire = governed_wire_request(&determination.record, "agent-7", request);
         assert_eq!(wire["action"], "issue edit");
-        assert_eq!(wire["target"]["number"], 42);
+        assert_eq!(wire["target"]["number"], "42");
         assert_eq!(wire["body"]["title"], "T");
         assert_eq!(wire["body"]["body"], "B");
         assert_eq!(wire["author_scope"], "own");
