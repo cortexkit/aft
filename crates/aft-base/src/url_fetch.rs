@@ -270,6 +270,12 @@ impl FetchDeadline {
                 .clamp(now, ceiling),
             None => ceiling,
         };
+        let at = crate::work_deadline::current().map_or(at, |work_deadline| {
+            let reserved = work_deadline
+                .checked_sub(URL_READ_BACK_RESERVE)
+                .unwrap_or(now);
+            at.min(reserved.max(now))
+        });
         Self {
             at,
             allowed: at.saturating_duration_since(now),
@@ -314,6 +320,8 @@ struct CacheMeta {
     #[serde(rename = "contentType")]
     content_type: String,
     extension: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    html_converted: bool,
     #[serde(rename = "fetchedAt")]
     fetched_at: u64,
     #[serde(default)]
@@ -322,6 +330,16 @@ struct CacheMeta {
     downloaded_bytes: usize,
     #[serde(default)]
     total_bytes: Option<u64>,
+}
+
+/// Keep room to send the reply, including when the caller's reply window is
+/// shorter than its filesystem budget. Batch calls reserve the margin once.
+pub fn document_work_deadline() -> Option<Instant> {
+    let filesystem =
+        crate::bounded_io::current().map(|budget| budget.deadline_before_reply(URL_REPLY_MARGIN));
+    let reply = crate::secret::call_context::current_fetch_reply_deadline()
+        .map(|at| at.checked_sub(URL_REPLY_MARGIN).unwrap_or(at));
+    filesystem.into_iter().chain(reply).min()
 }
 
 pub fn is_http_url(value: &str) -> bool {
@@ -691,6 +709,7 @@ fn download_to_cache(
 
     let total_bytes = response.content_length();
     let (mut body, download_truncated) = read_response_body(response, url, &deadline)?;
+    check_document_work_deadline()?;
     let downloaded_bytes = body.len();
     // A byte ceiling can bisect the final UTF-8 character. Do not turn an
     // otherwise valid document prefix into an unreadable cache entry.
@@ -706,7 +725,8 @@ fn download_to_cache(
             "Binary content detected for source URL {url}"
         )));
     }
-    let (body, content_type, extension) = if extension == ".html" {
+    let html_converted = extension == ".html";
+    let (body, content_type, extension) = if html_converted {
         (
             convert_html_body_to_markdown(&body, url)?,
             CONVERTED_MARKDOWN_CONTENT_TYPE.to_string(),
@@ -723,6 +743,7 @@ fn download_to_cache(
         url: url.to_string(),
         content_type,
         extension: extension.to_string(),
+        html_converted,
         fetched_at: now_ms(),
         download_truncated,
         downloaded_bytes,
@@ -1275,6 +1296,7 @@ fn fetch_with_secrets(
         url: logical_url.to_string(),
         content_type,
         extension: extension.to_string(),
+        html_converted: is_html,
         fetched_at: now_ms(),
         download_truncated,
         downloaded_bytes,
@@ -2088,11 +2110,18 @@ fn fresh_cached_path(
 
     let content_type = meta.content_type.as_str();
     let current = resolve_fetch_extension(url, content_type);
-    // An HTML page is stored converted to Markdown, so a URL whose path ends
-    // in .html or .htm finds its cached copy under .md. Comparing against
-    // .html would miss the cache on every call and fetch, convert and
-    // re-parse the whole page again.
-    let expected_ext = current.map(|(ext, _)| if ext == ".html" { ".md" } else { ext });
+    // The source URL can end in .rs or .md even though the HTML response was
+    // converted to Markdown. Older entries that still claim an HTML media
+    // type were stored without conversion; refetch even when their suffix is
+    // already .md. Older converted entries record the normalized media type.
+    if !meta.html_converted && resolve_extension_from_content_type(content_type) == Some(".html") {
+        return Ok(None);
+    }
+    let expected_ext = if meta.html_converted {
+        Some(".md")
+    } else {
+        current.map(|(ext, _)| if ext == ".html" { ".md" } else { ext })
+    };
     if expected_ext != Some(meta.extension.as_str()) {
         return Ok(None);
     }
@@ -2850,13 +2879,17 @@ fn body_contains_nul_in_prefix(body: &[u8]) -> bool {
     body[..end].contains(&0)
 }
 
-/// Resolve cache extension: URL path (parsed, percent-decoded) first for source
-/// languages AFT parses; otherwise content-type mapping.
+/// HTML viewers can keep the original source suffix in the URL. Trust an
+/// explicit HTML media type before using the suffix to select a grammar.
 fn resolve_fetch_extension(url: &Url, content_type: &str) -> Option<(&'static str, bool)> {
+    let media_extension = resolve_extension_from_content_type(content_type);
+    if media_extension == Some(".html") {
+        return Some((".html", false));
+    }
     if let Some(ext) = extension_from_url_path(url) {
         return Some((ext, true));
     }
-    resolve_extension_from_content_type(content_type).map(|ext| (ext, false))
+    media_extension.map(|ext| (ext, false))
 }
 
 #[rustfmt::skip]
@@ -2983,11 +3016,25 @@ fn resolve_extension_from_content_type(content_type: &str) -> Option<&'static st
 }
 
 fn convert_html_body_to_markdown(body: &[u8], url: &str) -> Result<Vec<u8>, UrlFetchError> {
+    check_document_work_deadline()?;
+    // htmd cannot be interrupted during convert. The download has an 8 MiB
+    // ceiling; on Linux, converting a 3,890,543-byte source viewer took 604 ms.
+    // Check again before writing or parsing a result that arrived too late.
     let started = Instant::now();
     let result = html_body_to_markdown(body, url);
     let elapsed = started.elapsed();
     timing::record(|times| times.convert += elapsed);
+    check_document_work_deadline()?;
     result
+}
+
+fn check_document_work_deadline() -> Result<(), UrlFetchError> {
+    if crate::work_deadline::expired() {
+        return Err(UrlFetchError::new(
+            "URL document processing deadline elapsed",
+        ));
+    }
+    Ok(())
 }
 
 /// [`convert_html_body_to_markdown`] without its timing.
@@ -3735,6 +3782,7 @@ mod tests {
             url: url.to_string(),
             content_type: "text/markdown".to_string(),
             extension: ".md".to_string(),
+            html_converted: false,
             fetched_at,
             download_truncated: false,
             downloaded_bytes: 4,
@@ -3868,6 +3916,53 @@ mod tests {
         let (ext, from_path) = resolve_fetch_extension(&url, "text/plain").unwrap();
         assert_eq!(ext, ".rs");
         assert!(from_path);
+    }
+
+    #[test]
+    fn html_media_type_wins_over_source_suffix_and_invalidates_unconverted_cache() {
+        let storage = tempfile::tempdir().unwrap();
+        fs::create_dir(cache_dir(storage.path())).unwrap();
+        for extension in [".rs", ".md"] {
+            let target = format!("https://example.com/source/fixture{extension}");
+            let url = Url::parse(&target).unwrap();
+            let hash = hash_url(&target);
+            let meta_file = meta_path(storage.path(), &hash);
+            let mut meta = CacheMeta {
+                url: target,
+                content_type: "text/html; charset=utf-8".into(),
+                extension: extension.into(),
+                html_converted: false,
+                fetched_at: now_ms(),
+                download_truncated: false,
+                downloaded_bytes: 17,
+                total_bytes: Some(17),
+            };
+            fs::write(
+                content_path(storage.path(), &hash, extension),
+                "<h1>Old</h1>",
+            )
+            .unwrap();
+            fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
+            assert_eq!(
+                resolve_fetch_extension(&url, &meta.content_type),
+                Some((".html", false))
+            );
+            assert_eq!(
+                fresh_cached_path(storage.path(), &hash, &meta_file, &url).unwrap(),
+                None
+            );
+
+            meta.content_type = CONVERTED_MARKDOWN_CONTENT_TYPE.into();
+            meta.extension = ".md".into();
+            meta.html_converted = true;
+            let converted = content_path(storage.path(), &hash, ".md");
+            fs::write(&converted, "# New\n").unwrap();
+            fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
+            assert_eq!(
+                fresh_cached_path(storage.path(), &hash, &meta_file, &url).unwrap(),
+                Some(converted)
+            );
+        }
     }
 
     #[test]

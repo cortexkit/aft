@@ -250,7 +250,25 @@ fn outline_single_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Resp
     if is_github_read_target(file) {
         return handle_github_outline(req, ctx, file);
     }
+    if is_http_url(file) {
+        if let Some(deadline) = crate::url_fetch::document_work_deadline() {
+            return aft_base::work_deadline::run(deadline, || {
+                outline_resolved_target(req, ctx, file)
+            })
+            .unwrap_or_else(|_| url_outline_deadline_response(&req.id));
+        }
+    }
+    outline_resolved_target(req, ctx, file)
+}
 
+const URL_OUTLINE_DEADLINE_MESSAGE: &str =
+    "Outlining this URL ran past the call's time limit and was stopped.";
+
+fn url_outline_deadline_response(id: &str) -> Response {
+    Response::error(id, "read_deadline_exceeded", URL_OUTLINE_DEADLINE_MESSAGE)
+}
+
+fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Response {
     let path = match resolve_file_or_url(req, ctx, file) {
         Ok(path) => path,
         Err(resp) if resp.data["code"] == "path_not_found" => {
@@ -258,6 +276,9 @@ fn outline_single_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Resp
         }
         Err(resp) => return resp,
     };
+    if aft_base::work_deadline::expired() {
+        return url_outline_deadline_response(&req.id);
+    }
     match crate::bounded_io::metadata(&path) {
         Ok(metadata) if metadata.is_file() => {
             crate::run_tool_call::read_trace::note_file(metadata.len());
@@ -311,6 +332,9 @@ fn outline_single_file(req: &RawRequest, ctx: &AppContext, path: PathBuf, file: 
             return crate::data_layer::grammar::error_response_for_path(&req.id, &e, &path);
         }
     };
+    if aft_base::work_deadline::expired() {
+        return url_outline_deadline_response(&req.id);
+    }
 
     let mut parser = ctx
         .provider()
@@ -343,6 +367,9 @@ fn outline_single_file(req: &RawRequest, ctx: &AppContext, path: PathBuf, file: 
             return crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path)
         }
     };
+    if aft_base::work_deadline::expired() {
+        return url_outline_deadline_response(&req.id);
+    }
     let filename = if is_http_url(file) {
         file.to_string()
     } else {
@@ -2904,6 +2931,9 @@ fn outline_many_files(
         let Some(path) = path else {
             let response = outline_single_target(req, ctx, &file);
             if !response.success {
+                if response.data["message"] == URL_OUTLINE_DEADLINE_MESSAGE {
+                    return Err(response);
+                }
                 let code = response.data["code"].as_str().unwrap_or("error");
                 let reason = response.data["message"]
                     .as_str()
