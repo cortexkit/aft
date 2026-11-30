@@ -8511,7 +8511,15 @@ pub fn other() { callee(); }
             checkout.build().unwrap();
             let dir = checkout.family.dir();
             let builds = dir.join("builds").join(checkout.checkout.to_string());
-            let segments = listing(&dir.join("segments"));
+            let segments = checkout
+                .family
+                .snapshot()
+                .unwrap()
+                .manifest()
+                .segments()
+                .iter()
+                .map(|entry| format!("{}.seg", entry.id))
+                .collect::<BTreeSet<_>>();
             let generation = checkout.family.newest_generation().unwrap();
             write(
                 root.path(),
@@ -8530,7 +8538,13 @@ pub fn other() { callee(); }
             assert_eq!(checkout.last_failure().unwrap().error, error.to_string());
             assert_eq!(listing(&builds), ["checkout.lock"], "{step}");
             assert!(listing(&dir.join("tmp")).is_empty(), "{step}");
-            assert_eq!(listing(&dir.join("segments")), segments, "{step}");
+            assert_eq!(
+                listing(&dir.join("segments"))
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+                segments,
+                "{step}"
+            );
             assert_eq!(
                 checkout.family.newest_generation().unwrap(),
                 generation,
