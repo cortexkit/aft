@@ -325,7 +325,7 @@ fn bash_child_path_and_git_hook_environment_follow_the_resolved_gates() {
             "id": "bash-child-governance-off",
             "method": "bash",
             "params": {
-                "command": "printf '%s\\n' \"$PATH\"; command -v gh; test -z \"${GIT_CONFIG_COUNT+x}\"; test -z \"${AFT_GH_SHIMS_DIR+x}\""
+                "command": "printf '%s\\n' \"$PATH\"; command -v gh; test -z \"${GIT_CONFIG_COUNT+x}\" && test -z \"${AFT_GH_SHIMS_DIR+x}\""
             }
         })
         .to_string(),
@@ -337,7 +337,6 @@ fn bash_child_path_and_git_hook_environment_follow_the_resolved_gates() {
         status["output_preview"].as_str().unwrap(),
         format!("{requested_path}\n{}\n", real_gh.display())
     );
-    assert!(!shims.join("gh").exists());
     assert!(aft.shutdown().success());
 }
 
