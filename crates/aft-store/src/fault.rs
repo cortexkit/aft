@@ -48,6 +48,11 @@ pub(crate) fn disk_full_at(step: &'static str, skip: u64) {
     FULL_AT.set(Some((step, skip)));
 }
 
+#[cfg(test)]
+pub(crate) fn disarm_disk_full() {
+    FULL_AT.set(None);
+}
+
 /// Lets `steps` more steps succeed on this thread, then fails every one.
 #[cfg(test)]
 pub(crate) fn fail_after(steps: u64) {

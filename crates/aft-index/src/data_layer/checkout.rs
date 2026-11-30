@@ -52,6 +52,7 @@ mod build_report;
 #[doc(hidden)]
 pub mod composed_checks;
 mod conversion;
+mod disk_retry;
 mod engines;
 #[cfg(feature = "test-hooks")]
 pub mod exactness;
@@ -207,6 +208,8 @@ pub enum DataError {
     Cancelled,
     /// An index write ran out of space or exceeded its storage quota.
     DiskFull,
+    /// The previous full-disk failure is still waiting for more free space.
+    DiskFullWaiting,
     /// Git could not tell which repository the checkout belongs to, so it
     /// is not bound yet; the bind is tried again later.
     Identity(String),
@@ -222,7 +225,7 @@ impl std::fmt::Display for DataError {
             Self::Busy(_) => f.write_str("Another AFT process is writing this repository's index; try again shortly."),
             Self::Damaged(error) => write!(f, "AFT found damaged index data and rebuilds it from the files: {error}"),
             Self::Cancelled => write!(f, "cancelled"),
-            Self::DiskFull => f.write_str(crate::view_disk_full::MESSAGE),
+            Self::DiskFull | Self::DiskFullWaiting => f.write_str(crate::view_disk_full::MESSAGE),
             Self::Identity(_) => f.write_str("AFT could not tell which repository this folder belongs to; it tries again shortly."),
         }
     }
@@ -400,6 +403,7 @@ pub struct Checkout {
     planes: Planes,
     root: PathBuf,
     family: Family,
+    disk_retry: disk_retry::DiskRetry,
     checkout: CheckoutId,
     /// The last published generation, and the changes made since. Shared
     /// with the data layer's list of bound checkouts, which only reads it.
@@ -1003,6 +1007,7 @@ impl Checkout {
             planes,
             root: root.to_path_buf(),
             family,
+            disk_retry: disk_retry::DiskRetry::default(),
             checkout,
             live,
             engine,
@@ -1130,7 +1135,7 @@ impl Checkout {
     pub(crate) fn note_outcome<T>(&self, stage: &'static str, result: &Result<T, DataError>) {
         let mut live = self.write_live();
         match result {
-            Err(DataError::Cancelled) => {}
+            Err(DataError::Cancelled | DataError::DiskFullWaiting) => {}
             Err(error) => {
                 self.touch_memory();
                 live.failure = Some(Failure {
@@ -1160,17 +1165,6 @@ impl Checkout {
         }
         drop(live);
         self.notify_readiness_change();
-    }
-
-    fn note_write_pause<T>(&self, stage: &'static str, result: &Result<T, DataError>) {
-        if matches!(result, Err(DataError::DiskFull))
-            || (result.is_ok()
-                && self
-                    .last_failure()
-                    .is_some_and(|failure| failure.stage == stage))
-        {
-            self.note_outcome(stage, result);
-        }
     }
 
     /// Whether the checkout needs a build: nothing is published, or what is
@@ -1422,10 +1416,12 @@ impl Checkout {
     ) -> Result<BuildReport, DataError> {
         // A refresh already inside the engine finishes first. The reservation
         // blocks new refreshes, so no decoded engine overlaps the cold scan.
-        self.clear_engine_for_build();
-        let _alloc_label =
-            crate::alloc_trace::scope(crate::alloc_trace::Label::INDEX_BUILD, Some(&self.root));
-        let result = self.build_inner(measure, cause);
+        let result = self.disk_write(|| {
+            self.clear_engine_for_build();
+            let _alloc_label =
+                crate::alloc_trace::scope(crate::alloc_trace::Label::INDEX_BUILD, Some(&self.root));
+            self.build_inner(measure, cause)
+        });
         drop(reservation);
         self.note_outcome("build", &result);
         result
@@ -1486,7 +1482,7 @@ impl Checkout {
         }
         let growth = ColdGrowth::start();
         if unpublished && self.planes.text {
-            if !self.publish_text_first()? {
+            if !self.publish_text(&mut BuildReport::default())? {
                 report.superseded = true;
                 return Ok(report);
             }
@@ -2171,7 +2167,7 @@ impl Checkout {
     /// this checkout first; the checkout then serves that publication.
     #[doc(hidden)]
     pub fn publish_text_first(&self) -> Result<bool, DataError> {
-        let result = self.publish_text(&mut BuildReport::default());
+        let result = self.disk_write(|| self.publish_text(&mut BuildReport::default()));
         if matches!(result, Err(DataError::DiskFull)) {
             self.note_outcome("build", &result);
         }
@@ -2766,7 +2762,7 @@ impl Checkout {
     /// When stored call-graph data is damaged or the store cannot be written;
     /// nothing is published then.
     pub fn publish_changes(&self) -> Result<Option<DeltaReport>, DataError> {
-        let result = self.publish_changes_as(false);
+        let result = self.disk_write(|| self.publish_changes_as(false));
         if !matches!(result, Ok(None)) {
             self.note_write_pause("publish", &result);
         }
@@ -8523,6 +8519,7 @@ pub fn other() { callee(); }
                 "pub fn callee() {}\npub fn after_retry() {}\n",
             );
 
+            let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
             let full = crate::disk_full::fail_write_for_test(store.path(), step);
             let error = if step == "fold" {
                 checkout.fold().unwrap_err()
@@ -8547,6 +8544,7 @@ pub fn other() { callee(); }
             assert!(candidates_for(&view, "after_retry").is_empty(), "{step}");
 
             drop(full);
+            space.set(Some(101));
             if step == "fold" {
                 assert!(matches!(checkout.fold().unwrap(), Folded::Done(_)));
                 assert!(checkout.last_failure().is_none(), "{step}");
@@ -8559,6 +8557,42 @@ pub fn other() { callee(); }
                 "{step}"
             );
             assert_eq!(listing(&builds), ["checkout.lock"], "{step}");
+        }
+    }
+
+    #[test]
+    fn disk_full_checkout_waits_for_more_space_before_any_other_write() {
+        for start in [Some(100), None] {
+            let root = tempfile::tempdir().unwrap();
+            let store = tempfile::tempdir().unwrap();
+            demo(root.path());
+            let checkout = Checkout::bind(
+                Arc::new(DataLayer::new(8 << 20, 2)),
+                store.path(),
+                family(),
+                root.path(),
+            )
+            .unwrap();
+            checkout.build().unwrap();
+            let generation = checkout.family.newest_generation().unwrap();
+            let space = crate::disk_full::free_bytes_for_test(store.path(), start);
+            let full = crate::disk_full::fail_write_for_test(store.path(), "publish");
+            assert!(matches!(checkout.build(), Err(DataError::DiskFull)));
+            drop(full);
+
+            // The failed build's cleanup may return the original free space,
+            // but that does not mean the build would fit on another attempt.
+            space.set(Some(100));
+            for _ in 0..3 {
+                assert!(checkout.build().is_err());
+                assert!(checkout.fold().is_err());
+                assert!(checkout.publish_changes().is_err());
+                assert_eq!(checkout.family.newest_generation().unwrap(), generation);
+            }
+            space.set(Some(101));
+            checkout.build().unwrap();
+            assert!(checkout.family.newest_generation().unwrap() > generation);
+            assert!(checkout.last_failure().is_none());
         }
     }
 

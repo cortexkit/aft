@@ -178,6 +178,7 @@ impl Tail {
 #[derive(Debug)]
 pub struct Sorter {
     workspace: Option<Workspace>,
+    failed_io: Option<(Option<i32>, io::ErrorKind)>,
     config: Config,
     memory: Memory,
     runs: Buffer<RunMeta>,
@@ -229,6 +230,7 @@ impl Sorter {
         workspace.fixed_key_bytes = fixed_key_bytes as u64;
         Ok(Self {
             workspace: Some(workspace),
+            failed_io: None,
             config,
             memory,
             runs,
@@ -252,6 +254,7 @@ impl Sorter {
         let workspace = Workspace::open(directory, &memory)?;
         let mut this = Self {
             workspace: Some(workspace),
+            failed_io: None,
             config,
             memory,
             runs,
@@ -278,6 +281,9 @@ impl Sorter {
     }
 
     pub fn set_write_guard(&mut self, guard: WriteGuard) -> Result<(), Error> {
+        if self.workspace.is_none() {
+            return Err(self.failure());
+        }
         guard.check()?;
         self.workspace.as_mut().ok_or(Error::Failed)?.guard = Some(guard);
         Ok(())
@@ -315,7 +321,7 @@ impl Sorter {
 
     fn push_inner(&mut self, key: &[u8], value: &[u8]) -> Result<(), Error> {
         if self.workspace.is_none() {
-            return Err(Error::Failed);
+            return Err(self.failure());
         }
         if self.fixed_key_bytes != 0 && (key.len() != self.fixed_key_bytes || !value.is_empty()) {
             return Err(Error::Config(
@@ -365,11 +371,20 @@ impl Sorter {
 
     fn checked<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
         if result.is_err() {
+            if let Err(Error::Io(error)) = &result {
+                self.failed_io = Some((error.raw_os_error(), error.kind()));
+            }
             self.tail = None;
             self.runs.clear();
             self.workspace = None;
         }
         result
+    }
+
+    fn failure(&self) -> Error {
+        self.failed_io.map_or(Error::Failed, |(native, kind)| {
+            Error::Io(native.map_or_else(|| io::Error::from(kind), io::Error::from_raw_os_error))
+        })
     }
 
     fn spill(&mut self) -> Result<(), Error> {
@@ -513,6 +528,9 @@ impl Sorter {
     /// Retains durable named runs and their manifest instead of cleaning up on
     /// drop. The returned directory can be passed to `resume` in another process.
     pub fn checkpoint(mut self) -> Result<Checkpoint, Error> {
+        if self.workspace.is_none() {
+            return Err(self.failure());
+        }
         if !self
             .workspace
             .as_ref()
@@ -537,7 +555,7 @@ impl Sorter {
     /// allocations do not overlap.
     pub fn finish(mut self) -> Result<SortedRecords, Error> {
         if self.workspace.is_none() {
-            return Err(Error::Failed);
+            return Err(self.failure());
         }
         if self.runs.is_empty() {
             let max_record = self.tail.as_ref().map_or(0, |tail| {

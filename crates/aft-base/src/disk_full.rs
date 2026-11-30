@@ -2,6 +2,12 @@
 
 use std::{error::Error, io};
 
+mod free_space;
+pub use free_space::available_bytes;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use free_space::support::{free_bytes_for_test, FreeBytesForTest};
+
 /// Whether the error or one of its causes reports full storage.
 pub fn is_disk_full(mut error: &(dyn Error + 'static)) -> bool {
     loop {

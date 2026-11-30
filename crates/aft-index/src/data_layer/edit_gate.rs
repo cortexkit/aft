@@ -449,7 +449,8 @@ pub fn run(
         &base_inputs,
         &live.resolved.to_map(),
         &files.contents,
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
     let segment = Arc::new(
         Segment::open(
             &segment_path,
