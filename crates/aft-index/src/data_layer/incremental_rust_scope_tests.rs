@@ -63,8 +63,10 @@ fn assert_target(caller: &FileResolution, resolved: bool) {
 fn rust_scope_and_macro_edits_rebind_unedited_receivers_in_both_directions() {
     let generated = format!("{DEFINITION}\nmake!(field);");
     let changed_rule = generated.replace("struct RuntimeCore", "struct Other");
+    let guarded_import = IMPORT.replace("use crate", "#[cfg(any())] use crate");
     let cases = [
         (PARENT, "pub mod leaf;", PLAIN, IMPORT, PLAIN),
+        (PARENT, guarded_import.as_str(), PLAIN, IMPORT, PLAIN),
         (OWNER, IMPORT, "pub(crate) struct Other;", IMPORT, PLAIN),
         (
             OWNER,

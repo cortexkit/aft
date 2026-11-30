@@ -541,5 +541,8 @@ fn rust_macro_type_is_private_evidence_not_a_queryable_graph_symbol() {
         1,
         true,
     );
-    assert!(result.is_err(), "{result:?}");
+    assert!(
+        matches!(&result, Err(crate::callgraph_store::CallGraphStoreError::Aft(crate::error::AftError::SymbolNotFound { name, .. })) if name == "RuntimeCore"),
+        "{result:?}"
+    );
 }
