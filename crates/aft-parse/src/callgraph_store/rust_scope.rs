@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tree_sitter::Node;
 
 use super::{rust_literal_macros, FileCallData, RawRef, ResolverIndex};
+use crate::symbols::SymbolKind;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Scopes {
@@ -183,6 +184,30 @@ fn scoped(module: &str, name: &str) -> String {
     }
 }
 
+pub(super) fn inline_segments<'a>(data: &FileCallData, raw: &'a RawRef) -> Vec<&'a str> {
+    let Some(caller) = raw.caller_symbol.as_deref() else {
+        return Vec::new();
+    };
+    let mut scope = caller.split("::").collect::<Vec<_>>();
+    scope.pop();
+    if data
+        .symbol_metadata
+        .get(caller)
+        .is_some_and(|meta| meta.kind == SymbolKind::Method)
+    {
+        scope.pop();
+    }
+    // Scoped names include enclosing functions and impl owners. Only the
+    // inline module prefix changes the meaning of self and super.
+    if let Some(position) = (0..scope.len()).find(|&position| {
+        data.symbol_metadata
+            .contains_key(&scope[..=position].join("::"))
+    }) {
+        scope.truncate(position);
+    }
+    scope
+}
+
 fn visible(visibility: &str, module: &[String], reader: &[String]) -> bool {
     match visibility.strip_prefix("pub").unwrap_or(visibility) {
         "(crate)" => true,
@@ -211,21 +236,33 @@ struct Location {
 
 impl Location {
     fn locate(index: &impl ResolverIndex, from: &Self, segments: Vec<String>) -> Option<Self> {
-        for len in (0..=segments.len()).rev() {
-            let Some(file) = super::rust_file_for_segments(index, &from.file, &segments[..len])
-            else {
-                continue;
+        let mut file = index
+            .rust_crate_root_file(&from.file)
+            .or_else(|| super::rust_file_for_segments(index, &from.file, &[]))?;
+        let mut consumed = 0;
+        // The ordinary module table includes `use` paths as well as `mod`
+        // declarations. A use answer alone can turn an external crate into a
+        // fictional child module, even one pointing back to this same file.
+        // Each real out-of-line hop must also name this declaring parent.
+        for segment in &segments {
+            let Some(child) = index.module_target(&file, segment) else {
+                break;
             };
-            let inline = segments[len..].join("::");
-            if inline.is_empty() || index.rust_scope_globs(&file, &inline).is_some() {
-                return Some(Self {
-                    file,
-                    inline,
-                    segments,
-                });
+            if !index
+                .module_parent(&child)
+                .is_some_and(|(parent, name)| parent == file && name == *segment)
+            {
+                break;
             }
+            file = child;
+            consumed += 1;
         }
-        None
+        let inline = segments[consumed..].join("::");
+        (inline.is_empty() || index.rust_scope_globs(&file, &inline).is_some()).then_some(Self {
+            file,
+            inline,
+            segments,
+        })
     }
 
     fn import_module(&self, index: &impl ResolverIndex, path: &str) -> Option<Self> {
@@ -268,9 +305,9 @@ impl Location {
 
 type Target = (String, String);
 
-/// `None` leaves the existing non-glob binding unchanged. When the module has
-/// globs, `Some(None)` is a miss or ambiguity, not permission to try the first
-/// matching import in source order.
+/// Extend a failed Rust type lookup through module globs. An existing answer
+/// stays in place unless a declaration or named import in this module proves
+/// that a different type shadows it.
 pub(super) fn bind(
     index: &impl ResolverIndex,
     scopes: Option<&Scopes>,
@@ -278,24 +315,69 @@ pub(super) fn bind(
     name: &str,
     data: &FileCallData,
     raw: &RawRef,
-) -> Option<Option<Target>> {
-    let scopes = scopes?;
-    if name.contains("::") || !scopes.modules.values().any(|m| !m.globs.is_empty()) {
-        return None;
+    legacy: Option<Target>,
+) -> Option<Target> {
+    let Some(scopes) = scopes else {
+        return legacy;
+    };
+    if name.starts_with('@')
+        || name.contains("::")
+        || !scopes.modules.values().any(|m| !m.globs.is_empty())
+    {
+        return legacy;
     }
-    let segments = super::rust_reference_module_segments(index, file, data, raw);
-    let file_segments = index.rust_caller_module_segments(file);
-    let inline = segments.strip_prefix(file_segments.as_slice())?.join("::");
-    let module = scopes.modules.get(&inline)?;
+    let inline_segments = inline_segments(data, raw);
+    let inline = inline_segments.join("::");
+    let Some(module) = scopes.modules.get(&inline) else {
+        return legacy;
+    };
     if module.globs.is_empty() {
-        return None;
+        return legacy;
     }
+    if legacy.is_some() && !module.names.contains_key(name) {
+        return legacy;
+    }
+    let mut segments = index.rust_caller_module_segments(file);
+    segments.extend(inline_segments.into_iter().map(str::to_string));
     let location = Location {
         file: file.to_string(),
         inline,
         segments,
     };
-    Some(resolve(index, &location, name, module))
+    let target = if legacy.is_some() {
+        explicit_type(index, &location, name, module)
+    } else {
+        resolve(index, &location, name, module)
+    };
+    target
+        .filter(|(file, symbol)| index.node_for_symbol(file, symbol).is_some())
+        .or(legacy)
+}
+
+fn explicit_type(
+    index: &impl ResolverIndex,
+    location: &Location,
+    name: &str,
+    module: &Module,
+) -> Option<Target> {
+    let local = module.names.get(name)?;
+    if local.declarations.len() == 1 {
+        return Some((location.file.clone(), scoped(&location.inline, name)));
+    }
+    if !local.declarations.is_empty() {
+        return None;
+    }
+    let [import] = local.imports.as_slice() else {
+        return None;
+    };
+    let (path, requested) = import.path.rsplit_once("::")?;
+    let target = location.import_module(index, path)?;
+    let answer = index.rust_scope_name(&target.file, &target.inline, requested)?;
+    let [visibility] = answer.declarations.as_slice() else {
+        return None;
+    };
+    visible(visibility, &target.segments, &location.segments)
+        .then(|| (target.file, scoped(&target.inline, requested)))
 }
 
 fn resolve(
@@ -310,9 +392,18 @@ fn resolve(
     let mut seen = HashSet::new();
     let mut hits = BTreeSet::new();
     let mut pending = vec![(root.clone(), name.to_string(), root.segments.clone())];
-    while let Some((location, name, reader)) = pending.pop() {
+    // A dense re-export graph can make even a cycle-free lookup large. A
+    // partial walk cannot prove uniqueness, so exhaustion is a miss.
+    const MAX_SCOPE_VISITS: usize = 256;
+    while let Some((location, name, mut reader)) = pending.pop() {
+        if reader.starts_with(&location.segments) {
+            reader.clone_from(&location.segments);
+        }
         if !seen.insert((location.clone(), name.clone(), reader.clone())) {
             continue;
+        }
+        if seen.len() > MAX_SCOPE_VISITS {
+            return None;
         }
         let local = if location == *root {
             root_scope.names.get(&name).cloned()
@@ -325,6 +416,9 @@ fn resolve(
                 && visible(&local.declarations[0], &location.segments, &reader)
             {
                 hits.insert((location.file.clone(), scoped(&location.inline, &name)));
+                if hits.len() > 1 {
+                    return None;
+                }
             }
             continue;
         }

@@ -31,18 +31,59 @@ fn fixture(files: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir, Che
 }
 
 fn callers(checkout: &Checkout, callee: &str) -> StoreCallersResult {
+    callers_named(checkout, callee, "step_slack")
+}
+
+fn callers_named(checkout: &Checkout, callee: &str, member: &str) -> StoreCallersResult {
     let view = checkout.view().unwrap();
     let result = callers_result(
         &view.callgraph(),
         &view.root().join(callee),
-        "step_slack",
+        member,
         1,
         true,
     )
     .unwrap();
     assert_path(view.root(), &result.file, callee);
-    assert!(result.symbol.ends_with("step_slack"), "{result:?}");
+    assert!(result.symbol.ends_with(member), "{result:?}");
     result
+}
+
+#[test]
+fn rust_existing_local_return_and_variable_edges_survive_inline_parent_glob() {
+    let source = "
+struct Config;
+impl Config { fn stale_ms(self) -> u64 { 1 } }
+pub struct Registry;
+impl Registry { fn scan_chunk(&mut self) {} }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn test_config() -> Config { Config }
+    fn registry() -> Registry { Registry }
+    #[test] fn check_config() { let ms = test_config().stale_ms(); assert_eq!(ms, 1); }
+    #[test] fn check_registry() { let mut reg = registry(); reg.scan_chunk(); }
+}
+";
+    let (_root, _store, checkout) = fixture(&[("src/lib.rs", source)]);
+    for (member, callee, caller) in [
+        ("stale_ms", "Config::stale_ms", "tests::check_config"),
+        (
+            "scan_chunk",
+            "Registry::scan_chunk",
+            "tests::check_registry",
+        ),
+    ] {
+        let result = callers_named(&checkout, "src/lib.rs", member);
+        assert_eq!(result.symbol, callee);
+        assert_eq!(result.total_callers, 1, "{result:?}");
+        assert_path(
+            checkout.view().unwrap().root(),
+            &result.callers[0].file,
+            "src/lib.rs",
+        );
+        assert_eq!(result.callers[0].callers[0].symbol, caller);
+    }
 }
 
 fn assert_path(root: &Path, actual: &str, expected: &str) {

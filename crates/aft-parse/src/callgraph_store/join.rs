@@ -1421,29 +1421,24 @@ pub(super) fn resolve_dispatch_type_names<I: super::ResolverIndex>(
                 byte_end: site.map_or(0, |raw| raw.byte_end),
                 dependencies: BTreeSet::new(),
             };
-            let scoped_binding = type_names
-                .contains(&name)
-                .then(|| {
-                    super::rust_scope::bind(
-                        index,
-                        parse.rust_scopes.as_deref(),
-                        file,
-                        &name,
-                        data,
-                        &raw,
-                    )
-                })
-                .flatten();
-            let binding = scoped_binding.unwrap_or_else(|| {
-                super::resolve_rust_target(index, file, &name, short, data, &raw)
-                    .map(|(_, target_file, symbol)| (target_file, symbol))
-            });
+            let legacy = super::resolve_rust_target(index, file, &name, short, data, &raw)
+                .map(|(_, target_file, symbol)| (target_file, symbol))
+                .filter(|(file, symbol)| index.node_for_symbol(file, symbol).is_some());
+            let binding = if type_names.contains(&name) {
+                super::rust_scope::bind(
+                    index,
+                    parse.rust_scopes.as_deref(),
+                    file,
+                    &name,
+                    data,
+                    &raw,
+                    legacy,
+                )
+            } else {
+                legacy
+            };
             if let Some((target_file, symbol)) = binding {
-                if super::ResolverIndex::node_for_symbol(index, &target_file, &symbol).is_some() {
-                    bindings.insert((target_file, symbol));
-                } else {
-                    incomplete = true;
-                }
+                bindings.insert((target_file, symbol));
             } else {
                 incomplete = true;
             }

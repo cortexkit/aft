@@ -107,3 +107,49 @@ fn rust_scope_unrelated_same_name_method_edit_does_not_touch_readers() {
     );
     assert_target(&cold[CALLER], true);
 }
+
+#[test]
+fn rust_scope_reexport_path_is_not_a_declared_child_module() {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use crate::callgraph_store::{ProjectIndex, ResolverIndex, WorkspaceCratePrefixCache};
+    use crate::data_layer::callgraph::{bind_all, resolve_checkout, thread_facts};
+
+    let root = "src/lib.rs";
+    let leaf = "src/leaf.rs";
+    let input = checkout(&[
+        ("Cargo.toml", "[package]\nname = 'demo'\nversion = '0.1.0'\n[dependencies]\nforeign_motion = { path = 'foreign_motion' }\n"),
+        (root, "pub use foreign_motion::Rect; mod leaf;"),
+        (leaf, "use super::*; fn tick(rect: Rect) { rect.area(); }"),
+        ("foreign_motion/Cargo.toml", "[package]\nname = 'foreign_motion'\nversion = '0.1.0'\n"),
+        ("foreign_motion/src/lib.rs", "pub struct Rect; impl Rect { pub fn area(&self) {} }"),
+    ], &[]);
+    let bound = bind_all(&input, &input.parses.keys().collect::<Vec<_>>()).unwrap();
+    let files = bound
+        .into_iter()
+        .map(|(path, bound)| (path, (*bound.surface).clone()))
+        .collect::<HashMap<_, _>>();
+    let index = ProjectIndex::from_parts(
+        Path::new("/"),
+        files,
+        HashMap::new(),
+        WorkspaceCratePrefixCache::default(),
+        Rc::new(thread_facts(&input)),
+    );
+    // The legacy import target can use the containing file as a fallback.
+    // The scope walk must not interpret that answer as a child declaration.
+    assert_eq!(
+        ResolverIndex::module_target(&index, root, "foreign_motion").as_deref(),
+        Some(root)
+    );
+    assert!(index.module_parent(root).is_none());
+    let resolved = resolve_checkout(&input, 1).unwrap();
+    let site = resolved[leaf]
+        .sites
+        .iter()
+        .find(|site| site.site.member.as_deref() == Some("area"))
+        .unwrap();
+    assert!(site.resolution.targets.is_empty(), "{site:?}");
+}

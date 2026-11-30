@@ -4056,29 +4056,11 @@ fn rust_reference_module_segments<I: ResolverIndex>(
     raw: &RawRef,
 ) -> Vec<String> {
     let mut modules = rust_caller_module_segments(index, caller_file);
-    let Some(caller) = raw.caller_symbol.as_deref() else {
-        return modules;
-    };
-    let mut scope = caller.split("::").collect::<Vec<_>>();
-    scope.pop();
-    if caller_data
-        .symbol_metadata
-        .get(caller)
-        .is_some_and(|meta| meta.kind == SymbolKind::Method)
-    {
-        scope.pop();
-    }
-    // Scoped names include inline modules as well as enclosing functions and
-    // impl owners. Only the module prefix changes the meaning of self/super.
-    for (position, segment) in scope.iter().enumerate() {
-        if caller_data
-            .symbol_metadata
-            .contains_key(&scope[..=position].join("::"))
-        {
-            break;
-        }
-        modules.push((*segment).to_string());
-    }
+    modules.extend(
+        rust_scope::inline_segments(caller_data, raw)
+            .into_iter()
+            .map(str::to_string),
+    );
     modules
 }
 
