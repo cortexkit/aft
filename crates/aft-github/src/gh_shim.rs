@@ -1517,10 +1517,9 @@ impl WriteTarget {
     }
 }
 
-/// Whether the shim is switched off for this call. It uses the same gate as
-/// the governance level `gh --status` reports (the rung): the shim is on only
-/// in a shell AFT launched as governed or when `github.shim: true` is set in
-/// the user settings.
+/// Same gate as the governance level (rung) `gh --status` reports: the shim is
+/// on only in a shell AFT launched as governed or with `github.shim: true` set
+/// in the user settings.
 fn shim_disabled_by_operator() -> bool {
     enable_gate::shim_switched_off(read_user_config_doc().as_deref())
 }
@@ -8737,9 +8736,8 @@ pub(crate) mod tests {
     fn explicit_enable_keeps_structural_rungs() {
         let directory = tempfile::tempdir().unwrap();
         let paths = StatePaths::from_root(directory.path().to_path_buf());
-        // With the shim enabled but no daemon connection file, governed
-        // routing can't be reached, so the level is R1, the lowest rung
-        // (R3 means full routing through the daemon).
+        // Shim on but no daemon connection file: routing can't be reached, so
+        // the rung is R1, the lowest (R3 is full routing through the daemon).
         let record = determine_rung_from_doc(
             &paths,
             Path::new("/cwd"),
