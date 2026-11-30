@@ -25,6 +25,7 @@ struct Fixture {
     home: tempfile::TempDir,
     _env: Vec<Env>,
     _guard: crate::test_env::GhShimStateGuard,
+    _config: crate::gh_shim::user_config::fixture::OptIn,
 }
 impl Fixture {
     fn new(version: u64) -> Self {
@@ -59,6 +60,7 @@ impl Fixture {
             home,
             _env: env,
             _guard: guard,
+            _config: crate::gh_shim::user_config::fixture::OptIn::new(),
         }
     }
     fn regress(&self) {

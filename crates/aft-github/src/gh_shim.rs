@@ -8381,6 +8381,7 @@ pub(crate) mod tests {
 
     #[test]
     fn status_serializes_one_json_document_with_the_exact_top_level_schema() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let directory = tempfile::tempdir().unwrap();
         let paths = StatePaths::from_root(directory.path().to_path_buf());
         let document = render_self_report(&paths, false).expect("self report serialization");
@@ -15013,6 +15014,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn version_high_water_refuses_rollbacks_and_status_reports_them() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let directory = tempfile::tempdir().unwrap();
         let paths = StatePaths::from_root(directory.path().to_path_buf());
 
@@ -15800,6 +15802,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_exceeded_at_catalog_list_names_stage_and_budget_in_status_and_refusal() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::from_secs(6),
@@ -15852,6 +15855,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_exceeded_at_open_route_names_stage_and_budget_in_status_and_refusal() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::ZERO,
@@ -15945,6 +15949,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_connect_refused_keeps_unreachable_outcome() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
         let port = listener.local_addr().expect("port").port();
         drop(listener);
@@ -16013,6 +16018,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_connect_stage_budget_exceeded_determines_r2_and_records_last_probe() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::from_secs(6),
             catalog_delay: Duration::ZERO,
@@ -16060,6 +16066,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_connect_delay_fallback_active_determines_r3_and_records_last_probe() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::from_secs(6),
             catalog_delay: Duration::ZERO,
@@ -16111,6 +16118,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_catalog_list_delay_fallback_active_determines_r3_and_records_last_probe() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::from_secs(6),
@@ -16162,6 +16170,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_catalog_list_delay_expired_fallback_refuses_naming_stage() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::from_secs(6),
@@ -16214,6 +16223,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_open_route_delay_fallback_active_determines_r3_and_records_last_probe() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::ZERO,
@@ -16265,6 +16275,7 @@ INHERITED FLAGS
     #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_open_route_delay_expired_fallback_refuses_naming_stage() {
+        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
         let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::ZERO,
