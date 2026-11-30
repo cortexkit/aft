@@ -350,7 +350,11 @@ impl Checkout {
             // evidence than the error that began this cleanup.
             for &affected in class.affected_by_failure() {
                 let class_state = state.class_mut(affected);
-                if class_state.recovery == recoveries[affected as usize] {
+                // A failed edit can start a pause for larger writes, but it
+                // must not move their existing retry schedule.
+                if class_state.recovery == recoveries[affected as usize]
+                    && (affected == class || class_state.pause.is_none())
+                {
                     class_state.failed(baseline, now);
                 }
             }
