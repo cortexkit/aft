@@ -23,6 +23,12 @@ pub struct PermissionAsk {
     pub always: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Set only on the scanner's fail-closed ask for a command it could not
+    /// parse. The ask's single `*` pattern then stands for commands nobody
+    /// has read, so a host must not let an allow rule settle it; the OpenCode
+    /// 2 plugin uses this to keep asking. Omitted from JSON when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
     /// Actual command targets, before an optional parent-folder scope is
     /// offered. Retry coverage must not depend on whether that probe succeeded.
     #[serde(skip)]
