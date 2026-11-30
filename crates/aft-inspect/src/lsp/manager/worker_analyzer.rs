@@ -483,12 +483,12 @@ mod tests {
         );
 
         assert!(hover.wait(Duration::ZERO).is_err());
-        second
-            .lock()
-            .clients
-            .get_mut(&second_key)
-            .unwrap()
-            .record_rust_progress("rust-analyzer/flycheck/0", "end", None, None);
+        {
+            let mut second = second.lock();
+            let client = second.clients.get_mut(&second_key).unwrap();
+            client.record_rust_progress("rust-analyzer/flycheck/0", "end", None, None);
+            client.complete_rust_check_barrier_for_test();
+        }
 
         let activity = Arc::clone(&first.lock().diagnostics_activity);
         let guard = DiagnosticsActivityGuard::begin(&activity);

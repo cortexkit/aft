@@ -327,7 +327,21 @@ pub fn finish_flycheck_for_maintenance_test(
     let token = "rust-analyzer/flycheck/0";
     send_work_done(manager, key, begin_order, token, "begin");
     send_work_done(manager, key, begin_order + 1, token, "end");
-    manager.drain_events();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        manager.drain_events();
+        if manager.clients[key]
+            .rust_publish_settle_deadline()
+            .is_some()
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fake flycheck barrier did not reply"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[cfg(unix)]

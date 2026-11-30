@@ -120,10 +120,13 @@ impl LspWriter {
 
     /// Reader responses and cancellation are best-effort, without a wait that
     /// could strand the reader or extend an already-expired request deadline.
-    pub(crate) fn send_best_effort(&self, payload: String) {
+    pub(crate) fn send_best_effort(&self, payload: String) -> bool {
         let (done, _) = bounded(1);
         if self.tx.try_send(WriteJob { payload, done }).is_err() {
             self.mark_unresponsive_if_silent(self.received_count());
+            false
+        } else {
+            true
         }
     }
 

@@ -543,9 +543,15 @@ fn repair_unproven_rust_checks(
     if !started.is_empty() {
         still_checking.extend(wait_for_rust_check(ctx, &started, deadline));
     }
-    let lsp = ctx.lsp();
+    let mut lsp = ctx.lsp();
+    lsp.drain_events();
     for key in servers {
-        if lsp.rust_compiler_report_unproven(key, file)
+        // Progress and a barrier reply can arrive while the native pull is in
+        // flight. The earlier wait cannot certify that newer check.
+        if (!lsp.has_client(key)
+            || (lsp.server_is_warming(key) && lsp.producer_failure(key).is_none())
+            || lsp.rust_check_state(key) != RustCheckState::Current
+            || lsp.rust_compiler_report_unproven(key, file))
             && !still_checking.iter().any(|(busy, _)| busy == key)
         {
             still_checking.push((

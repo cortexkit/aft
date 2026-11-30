@@ -195,6 +195,11 @@ impl LspManager {
         // check that still lacks authority needs a new server event instead.
         self.rust_publish_settle_at = None;
         for (key, client) in &mut self.clients {
+            client.expire_rust_check_barrier(now);
+            self.rust_publish_settle_at = earliest_settle(
+                self.rust_publish_settle_at,
+                client.rust_check_barrier_deadline(),
+            );
             let Some(deadline) = client.rust_publish_settle_deadline() else {
                 continue;
             };
@@ -408,6 +413,22 @@ impl LspManager {
                 }
             }
             // A synchronous waiter can handle END outside the main drain.
+            self.rust_publish_settle_at = earliest_settle(
+                self.rust_publish_settle_at,
+                client.rust_check_barrier_deadline(),
+            );
+        }
+    }
+
+    pub(super) fn handle_rust_check_barrier(
+        &mut self,
+        key: &ServerKey,
+        id: &crate::lsp::jsonrpc::RequestId,
+        success: bool,
+        received_at: Instant,
+    ) {
+        if let Some(client) = self.clients.get_mut(key) {
+            client.finish_rust_check_barrier(id, success, received_at);
             self.rust_publish_settle_at = earliest_settle(
                 self.rust_publish_settle_at,
                 client.rust_publish_settle_deadline(),

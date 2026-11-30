@@ -6079,22 +6079,7 @@ impl LspManager {
         let Some(instance) = instance else {
             return true;
         };
-        let (LspEvent::Notification {
-            server_kind, root, ..
-        }
-        | LspEvent::ServerRequest {
-            server_kind, root, ..
-        }
-        | LspEvent::ServerExited {
-            server_kind, root, ..
-        }
-        | LspEvent::DocumentDiagnosticsPulled {
-            server_kind, root, ..
-        }) = event;
-        let key = ServerKey {
-            kind: server_kind.clone(),
-            root: root.clone(),
-        };
+        let key = event.server_key();
         let current = self
             .clients
             .get(&key)
@@ -6127,22 +6112,7 @@ impl LspManager {
     }
 
     fn defer_startup_event(&mut self, receipt: &ReceivedLspEvent) -> bool {
-        let (LspEvent::Notification {
-            server_kind, root, ..
-        }
-        | LspEvent::ServerRequest {
-            server_kind, root, ..
-        }
-        | LspEvent::ServerExited {
-            server_kind, root, ..
-        }
-        | LspEvent::DocumentDiagnosticsPulled {
-            server_kind, root, ..
-        }) = &receipt.event;
-        let event_key = ServerKey {
-            kind: server_kind.clone(),
-            root: root.clone(),
-        };
+        let event_key = receipt.event.server_key();
         // Replay sends run on a worker outside the manager lock. Defer LSP
         // events until replay commits document versions, save write times,
         // and rust-analyzer check-begin counts.
@@ -6178,6 +6148,15 @@ impl LspManager {
     fn handle_ready_event(&mut self, receipt: &ReceivedLspEvent) -> Option<PathBuf> {
         let event = &receipt.event;
         let published_file = match event {
+            LspEvent::RustCheckBarrier {
+                id,
+                success,
+                received_at,
+                ..
+            } => {
+                self.handle_rust_check_barrier(&event.server_key(), id, *success, *received_at);
+                None
+            }
             LspEvent::DocumentDiagnosticsPulled {
                 server_kind,
                 root,

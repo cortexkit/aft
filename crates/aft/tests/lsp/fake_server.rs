@@ -785,7 +785,7 @@ pub(crate) fn main() -> io::Result<()> {
                                     write_publish_diagnostics_versioned(&mut writer, uri, diagnostics, version)?;
                                 }
                                 CheckWorkerOutput::Barrier(id) => {
-                                    write_response(&mut writer, id, Value::Null)?;
+                                    write_response(&mut writer, id, json!("No workspaces"))?;
                                 }
                             }
                         }
@@ -1518,7 +1518,7 @@ pub(crate) fn main() -> io::Result<()> {
 
                     write_response(&mut writer, id, json!({ "items": items }))?;
                 }
-                "textDocument/documentSymbol" => {
+                "rust-analyzer/analyzerStatus" => {
                     if check_worker_ready_at.is_some() {
                         check_worker.push_back(CheckWorkerOutput::Barrier(id));
                     } else if check_barrier_mode.as_deref() == Some("fail") {
@@ -1527,7 +1527,7 @@ pub(crate) fn main() -> io::Result<()> {
                             "error": {"code": -32802, "message": "worker request cancelled"}
                         }))?;
                     } else {
-                        write_response(&mut writer, id, Value::Null)?;
+                        write_response(&mut writer, id, json!("No workspaces"))?;
                     }
                 }
                 "textDocument/rename" => {
