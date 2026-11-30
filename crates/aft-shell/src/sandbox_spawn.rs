@@ -6025,199 +6025,15 @@ pub(crate) fn with_spawn_plan_for_test<R>(plan: SpawnPlan, run: impl FnOnce() ->
     run()
 }
 
+#[cfg(unix)]
+mod marker_fds;
+#[cfg(unix)]
+pub(crate) use marker_fds::*;
+
 /// Build a detached `Command` while enforcing the required launch plan.
 ///
 /// Windows detached spawns route through the shell-candidate ladder, which
 /// enforces the plan inline, so this helper is Unix-only.
-
-#[cfg(unix)]
-pub(crate) const CHILD_EXIT_FD: RawFd = 3;
-
-#[cfg(unix)]
-pub(crate) const CHILD_FAILURE_FD: RawFd = 4;
-
-#[cfg(unix)]
-pub(crate) fn apply_marker_fd_allowlist(
-    command: &mut Command,
-    exit_fd: RawFd,
-    failure_fd: RawFd,
-) -> Result<(RawFd, RawFd), String> {
-    use std::os::unix::process::CommandExt;
-
-    let open_fds = open_descriptor_snapshot().map_err(|error| error.to_string())?;
-    unsafe {
-        command.pre_exec(move || {
-            let exit_copy = libc::fcntl(exit_fd, libc::F_DUPFD_CLOEXEC, 6);
-            if exit_copy < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let failure_copy = libc::fcntl(failure_fd, libc::F_DUPFD_CLOEXEC, 6);
-            if failure_copy < 0 {
-                let error = std::io::Error::last_os_error();
-                libc::close(exit_copy);
-                return Err(error);
-            }
-            if libc::dup2(exit_copy, CHILD_EXIT_FD) < 0
-                || libc::dup2(failure_copy, CHILD_FAILURE_FD) < 0
-            {
-                let error = std::io::Error::last_os_error();
-                libc::close(exit_copy);
-                libc::close(failure_copy);
-                return Err(error);
-            }
-            libc::close(exit_copy);
-            libc::close(failure_copy);
-            mark_extra_fds_cloexec(&open_fds)
-        });
-    }
-    Ok((CHILD_EXIT_FD, CHILD_FAILURE_FD))
-}
-
-#[cfg(unix)]
-fn open_descriptor_snapshot() -> std::io::Result<Vec<RawFd>> {
-    // Enumerate and allocate before fork: the child only visits actual descriptors,
-    // not every unused number below RLIMIT_NOFILE. Descriptors opened by other
-    // threads or spawn machinery after this snapshot must retain atomic CLOEXEC;
-    // pre_exec hooks must not create additional inheritable descriptors. Only the
-    // two explicitly remapped markers are exempt from that invariant.
-    let mut fds = list_open_descriptors()?;
-    fds.retain(|fd| *fd > CHILD_FAILURE_FD);
-    fds.sort_unstable();
-    fds.dedup();
-    Ok(fds)
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn list_open_descriptors() -> std::io::Result<Vec<RawFd>> {
-    let directory = if cfg!(target_os = "linux") {
-        "/proc/self/fd"
-    } else {
-        "/dev/fd"
-    };
-    let mut fds = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
-        if let Some(fd) = entry?
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse().ok())
-        {
-            fds.push(fd);
-        }
-    }
-    Ok(fds)
-}
-
-#[cfg(target_os = "macos")]
-fn list_open_descriptors() -> std::io::Result<Vec<RawFd>> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct ProcFdInfo {
-        fd: i32,
-        fd_type: u32,
-    }
-    #[link(name = "proc")]
-    unsafe extern "C" {
-        fn proc_pidinfo(
-            pid: i32,
-            flavor: i32,
-            arg: u64,
-            buffer: *mut libc::c_void,
-            size: i32,
-        ) -> i32;
-    }
-    const PROC_PIDLISTFDS: i32 = 1;
-    let pid = unsafe { libc::getpid() };
-    let size = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    if size <= 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let record_size = std::mem::size_of::<ProcFdInfo>();
-    let mut capacity = size as usize / record_size + 32;
-    loop {
-        let byte_size = capacity
-            .checked_mul(record_size)
-            .and_then(|bytes| i32::try_from(bytes).ok())
-            .ok_or_else(|| std::io::Error::other("descriptor inventory is too large"))?;
-        let mut records = vec![ProcFdInfo { fd: 0, fd_type: 0 }; capacity];
-        let written = unsafe {
-            proc_pidinfo(
-                pid,
-                PROC_PIDLISTFDS,
-                0,
-                records.as_mut_ptr().cast(),
-                byte_size,
-            )
-        };
-        if written <= 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if written >= byte_size {
-            // A full buffer may omit concurrent opens. Retry with room to grow
-            // rather than silently dropping the highest descriptor entries.
-            capacity = capacity
-                .checked_mul(2)
-                .ok_or_else(|| std::io::Error::other("descriptor inventory capacity overflow"))?;
-            continue;
-        }
-        if written as usize % record_size != 0 {
-            return Err(std::io::Error::other("partial descriptor inventory record"));
-        }
-        return Ok(records[..written as usize / record_size]
-            .iter()
-            .map(|record| record.fd)
-            .collect());
-    }
-}
-
-#[cfg(unix)]
-fn mark_extra_fds_cloexec(open_fds: &[RawFd]) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    // CLOEXEC leaves Rust's spawn-error pipe usable until exec succeeds and
-    // preserves the two marker descriptors below the range.
-    if unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            (CHILD_FAILURE_FD + 1) as u32,
-            u32::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
-        )
-    } == 0
-    {
-        return Ok(());
-    }
-    mark_extra_fds_cloexec_fallback(open_fds)
-}
-
-#[cfg(unix)]
-fn mark_extra_fds_cloexec_fallback(open_fds: &[RawFd]) -> std::io::Result<()> {
-    mark_extra_fds_cloexec_fallback_with(open_fds, |fd, operation, flags| unsafe {
-        libc::fcntl(fd, operation, flags)
-    })
-}
-
-#[cfg(unix)]
-fn mark_extra_fds_cloexec_fallback_with(
-    fds: &[RawFd],
-    mut fcntl: impl FnMut(RawFd, libc::c_int, libc::c_int) -> libc::c_int,
-) -> std::io::Result<()> {
-    for &fd in fds {
-        let flags = fcntl(fd, libc::F_GETFD, 0);
-        if flags < 0 {
-            let error = std::io::Error::last_os_error();
-            // The listing handle or another thread's descriptor may have closed
-            // since the parent snapshot. No descriptor remains to protect then.
-            if error.raw_os_error() == Some(libc::EBADF) {
-                continue;
-            }
-            return Err(error);
-        }
-        if flags & libc::FD_CLOEXEC == 0 && fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
 #[cfg(unix)]
 pub(crate) fn detached_command_for_plan(
     plan: &SpawnPlan,
@@ -7369,7 +7185,7 @@ mod tests {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn isolated_descriptor_test(name: &str) -> bool {
+    pub(super) fn isolated_descriptor_test(name: &str) -> bool {
         const KEY: &str = "AFT_TEST_DESCRIPTOR_ISOLATION";
         if std::env::var(KEY).as_deref() == Ok(name) {
             return true;
