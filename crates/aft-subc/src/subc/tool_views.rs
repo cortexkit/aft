@@ -17,6 +17,8 @@ use subc_protocol::ErrorBody;
 #[cfg(test)]
 mod checker;
 pub(super) mod current;
+#[cfg(test)]
+mod revision_tests;
 use super::rich_ui::notices;
 use super::tool_provider::versions;
 
