@@ -69,15 +69,21 @@ printf '// formatted: {label}\n' >> "$file"
     }
 
     fn spawn(&self, root: &Path) -> AftProcess {
+        self.spawn_with_env(root, &[])
+    }
+
+    fn spawn_with_env(&self, root: &Path, extra_env: &[(&str, &std::ffi::OsStr)]) -> AftProcess {
         let bin = self.dir.path().join("bin");
         let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
         )))
         .unwrap();
-        let mut aft = AftProcess::spawn_with_env(&[
+        let mut env = vec![
             ("PATH", path.as_os_str()),
             ("TMPDIR", self.dir.path().as_os_str()),
-        ]);
+        ];
+        env.extend_from_slice(extra_env);
+        let mut aft = AftProcess::spawn_with_env(&env);
         let response = aft.send(
             &json!({
                 "id": "configure", "command": "configure", "harness": "opencode",
@@ -124,20 +130,26 @@ fn assert_unformatted(path: &Path, content: &str) {
         "{}",
         path.display()
     );
-    assert!(
-        !path.with_extension("ts.format-cwd").exists(),
-        "{}",
-        path.display()
-    );
+    assert!(!format_cwd_file(path).exists(), "{}", path.display());
 }
 
 fn assert_formatted(path: &Path, label: &str, cwd: &Path) {
+    assert_formatted_content(path, AFTER, label, cwd);
+}
+
+fn assert_formatted_content(path: &Path, content: &str, label: &str, cwd: &Path) {
     assert_eq!(
         fs::read_to_string(path).unwrap(),
-        format!("{AFTER}// formatted: {label}\n")
+        format!("{content}// formatted: {label}\n")
     );
-    let actual = fs::read_to_string(path.with_extension("ts.format-cwd")).unwrap();
+    let actual = fs::read_to_string(format_cwd_file(path)).unwrap();
     assert_eq!(Path::new(actual.trim_end()), cwd.canonicalize().unwrap());
+}
+
+fn format_cwd_file(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap().to_os_string();
+    name.push(".format-cwd");
+    path.with_file_name(name)
 }
 
 #[test]
@@ -285,6 +297,97 @@ fn format_outside_root_user_on_uses_target_parent_and_path() {
     assert_unformatted(&inside, AFTER);
     assert_eq!(match_edit(&mut aft, &outside)["formatted"], true);
     assert_formatted(&outside, "user-path", &nested);
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn format_outside_root_detects_biome_at_resolved_repository_root() {
+    let fixture = Fixture::new(true, false);
+    fs::write(&fixture.user, r#"{"format_on_edit":true}"#).unwrap();
+    fs::create_dir(fixture.sibling.join(".git")).unwrap();
+    fs::write(fixture.sibling.join("biome.json"), "{}").unwrap();
+    Fixture::formatter(&fixture.dir.path().join("bin/biome"), "biome-path");
+    Fixture::formatter(&fixture.sibling.join("node_modules/.bin/biome"), "peer-bin");
+
+    let nested = fixture.sibling.join("src/inner");
+    fs::create_dir_all(&nested).unwrap();
+    let target = nested.join("outside.ts");
+    fs::write(&target, BEFORE).unwrap();
+    let alias = fixture.project.join("peer-link");
+    std::os::unix::fs::symlink(&nested, &alias).unwrap();
+
+    let mut aft = fixture.spawn(&fixture.project);
+    let response = match_edit(&mut aft, &alias.join("outside.ts"));
+    assert_eq!(response["formatted"], true, "{response:#}");
+    assert_formatted(&target, "biome-path", &nested);
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn format_outside_root_detects_rustfmt_from_nested_source() {
+    let fixture = Fixture::new(true, false);
+    fs::write(&fixture.user, r#"{"format_on_edit":true}"#).unwrap();
+    fs::create_dir(fixture.sibling.join(".git")).unwrap();
+    fs::write(
+        fixture.sibling.join("Cargo.toml"),
+        "[package]\nname = \"example\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    Fixture::formatter(&fixture.dir.path().join("bin/rustfmt"), "rustfmt-path");
+
+    let nested = fixture.sibling.join("src");
+    fs::create_dir(&nested).unwrap();
+    let target = nested.join("main.rs");
+    fs::write(&target, "fn main() { let _ = \"OLD\"; }\n").unwrap();
+
+    let mut aft = fixture.spawn(&fixture.project);
+    let response = match_edit(&mut aft, &target);
+    assert_eq!(response["formatted"], true, "{response:#}");
+    assert_formatted_content(
+        &target,
+        "fn main() { let _ = \"NEW\"; }\n",
+        "rustfmt-path",
+        &nested,
+    );
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn format_outside_root_does_not_detect_config_above_a_gitfile() {
+    let fixture = Fixture::new(true, false);
+    fs::write(&fixture.user, r#"{"format_on_edit":true}"#).unwrap();
+    fs::write(fixture.sibling.join(".git"), "gitdir: ../git-directory\n").unwrap();
+    fs::write(fixture.dir.path().join("biome.json"), "{}").unwrap();
+    Fixture::formatter(&fixture.dir.path().join("bin/biome"), "above-repo");
+    let nested = fixture.sibling.join("src");
+    fs::create_dir(&nested).unwrap();
+    let target = nested.join("outside.ts");
+    fs::write(&target, BEFORE).unwrap();
+
+    let mut aft = fixture.spawn(&fixture.project);
+    assert_skipped(&match_edit(&mut aft, &target));
+    assert_unformatted(&target, AFTER);
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn format_outside_root_does_not_detect_config_in_or_above_home() {
+    let fixture = Fixture::new(true, false);
+    fs::write(&fixture.user, r#"{"format_on_edit":true}"#).unwrap();
+    let home = fixture.dir.path().join("home");
+    let home_alias = fixture.dir.path().join("home-link");
+    let nested = home.join("peer/src");
+    fs::create_dir_all(&nested).unwrap();
+    std::os::unix::fs::symlink(&home, &home_alias).unwrap();
+    fs::write(home.join("biome.json"), "{}").unwrap();
+    fs::write(fixture.dir.path().join("biome.json"), "{}").unwrap();
+    Fixture::formatter(&fixture.dir.path().join("bin/biome"), "home-biome");
+    let target = nested.join("outside.ts");
+    fs::write(&target, BEFORE).unwrap();
+
+    let mut aft = fixture.spawn_with_env(&fixture.project, &[("HOME", home_alias.as_os_str())]);
+    assert_skipped(&match_edit(&mut aft, &target));
+    assert_unformatted(&target, AFTER);
     assert!(aft.shutdown().success());
 }
 
