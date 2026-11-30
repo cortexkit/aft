@@ -357,15 +357,22 @@ fn masking_runs_only_for_plainly_safe_input() {
 /// best-effort guards keep reading them as they did before the check.
 /// (Two heredocs on one line, `cat <<A <<B`, fail the grammar's own parse
 /// too, so those guards never saw such input.)
-const UNCHECKED_SHAPES: [&str; 3] = [
+const UNCHECKED_SHAPES: [&str; 4] = [
     "cat <<\"$X\"\nx\n$X\n",
     "cat <<EOF\n`date`\nEOF\n",
-    "cat <<'END-X'\nEND-XY\nEND-X\n",
+    "cat <<E\nfoo\\\\\nE\n",
+    "cat <<EOF\r\nx\nEOF\r\n",
 ];
 
 fn refused_only_by_the_check(command: &str) {
-    assert!(super::parse_checked(command).is_none(), "{command:?}");
-    assert!(super::parse_unchecked(command).is_some(), "{command:?}");
+    assert!(
+        super::parse_checked(command).is_none(),
+        "checked parse accepts {command:?}"
+    );
+    assert!(
+        super::parse_unchecked(command).is_some(),
+        "grammar refuses {command:?}"
+    );
 }
 
 #[test]
