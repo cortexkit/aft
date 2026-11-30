@@ -2112,18 +2112,6 @@ fn remove_workspace(scratch: &aft_store::family::BuildScratch<DataError>) {
 }
 
 impl Checkout {
-    pub(super) fn build_scratch(
-        &self,
-    ) -> Result<Arc<aft_store::family::BuildScratch<DataError>>, DataError> {
-        #[cfg(any(test, feature = "test-support"))]
-        crate::disk_full::inject_for_test(self.family.dir(), "scratch")
-            .map_err(DataError::store)?;
-        self.writer()?
-            .create_scratch(self.checkout, |_| Ok(()))
-            .map(Arc::new)
-            .map_err(DataError::store)
-    }
-
     /// The workspace of a cold build: the one an earlier attempt of the same
     /// build left, adopted with the stages it completed, or a new one (see
     /// [`resume::claim`]).
@@ -2170,8 +2158,22 @@ impl Checkout {
 
     /// [`Self::publish_text_first`], filling in what it did in `report`.
     fn publish_text(&self, report: &mut BuildReport) -> Result<bool, DataError> {
+        let covered = self
+            .live
+            .read()
+            .expect("no panics while holding it")
+            .sequence;
+        // Scratch creation waits for the writer. Use the state before that
+        // wait so a publication made by the other writer supersedes this scan.
+        let started_from = self
+            .family
+            .snapshot()
+            .map_err(DataError::store)?
+            .manifest()
+            .checkout(self.checkout)
+            .cloned();
         let scratch = self.build_scratch()?;
-        let result = self.publish_text_in(report, &scratch);
+        let result = self.publish_text_in(report, &scratch, covered, started_from);
         remove_workspace(&scratch);
         result
     }
@@ -2180,19 +2182,9 @@ impl Checkout {
         &self,
         report: &mut BuildReport,
         scratch: &Arc<aft_store::family::BuildScratch<DataError>>,
+        covered: u64,
+        started_from: Option<aft_store::family::StateRef>,
     ) -> Result<bool, DataError> {
-        let covered = self
-            .live
-            .read()
-            .expect("no panics while holding it")
-            .sequence;
-        let started_from = self
-            .family
-            .snapshot()
-            .map_err(DataError::store)?
-            .manifest()
-            .checkout(self.checkout)
-            .cloned();
         let started = Instant::now();
         let sink = BuildSink {
             text_only: true,
@@ -5896,6 +5888,17 @@ mod tests {
     use super::composed_checks::{callers_of, candidates_for, family, live_segments, write};
     use super::*;
     use aft_store::text::plan_pattern;
+    use std::{cell::Cell, sync::mpsc};
+
+    thread_local! {
+        static BEFORE_BUILD_SCRATCH: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn note_before_build_scratch() {
+        if let Some(reached) = BEFORE_BUILD_SCRATCH.take() {
+            let _ = reached.send(());
+        }
+    }
 
     #[test]
     fn memory_figure_engine_start_and_cold_reset_invalidate_before_work_finishes() {
@@ -9198,21 +9201,22 @@ pub fn other() { callee(); }
         let checkout = Arc::new(
             Checkout::bind(Arc::clone(&layer), store.path(), family(), root.path()).unwrap(),
         );
-        // Another process holds the writer while this build scans.
+        // Hold the writer so the build cannot create its scratch workspace.
         let family_store = Family::open(store.path(), family()).unwrap();
         let mut other = family_store.try_write().unwrap().unwrap();
+        let (reached, before_scratch) = mpsc::channel();
         let building = std::thread::spawn({
             let checkout = Arc::clone(&checkout);
-            move || checkout.build()
+            move || {
+                BEFORE_BUILD_SCRATCH.set(Some(reached));
+                checkout.build()
+            }
         });
-        let started = Instant::now();
-        while !checkout.status().building {
-            assert!(started.elapsed().as_secs() < 30, "the build never started");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        // Let the build take its starting snapshot and reach the writer.
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        // The other process publishes this checkout first.
+        before_scratch
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the build did not reach scratch creation");
+        // The build must have captured its starting state before waiting for
+        // this writer, so it must adopt the publication made while it waits.
         let state = scan(root.path(), &layer.policy, None, &ChangeSink::default())
             .unwrap()
             .state;
