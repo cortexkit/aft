@@ -1,6 +1,8 @@
 //! Fork-path descriptor allowlist for detached children: the parent-side
 //! descriptor inventory and the pre-exec hook that remaps the exit and failure
 //! markers onto fixed descriptors and marks every other descriptor close-on-exec.
+//! Also owns the process-wide reservation of those fixed descriptors, which
+//! every fixed-low-descriptor `pre_exec` remap must take before spawning.
 
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -21,7 +23,7 @@ pub(crate) fn apply_marker_fd_allowlist(
 ) -> Result<(RawFd, RawFd), String> {
     use std::os::unix::process::CommandExt;
 
-    reserve_free_marker_targets()
+    reserve_fixed_child_fd_targets()
         .map_err(|error| format!("reserve marker target descriptors: {error}"))?;
     let open_fds = open_descriptor_snapshot().map_err(|error| error.to_string())?;
     unsafe {
@@ -52,21 +54,27 @@ pub(crate) fn apply_marker_fd_allowlist(
     Ok((CHILD_EXIT_FD, CHILD_FAILURE_FD))
 }
 
-/// Descriptors this process holds open, for its whole life, on the fixed
-/// marker targets `CHILD_EXIT_FD` and `CHILD_FAILURE_FD`.
+/// Descriptors this process holds open, for its whole life, on the fixed low
+/// descriptors `CHILD_EXIT_FD` (3) and `CHILD_FAILURE_FD` (4).
 ///
+/// Every `pre_exec` hook that `dup2`s onto a fixed low descriptor shares one
+/// hazard: the detached-shell marker remap above and the Linux remote strict
+/// shell's failure-socket remap onto 3 in `sandbox_spawn/remote_unix.rs`.
 /// `Command::spawn` creates its close-on-exec spawn-error channel (a pipe, or a
 /// socket pair on Linux) after stdio setup, on the lowest free descriptors. If
-/// that channel lands on a marker target, the pre-exec hook's `dup2` silently
-/// closes it in the child. A later pre-exec or exec failure is then reported as
-/// a successful spawn that exits 1, and std's errno record is written into a
-/// marker file. Owning every free target keeps the channel off them.
-static RESERVED_MARKER_TARGETS: Mutex<Vec<OwnedFd>> = Mutex::new(Vec::new());
+/// that channel lands on a remap target, the hook's `dup2` silently closes it
+/// in the child. A later pre-exec or exec failure is then reported as a
+/// successful spawn that exits 1, and std's errno record is written into the
+/// descriptor that replaced the channel. Owning every free target keeps the
+/// channel off them.
+static RESERVED_CHILD_FD_TARGETS: Mutex<Vec<OwnedFd>> = Mutex::new(Vec::new());
 
-/// Claims each marker target that is currently free. A target another owner
-/// holds is left alone and claimed by a later call once that owner closes it.
-fn reserve_free_marker_targets() -> std::io::Result<()> {
-    let mut reserved = RESERVED_MARKER_TARGETS
+/// Claims each fixed child descriptor target (3 and 4) that is currently free.
+/// Call it before building any `Command` whose `pre_exec` hook remaps onto one
+/// of those numbers. A target another owner holds is left alone and claimed by
+/// a later call once that owner closes it.
+pub(crate) fn reserve_fixed_child_fd_targets() -> std::io::Result<()> {
+    let mut reserved = RESERVED_CHILD_FD_TARGETS
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if reserved.len() == 2 {
@@ -92,6 +100,19 @@ fn reserve_free_marker_targets() -> std::io::Result<()> {
         reserved.push(source);
     }
     Ok(())
+}
+
+/// The descriptor numbers the reservation currently owns, sorted.
+#[cfg(test)]
+pub(crate) fn reserved_fixed_child_fd_targets_for_test() -> Vec<RawFd> {
+    let mut fds: Vec<RawFd> = RESERVED_CHILD_FD_TARGETS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(AsRawFd::as_raw_fd)
+        .collect();
+    fds.sort_unstable();
+    fds
 }
 
 #[cfg(unix)]
