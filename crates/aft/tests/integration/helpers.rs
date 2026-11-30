@@ -236,6 +236,54 @@ mod cold_inspect_retry_tests {
     }
 
     #[test]
+    fn cold_inspect_retries_a_typescript_sync_timeout_once() {
+        let uncovered = |cause: &str| {
+            json!({
+                "complete": false,
+                "gaps": [{
+                    "kind": "uncovered_file", "file": "lib/use.ts",
+                    "reason": "the reporting LSP server has not answered the diagnostics request for this file",
+                    "cause": {"producer": "typescript", "root": ".", "reason": cause}
+                }]
+            })
+        };
+        let partial = uncovered(
+            "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"5.9.3\")); retry aft_inspect",
+        );
+        let mut calls = 0;
+        let response = inspect_retrying_cold_deadline(|| {
+            calls += 1;
+            if calls == 1 {
+                partial.clone()
+            } else {
+                json!({"complete": true})
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(response["complete"], true);
+        calls = 0;
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inspect_retrying_cold_deadline(|| {
+                calls += 1;
+                partial.clone()
+            })
+        }));
+        assert!(failed.is_err(), "a second partial must fail");
+        assert_eq!(calls, 2);
+        // Any other TypeScript cause stays visible to the caller, unretried.
+        let other = uncovered("server not responding");
+        let mut calls = 0;
+        assert_eq!(
+            inspect_retrying_cold_deadline(|| {
+                calls += 1;
+                other.clone()
+            }),
+            other
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn cold_inspect_retries_only_explicit_shared_budget_reasons() {
         for partial in [
             json!({"success": false, "failure_reason": "inspect_request_timeout"}),
