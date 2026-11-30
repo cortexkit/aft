@@ -253,7 +253,11 @@ impl Target {
                 run.event
             ));
         }
-        if run.status != "action_required" {
+        // GitHub reports a fork run held for approval as status "completed"
+        // with conclusion "action_required"; older replies put it in status.
+        let waiting = run.status == "action_required"
+            || (run.status == "completed" && run.conclusion.as_deref() == Some("action_required"));
+        if !waiting {
             return Err(format!(
                 "run status {:?} is not \"action_required\"",
                 run.status
@@ -287,6 +291,8 @@ struct Run {
     id: u64,
     event: String,
     status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
     path: String,
     head_sha: String,
     head_repository: HeadRepository,
