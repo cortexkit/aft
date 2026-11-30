@@ -3396,7 +3396,7 @@ fn directory_and_global_diagnostics_apply_the_rust_check_gate() {
         held = query(directory.clone());
     }
     assert!(held.get("unchecked_files").is_none(), "{held:#}");
-    // Re-query after the old END-only settle, with the fake still holding
+    // Re-query once the 300 ms settle that used to follow END alone has passed, with the fake still holding
     // both compiler publishes and the status reply. The earlier query only
     // observes whether the ordinary analysis report has arrived.
     thread::sleep(Duration::from_millis(600));
