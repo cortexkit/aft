@@ -319,6 +319,13 @@ struct CacheMeta {
     url: String,
     #[serde(rename = "contentType")]
     content_type: String,
+    /// The wire type when conversion changed the cached document's type.
+    #[serde(
+        rename = "responseContentType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    response_content_type: Option<String>,
     extension: String,
     // Missing on entries from before the cache recorded whether it converted HTML.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -727,10 +734,15 @@ fn download_to_cache(
         )));
     }
     let html_converted = extension == ".html";
-    let (body, extension) = if html_converted {
-        (convert_html_body_to_markdown(&body, url)?, ".md")
+    let (body, content_type, response_content_type, extension) = if html_converted {
+        (
+            convert_html_body_to_markdown(&body, url)?,
+            CONVERTED_MARKDOWN_CONTENT_TYPE.to_string(),
+            Some(content_type),
+            ".md",
+        )
     } else {
-        (body, extension)
+        (body, content_type, None, extension)
     };
 
     let content_file = content_path(storage_dir, &hash, extension);
@@ -739,6 +751,7 @@ fn download_to_cache(
     let meta = CacheMeta {
         url: url.to_string(),
         content_type,
+        response_content_type,
         extension: extension.to_string(),
         html_converted: Some(html_converted),
         fetched_at: now_ms(),
@@ -1297,6 +1310,7 @@ fn fetch_with_secrets(
     let meta = CacheMeta {
         url: logical_url.to_string(),
         content_type,
+        response_content_type: None,
         extension: extension.to_string(),
         html_converted: Some(is_html),
         fetched_at: now_ms(),
@@ -2110,7 +2124,10 @@ fn fresh_cached_path(
         return Ok(None);
     }
 
-    let content_type = meta.content_type.as_str();
+    let content_type = meta
+        .response_content_type
+        .as_deref()
+        .unwrap_or(&meta.content_type);
     let Some((format, _)) = resolve_fetch_extension(url, Some(content_type)) else {
         return Ok(None);
     };
@@ -3784,6 +3801,7 @@ mod tests {
         let meta = CacheMeta {
             url: url.to_string(),
             content_type: "text/markdown".to_string(),
+            response_content_type: None,
             extension: ".md".to_string(),
             html_converted: None,
             fetched_at,
@@ -3934,6 +3952,7 @@ mod tests {
             ("md", None, (".md", true)),
             ("ts", Some("video/mp2t"), (".ts", true)),
             ("ts", Some("application/javascript"), (".js", false)),
+            ("mjs", Some("application/javascript"), (".js", false)),
             ("js", Some("text/typescript"), (".ts", false)),
         ] {
             let url = Url::parse(&format!("https://example.com/source/fixture.{suffix}")).unwrap();
@@ -3973,9 +3992,15 @@ mod tests {
             let url = Url::parse(&target).unwrap();
             let hash = hash_url(&target);
             let meta_file = meta_path(storage.path(), &hash);
+            let (content_type, response_content_type) = if converted == Some(true) {
+                (CONVERTED_MARKDOWN_CONTENT_TYPE, Some(media_type.into()))
+            } else {
+                (media_type, None)
+            };
             let meta = CacheMeta {
                 url: target,
-                content_type: media_type.into(),
+                content_type: content_type.into(),
+                response_content_type,
                 extension: format.into(),
                 html_converted: converted,
                 fetched_at: now_ms(),

@@ -50,6 +50,8 @@ pub(super) fn parse_rust_macro_body(source: &str, body: tree_sitter::Range) -> O
         }
         let parser = slot.as_mut()?;
         parser.set_included_ranges(&[body]).ok()?;
+        #[cfg(any(test, feature = "test-support"))]
+        parser.note_parse();
         let tree = parse_with_parser(parser, Path::new(""), source, LangId::Rust, None).ok()?;
         if tree.root_node().has_error() {
             return None;
