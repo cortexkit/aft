@@ -834,3 +834,27 @@ fn backslash_newline_that_forms_a_substitution_fails_closed() {
         never_hidden(command);
     }
 }
+
+#[test]
+fn comment_after_the_heredoc_operator_ends_the_line() {
+    for command in [
+        "cat <<'EOF' # don't edit\nbody\nEOF\ngit stash show",
+        "cat > out.txt <<EOF\t# it's generated\nbody\nEOF\ngit stash show",
+        "cat <<'E' # $(\nEx\nE\ngit stash show",
+    ] {
+        assert!(
+            reaches(command, "git stash show"),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+    // A `#` inside a word, or after an escaped space, is not a comment, so
+    // the quote after it stays open and moves the body start: bash runs
+    // `git stash show` on the second line and reads the body after it.
+    for command in [
+        "cat <<E a#'\n'; git stash show\nbody\nE\n",
+        "cat <<E a\\ #'\n'; git stash show\nbody\nE\n",
+    ] {
+        never_hidden(command);
+    }
+}
