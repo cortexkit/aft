@@ -42,7 +42,7 @@ use aft_store::vector::{
     VectorSegment,
 };
 
-use super::checkout::{Checkout, CheckoutView, DataError};
+use super::checkout::{Checkout, CheckoutView, DataError, WriteClass};
 use super::old_index::OldIndex;
 use crate::semantic_index::{
     chunk_view_file, execute_build_embedding_batch, is_semantic_indexed_extension,
@@ -1764,7 +1764,7 @@ impl VectorPlane {
         // Loading a new snapshot can need a lease file even before the
         // model loads. A failure there must pause the fill as a write would.
         self.checkout
-            .disk_write_if(|| self.survey_for_fill(), |_| false)
+            .disk_write_if(WriteClass::Large, || self.survey_for_fill(), |_| false)
     }
 
     fn survey_for_fill(&self) -> Result<bool, DataError> {
@@ -1841,6 +1841,7 @@ impl VectorPlane {
         progress: &mut dyn FnMut(FillProgress),
     ) -> Result<FillReport, DataError> {
         self.checkout.disk_write_if(
+            WriteClass::Large,
             || self.fill_rounds_inner(embed, budget, rounds, wait, progress),
             |report| report.segments_published != 0 || report.merges != 0,
         )
@@ -2307,8 +2308,11 @@ impl VectorPlane {
     ///
     /// When the store cannot be read or written. Nothing is published then.
     pub fn merge_segments(&self) -> Result<Option<MergeReport>, DataError> {
-        self.checkout
-            .disk_write_if(|| self.merge_segments_inner(), Option::is_some)
+        self.checkout.disk_write_if(
+            WriteClass::Large,
+            || self.merge_segments_inner(),
+            Option::is_some,
+        )
     }
 
     fn merge_segments_inner(&self) -> Result<Option<MergeReport>, DataError> {
@@ -2928,7 +2932,7 @@ mod tests {
         }
         assert!(recorder.texts.is_empty());
         assert!(checkout.last_failure().is_some());
-        space.set(Some(101));
+        space.set(Some(100 + (1 << 30)));
         assert!(fill(&plane, &mut recorder, 100).segments_published > 0);
         assert!(checkout.last_failure().is_none());
     }
@@ -2945,13 +2949,47 @@ mod tests {
         assert!(matches!(plane.fill_waiting(), Err(DataError::DiskFull)));
         drop(full);
         assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
-        space.set(Some(101));
+        space.set(Some(100 + (1 << 30)));
         assert!(plane.fill_waiting().unwrap());
         assert!(
             checkout.last_failure().is_some(),
             "a survey is not a successful write"
         );
         assert!(fill(&plane, &mut Recorder::default(), 100).segments_published > 0);
+        assert!(checkout.last_failure().is_none());
+    }
+
+    #[test]
+    fn disk_full_after_the_timed_wait_a_survey_leaves_the_retry_for_the_fill() {
+        let (store, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        project(root.path());
+        let checkout = bind(store.path(), root.path());
+        let plane = VectorPlane::new(Arc::clone(&checkout), producer(), 100);
+        let start = Instant::now();
+        checkout.set_disk_retry_time_for_test(start);
+        let _space = crate::disk_full::free_bytes_for_test(store.path(), Some(100 << 30));
+        let full = crate::disk_full::fail_write_for_test(store.path(), "vector publish");
+        let mut recorder = Recorder::default();
+        let budget = FillBudget {
+            max_batch: 5,
+            files_per_round: 100,
+        };
+        assert!(matches!(
+            plane.fill(&mut |texts| recorder.embed(texts), budget, &mut |_| {}),
+            Err(DataError::DiskFull)
+        ));
+        drop(full);
+        assert!(matches!(
+            plane.fill_waiting(),
+            Err(DataError::DiskFullWaiting)
+        ));
+        checkout.set_disk_retry_time_for_test(start + std::time::Duration::from_secs(30 * 60));
+        assert!(plane.fill_waiting().unwrap());
+        assert!(
+            checkout.last_failure().is_some(),
+            "the survey did not publish a vector segment"
+        );
+        assert!(fill(&plane, &mut recorder, 100).segments_published > 0);
         assert!(checkout.last_failure().is_none());
     }
 

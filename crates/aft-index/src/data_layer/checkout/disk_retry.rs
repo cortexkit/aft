@@ -1,4 +1,5 @@
-use super::{BuildReport, Checkout, DataError, Failure};
+use super::{BuildReport, Checkout, DataError, DeltaReport, Failure};
+use crate::disk_full::VolumeSpace;
 use aft_store::{family::Family, ids::FamilyId};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -7,6 +8,23 @@ use std::time::{Duration, Instant, SystemTime};
 
 const FIRST_WAIT: Duration = Duration::from_secs(5);
 const MAX_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// Disk-full retry classes. An edit publication uses much less scratch
+/// space than a build, fold or vector fill, even in the same family store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WriteClass {
+    Large,
+    Small,
+}
+
+impl WriteClass {
+    fn affected_by_failure(self) -> &'static [Self] {
+        match self {
+            Self::Large => &[Self::Large],
+            Self::Small => &[Self::Small, Self::Large],
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct DiskRetry(Mutex<State>);
@@ -30,28 +48,54 @@ impl DiskRetry {
             // healthy family with no remaining handles has nothing to keep.
             registry
                 .entries
-                .retain(|_, gate| Arc::strong_count(gate) > 1 || gate.paused().is_some());
+                .retain(|_, gate| Arc::strong_count(gate) > 1 || gate.paused());
             registry.sweep_at = registry.entries.len().saturating_mul(2).max(64);
         }
         Arc::clone(registry.entries.entry((path, family.id())).or_default())
     }
 
-    fn paused(&self) -> Option<u64> {
+    fn paused(&self) -> bool {
         self.0
             .lock()
             .unwrap()
-            .pause
-            .as_ref()
-            .map(|pause| pause.at_ms)
+            .classes
+            .iter()
+            .any(|class| class.pause.is_some())
     }
 }
 
 #[derive(Debug, Default)]
 struct State {
     serial: u64,
+    classes: [ClassState; 2],
+    #[cfg(test)]
+    test_now: Option<Instant>,
+}
+
+impl State {
+    fn class(&self, class: WriteClass) -> &ClassState {
+        &self.classes[class as usize]
+    }
+
+    fn class_mut(&mut self, class: WriteClass) -> &mut ClassState {
+        &mut self.classes[class as usize]
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        Instant::now()
+    }
+}
+
+#[derive(Debug, Default)]
+struct ClassState {
     recovery: u64,
     cleanups: usize,
     failures: u32,
+    retrying: Option<u64>,
     pause: Option<Pause>,
 }
 
@@ -59,13 +103,14 @@ struct State {
 struct Pause {
     /// The smaller of the samples before the attempt and after cleanup.
     baseline: Option<u64>,
-    retrying: Option<u64>,
-    retry_at: Instant,
+    retry_without_growth_at: Instant,
+    retry_without_sample_at: Instant,
     at_ms: u64,
 }
 
 struct Attempt<'a> {
     gate: &'a DiskRetry,
+    class: WriteClass,
     sampled: Option<u64>,
     retry: Option<u64>,
     cleaning: bool,
@@ -74,45 +119,48 @@ struct Attempt<'a> {
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         let mut state = self.gate.0.lock().unwrap();
-        state.cleanups -= usize::from(self.cleaning);
-        if let Some(serial) = self.retry {
-            if let Some(pause) = state
-                .pause
-                .as_mut()
-                .filter(|pause| pause.retrying == Some(serial))
-            {
-                pause.retrying = None;
+        if self.cleaning {
+            for &class in self.class.affected_by_failure() {
+                state.class_mut(class).cleanups -= 1;
             }
+        }
+        let class = state.class_mut(self.class);
+        if self.retry.is_some() && self.retry == class.retrying {
+            class.retrying = None;
         }
     }
 }
 
-impl State {
-    fn ready(&self, available: Option<u64>, now: Instant) -> bool {
+impl ClassState {
+    fn ready(&self, available: Option<VolumeSpace>, now: Instant) -> bool {
         if self.cleanups != 0 {
             return false;
         }
         let Some(pause) = self.pause.as_ref() else {
             return true;
         };
-        if pause.retrying.is_some() {
+        if self.retrying.is_some() {
             return false;
         }
         match pause.baseline.zip(available) {
-            Some((baseline, space)) => space > baseline,
-            None => now >= pause.retry_at,
+            Some((baseline, space)) => {
+                let growth = space.capacity.div_ceil(100).clamp(1, 1 << 30);
+                space.available.saturating_sub(baseline) >= growth
+                    || now >= pause.retry_without_growth_at
+            }
+            None => now >= pause.retry_without_sample_at,
         }
     }
 
-    fn failed(&mut self, baseline: Option<u64>) {
+    fn failed(&mut self, baseline: Option<u64>, now: Instant) {
         self.failures = self.failures.saturating_add(1);
         let wait = FIRST_WAIT
             .saturating_mul(1 << (self.failures - 1).min(16))
             .min(MAX_WAIT);
         self.pause = Some(Pause {
             baseline,
-            retrying: None,
-            retry_at: Instant::now() + wait,
+            retry_without_growth_at: now + MAX_WAIT,
+            retry_without_sample_at: now + wait,
             at_ms: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |time| {
@@ -123,11 +171,17 @@ impl State {
 }
 
 impl Checkout {
+    #[cfg(test)]
+    pub(crate) fn set_disk_retry_time_for_test(&self, now: Instant) {
+        self.disk_retry.0.lock().unwrap().test_now = Some(now);
+    }
+
     /// Scans text only so text queries can start before the call graph.
     /// Returns false if another process published first and we serve its view.
     #[doc(hidden)]
     pub fn publish_text_first(&self) -> Result<bool, DataError> {
         let result = self.disk_write_if(
+            WriteClass::Large,
             || self.publish_text(&mut BuildReport::default()),
             |written| *written,
         );
@@ -137,101 +191,147 @@ impl Checkout {
         result
     }
 
+    /// Publishes what changed since the publication in a segment of its
+    /// own: the changed contents' text and records, and the fragments of
+    /// the files whose resolution or stored terms changed, with the
+    /// checkout's new state naming every path's fragment. Queries then
+    /// answer from that publication with nothing laid over it, and a
+    /// restart starts from it. `None` when there is nothing to publish, the
+    /// call graph has not resolved every change yet (refresh first), a
+    /// build is running, or another process published this checkout
+    /// meanwhile; the checkout then serves that publication.
+    ///
+    /// # Errors
+    ///
+    /// When stored call-graph data is damaged or the store cannot be written;
+    /// nothing is published then.
+    pub fn publish_changes(&self) -> Result<Option<DeltaReport>, DataError> {
+        let result = self.disk_write_if(
+            WriteClass::Small,
+            || self.publish_changes_as(false),
+            Option::is_some,
+        );
+        if !matches!(result, Ok(None)) {
+            self.note_write_pause("publish", &result);
+        }
+        result
+    }
+
     pub(super) fn note_write_pause<T>(&self, stage: &'static str, result: &Result<T, DataError>) {
         if matches!(result, Err(DataError::DiskFull)) {
             self.note_outcome(stage, result);
         } else if result.is_ok() {
-            if let Some(failure) = self.last_failure().filter(|failure| {
-                failure.stage == stage
-                    || (stage == "publish"
-                        && matches!(failure.stage, "fold" | "fold_other")
-                        && crate::view_disk_full::is_message(&failure.error))
+            if self.last_failure().is_some_and(|failure| {
+                failure.stage == stage && family_pause_class(&failure).is_none()
             }) {
-                self.note_outcome(failure.stage, result);
+                self.note_outcome(stage, result);
             }
         }
     }
 
-    pub(crate) fn disk_paused(&self) -> bool {
-        self.disk_retry.paused().is_some()
+    pub(crate) fn disk_paused(&self, class: WriteClass) -> bool {
+        self.disk_retry
+            .0
+            .lock()
+            .unwrap()
+            .class(class)
+            .pause
+            .is_some()
     }
 
     pub(super) fn effective_failure(&self, local: Option<Failure>) -> Option<Failure> {
-        match self.disk_retry.paused() {
-            Some(at_ms) => Some(Failure {
+        let state = self.disk_retry.0.lock().unwrap();
+        let paused = [WriteClass::Large, WriteClass::Small]
+            .into_iter()
+            .filter_map(|class| {
+                state
+                    .class(class)
+                    .pause
+                    .as_ref()
+                    .map(|pause| (class, pause.at_ms))
+            })
+            .max_by_key(|(_, at_ms)| *at_ms);
+        match paused {
+            Some((class, at_ms)) => Some(Failure {
                 stage: local
                     .as_ref()
-                    .filter(|failure| is_family_pause(failure))
-                    .map_or("build", |failure| failure.stage),
+                    .filter(|failure| family_pause_class(failure) == Some(class))
+                    .map_or(
+                        match class {
+                            WriteClass::Large => "build",
+                            WriteClass::Small => "publish",
+                        },
+                        |failure| failure.stage,
+                    ),
                 error: crate::view_disk_full::MESSAGE.to_string(),
                 refusal: None,
                 busy: false,
                 at_ms,
             }),
-            None => local.filter(|failure| !is_family_pause(failure)),
+            None => local.filter(|failure| family_pause_class(failure).is_none()),
         }
     }
 
     /// Timer poll: the authoritative check is still at the write boundary.
-    pub(crate) fn disk_retry_ready(&self) -> bool {
-        if !self.disk_paused() {
-            return self
-                .disk_retry
-                .0
-                .lock()
-                .unwrap()
-                .ready(None, Instant::now());
-        }
-        let sample = crate::disk_full::available_bytes(self.family.dir());
-        self.disk_retry
-            .0
-            .lock()
-            .unwrap()
-            .ready(sample, Instant::now())
+    pub(crate) fn disk_retry_ready(&self, class: WriteClass) -> bool {
+        let sample = if self.disk_paused(class) {
+            crate::disk_full::volume_space(self.family.dir())
+        } else {
+            None
+        };
+        let state = self.disk_retry.0.lock().unwrap();
+        state.class(class).ready(sample, state.now())
     }
 
-    fn begin_disk_write(&self) -> Result<Attempt<'_>, DataError> {
-        let sampled = crate::disk_full::available_bytes(self.family.dir());
+    fn begin_disk_write(&self, class: WriteClass) -> Result<Attempt<'_>, DataError> {
+        let sampled = crate::disk_full::volume_space(self.family.dir());
         let mut state = self.disk_retry.0.lock().unwrap();
-        if !state.ready(sampled, Instant::now()) {
+        if !state.class(class).ready(sampled, state.now()) {
             return Err(DataError::DiskFullWaiting);
         }
         state.serial = state.serial.wrapping_add(1);
         let serial = state.serial;
-        let retry = state.pause.as_mut().map(|pause| {
-            // Do not let a second operation consume the same growth while
-            // this attempt is still determining whether it can write.
-            pause.retrying = Some(serial);
-            serial
-        });
+        let class_state = state.class_mut(class);
+        // A no-op survey or cancelled job can finish without writing.
+        // Releasing the in-flight mark then lets another operation use the
+        // same retry opportunity without waiting again.
+        let retry = class_state.pause.as_ref().map(|_| serial);
+        if retry.is_some() {
+            class_state.retrying = retry;
+        }
         Ok(Attempt {
             gate: &self.disk_retry,
-            sampled,
+            class,
+            sampled: sampled.map(|space| space.available),
             retry,
             cleaning: false,
         })
     }
 
+    #[cfg(test)]
     pub(super) fn disk_write<T>(
         &self,
         run: impl FnOnce() -> Result<T, DataError>,
     ) -> Result<T, DataError> {
-        self.disk_write_if(run, |_| true)
+        self.disk_write_if(WriteClass::Large, run, |_| true)
     }
 
     pub(in crate::data_layer) fn disk_write_if<T>(
         &self,
+        class: WriteClass,
         run: impl FnOnce() -> Result<T, DataError>,
         wrote: impl FnOnce(&T) -> bool,
     ) -> Result<T, DataError> {
-        let mut attempt = self.begin_disk_write()?;
+        let mut attempt = self.begin_disk_write(class)?;
         let result = run();
         if matches!(result, Err(DataError::DiskFull)) {
-            let recovery = {
+            let recoveries = {
                 let mut state = self.disk_retry.0.lock().unwrap();
-                state.cleanups += 1;
+                for &affected in class.affected_by_failure() {
+                    state.class_mut(affected).cleanups += 1;
+                }
                 attempt.cleaning = true;
-                state.recovery
+                state.classes.each_ref().map(|class| class.recovery)
             };
             // The failed operation has dropped its handles and session. Do
             // not wait on another writer or treat a cleanup error as a retry.
@@ -239,27 +339,31 @@ impl Checkout {
                 writer.reclaim_dead_build_workspaces();
                 let _ = writer.reclaim();
             }
-            let after = crate::disk_full::available_bytes(self.family.dir());
+            let after = crate::disk_full::volume_space(self.family.dir());
+            let baseline = attempt
+                .sampled
+                .zip(after)
+                .map(|(before, after)| before.min(after.available));
             let mut state = self.disk_retry.0.lock().unwrap();
+            let now = state.now();
             // A write that succeeded while cleanup was running is newer
             // evidence than the error that began this cleanup.
-            if state.recovery == recovery {
-                state.failed(
-                    attempt
-                        .sampled
-                        .zip(after)
-                        .map(|(before, after)| before.min(after)),
-                );
+            for &affected in class.affected_by_failure() {
+                let class_state = state.class_mut(affected);
+                if class_state.recovery == recoveries[affected as usize] {
+                    class_state.failed(baseline, now);
+                }
             }
         } else if result.as_ref().is_ok_and(wrote) {
             {
                 let mut state = self.disk_retry.0.lock().unwrap();
-                state.pause = None;
-                state.failures = 0;
-                state.recovery = state.recovery.wrapping_add(1);
+                let class_state = state.class_mut(class);
+                class_state.pause = None;
+                class_state.failures = 0;
+                class_state.recovery = class_state.recovery.wrapping_add(1);
             }
             let mut live = self.write_live();
-            if live.failure.as_ref().is_some_and(is_family_pause) {
+            if live.failure.as_ref().and_then(family_pause_class) == Some(class) {
                 live.failure = None;
                 drop(live);
                 self.touch_memory();
@@ -270,8 +374,15 @@ impl Checkout {
     }
 }
 
-fn is_family_pause(failure: &Failure) -> bool {
-    failure.stage != "refresh" && crate::view_disk_full::is_message(&failure.error)
+fn family_pause_class(failure: &Failure) -> Option<WriteClass> {
+    if !crate::view_disk_full::is_message(&failure.error) {
+        return None;
+    }
+    match failure.stage {
+        "build" | "fold" | "fold_other" => Some(WriteClass::Large),
+        "publish" => Some(WriteClass::Small),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -280,14 +391,29 @@ mod tests {
 
     #[test]
     fn disk_full_fallback_does_not_exceed_thirty_minutes() {
-        let mut state = State {
+        let mut state = ClassState {
             failures: u32::MAX,
-            ..State::default()
+            ..ClassState::default()
         };
         let before = Instant::now();
-        state.failed(None);
+        state.failed(None, before);
         let through = Instant::now() + Duration::from_secs(30 * 60);
         assert!(!state.ready(None, before));
         assert!(state.ready(None, through));
+    }
+
+    #[test]
+    fn disk_full_growth_threshold_uses_one_percent_on_small_volumes() {
+        let mut state = ClassState::default();
+        let now = Instant::now();
+        state.failed(Some(50_000), now);
+        let sample = |available| {
+            Some(VolumeSpace {
+                available,
+                capacity: 100_000,
+            })
+        };
+        assert!(!state.ready(sample(50_999), now));
+        assert!(state.ready(sample(51_000), now));
     }
 }

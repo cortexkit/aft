@@ -53,6 +53,7 @@ mod build_report;
 pub mod composed_checks;
 mod conversion;
 mod disk_retry;
+pub(crate) use disk_retry::WriteClass;
 mod engines;
 #[cfg(feature = "test-hooks")]
 pub mod exactness;
@@ -1416,12 +1417,18 @@ impl Checkout {
     ) -> Result<BuildReport, DataError> {
         // A refresh already inside the engine finishes first. The reservation
         // blocks new refreshes, so no decoded engine overlaps the cold scan.
-        let result = self.disk_write(|| {
-            self.clear_engine_for_build();
-            let _alloc_label =
-                crate::alloc_trace::scope(crate::alloc_trace::Label::INDEX_BUILD, Some(&self.root));
-            self.build_inner(measure, cause)
-        });
+        let result = self.disk_write_if(
+            WriteClass::Large,
+            || {
+                self.clear_engine_for_build();
+                let _alloc_label = crate::alloc_trace::scope(
+                    crate::alloc_trace::Label::INDEX_BUILD,
+                    Some(&self.root),
+                );
+                self.build_inner(measure, cause)
+            },
+            |report| !report.superseded,
+        );
         drop(reservation);
         self.note_outcome("build", &result);
         result
@@ -2732,28 +2739,6 @@ impl Checkout {
     pub(crate) fn touch_memory(&self) {
         self.memory_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    }
-
-    /// Publishes what changed since the publication in a segment of its
-    /// own: the changed contents' text and records, and the fragments of
-    /// the files whose resolution or stored terms changed, with the
-    /// checkout's new state naming every path's fragment. Queries then
-    /// answer from that publication with nothing laid over it, and a
-    /// restart starts from it. `None` when there is nothing to publish, the
-    /// call graph has not resolved every change yet (refresh first), a
-    /// build is running, or another process published this checkout
-    /// meanwhile; the checkout then serves that publication.
-    ///
-    /// # Errors
-    ///
-    /// When stored call-graph data is damaged or the store cannot be written;
-    /// nothing is published then.
-    pub fn publish_changes(&self) -> Result<Option<DeltaReport>, DataError> {
-        let result = self.disk_write_if(|| self.publish_changes_as(false), Option::is_some);
-        if !matches!(result, Ok(None)) {
-            self.note_write_pause("publish", &result);
-        }
-        result
     }
 
     /// [`Self::publish_changes`]; `by_build` when the build running now
@@ -8545,7 +8530,7 @@ pub fn other() { callee(); }
             assert!(candidates_for(&view, "after_retry").is_empty(), "{step}");
 
             drop(full);
-            space.set(Some(101));
+            space.set(Some(100 + (1 << 30)));
             if step == "fold" {
                 assert!(matches!(checkout.fold().unwrap(), Folded::Done(_)));
                 assert!(checkout.last_failure().is_none(), "{step}");
@@ -8562,7 +8547,7 @@ pub fn other() { callee(); }
     }
 
     #[test]
-    fn disk_full_checkout_waits_for_more_space_before_any_other_write() {
+    fn disk_full_large_writes_wait_for_qualifying_growth() {
         {
             let root = tempfile::tempdir().unwrap();
             let store = tempfile::tempdir().unwrap();
@@ -8587,10 +8572,10 @@ pub fn other() { callee(); }
             for _ in 0..3 {
                 assert!(checkout.build().is_err());
                 assert!(checkout.fold().is_err());
-                assert!(checkout.publish_changes().is_err());
+                assert!(checkout.publish_changes().unwrap().is_none());
                 assert_eq!(checkout.family.newest_generation().unwrap(), generation);
             }
-            space.set(Some(101));
+            space.set(Some(100 + (1 << 30)));
             checkout.build().unwrap();
             assert!(checkout.family.newest_generation().unwrap() > generation);
             assert!(checkout.last_failure().is_none());
@@ -8654,12 +8639,12 @@ pub fn other() { callee(); }
             checkout.disk_write(|| Err::<(), _>(DataError::DiskFull)),
             Err(DataError::DiskFull)
         ));
-        space.set(Some(101));
+        space.set(Some(100 + (1 << 30)));
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             checkout.disk_write(|| -> Result<(), DataError> { panic!("bug in a retry") })
         }));
         assert!(panicked.is_err());
-        space.set(Some(200));
+        space.set(Some(100 + (2 << 30)));
         checkout.build().unwrap();
     }
 
@@ -8693,7 +8678,7 @@ pub fn other() { callee(); }
         drop(sibling);
         let rebound = disk_retry_checkout(store.path(), roots[0].path(), family());
         assert!(matches!(rebound.build(), Err(DataError::DiskFullWaiting)));
-        space.set(Some(101));
+        space.set(Some(100 + (1 << 30)));
         rebound.build().unwrap();
     }
 
@@ -8713,6 +8698,118 @@ pub fn other() { callee(); }
             .unwrap();
         assert!(checkout.last_failure().is_none());
         checkout.build().unwrap();
+    }
+
+    #[test]
+    fn disk_full_transient_filler_released_before_cleanup_allows_one_retry_after_thirty_minutes() {
+        let (store, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        let start = Instant::now();
+        checkout.set_disk_retry_time_for_test(start);
+        let ample = 100 << 30;
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(ample));
+        let result = checkout.disk_write(|| {
+            // The other program fills the disk, fails too, and discards its
+            // own files before the post-cleanup sample is taken.
+            space.set(Some(0));
+            space.set(Some(ample));
+            Err::<(), _>(DataError::DiskFull)
+        });
+        assert!(matches!(result, Err(DataError::DiskFull)));
+        space.set(Some(ample - 1));
+        checkout.set_disk_retry_time_for_test(start + std::time::Duration::from_secs(30 * 60 - 1));
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+        checkout.set_disk_retry_time_for_test(start + std::time::Duration::from_secs(30 * 60));
+        let full = crate::disk_full::fail_write_for_test(store.path(), "scratch");
+        assert!(
+            matches!(checkout.build(), Err(DataError::DiskFull)),
+            "the timed retry actually starts"
+        );
+        drop(full);
+        assert!(
+            matches!(checkout.build(), Err(DataError::DiskFullWaiting)),
+            "a real second failure starts a new window"
+        );
+        checkout.set_disk_retry_time_for_test(start + std::time::Duration::from_secs(60 * 60));
+        checkout.build().unwrap();
+    }
+
+    fn prepare_disk_retry_delta(checkout: &Checkout) {
+        write(
+            checkout.root(),
+            "src/util.rs",
+            "pub fn callee() {}\npub fn edited() {}\n",
+        );
+        checkout.record_paths(&[b"src/util.rs".to_vec()]).unwrap();
+        checkout.refresh_callgraph().unwrap();
+    }
+
+    #[test]
+    fn disk_full_sibling_build_does_not_block_a_real_edit_publication() {
+        let store = tempfile::tempdir().unwrap();
+        let roots = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let first = disk_retry_checkout(store.path(), roots[0].path(), family());
+        first.build().unwrap();
+        let sibling = disk_retry_checkout(store.path(), roots[1].path(), family());
+        sibling.build().unwrap();
+        prepare_disk_retry_delta(&sibling);
+        let _space = crate::disk_full::free_bytes_for_test(store.path(), Some(100 << 30));
+        let full = crate::disk_full::fail_write_for_test(store.path(), "scratch");
+        assert!(matches!(first.build(), Err(DataError::DiskFull)));
+        drop(full);
+        let before = sibling.family.newest_generation().unwrap();
+        assert!(sibling.publish_changes().unwrap().is_some());
+        assert!(sibling.family.newest_generation().unwrap() > before);
+        assert!(
+            matches!(first.build(), Err(DataError::DiskFullWaiting)),
+            "a small publication does not clear the large pause"
+        );
+    }
+
+    #[test]
+    fn disk_full_one_byte_of_growth_does_not_retry_a_build_early() {
+        let (store, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        let start = Instant::now();
+        checkout.set_disk_retry_time_for_test(start);
+        let baseline = 100 << 30;
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(baseline));
+        let full = crate::disk_full::fail_write_for_test(store.path(), "scratch");
+        assert!(matches!(checkout.build(), Err(DataError::DiskFull)));
+        drop(full);
+        space.set(Some(baseline + 1));
+        checkout.set_disk_retry_time_for_test(start + std::time::Duration::from_secs(5 * 60));
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+        space.set(Some(baseline + (1 << 30)));
+        checkout.build().unwrap();
+    }
+
+    #[test]
+    fn disk_full_small_failure_pauses_both_but_success_clears_only_small() {
+        let (store, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        prepare_disk_retry_delta(&checkout);
+        let baseline = 100 << 30;
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(baseline));
+        let full = crate::disk_full::fail_write_for_test(store.path(), "publish");
+        assert!(matches!(
+            checkout.publish_changes(),
+            Err(DataError::DiskFull)
+        ));
+        drop(full);
+        assert!(matches!(
+            checkout.publish_changes(),
+            Err(DataError::DiskFullWaiting)
+        ));
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+        space.set(Some(baseline + (1 << 30)));
+        assert!(checkout.publish_changes().unwrap().is_some());
+        space.set(Some(baseline));
+        assert!(checkout.publish_changes().unwrap().is_none());
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
     }
 
     /// Rewrites the segment format version of every segment the newest

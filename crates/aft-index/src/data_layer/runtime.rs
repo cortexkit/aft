@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 
 use aft_store::ids::{Digest128, FamilyId};
 
-use super::checkout::{Checkout, CheckoutView, DataError, DataLayer, DeltaReport, Folded, Planes};
+use super::checkout::{
+    Checkout, CheckoutView, DataError, DataLayer, DeltaReport, Folded, Planes, WriteClass,
+};
 use super::meaning::{Meaning, MeaningState, Round};
 use super::vectors::VectorPlane;
 use crate::executor::{JobCancellation, Lane, RootMaintenanceExecutor};
@@ -678,7 +680,7 @@ impl Work {
                 return false;
             }
         }
-        if !self.checkout.disk_retry_ready() {
+        if !self.checkout.disk_retry_ready(WriteClass::Large) {
             self.retry_build_later(&DataError::DiskFullWaiting);
             return false;
         }
@@ -1057,7 +1059,7 @@ impl Work {
     }
 
     fn publication_retry_ready(&self) -> bool {
-        if !self.checkout.disk_paused() {
+        if !self.checkout.disk_paused(WriteClass::Small) {
             self.publish_waiting_for_space
                 .store(false, Ordering::Release);
         }
@@ -1065,7 +1067,7 @@ impl Work {
             self.settle.arm();
             return false;
         }
-        if !self.checkout.disk_retry_ready() {
+        if !self.checkout.disk_retry_ready(WriteClass::Small) {
             self.defer_full_publication();
             return false;
         }
@@ -1241,7 +1243,7 @@ impl Work {
             retry.set(other, true);
             return false;
         }
-        if !from_retry && !self.checkout.disk_retry_ready() {
+        if !from_retry && !self.checkout.disk_retry_ready(WriteClass::Large) {
             drop(retry);
             self.retry_fold_later(other);
             return false;
@@ -1313,7 +1315,7 @@ impl Work {
                 let other = retry.job();
                 drop(retry);
                 if let Some(other) = other {
-                    if !work.checkout.disk_retry_ready() {
+                    if !work.checkout.disk_retry_ready(WriteClass::Large) {
                         work.retry_fold_later(other);
                     } else {
                         let started = if other {
@@ -1508,7 +1510,7 @@ impl Work {
                 return;
             }
         }
-        if !self.checkout.disk_retry_ready() {
+        if !self.checkout.disk_retry_ready(WriteClass::Large) {
             self.defer_fill_retry(None);
             return;
         }
@@ -2695,14 +2697,14 @@ impl DataCheckout {
         self.work
             .meaning
             .state(self.view().as_ref())
-            .with_disk_pause(self.work.checkout.disk_paused())
+            .with_disk_pause(self.work.checkout.disk_paused(WriteClass::Large))
     }
 
     pub(crate) fn cached_meaning_status(&self, view: Option<&CheckoutView>) -> MeaningState {
         self.work
             .meaning
             .cached_state(view, |plane| self.work.rebuild_meaning_coverage(plane))
-            .with_disk_pause(self.work.checkout.disk_paused())
+            .with_disk_pause(self.work.checkout.disk_paused(WriteClass::Large))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2981,7 +2983,7 @@ pub(crate) mod tests {
             "no fold at the same free space"
         );
         fixture.handle.set_background_refresh(false);
-        space.set(Some(101));
+        space.set(Some(100 + (1 << 30)));
         work.fold_retry.lock().next = Some(Instant::now());
         fixture.handle.set_background_refresh(true);
         wait_until(|| work.checkout.last_failure().is_none());
@@ -3009,7 +3011,7 @@ pub(crate) mod tests {
             assert_eq!(fixture.publications(), 1);
             assert_eq!(work.checkout.last_failure().unwrap().at_ms, failure.at_ms);
         }
-        space.set(Some(101));
+        space.set(Some(100 + (1 << 30)));
         assert!(
             !work.maybe_publish(Publish::Always, true),
             "growth cannot bypass the settle minimum"
@@ -3017,7 +3019,8 @@ pub(crate) mod tests {
         work.settle.advance_for_test(settle);
         wait_until(|| work.checkout.changed_paths() == 0);
         assert_eq!(fixture.publications(), 2);
-        assert!(work.checkout.last_failure().is_none());
+        assert!(!work.checkout.disk_paused(WriteClass::Small));
+        assert!(work.checkout.disk_paused(WriteClass::Large));
     }
 
     /// A pool job that panics gives its place back. Before, the worker thread
