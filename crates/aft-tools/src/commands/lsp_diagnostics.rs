@@ -8,7 +8,8 @@ use crate::context::AppContext;
 use crate::lsp::client::RustCheckState;
 use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
 use crate::lsp::manager::{
-    EnsureServerOutcomes, PreEditSnapshot, PullFileOutcome, PullFileResult, ServerAttemptResult,
+    EnsureServerOutcomes, LspManager, PreEditSnapshot, PullFileOutcome, PullFileResult,
+    ServerAttemptResult,
 };
 use crate::lsp::registry::ServerKind;
 use crate::lsp::roots::ServerKey;
@@ -243,34 +244,47 @@ fn handle_file_mode(
     // could report `complete: true` against pre-existing stale cache for
     // a push-only server that hadn't published anything for the current
     // file state. That was Oracle's pre-release blocker for v0.17.3.
-    let proven_push_servers: HashSet<ServerKey> = if wait_ms > 0 {
-        let lsp = ctx.lsp();
-        outcomes
-            .successful
+    // A file-mode reply is complete only if the manager state it reads its
+    // diagnostics from also holds a current Rust check. One lock covers the
+    // final Rust check gate, the push freshness test and the collection, so a
+    // check that begins or ends between them cannot leave the reply
+    // claiming a check it did not read.
+    let (proven_push_servers, diagnostics) = {
+        let mut lsp = ctx.lsp();
+        lsp.drain_events();
+        rust_check_gate(&lsp, Some(&canonical), &rust_servers, &mut still_checking);
+        let proven_push_servers: HashSet<ServerKey> = if wait_ms > 0 {
+            outcomes
+                .successful
+                .iter()
+                .filter(|key| {
+                    let pre = pre_push_snapshot.get(key).copied().unwrap_or_default();
+                    lsp.diagnostic_entry_is_fresh_for_document(&canonical, key, pre)
+                })
+                .cloned()
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let mut proven_servers: HashSet<ServerKey> = pull_results
             .iter()
-            .filter(|key| {
-                let pre = pre_push_snapshot.get(key).copied().unwrap_or_default();
-                lsp.diagnostic_entry_is_fresh_for_document(&canonical, key, pre)
+            .filter(|result| {
+                matches!(
+                    result.outcome,
+                    PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
+                )
             })
-            .cloned()
-            .collect()
-    } else {
-        HashSet::new()
+            .map(|result| result.server_key.clone())
+            .collect();
+        proven_servers.extend(proven_push_servers.iter().cloned());
+        let diagnostics = collect_file_diagnostics_for_servers(
+            &lsp,
+            &canonical,
+            severity_filter,
+            &proven_servers,
+        );
+        (proven_push_servers, diagnostics)
     };
-
-    let pull_fresh_servers: HashSet<ServerKey> = pull_results
-        .iter()
-        .filter(|result| {
-            matches!(
-                result.outcome,
-                PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
-            )
-        })
-        .map(|result| result.server_key.clone())
-        .collect();
-
-    let mut proven_servers = pull_fresh_servers.clone();
-    proven_servers.extend(proven_push_servers.iter().cloned());
 
     let mut pending_servers = Vec::new();
     let mut complete = true;
@@ -300,8 +314,6 @@ fn handle_file_mode(
             pending_servers.push(id);
         }
     }
-    let diagnostics =
-        collect_file_diagnostics_for_servers(ctx, &canonical, severity_filter, &proven_servers);
     // Documents opened only to answer this query are closed again; their
     // diagnostics stay stored.
     ctx.lsp()
@@ -481,7 +493,7 @@ fn handle_global_mode(
 }
 
 fn collect_file_diagnostics_for_servers(
-    ctx: &AppContext,
+    lsp: &LspManager,
     canonical: &Path,
     severity_filter: SeverityFilter,
     proven_servers: &HashSet<ServerKey>,
@@ -490,7 +502,6 @@ fn collect_file_diagnostics_for_servers(
         return Vec::new();
     }
 
-    let lsp = ctx.lsp();
     lsp.diagnostics_store_for_test()
         .entries_for_file(canonical)
         .into_iter()
@@ -543,15 +554,25 @@ fn repair_unproven_rust_checks(
     if !started.is_empty() {
         still_checking.extend(wait_for_rust_check(ctx, &started, deadline));
     }
-    let mut lsp = ctx.lsp();
-    lsp.drain_events();
+}
+
+/// Add each Rust server in `servers` whose compiler results are not current
+/// in this manager state: it is gone, still indexing, has a check running,
+/// owed, waiting for its status reply or unreported, or (with `file`) has
+/// compiler rows for the file that no check of its current contents proved.
+/// Progress and a status reply can arrive after any earlier wait, so callers
+/// run this under the same lock they read diagnostics with.
+fn rust_check_gate(
+    lsp: &LspManager,
+    file: Option<&Path>,
+    servers: &[ServerKey],
+    still_checking: &mut Vec<(ServerKey, &'static str)>,
+) {
     for key in servers {
-        // Progress and a barrier reply can arrive while the native pull is in
-        // flight. The earlier wait cannot certify that newer check.
         if (!lsp.has_client(key)
             || (lsp.server_is_warming(key) && lsp.producer_failure(key).is_none())
             || lsp.rust_check_state(key) != RustCheckState::Current
-            || lsp.rust_compiler_report_unproven(key, file))
+            || file.is_some_and(|file| lsp.rust_compiler_report_unproven(key, file)))
             && !still_checking.iter().any(|(busy, _)| busy == key)
         {
             still_checking.push((
