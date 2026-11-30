@@ -1,0 +1,301 @@
+   Compiling probe-demo v0.1.0 (./probe-demo)
+warning: variable does not need to be mutable
+ --> src/main.rs:2:9
+  |
+2 |     let mut point_00 = 0;
+  |         ----^^^^^^^^
+  |         |
+  |         help: remove this `mut`
+  |
+  = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+ --> src/main.rs:3:9
+  |
+3 |     let mut point_01 = 1;
+  |         ----^^^^^^^^
+  |         |
+  |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+ --> src/main.rs:4:9
+  |
+4 |     let mut point_02 = 2;
+  |         ----^^^^^^^^
+  |         |
+  |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+ --> src/main.rs:5:9
+  |
+5 |     let mut point_03 = 3;
+  |         ----^^^^^^^^
+  |         |
+  |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+ --> src/main.rs:6:9
+  |
+6 |     let mut point_04 = 4;
+  |         ----^^^^^^^^
+  |         |
+  |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+ --> src/main.rs:7:9
+  |
+7 |     let mut point_05 = 5;
+  |         ----^^^^^^^^
+  |         |
+  |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+ --> src/main.rs:8:9
+  |
+8 |     let mut point_06 = 6;
+  |         ----^^^^^^^^
+  |         |
+  |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+ --> src/main.rs:9:9
+  |
+9 |     let mut point_07 = 7;
+  |         ----^^^^^^^^
+  |         |
+  |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:10:9
+   |
+10 |     let mut point_08 = 8;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:11:9
+   |
+11 |     let mut point_09 = 9;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:12:9
+   |
+12 |     let mut point_10 = 10;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:13:9
+   |
+13 |     let mut point_11 = 11;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:14:9
+   |
+14 |     let mut point_12 = 12;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:15:9
+   |
+15 |     let mut point_13 = 13;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:16:9
+   |
+16 |     let mut point_14 = 14;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:17:9
+   |
+17 |     let mut point_15 = 15;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:18:9
+   |
+18 |     let mut point_16 = 16;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:19:9
+   |
+19 |     let mut point_17 = 17;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:20:9
+   |
+20 |     let mut point_18 = 18;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:21:9
+   |
+21 |     let mut point_19 = 19;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:22:9
+   |
+22 |     let mut point_20 = 20;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:23:9
+   |
+23 |     let mut point_21 = 21;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:24:9
+   |
+24 |     let mut point_22 = 22;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:25:9
+   |
+25 |     let mut point_23 = 23;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:26:9
+   |
+26 |     let mut point_24 = 24;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:27:9
+   |
+27 |     let mut point_25 = 25;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:28:9
+   |
+28 |     let mut point_26 = 26;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:29:9
+   |
+29 |     let mut point_27 = 27;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:30:9
+   |
+30 |     let mut point_28 = 28;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:31:9
+   |
+31 |     let mut point_29 = 29;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:32:9
+   |
+32 |     let mut point_30 = 30;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:33:9
+   |
+33 |     let mut point_31 = 31;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:34:9
+   |
+34 |     let mut point_32 = 32;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:35:9
+   |
+35 |     let mut point_33 = 33;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:36:9
+   |
+36 |     let mut point_34 = 34;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:37:9
+   |
+37 |     let mut point_35 = 35;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: variable does not need to be mutable
+  --> src/main.rs:38:9
+   |
+38 |     let mut point_36 = 36;
+   |         ----^^^^^^^^
+   |         |
+   |         help: remove this `mut`
+
+warning: `probe-demo` (bin "headless-probe") generated 37 warnings (run `cargo fix --bin "headless-probe" -p probe-demo` to apply 37 suggestions)
+    Finished `release` profile [optimized] target(s) in 0.16s
