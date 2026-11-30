@@ -347,6 +347,13 @@ impl ExecRemoteClient {
                 });
             }
         }
+        // Recheck on the route that sends the saved request. A retry with the
+        // same submission key must not change its inputs if the route changed.
+        if !request.ignored_files.is_empty() && !self.supports_named_ignored_files_on(route).await {
+            return Err(Error::Protocol(
+                "the build server no longer accepts named ignored files".into(),
+            ));
+        }
         // Progress is optional display data. Older executors receive no opt-in,
         // even if a saved request was created against a newer executor.
         let mut request = request.clone().with_progress(
@@ -360,6 +367,18 @@ impl ExecRemoteClient {
                 Some(request.return_max_bytes.unwrap_or(maximum).min(maximum));
         }
         Ok(request)
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn supports_named_ignored_files(&self) -> bool {
+        self.supports_named_ignored_files_on(&self.opened_route())
+            .await
+    }
+
+    async fn supports_named_ignored_files_on(&self, route: &OpenedRoute) -> bool {
+        self.advertises(route, NAMED_IGNORED_FILES_CAPABILITY)
+            .await
+            .unwrap_or(false)
     }
 
     #[cfg(any(unix, test))]

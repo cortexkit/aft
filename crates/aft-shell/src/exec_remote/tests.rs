@@ -54,7 +54,7 @@ fn vector_cases(directory: &str) -> Vec<(String, serde_json::Value)> {
         .filter(|package| package["name"].as_str() == Some("cortexkit-exec-remote-types"))
         .map(|package| package["version"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(versions, ["0.2.23"], "exactly one caller contract version");
+    assert_eq!(versions, ["0.2.24"], "exactly one caller contract version");
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../fixtures/exec-remote/published-v0.2.0.json"
     ))
@@ -723,6 +723,33 @@ fn runon_memory_request_builder_omits_unrequested_memory() {
         }
         assert_eq!(serde_json::from_value::<RunRequest>(wire).unwrap(), request);
     }
+}
+
+#[test]
+fn windows_runon_request_carries_memory_on_the_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let resolved = policy::parse_demand("windows,16gb").unwrap();
+    let request = build_request(
+        &root,
+        &root,
+        &root,
+        "cargo test",
+        Default::default(),
+        None,
+        &PresetParams {
+            platform: resolved.platform,
+            memory_mib: resolved.memory_mib,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wire = serde_json::to_value(&request).unwrap();
+    assert_eq!(wire["platform"], "windows");
+    assert_eq!(wire["memory_mib"], 16_384);
+    assert!(wire.get("weight_hint").is_none());
+    assert!(wire.get("network").is_none());
+    assert_eq!(serde_json::from_value::<RunRequest>(wire).unwrap(), request);
 }
 
 #[test]

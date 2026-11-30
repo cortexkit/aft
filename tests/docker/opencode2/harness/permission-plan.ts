@@ -529,8 +529,8 @@ const AFT_V2_TOOL_DESCRIPTIONS: Readonly<Record<string, string>> = {
 /**
  * Assert that the V2 host offered AFT's shell and patch, never its own.
  *
- * On OpenCode 2 AFT registers its bash as `shell` and its apply_patch as
- * `patch`, the names of the host's own tools. Every V2 scenario is configured
+ * On OpenCode 2 AFT registers `shell` and `patch` under the names of the
+ * host's own tools. Every V2 scenario is configured
  * the way `aft setup` configures an OpenCode 2 host, with
  * `-opencode.tool.shell` and `-opencode.tool.patch` under `plugins`, so the
  * built-ins are removed and every `shell` or `patch` a request lists must be

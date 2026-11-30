@@ -9,6 +9,14 @@ use cortexkit_role_tool_provider::errors;
 #[path = "remote_edit_paths.rs"]
 mod edit_paths;
 
+const HASHLINE_PATCH: &str = "patch";
+
+pub(super) fn requires_hashline_patch(schema: &Value) -> bool {
+    schema["required"]
+        .as_array()
+        .is_some_and(|fields| fields.iter().any(|field| field == HASHLINE_PATCH))
+}
+
 fn read_operation(wire_name: &str) -> Option<&'static str> {
     match crate::tool_gate::canonical_tool_name(wire_name)? {
         "read" => Some("read"),
@@ -29,13 +37,24 @@ fn edit_operation(wire_name: &str) -> Option<&'static str> {
     match crate::tool_gate::canonical_tool_name(wire_name)? {
         "write" => Some("write"),
         "edit" => Some("edit"),
-        "apply_patch" => Some("apply_patch"),
+        "apply_patch" => Some("patch"),
         "aft_delete" => Some("delete"),
         "aft_move" => Some("move"),
         "aft_import" => Some("import"),
         "ast_grep_replace" => Some("ast_replace"),
         "bash" => Some("bash"),
         _ => None,
+    }
+}
+
+/// Use the current name in consent cards and audit rows. Leave the original
+/// request untouched: pin validation checks the name in the sender's catalog,
+/// and replay compares the hash of the request to the one first received.
+pub(super) fn public_name(wire_name: &str) -> &str {
+    if edit_operation(wire_name) == Some("patch") {
+        "patch"
+    } else {
+        wire_name
     }
 }
 
@@ -82,7 +101,7 @@ impl FileTool {
         // A hashline patch needs anchors from a prior read. Remote file tools
         // use fresh sessions and cannot share those anchors, so only standard
         // edits run here even if the caller pins the hashline edit schema.
-        if operation == "edit" && call.arguments.get("patch").is_some() {
+        if operation == "edit" && call.arguments.get(HASHLINE_PATCH).is_some() {
             return Err(tool_unavailable());
         }
         let mut nonce = [0; 16];
@@ -121,7 +140,9 @@ impl FileTool {
                 if tool.arguments.get("ref").is_some() {
                     // Git revision reads can open an ancestor or linked worktree's
                     // object store outside the registered folder.
-                    return Err(crate::revision_read::disabled(prepared.request()));
+                    return Err(crate::revision_read::unavailable_remotely(
+                        prepared.request(),
+                    ));
                 }
                 if mode == Mode::ReadWrite {
                     let paths = edit_paths::operands(prepared.request())?;
@@ -137,7 +158,7 @@ impl FileTool {
             session,
             folder,
             mode,
-            tool: call.name,
+            tool: public_name(&call.name).to_owned(),
             args_hash: digest,
         };
         Ok((

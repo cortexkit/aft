@@ -153,7 +153,10 @@ impl ExactLane {
         let matches = match index.whole_corpus_exact_pass_scoped(
             query,
             project_root,
-            Some(&|path| super::path_allowed_by_include_tests(path, project_root, include_tests)),
+            Some(&super::folder_scope::candidates(
+                project_root,
+                include_tests,
+            )),
             scope,
         ) {
             Ok(matches) => matches,
@@ -221,17 +224,19 @@ impl ExactLane {
 
         // Discovery and verification share one deadline. The shared walkers
         // reject directory symlinks and foreign mounts.
+        let filters = super::folder_scope::filters();
         let walk = if file_limit == usize::MAX {
             crate::grep_executor::source_first_fallback_walk_files(
                 project_root,
                 deadline.expect("fallback has a deadline"),
+                &filters,
             )
         } else {
             // Callers and tests can still request explicit file-count bounds.
             crate::grep_executor::bounded_fallback_walk_files_with_limits(
                 project_root,
                 project_root,
-                &crate::search_index::PathFilters::default(),
+                &filters,
                 file_limit.saturating_add(1).max(1024),
                 budget,
             )
@@ -463,8 +468,13 @@ impl ExactLane {
         } else {
             GenerationToken::new_with_str(&format!("fallback:{}", snapshot_generation.as_str()))
         };
-        let key = MemoKey::new(project_root, memo_generation, query, include_tests)
-            .with_evidence_scope(scope.clone());
+        let key = MemoKey::new(
+            project_root,
+            super::folder_scope::memo_generation(memo_generation),
+            query,
+            include_tests,
+        )
+        .with_evidence_scope(scope.clone());
 
         let default_opts = FallbackExactOptions::default();
         let fallback_opts = fallback_options.unwrap_or(&default_opts);

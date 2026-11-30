@@ -109,7 +109,7 @@ oxc_semantic = "0.126"
 oxc_span = "0.126"
 oxc_str = "0.126"
 rustc-hash = "2"
-rusqlite = { version = "0.32", features = ["bundled", "backup", "trace", "functions"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
 aft-tokenizer = { path = "../aft-tokenizer", version = "0.68.1" }
 # The placeholder grammar, key-location rules and audit record AFT's vault
 # seam speaks. AFT owns the crate; basal links it later.
@@ -132,7 +132,6 @@ rcgen = "0.13"
 # Lives in github.com/cortexkit/commons (product-neutral, used without subc);
 # its CI runs the cfg(windows) verbatim/UNC/drive-case vectors continuously.
 cortexkit-paths = "0.1"
-cortexkit-exec-remote-types = "=0.2.23"
 
 glob = "0.3"
 which = "7"
@@ -176,7 +175,7 @@ markup5ever_rcdom = "0.38"
 # Keep protocol and transport pinned in lockstep: the transport Frame codec and
 # the protocol's control bodies must agree on the wire-v2 epoch envelope. Tokio
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
-cortexkit-role-tool-provider = "=0.15.21"
+cortexkit-role-tool-provider = "=0.15.23"
 cortexkit-role-llm-runner = "=0.8.53"
 cortexkit-role-tool-display = "=0.1.15"
 cortexkit-role-agent-data = "=0.3.3"
@@ -238,8 +237,8 @@ aft-parse = { path = "../aft-parse", version = "0.68.1", features = ["test-suppo
 aft-shell = { path = "../aft-shell", version = "0.68.1", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
-cortexkit-role-tool-provider-conformance = "=0.15.23"
-cortexkit-role-tool-provider = { version = "=0.15.21", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.25"
+cortexkit-role-tool-provider = { version = "=0.15.23", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.3.3", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.0"
 async-trait = "0.1"

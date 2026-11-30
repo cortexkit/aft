@@ -6,7 +6,7 @@
   ],
   "files_list_envelope": {
     "causes": ["walk"],
-    "narrow": ["path"],
+    "narrow": ["path", "pattern"],
     "reason": "walk",
     "shown": 12,
     "total": {

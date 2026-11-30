@@ -50,8 +50,8 @@ fn legacy_fixtures() -> Value {
     serde_json::from_slice(&std::fs::read(legacy_fixtures_path()).unwrap()).unwrap()
 }
 
-/// PowerShell is optional; every other row remains mandatory for its preset.
-/// Selection follows the served catalog, not the test runner's PATH.
+/// PowerShell is optional and `status` is no longer an agent tool. Every
+/// remaining row must still match its archived reply byte for byte.
 fn legacy_rows_for_catalog<'a>(
     fixtures: &'a Value,
     preset: &str,
@@ -64,7 +64,7 @@ fn legacy_rows_for_catalog<'a>(
         "live {preset} catalog advertises powershell, but no pre-flip powershell baseline is available"
     );
     rows.iter()
-        .filter(|row| row["tool"] != "powershell" || powershell)
+        .filter(|row| row["tool"] != "status" && (row["tool"] != "powershell" || powershell))
         .map(|row| {
             // Windows reports a directory write as ERROR_ACCESS_DENIED rather
             // than Unix EISDIR. Pin that native error instead of normalizing it.
@@ -92,7 +92,8 @@ fn legacy_row_for_probe<'a>(
     tool: &str,
     arguments: &Value,
 ) -> &'a Value {
-    rows.iter().copied().find(|row| row["tool"] == tool && &row["arguments"] == arguments)
+    let archived_name = if tool == "patch" { "apply_patch" } else { tool };
+    rows.iter().copied().find(|row| row["tool"] == archived_name && &row["arguments"] == arguments)
         .unwrap_or_else(|| panic!("live {preset} catalog advertises {tool}, but no pre-flip legacy baseline matches arguments {arguments}"))
 }
 
@@ -343,12 +344,9 @@ fn legacy_mismatch_diagnostic_names_pointer_and_bounds_both_values() {
     assert!(legacy_mismatch_diagnostic(&expected, &expected).is_none());
 }
 
-/// Schema-valid calls that either read state or fail before mutating it. Apart
-/// from status's pinned snapshot, all responses come from real production paths,
-/// including argument validation before shell execution.
+/// Schema-valid calls that either read state or fail before mutating it.
 fn result_probes() -> Vec<CallSpec> {
     vec![
-        ("status".into(), json!({})),
         (
             "bash".into(),
             json!({"description":"Exercise the shell conformance case","command":"exit 7", "wait":true, "pty":true}),
@@ -363,7 +361,7 @@ fn result_probes() -> Vec<CallSpec> {
             json!({"path":".cortexkit", "content":"unused"}),
         ),
         ("edit".into(), json!({"path":".cortexkit"})),
-        ("apply_patch".into(), json!({"patchText":"not a patch"})),
+        ("patch".into(), json!({"patchText":"not a patch"})),
         ("grep".into(), json!({"pattern":"["})),
         (
             "glob".into(),
@@ -1561,7 +1559,7 @@ async fn s1_keyed_replay_headers_bytes_expiry_and_keyless_legacy_exclusion() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM call_ledger", [], |r| r
-            .get::<_, usize>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         1
     );
@@ -1743,7 +1741,7 @@ async fn s1_database_unavailable_refuses_keyed_read_and_shell_but_not_keyless_re
     let conn = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM call_ledger", [], |r| r
-            .get::<_, usize>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         0
     );
@@ -1833,7 +1831,7 @@ async fn s1_keyed_write_during_migration_fails_closed_then_retries_exactly_once(
     );
     drop(process);
     let conn = rusqlite::Connection::open(ledger_database(&root).await).unwrap();
-    let (rows, state): (usize, String) = conn
+    let (rows, state): (i64, String) = conn
         .query_row(
             "SELECT COUNT(*), state FROM call_ledger WHERE call_key = 'migration-write'",
             [],
@@ -1889,11 +1887,11 @@ async fn s1_untrusted_keyed_shell_without_elicitation_is_refused_at_admission() 
         })
     };
     let conn = rusqlite::Connection::open(ledger_database(&root).await).unwrap();
-    let executions: usize = conn
+    let executions: i64 = conn
         .query_row("SELECT COUNT(*) FROM bash_tasks", [], |row| row.get(0))
         .unwrap();
     assert_eq!(executions, 0);
-    let admissions: usize = conn
+    let admissions: i64 = conn
         .query_row("SELECT COUNT(*) FROM call_ledger", [], |row| row.get(0))
         .unwrap();
     assert_eq!(admissions, 0);
@@ -1967,11 +1965,11 @@ async fn s1_untrusted_keyed_shell_denial_and_elicitation_errors_never_spawn() {
         );
     }
     let conn = rusqlite::Connection::open(ledger_database(&root).await).unwrap();
-    let executions: usize = conn
+    let executions: i64 = conn
         .query_row("SELECT COUNT(*) FROM bash_tasks", [], |row| row.get(0))
         .unwrap();
     assert_eq!(executions, 0);
-    let refusals: usize = conn
+    let refusals: i64 = conn
         .query_row("SELECT COUNT(*) FROM call_ledger WHERE state = 'Settled' AND outcome = 'bash_denied_untrusted'", [], |row| row.get(0))
         .unwrap();
     assert_eq!(refusals, 3);
@@ -2163,7 +2161,7 @@ async fn s1_prepared_and_running_repeats_attach_without_second_question_or_execu
         conn.query_row(
             "SELECT COUNT(*) FROM call_ledger WHERE late_entry IS NOT NULL",
             [],
-            |r| r.get::<_, usize>(0)
+            |r| r.get::<_, i64>(0)
         )
         .unwrap(),
         1
@@ -2356,7 +2354,7 @@ async fn crash_before_dispatch(point: &str, shell: &str) {
         conn.query_row(
             "SELECT COUNT(*) FROM call_ledger WHERE seq IS NOT NULL",
             [],
-            |r| r.get::<_, usize>(0)
+            |r| r.get::<_, i64>(0)
         )
         .unwrap(),
         1
@@ -2629,7 +2627,7 @@ async fn restart_recovers_shell_once(hold_running_record: bool) {
         conn.query_row(
             "SELECT COUNT(*) FROM call_ledger WHERE late_entry IS NOT NULL",
             [],
-            |r| r.get::<_, usize>(0)
+            |r| r.get::<_, i64>(0)
         )
         .unwrap(),
         2
@@ -3631,13 +3629,7 @@ impl ToolProviderSubject for Subject {
         }))
     }
     fn quick_call(&self) -> CallSpec {
-        // The quick call's tool must be in the catalog under test, and the
-        // reader preset serves no `status`.
-        if self.preset == Some("reader") {
-            ("glob".into(), json!({"pattern": "*"}))
-        } else {
-            ("status".into(), json!({}))
-        }
+        ("glob".into(), json!({"pattern": "*"}))
     }
     /// The result probes cover every tool AFT marks read-only; the runner
     /// sends only those. One more read names a file outside the project,
@@ -4396,6 +4388,82 @@ async fn slice_a_real_module_conformance_inventory() {
     conformance_inventory(Subject::head()).await;
 }
 
+#[tokio::test]
+async fn live_patch_alias_executes_legacy_pins() {
+    let root = tempfile::tempdir().unwrap();
+    let subject = Subject::head();
+    let process = subject.spawn(root.path()).await.unwrap();
+    let route = subject
+        .route(&process, &subject.plain_stamp())
+        .await
+        .unwrap();
+    let digest = "fa62c9797e5d14436714f5630d15815d2adc1185023a3dcba3f3ed20fc9f0548";
+    for (scheme, name) in [
+        ("tp1", "apply_patch"),
+        ("tp2", "apply_patch"),
+        ("tp2", "patch"),
+    ] {
+        let path = format!("{scheme}-{name}.txt");
+        let patch =
+            format!("*** Begin Patch\n*** Add File: {path}\n+written by patch\n*** End Patch");
+        let pin = format!("{scheme}:{name}:{digest}:1");
+        let frame = route.terminal(json!({"op":"tool.call", "name":name, "schema_pin":pin, "arguments":{"patchText":patch}})).await;
+        let reply = response_json(&frame);
+        assert_eq!(frame.header.ty, FrameType::Response, "{pin}: {reply}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("project").join(path)).unwrap(),
+            "written by patch\n",
+            "{pin}: {reply}"
+        );
+    }
+    let status = route
+        .terminal(json!({"name":"status", "arguments":{}}))
+        .await;
+    assert_eq!(status.header.ty, FrameType::Error);
+    assert_eq!(response_json(&status)["code"], "unknown_tool");
+}
+
+#[tokio::test]
+async fn live_status_honors_shipped_pins_without_advertising_the_tool() {
+    let root = tempfile::tempdir().unwrap();
+    let subject = Subject::head();
+    let process = subject.spawn(root.path()).await.unwrap();
+    let route = subject
+        .route(&process, &subject.plain_stamp())
+        .await
+        .unwrap();
+    let tools = subject.served_tools.lock().unwrap().clone().unwrap();
+    assert!(tools.contains("glob"), "catalog did not load: {tools:?}");
+    assert!(!tools.contains("status"), "{tools:?}");
+
+    let digest = "99334726611ccf58a148b0814696bfa6fe08c1b2d027e946beccf5a74331c9aa";
+    for scheme in ["tp1", "tp2"] {
+        let pin = format!("{scheme}:status:{digest}:1");
+        let frame = route
+            .terminal(json!({"op":"tool.call", "name":"status", "schema_pin":pin, "arguments":{}}))
+            .await;
+        let reply = response_json(&frame);
+        assert_eq!(frame.header.ty, FrameType::Response, "{pin}: {reply}");
+        assert!(
+            reply["structuredContent"]["version"].is_string(),
+            "{pin}: {reply}"
+        );
+    }
+
+    let pin = format!("tp2:status:{digest}:1");
+    let frame = route.terminal(json!({"op":"tool.call", "name":"status", "schema_pin":pin, "arguments":{"extra":true}})).await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    assert_eq!(response_json(&frame)["code"], "invalid_request");
+    let wrong_major = format!("tp2:status:{digest}:2");
+    let frame = route
+        .terminal(
+            json!({"op":"tool.call", "name":"status", "schema_pin":wrong_major, "arguments":{}}),
+        )
+        .await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    assert_eq!(response_json(&frame)["code"], "unknown_tool");
+}
+
 /// The published conformance suite passes for every catalog preset AFT
 /// serves (head, worker, reader): each one is a complete catalog, refuses an
 /// undefined preset, and admits its own quick call and schema pins. The shell
@@ -4621,6 +4689,9 @@ fn registry_manifest_lock_fixture_equalities_and_independent_declaration() {
     );
 }
 
+#[path = "fixtures/tool_provider_catalog_platform.rs"]
+mod catalog_platform;
+
 async fn catalog_reply(route: &Route, request: Value) -> Value {
     let exchange = route
         .request(json!({"name":"tool.catalog","arguments":request}))
@@ -4653,6 +4724,27 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     .unwrap();
     let fixtures: Value =
         serde_json::from_str(include_str!("fixtures/tool_provider_catalog.json")).unwrap();
+    let platform = catalog_platform::CatalogPlatform::native();
+    let check_reply = |fixture: &str, reply: &Value| {
+        let available = reply["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "powershell");
+        let name = format!("{fixture}{}", if available { "_pwsh" } else { "_no_pwsh" });
+        let linux = &fixtures
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == name)
+            .unwrap()["reply"];
+        let expected = platform.expected(&name, linux);
+        assert!(
+            serde_json::to_vec(reply).unwrap() == serde_json::to_vec(&expected).unwrap(),
+            "{}/{name} full bytes differ",
+            std::env::consts::OS
+        );
+    };
     let request = json!({"system_text":{"preset":"broca","params":{"worker":false}}});
     let mut routes = vec![];
     for (root, harness, fixture) in [
@@ -4663,22 +4755,7 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     ] {
         let route = bind_route(&process, root, harness, fixture).await.unwrap();
         let reply = catalog_reply(&route, request.clone()).await;
-        let available = reply["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == "powershell");
-        let name = format!("{fixture}{}", if available { "_pwsh" } else { "_no_pwsh" });
-        let expected = fixtures
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == name)
-            .unwrap();
-        assert!(
-            serde_json::to_vec(&reply).unwrap() == serde_json::to_vec(&expected["reply"]).unwrap(),
-            "{name} full bytes differ"
-        );
+        check_reply(fixture, &reply);
         routes.push((route, reply));
     }
     std::fs::write(
@@ -4695,19 +4772,7 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
     ] {
         let route = bind_route(&process, &p1, harness, fixture).await.unwrap();
         let reply = catalog_reply(&route, request.clone()).await;
-        let available = reply["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == "powershell");
-        let name = format!("{fixture}{}", if available { "_pwsh" } else { "_no_pwsh" });
-        let expected = fixtures
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|f| f["name"] == name)
-            .unwrap();
-        assert_eq!(reply, expected["reply"]);
+        check_reply(fixture, &reply);
     }
     for (route, reply) in &routes {
         assert_eq!(&catalog_reply(route, request.clone()).await, reply);
@@ -4726,18 +4791,7 @@ async fn real_module_project_harness_matrix_rebind_and_restart_identity() {
         .await
         .unwrap();
     let reply = catalog_reply(&route, request).await;
-    let available = reply["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|tool| tool["name"] == "powershell");
-    let expected = fixtures
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["name"] == format!("p1_runner{}", if available { "_pwsh" } else { "_no_pwsh" }))
-        .unwrap();
-    assert_eq!(reply, expected["reply"]);
+    check_reply("p1_runner", &reply);
     assert!(
         bind_route(&restarted, &p1, "not-a-harness", "unsupported-harness")
             .await
@@ -4834,7 +4888,7 @@ async fn s1_keyed_authorization_storage_failure_answers_once_and_never_spawns() 
             !marker.exists(),
             "authorization storage failure must never spawn"
         );
-        let executions: usize = conn
+        let executions: i64 = conn
             .query_row("SELECT COUNT(*) FROM bash_tasks", [], |row| row.get(0))
             .unwrap();
         assert_eq!(executions, 0);

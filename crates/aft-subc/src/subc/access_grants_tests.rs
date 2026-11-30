@@ -1043,7 +1043,7 @@ fn grants_head_policy_tombstone_returns_no_scope_and_refuses_surviving_authority
         );
         for identity in [&head, &latest] {
             let key = scope_key(identity);
-            let retained_grants: usize = conn
+            let retained_grants: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM access_grants WHERE owner=?1 AND scope_ref=?2 AND epoch=?3",
                     rusqlite::params![key.owner, key.scope_ref, key.epoch.to_string()],

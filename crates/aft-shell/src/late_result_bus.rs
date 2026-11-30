@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 
+use aft_base::private_storage::sqlite_integer::{bind_u64, bind_usize, read_u64};
 use cortexkit_bus_client::{BusClient, BusClientOptions};
 
 use cortexkit_role_tool_provider::{
@@ -27,11 +28,14 @@ use serde::Serialize;
 
 use subc_client_rs::{ConnectionState, ConsumerOptions, SubcConsumer};
 
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 
 use crate::db::call_ledger::{Key, LATE_RESULTS_PAGE_MAX, UNACKED_RESULTS_MAX};
 
+mod connection_health;
 mod database;
+
+pub use connection_health::ConnectionHealth;
 
 #[doc(hidden)]
 pub use database::{try_ledger, LedgerDatabase};
@@ -188,6 +192,7 @@ impl Drop for Worker {
 pub fn start(
     database: Arc<dyn LedgerDatabase + Send + Sync>,
     connection: PathBuf,
+    health: ConnectionHealth,
 ) -> Option<Worker> {
     status::initialize();
     let (stop, stopped) = oneshot::channel();
@@ -204,7 +209,7 @@ pub fn start(
             };
             runtime.block_on(async {
                 tokio::select! {
-                    _ = run(database, connection, stopped) => {},
+                    _ = run(database, connection, stopped, health) => {},
                     _ = readers::sweep_cards() => {},
                 }
             });
@@ -229,6 +234,7 @@ async fn run(
     database: Arc<dyn LedgerDatabase + Send + Sync>,
     path: PathBuf,
     mut stopped: oneshot::Receiver<()>,
+    health: ConnectionHealth,
 ) {
     let mut delay = Duration::from_secs(1);
     let consumer = loop {
@@ -256,10 +262,14 @@ async fn run(
             Ordering::Relaxed,
         );
     });
-    tokio::select! {
-        _ = &mut stopped => {},
-        _ = drive(database, consumer.clone(), daemon_connected.clone()) => {},
-        _ = display::watch_reader(consumer.clone(), daemon_connected) => {},
+    {
+        let (clients, current_client) = watch::channel(None);
+        tokio::select! {
+            _ = &mut stopped => {},
+            _ = drive(database, consumer.clone(), daemon_connected.clone(), &clients) => {},
+            _ = display::watch_reader(consumer.clone(), daemon_connected) => {},
+            _ = connection_health::monitor(health, current_client) => {},
+        }
     }
     // Bound transport cleanup even if the daemon or NATS stopped responding.
     let _ = tokio::time::timeout(IO_TIMEOUT, consumer.close()).await;
@@ -271,6 +281,7 @@ async fn drive(
     database: Arc<dyn LedgerDatabase + Send + Sync>,
     consumer: Arc<SubcConsumer>,
     daemon_connected: Arc<AtomicBool>,
+    clients: &watch::Sender<Option<Arc<BusClient>>>,
 ) {
     let mut state = DeliveryState::default();
     let mut bus = None;
@@ -289,6 +300,7 @@ async fn drive(
             client.connection_changes().has_changed().is_err()
         }) {
             services = None;
+            clients.send_replace(None);
             bus = None;
         }
         if bus.is_none() {
@@ -297,7 +309,9 @@ async fn drive(
                 .await
             {
                 Ok(Ok(client)) => {
-                    bus = Some(Arc::new(client));
+                    let client = Arc::new(client);
+                    clients.send_replace(Some(client.clone()));
+                    bus = Some(client);
                     delay = Duration::from_secs(1);
                 }
                 Ok(Err(error)) => {
@@ -322,7 +336,6 @@ async fn drive(
         } else if services.is_none() {
             services = Some(readers::Services::start(Arc::clone(client)));
         }
-        HEALTH.lock().connected = connected;
         display::publish_one(client.as_ref(), hooks()).await;
         let mut publisher = RealPublisher(client);
         let due = state.due();
@@ -524,7 +537,7 @@ fn scan(conn: &Connection, after: Cursor, capacity: usize) -> rusqlite::Result<B
     // The existing (state, settled_at) index also orders equal timestamps by
     // rowid. LIMIT bounds rows before collecting, not after a whole-ledger walk.
     let mut stmt = conn.prepare(LIVE_SCAN_SQL)?;
-    let mut rows = stmt.query(params![after.settled_at, after.rowid, limit])?;
+    let mut rows = stmt.query(params![after.settled_at, after.rowid, bind_usize(limit)?])?;
     let mut batch = Batch {
         position: Position::Live(after),
         high_water: after,
@@ -569,7 +582,7 @@ fn replay(
     // non-terminal call_ledger_updates keep dedup rows with a NULL entry.
     // through_seq and acked are checked too, so retained ack markers never wake.
     let current = if seq == 0 {
-        conn.query_row("SELECT custodian,through_seq FROM call_ledger_ack WHERE custodian>?1 AND custodian>='reserved:' AND custodian<'reserved;' ORDER BY custodian LIMIT 1", [reader], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))).optional()?
+        conn.query_row("SELECT custodian,through_seq FROM call_ledger_ack WHERE custodian>?1 AND custodian>='reserved:' AND custodian<'reserved;' ORDER BY custodian LIMIT 1", [reader], |row| Ok((row.get::<_, String>(0)?, read_u64(row, 1)?))).optional()?
     } else {
         Some((reader.to_owned(), seq))
     };
@@ -582,15 +595,15 @@ fn replay(
     let mut stmt = conn.prepare("SELECT rowid,settled_at,seq,custodian,carrier,call_key,event_id,outcome FROM call_ledger WHERE custodian=?1 AND seq>?2 AND first_reply_held=1 AND late_entry IS NOT NULL AND acked=0 AND (settled_at,rowid)<=(?3,?4) ORDER BY seq LIMIT ?5")?;
     let mut rows = stmt.query(params![
         reader,
-        seq,
+        bind_u64(seq)?,
         boundary.settled_at,
         boundary.rowid,
-        limit
+        bind_usize(limit)?
     ])?;
     let mut last = seq;
     while let Some(row) = rows.next()? {
         batch.visited += 1;
-        last = row.get(2)?;
+        last = read_u64(row, 2)?;
         if let Some(notice) = notice(row)? {
             batch.notices.push(notice);
         }
@@ -803,7 +816,6 @@ impl BusHealth {
         if self.warned.insert(code) {
             log::warn!("bus failure: {code}");
         }
-        self.connected = false;
         self.publish_failures = self.publish_failures.saturating_add(1);
         self.last_error = Some(code);
     }

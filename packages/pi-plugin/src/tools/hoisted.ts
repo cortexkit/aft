@@ -163,8 +163,6 @@ interface RenderContextLike {
   isError: boolean;
 }
 
-type SearchPathArgSplit = { paths: string[]; missing: string[] };
-
 function containsPath(parent: string, child: string): boolean {
   const rel = relative(parent, child);
   return !relativePathEscapesRoot(rel);
@@ -202,50 +200,29 @@ async function searchPathExists(cwd: string, target: string): Promise<boolean> {
   }
 }
 
-async function splitSearchPathArg(cwd: string, raw: string): Promise<SearchPathArgSplit> {
+async function splitSearchPathArg(cwd: string, raw: string): Promise<string[]> {
   if ((await searchPathExists(cwd, raw)) || !/\s/.test(raw)) {
-    return { paths: [raw], missing: [] };
+    return [raw];
   }
 
   const fragments = raw.trim().split(/\s+/).filter(Boolean);
   if (fragments.length < 2) {
-    return { paths: [raw], missing: [] };
+    return [raw];
   }
 
-  const existing: string[] = [];
-  const missing: string[] = [];
   for (const fragment of fragments) {
     if (await searchPathExists(cwd, fragment)) {
-      existing.push(fragment);
-    } else {
-      missing.push(fragment);
+      return fragments;
     }
   }
+  return [raw];
+}
 
-  if (existing.length === 0) {
-    return { paths: [raw], missing: [] };
+async function bridgeSearchPathArg(cwd: string, paths: string[]): Promise<string[]> {
+  if (paths.length === 1) {
+    return [await resolvePathArg(cwd, paths[0])];
   }
-
-  return { paths: fragments, missing };
-}
-
-async function bridgeSearchPathArg(cwd: string, split: SearchPathArgSplit): Promise<string[]> {
-  if (split.paths.length === 1 && split.missing.length === 0) {
-    return [await resolvePathArg(cwd, split.paths[0])];
-  }
-  return split.paths.map((target) => absoluteSearchPath(cwd, target));
-}
-
-function formatSkippedSearchPaths(missing: string[]): string | undefined {
-  if (missing.length === 0) return undefined;
-  const noun = missing.length === 1 ? "path" : "paths";
-  return `Skipped ${missing.length} ${noun} not found: ${missing.join(", ")}`;
-}
-
-function appendSkippedSearchPaths(text: string, missing: string[]): string {
-  const note = formatSkippedSearchPaths(missing);
-  if (!note) return text;
-  return text.length > 0 ? `${text}\n\n${note}` : note;
+  return paths.map((target) => absoluteSearchPath(cwd, target));
 }
 
 /**
@@ -1009,12 +986,9 @@ export function registerHoistedTools(
           const req: Record<string, unknown> = { pattern: params.pattern };
           const omp = params[OMP_FILESYSTEM_GREP];
           const path = omp?.path ?? params.path;
-          let pathSplit: SearchPathArgSplit | undefined;
           if (path) {
-            pathSplit = Array.isArray(path)
-              ? { paths: path, missing: [] }
-              : await splitSearchPathArg(extCtx.cwd, path);
-            for (const target of pathSplit.paths) {
+            const targets = Array.isArray(path) ? path : await splitSearchPathArg(extCtx.cwd, path);
+            for (const target of targets) {
               await assertExternalReadPermission(
                 ctx,
                 extCtx,
@@ -1024,7 +998,7 @@ export function registerHoistedTools(
             }
             req.path = Array.isArray(path)
               ? await Promise.all(path.map((target) => resolvePathArg(extCtx.cwd, target)))
-              : await bridgeSearchPathArg(extCtx.cwd, pathSplit);
+              : await bridgeSearchPathArg(extCtx.cwd, targets);
           }
           if (omp?.case !== undefined) req.case_sensitive = omp.case;
           if (params.include) req.include = params.include;
@@ -1034,14 +1008,7 @@ export function registerHoistedTools(
           if (response.success === false) {
             throw new Error(response.text || response.message || "grep failed");
           }
-          if (pathSplit && pathSplit.missing.length > 0) {
-            response.complete = false;
-          }
-          const text = appendSkippedSearchPaths(
-            (response.text as string | undefined) ?? "",
-            pathSplit?.missing ?? [],
-          );
-          return textResult(text, response);
+          return textResult((response.text as string | undefined) ?? "", response);
         },
       }),
     );

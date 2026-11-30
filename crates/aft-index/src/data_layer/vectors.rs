@@ -242,6 +242,9 @@ fn kind_code(kind: &SymbolKind) -> u8 {
         SymbolKind::Variable => 8,
         SymbolKind::Heading => 9,
         SymbolKind::FileSummary => 10,
+        SymbolKind::Macro => {
+            unreachable!("navigation-only macro cannot be stored as a search chunk")
+        }
     }
 }
 

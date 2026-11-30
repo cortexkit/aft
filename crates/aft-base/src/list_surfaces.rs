@@ -4,6 +4,7 @@ pub mod bash;
 pub mod call_tree;
 pub mod callers;
 pub mod callgraph;
+pub mod conflicts;
 pub mod glob;
 pub mod grep;
 pub mod impact;
@@ -336,11 +337,24 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
     },
     SurfaceEntry {
         requires: None,
+        command: "conflicts",
+        mode: "",
+        list_id: "payload.lines",
+        unit: Unit::Lines,
+        narrow: &["path"],
+        reasons: &[ReasonEntry {
+            reason: Reason::Budget,
+            kind: ReasonKind::Selecting,
+            predicate_name: "MAX_DISPLAY_CONFLICT_BYTES, render_conflicts, select_conflict_lines",
+        }],
+    },
+    SurfaceEntry {
+        requires: None,
         command: "glob",
         mode: "",
         list_id: "payload.files",
         unit: Unit::Files,
-        narrow: &["path"],
+        narrow: glob::GLOB_NARROW,
         reasons: &[
             ReasonEntry {
                 reason: Reason::TimeLimit,
@@ -359,7 +373,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
             ReasonEntry {
                 reason: Reason::Cap,
                 kind: ReasonKind::Selecting,
-                predicate_name: "DEFAULT_MAX_RESULTS, MAX_DIRECTORY_SECTIONS, MAX_DISPLAY_DIRECTORIES, MAX_DISPLAY_FILES_PER_DIRECTORY, handle_glob, handle_glob_inner, bounded_indexed_glob, presence_stat_budget, account_for_unretained_glob_candidates, format_glob_text, format_glob_output, format_glob_selected, rendered_glob_file_count",
+                predicate_name: "DEFAULT_MAX_RESULTS, LIST_BODY_BYTES, handle_glob, handle_glob_inner, bounded_indexed_glob, presence_stat_budget, account_for_unretained_glob_candidates, format_glob_text, format_glob_output, format_glob_selected, rendered_glob_file_count",
             },
         ],
     },
@@ -839,6 +853,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "collect_mutation_paths",
         location_or_primitive: "budget.exhausted()",
         reason: "bounded internal mutation-index discovery, not a response list; ignored directories are pruned, examined counts are logged, and unfinished work schedules a background corpus replacement with the index marked not ready",
+    },
+    ExclusionEntry {
+        file: "bash_background/remote/worktree_inputs.rs",
+        enclosing_item: "select",
+        location_or_primitive: "IGNORED_FILES_MAX_COUNT and IGNORED_FILES_MAX_BYTES",
+        reason: "bounds the files named in the runner request, not a response list; the run report names skipped files with the reason",
     },
     ExclusionEntry {
         file: "backup.rs",

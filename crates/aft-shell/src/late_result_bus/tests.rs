@@ -408,6 +408,17 @@ async fn late_result_bus_running_hold_wakes_when_task_already_finished() {
 }
 
 #[test]
+fn fleet_health_publish_failure_does_not_disconnect() {
+    let mut health = BusHealth {
+        connected: true,
+        ..Default::default()
+    };
+    health.record_failure("bus_publish");
+    assert_eq!(health.publish_failures, 1);
+    assert!(health.connected, "a failed publish is not a disconnect");
+}
+
+#[test]
 fn late_result_bus_busy_ledger_counts_only_a_scan_deferral() {
     let (_dir, conn) = database();
     let db = std::sync::Mutex::new(conn);
@@ -430,7 +441,6 @@ fn late_result_bus_busy_ledger_counts_only_a_scan_deferral() {
     assert_eq!(health.scan_deferrals, 2);
     assert_eq!(health.publish_failures, 1);
     assert_eq!(health.last_error, Some("bus_publish_timeout"));
-    assert!(!health.connected);
 }
 
 #[tokio::test]
@@ -603,7 +613,7 @@ async fn late_result_bus_hint_visits_only_new_rows_after_fifty_thousand_settleme
     .unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM call_ledger", [], |row| row
-            .get::<_, usize>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         50_000
     );
@@ -820,7 +830,9 @@ fn late_result_bus_live_scan_uses_existing_retention_index() {
     let plan: Vec<String> = conn
         .prepare(&format!("EXPLAIN QUERY PLAN {LIVE_SCAN_SQL}"))
         .unwrap()
-        .query_map(params![10_000, 1, SCAN_BATCH], |row| row.get(3))
+        .query_map(params![10_000, 1, bind_usize(SCAN_BATCH).unwrap()], |row| {
+            row.get(3)
+        })
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();

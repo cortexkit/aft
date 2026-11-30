@@ -1,0 +1,97 @@
+{
+  "$schema": "../../harness/registration.schema.json",
+  "schema_version": 1,
+  "tool": "conflicts",
+  "scenarios": [
+    {
+      "schema_version": 1,
+      "id": "conflicts/T6/conflicts-payload-lines/complete",
+      "tool": "conflicts",
+      "trajectory": "T6",
+      "execution": "standalone",
+      "auto": true,
+      "prompt": "Read the small conflict in the fixture directory.",
+      "fixture": "./fixture",
+      "turns": [
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "conflicts-lines-complete",
+                "name": "aft_conflicts",
+                "arguments": { "path": "conflicts" },
+                "non_mutating_evidence": { "reason": "conflicts only observes fixture state" }
+              }
+            ]
+          }
+        },
+        { "label": "finish", "response": { "kind": "text", "content": "done" } }
+      ],
+      "expected_turns": ["call-tool", "finish"],
+      "compare_call_id": "conflicts-lines-complete",
+      "comparison": {
+        "mode": "shape",
+        "rules": [
+          { "kind": "field", "field": "summary", "pattern": "^(?<value>1 file, 1 conflict)\\n[\\s\\S]+$", "min_lines": 2, "max_lines": 200 }
+        ],
+        "expected": { "summary": "1 file, 1 conflict" }
+      },
+      "metadata": {
+        "t6": {
+          "surface_id": "conflicts..payload.lines",
+          "owner": "conflicts",
+          "call_id": "conflicts-lines-complete",
+          "fixture": "complete"
+        }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "conflicts/T6/conflicts-payload-lines/incomplete",
+      "tool": "conflicts",
+      "trajectory": "T6",
+      "execution": "standalone",
+      "auto": true,
+      "prompt": "Read the conflicts in the fixture directory whose lines exceed the display budget.",
+      "fixture": "./fixture",
+      "turns": [
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "conflicts-lines-incomplete",
+                "name": "aft_conflicts",
+                "arguments": { "path": "conflicts" },
+                "non_mutating_evidence": { "reason": "conflicts only observes fixture state" }
+              }
+            ]
+          }
+        },
+        { "label": "finish", "response": { "kind": "text", "content": "done" } }
+      ],
+      "expected_turns": ["call-tool", "finish"],
+      "compare_call_id": "conflicts-lines-incomplete",
+      "comparison": {
+        "mode": "shape",
+        "rules": [
+          { "kind": "field", "field": "summary", "pattern": "^(?<value>6 files, 6 conflicts)\\n[\\s\\S]+$", "min_lines": 2, "max_lines": 200 }
+        ],
+        "expected": { "summary": "6 files, 6 conflicts" }
+      },
+      "metadata": {
+        "t6": {
+          "surface_id": "conflicts..payload.lines",
+          "owner": "conflicts",
+          "call_id": "conflicts-lines-incomplete",
+          "fixture": "incomplete",
+          "triggered_reason": "budget",
+          "expected_trailer": "shown 46 of 114 lines (budget) · narrow: path"
+        }
+      }
+    }
+  ]
+}

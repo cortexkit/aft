@@ -17,6 +17,7 @@ impl PausedReattachClock {
         let (resets, _) = tokio::sync::watch::channel(0);
         let (waits, _) = tokio::sync::watch::channel(0);
         let clock = Arc::new(ReattachClock {
+            wall_epoch_ms: unix_millis(),
             ticks,
             resets,
             waits,
@@ -1260,7 +1261,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
     metadata.status = BgTaskStatus::Running;
     metadata.execution_note = Some("ran remotely on ck-motor".into());
     metadata.remote = Some(RemoteTask {
-        copy_warning: Default::default(),
+        capture_notes: Default::default(),
         submission: None,
         accepted_platform: None,
         explicit_runon: false,
@@ -1282,6 +1283,9 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         unknown_len: 0,
         output_limit_dropped_bytes: 0,
         cancel_requested: false,
+        admission_deadline_ms: None,
+        kill_deadline_ms: None,
+        host_connect_seen: false,
         cancel_pending: false,
         owner_pause_cancel: None,
         terminal: None,

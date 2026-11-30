@@ -5,6 +5,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+pub mod sqlite_integer;
+
 #[cfg(unix)]
 pub const DIR_MODE: u32 = 0o700;
 #[cfg(unix)]

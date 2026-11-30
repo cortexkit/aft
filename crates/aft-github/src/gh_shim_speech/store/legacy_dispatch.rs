@@ -1,4 +1,5 @@
 use super::*;
+use aft_base::private_storage::sqlite_integer::read_u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LegacyDispatchStatus {
@@ -117,7 +118,7 @@ impl Store {
     pub fn pending_legacy_for_identity(&self, session: &str, task: &str) -> Result<u64, Refusal> {
         let conn = self.connect()?;
         conn.query_row("SELECT COUNT(*) FROM gh_speech_legacy_dispatch d JOIN gh_speech_authorities a ON a.incarnation=d.incarnation WHERE a.session_id=?1 AND a.task_id=?2 AND d.state='queued'",
-            params![session,task], |row| row.get(0)).map_err(db_error)
+            params![session,task], |row| read_u64(row, 0)).map_err(db_error)
     }
 }
 
@@ -134,7 +135,7 @@ impl Store {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Vec<u8>>(1)?,
-                    row.get::<_, u64>(2)?,
+                    read_u64(row, 2)?,
                 ))
             })
             .map_err(db_error)?;

@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
+mod render;
+use render::{render_conflicts, FileSection};
+
 /// Number of context lines to show before and after each conflict block.
 const CONTEXT_LINES: usize = 3;
 
@@ -80,13 +83,14 @@ fn sweep_scope(toplevel: &Path, base_path: &Path, project_root: &Path) -> Result
     };
     let toplevel = canonicalize(toplevel)?;
     let project_root = canonicalize(project_root)?;
+    let base_path = canonicalize(base_path)?;
+    // An explicit path can narrow the sweep without lifting the project boundary.
     if let Ok(relative) = project_root.strip_prefix(&toplevel) {
-        return Ok(relative.to_path_buf());
+        if !base_path.starts_with(&project_root) {
+            return Ok(relative.to_path_buf());
+        }
     }
-    if toplevel.starts_with(&project_root) {
-        return Ok(PathBuf::new());
-    }
-    canonicalize(base_path)?
+    base_path
         .strip_prefix(&toplevel)
         .map(Path::to_path_buf)
         .map_err(|_| "not a git repository".to_string())
@@ -212,61 +216,6 @@ fn find_conflict_regions(content: &str) -> Vec<ConflictRegion> {
     regions
 }
 
-/// Format conflict regions for a single file with line-numbered content and context.
-fn format_file_conflicts(
-    file_path: &str,
-    content: &str,
-    regions: &[ConflictRegion],
-    context_lines: usize,
-) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let total_lines = lines.len();
-    let mut out = String::new();
-
-    // File header
-    let conflict_word = if regions.len() == 1 {
-        "conflict"
-    } else {
-        "conflicts"
-    };
-    out.push_str(&format!(
-        "── {} [{} {}] ──\n",
-        file_path,
-        regions.len(),
-        conflict_word,
-    ));
-
-    let mut last_printed_line = 0usize;
-    for (i, region) in regions.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-
-        // Calculate context window (clamp to file bounds)
-        let calculated_ctx_start = if region.start_line > context_lines {
-            region.start_line - context_lines
-        } else {
-            1
-        };
-        let ctx_start = std::cmp::max(calculated_ctx_start, last_printed_line + 1);
-        let ctx_end = std::cmp::min(region.end_line + context_lines, total_lines);
-
-        if ctx_start > ctx_end {
-            continue;
-        }
-
-        // Output lines with line numbers (matching `read` format)
-        for line_num in ctx_start..=ctx_end {
-            let line_content = lines.get(line_num - 1).unwrap_or(&"");
-            // Right-align line numbers to match read output
-            out.push_str(&format!("{:>4}: {}\n", line_num, line_content));
-        }
-        last_printed_line = ctx_end;
-    }
-
-    out
-}
-
 /// Handle a `git_conflicts` request.
 ///
 /// No params required. Auto-discovers conflicted files via git and returns
@@ -358,7 +307,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
         return Response::success(&req.id, data);
     }
 
-    let mut output = String::new();
+    let mut sections = Vec::new();
     let mut total_conflicts = 0;
     let mut files_with_conflicts = 0;
     let mut skipped_files = Vec::new();
@@ -377,7 +326,9 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
             Err(e) => {
                 // Keep the existing diagnostic in the text while also exposing
                 // index-unmerged read failures as a structured partial result.
-                output.push_str(&format!("── {} [error: {}] ──\n\n", display_path, e));
+                sections.push(FileSection::diagnostic(format!(
+                    "── {display_path} [error: {e}] ──"
+                )));
                 if unmerged_files.contains(file_path) {
                     skipped_files.push(serde_json::json!({
                         "file": display_path,
@@ -394,20 +345,21 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
         if regions.is_empty() {
             // File is in unmerged state but has no conflict markers
             // (could be a deleted-vs-modified conflict)
-            output.push_str(&format!(
-                "── {} [unmerged — no conflict markers found] ──\n\n",
-                display_path
-            ));
+            sections.push(FileSection::diagnostic(format!(
+                "── {display_path} [unmerged — no conflict markers found] ──"
+            )));
             continue;
         }
 
         total_conflicts += regions.len();
         files_with_conflicts += 1;
 
-        // Use the raw path before rendering it because rendering can lossy-convert pathname bytes.
-        let formatted = format_file_conflicts(&display_path, &content, &regions, context_lines);
-        output.push_str(&formatted);
-        output.push('\n');
+        sections.push(FileSection::from_regions(
+            &display_path,
+            &content,
+            &regions,
+            context_lines,
+        ));
     }
 
     // Put incomplete-scan warnings in the first line so readers and automated tools
@@ -447,7 +399,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
         checked_root,
     );
 
-    let text = format!("{}{}", header, output.trim_end());
+    let (text, envelope) = render_conflicts(&header, sections);
 
     let mut data = serde_json::json!({
         "text": text,
@@ -457,6 +409,12 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
         "checked_root": checked_root,
     });
     if let Some(data) = data.as_object_mut() {
+        if let Some(envelope) = envelope {
+            data.insert(
+                "lines_list_envelope".to_string(),
+                serde_json::json!(envelope),
+            );
+        }
         if !skipped_files.is_empty() {
             data.insert("complete".to_string(), serde_json::json!(false));
             data.insert(
@@ -481,6 +439,24 @@ mod tests {
     use crate::config::Config;
     use crate::context::default_language_provider_factory;
     use crate::protocol::RawRequest;
+
+    fn format_file_conflicts(
+        path: &str,
+        content: &str,
+        regions: &[ConflictRegion],
+        context_lines: usize,
+    ) -> String {
+        render_conflicts(
+            "",
+            vec![FileSection::from_regions(
+                path,
+                content,
+                regions,
+                context_lines,
+            )],
+        )
+        .0
+    }
 
     /// With a relative PATH entry, `git` must still be found relative to the
     /// project folder, where this probe has always started its child.

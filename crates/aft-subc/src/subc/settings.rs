@@ -36,7 +36,7 @@ pub(super) fn select_for_bind<'a>(
 }
 pub(super) use startup::{
     initialize_storage, initialize_task_cleanup, legacy_catalog, negotiate, wait_for_first_view,
-    LegacySettings,
+    LegacySettings, PROJECT_SETTINGS_CAPABILITY,
 };
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(5);

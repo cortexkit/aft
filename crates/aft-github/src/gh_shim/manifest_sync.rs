@@ -626,6 +626,11 @@ pub struct Worker {
 static ATTACHED_WORKER: Mutex<Weak<Worker>> = Mutex::new(Weak::new());
 
 impl Worker {
+    #[doc(hidden)]
+    pub fn is_active(&self) -> bool {
+        self.activated.load(Ordering::Acquire)
+    }
+
     pub fn activate(&self) {
         if !self.activated.swap(true, Ordering::AcqRel) {
             note_enabled_route();

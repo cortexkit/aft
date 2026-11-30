@@ -304,7 +304,11 @@ impl Service {
             .map(|stamp| self.scopes.begin_work(stamp))
             .unwrap_or_default();
         let received_at = ledger::now_ms();
-        let tool = body.get("name").and_then(Value::as_str).map(str::to_owned);
+        let tool = body
+            .get("name")
+            .and_then(Value::as_str)
+            .map(dispatch::public_name)
+            .map(str::to_owned);
         // Start the insert at ingress so a connection teardown that drops the
         // response job cannot erase an already received call from the audit.
         let insert = {
@@ -533,9 +537,7 @@ impl Edge {
                 let ctx = ctx.ok_or_else(not_working)?;
                 let pin = remote_pins::parse(&request)?;
                 let preset = CatalogPreset::parse("preset", request.preset.as_deref())?;
-                if dispatch::operation(&request.name).is_none() || !remote_pins::preset_serves(preset, &request.name) {
-                    return Err(tool_unavailable());
-                }
+                let (operation, _) = preset_operation(preset, &request.name).ok_or_else(tool_unavailable)?;
                 binding.check_transport(preset)?;
                 remote_pins::validate(&request, &pin)?;
                 let call_key = request.call_key.clone().filter(|key| !key.is_empty()).ok_or_else(|| {
@@ -544,7 +546,7 @@ impl Edge {
                 let key = ledger::Key { carrier, call_key };
                 let digest = composition_digest(&json!({"name":request.name, "schema_pin":request.schema_pin, "arguments":request.arguments}))
                     .map_err(|error| errors::invalid_request("arguments", error.to_string()))?;
-                let (tool, preflight) = if dispatch::operation(&request.name).is_some_and(|(op, _)| op == "bash") {
+                let (tool, preflight) = if operation == "bash" {
                     if !trackable {
                         return Err(admission_refusal());
                     }

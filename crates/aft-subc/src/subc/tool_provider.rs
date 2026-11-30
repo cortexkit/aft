@@ -13,7 +13,7 @@ use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::{
     call::check_versioned_call,
     catalog::{
-        check_model_param, composition_digest, schema_digest, session_capabilities,
+        check_model_param, composition_digest, schema_digest, select_tools, session_capabilities,
         system_text_digest, CatalogAnswer, CatalogRequest, CatalogTool, Reply, SystemTextAnswer,
     },
     describe::{Major, RoleDescribe},
@@ -223,6 +223,7 @@ pub(super) fn describe() -> Value {
         .with_capabilities(vec![
             "tool-catalog-confine/v1".into(),
             cortexkit_role_tool_provider::CATALOG_MODEL.into(),
+            cortexkit_role_tool_provider::CATALOG_TOOLS.into(),
             "tool-views/v1".into(),
             cortexkit_role_tool_provider::SYSTEM_TEXT_FACTS_V1.into(),
             SESSION_NOTICES.into(),
@@ -235,13 +236,12 @@ pub(super) fn describe() -> Value {
 // Each tool has explicit tags and result permissions: read and bash prohibit
 // replacement of line-addressed output, while powershell permits replacement.
 pub(super) const METADATA: &[(&str, &str, bool)] = &[
-    ("status", "", false),
     ("bash", "shell.exec/v1", true),
     ("powershell", "shell.exec/v1", false),
     ("read", "code.read/v1", true),
     ("write", "code.edit/v1", false),
     ("edit", "code.edit/v1", false),
-    ("apply_patch", "code.edit/v1", false),
+    ("patch", "code.edit/v1", false),
     ("grep", "code.search/v1", false),
     ("glob", "code.search/v1", false),
     ("search", "code.search/v1", false),
@@ -634,7 +634,7 @@ fn catalog_entry(
 }
 
 /// The entries a runner head is served in place of, or beside, the `head`
-/// preset's own (see [`runner_head_keeps`] for what marks a runner head).
+/// preset's own when its catalog request names a model.
 /// Like the preset tables they are fixed at build time, so their digests and
 /// validators never need request-scoped rebuilding.
 struct RunnerHeadTools {
@@ -735,7 +735,7 @@ pub(super) fn catalog_for_session_with(
         false,
         head,
     )
-    .map(|(answer, _)| answer)
+    .map(|rendered| rendered.answer)
 }
 
 #[cfg(test)]
@@ -794,14 +794,11 @@ pub(super) fn validate_catalog_request_with_default(
         Some(preset) => CatalogPreset::parse("preset", Some(preset))?,
         None => default,
     };
-    // `model` is the one parameter this validator accepts: AFT advertises
-    // `tool-catalog-model/v1`, and a `head` catalog picks its edit tools by
-    // it (see `runner_head_keeps`). A malformed selector is refused by name.
     check_model_param(&request.params)?;
-    if let Some((key, _)) = request
+    if let Some(key) = request
         .params
-        .iter()
-        .find(|(key, _)| key.as_str() != "model")
+        .keys()
+        .find(|key| !matches!(key.as_str(), "model" | "tools"))
     {
         return Err(errors::invalid_request(
             &format!("params.{key}"),
@@ -861,7 +858,7 @@ pub(super) fn catalog_for_request(
         false,
         HeadSettings::from_config(&crate::config::Config::default()),
     )
-    .map(|(answer, _)| answer)
+    .map(|rendered| rendered.answer)
 }
 
 #[cfg(test)]
@@ -884,7 +881,13 @@ pub(super) fn catalog_for_confined_request(
         true,
         HeadSettings::from_config(&crate::config::Config::default()),
     )
-    .map(|(answer, _)| answer)
+    .map(|rendered| rendered.answer)
+}
+
+pub(super) struct RenderedCatalog {
+    pub(super) answer: Value,
+    pub(super) registration: Option<RegistrationRequest>,
+    pub(super) bash_in_catalog: bool,
 }
 
 /// Render a project route's catalog under that project's `head` settings,
@@ -900,7 +903,7 @@ pub(super) fn catalog_for_route(
     worker_wait_max_ms: u64,
     confined: bool,
     head: HeadSettings,
-) -> Result<(Value, Option<RegistrationRequest>), ErrorBody> {
+) -> Result<RenderedCatalog, ErrorBody> {
     render_catalog(
         request,
         preset,
@@ -938,7 +941,7 @@ pub(super) fn catalog_for_rich_ui_request(
             head,
         },
     )
-    .map(|(answer, _)| answer)
+    .map(|rendered| rendered.answer)
 }
 
 /// How a generated description spells a reference to another AFT tool. The
@@ -1056,7 +1059,15 @@ fn tool_references(text: &str, served: &[String]) -> Vec<ToolReference> {
 /// Whether the served name `served` is the catalog tool `bare` under the name
 /// the plugins register it as (`ast_grep_search` for `ast_search`).
 fn same_tool(served: &str, bare: &str) -> bool {
-    crate::tool_gate::canonical_tool_name(bare).is_some_and(|canonical| canonical == served)
+    runner_tool_name(bare) == served
+}
+
+fn runner_tool_name(name: &str) -> &str {
+    // The configuration key still names OpenCode 1's slot.
+    if name == "patch" {
+        return name;
+    }
+    crate::tool_gate::canonical_tool_name(name).unwrap_or(name)
 }
 
 fn names_absent_tool(text: &str, served: &[String]) -> bool {
@@ -1251,6 +1262,7 @@ fn rename_served_tools(text: &str, served: &[String]) -> String {
     out
 }
 
+#[derive(Clone, Copy)]
 struct RenderOptions {
     confined: bool,
     rich_ui: bool,
@@ -1258,14 +1270,14 @@ struct RenderOptions {
     head: HeadSettings,
 }
 
-/// Whether a model gets `apply_patch` in place of `edit` and `write`.
+/// Whether a model gets `patch` in place of `edit` and `write`.
 ///
 /// This is the rule OpenCode's host uses to choose its edit tools (`usePatch`
 /// in OpenCode's `packages/opencode/src/tool/registry.ts`): the model id
 /// contains `gpt-` and contains neither `oss` nor `gpt-4`. It is applied here
 /// without regard to case, so a runner head and an OpenCode head on the same
 /// model are offered the same edit tools.
-pub(crate) fn model_uses_apply_patch(model_id: &str) -> bool {
+pub(crate) fn model_uses_patch(model_id: &str) -> bool {
     let id = model_id.to_ascii_lowercase();
     id.contains("gpt-") && !id.contains("oss") && !id.contains("gpt-4")
 }
@@ -1276,24 +1288,11 @@ fn requested_model_id(request: &CatalogRequest) -> Option<&str> {
     request.params.get("model")?.get("model")?.as_str()
 }
 
-/// Whether a runner head's `head` catalog keeps `name`.
-///
-/// The model in the request is what marks a runner head. The OpenCode and Pi
-/// plugin heads never fetch this catalog (they register their own tools and
-/// only send calls), and Prefrontal core sends `params.model` only when it
-/// fetches the catalog for a runner head, never on a capability-filter
-/// request. A runner head gets the same AFT tools as an OpenCode head on the
-/// same model and settings: one edit-tool family, chosen by
-/// [`model_uses_apply_patch`]; no `status` tool, which the OpenCode plugin
-/// does not register; `bash_watch` while background bash is on; the hashline
-/// `edit` in hashline edit mode; and every tool under the name the plugin
-/// registers it as ([`crate::tool_gate::canonical_tool_name`]). A request
-/// without a model (an older core, a read-only display route) keeps every
-/// tool and name, as before.
-fn runner_head_keeps(name: &str, uses_patch: bool) -> bool {
+/// A catalog with a model offers only one editing family. A model-less
+/// catalog keeps both families so older callers can still choose either one.
+fn model_keeps(name: &str, uses_patch: bool) -> bool {
     match name {
-        "status" => false,
-        "apply_patch" => uses_patch,
+        "patch" => uses_patch,
         "edit" | "write" => !uses_patch,
         _ => true,
     }
@@ -1347,7 +1346,39 @@ fn render_catalog(
     offers: (bool, bool),
     worker_wait_max_ms: u64,
     options: RenderOptions,
-) -> Result<(Value, Option<RegistrationRequest>), ErrorBody> {
+) -> Result<RenderedCatalog, ErrorBody> {
+    let digest_only = request.digest_only == Some(true);
+    let (answer, registration) = render_catalog_answer(
+        request,
+        preset,
+        disabled,
+        powershell_available,
+        offers,
+        worker_wait_max_ms,
+        options,
+    )?;
+    let bash_in_catalog = answer.tools.iter().any(|tool| tool.name == "bash");
+    let answer = if digest_only {
+        json!({"generation": answer.generation, "catalog_digest": answer.catalog_digest})
+    } else {
+        serde_json::to_value(answer).expect("catalog is JSON")
+    };
+    Ok(RenderedCatalog {
+        answer,
+        registration,
+        bash_in_catalog,
+    })
+}
+
+fn render_catalog_answer(
+    request: CatalogRequest,
+    preset: CatalogPreset,
+    disabled: &[String],
+    powershell_available: bool,
+    offers: (bool, bool),
+    worker_wait_max_ms: u64,
+    options: RenderOptions,
+) -> Result<(CatalogAnswer, Option<RegistrationRequest>), ErrorBody> {
     #[cfg(test)]
     CATALOG_RENDERS.set(CATALOG_RENDERS.get() + 1);
     let (runon, revision_reads) = offers;
@@ -1358,14 +1389,16 @@ fn render_catalog(
         runon,
         revision_reads,
     ));
-    // For a runner head, whether its model gets `apply_patch`.
-    let runner_head = (preset == CatalogPreset::Head)
-        .then(|| requested_model_id(&request).map(model_uses_apply_patch))
-        .flatten();
-    if let Some(uses_patch) = runner_head {
+    let model = requested_model_id(&request);
+    if let Some(model) = model {
+        let uses_patch = model_uses_patch(model);
         answer
             .tools
-            .retain(|tool| runner_head_keeps(&tool.name, uses_patch));
+            .retain(|tool| model_keeps(&tool.name, uses_patch));
+    }
+    // Only model-aware heads follow OpenCode's naming and shell/edit settings.
+    let runner_head = model.filter(|_| preset == CatalogPreset::Head);
+    if runner_head.is_some() {
         // As in the worker preset, `bash_watch` waits on the task ids `bash`
         // hands back, so it sits beside `bash_status` and is served only where
         // its own disable key and `bash` both leave it reachable.
@@ -1408,8 +1441,9 @@ fn render_catalog(
             .tools
             .retain(|tool| super::carrier_read_only::allowed(&tool.name));
         for tool in &mut answer.tools {
-            if let Some(canonical) = crate::tool_gate::canonical_tool_name(&tool.name) {
-                tool.name = canonical.into();
+            let name = runner_tool_name(&tool.name);
+            if name != tool.name {
+                tool.name = name.into();
             }
         }
     }
@@ -1454,12 +1488,16 @@ fn render_catalog(
     }
     if runner_head.is_some() {
         for tool in &mut answer.tools {
-            if let Some(canonical) = crate::tool_gate::canonical_tool_name(&tool.name) {
-                tool.name = canonical.into();
+            let name = runner_tool_name(&tool.name);
+            if name != tool.name {
+                tool.name = name.into();
             }
         }
     }
     versions::prepare_catalog(&mut answer.tools);
+    for tool in &mut answer.tools {
+        tool.remote = super::remote_calls::catalog_serves_remotely(preset, tool);
+    }
     // Every description names the tools of this catalog and no other.
     render_tool_references(&mut answer.tools);
     declare_result_format(&mut answer.tools, super::result_body::DECLARE_RESULT_FORMAT);
@@ -1485,6 +1523,18 @@ fn render_catalog(
                 "{} catalog: bash.worker_wait_max_ms={worker_wait_max_ms}; reply omitted because the cap plus {WORKER_REPLY_MARGIN_MS}ms margin exceeds the 24-hour tool-provider deadline maximum", preset.name()
             ),
         }
+    }
+    // Select by the final names, after model and route choices. Preserve the
+    // full catalog's entries and call registration; only discovery is narrowed.
+    let mut text_hashline_tags = hashline_tags.as_deref();
+    if request.params.contains_key("tools") {
+        let selected = select_tools(&request.params, &answer.tools)?;
+        if selected.len() != answer.tools.len() {
+            // The full catalog's guidance for editing with hashline tags can
+            // refer to tools omitted from this reply.
+            text_hashline_tags = None;
+        }
+        answer.tools = selected.into_iter().cloned().collect();
     }
     let composition = request.composition.as_ref().map(|composition| {
         composition_digest(&Value::Object(composition.clone())).expect("composition is JSON")
@@ -1520,7 +1570,7 @@ fn render_catalog(
             request.facts.as_ref(),
             &served,
             worker,
-            hashline_tags.as_deref(),
+            text_hashline_tags,
         );
         // The item digest is the SHA-256 hex of the exact UTF-8 text returned,
         // so a runner can check the text against it from this reply alone. The
@@ -1535,9 +1585,17 @@ fn render_catalog(
         rendered.composition_digest = composition;
         answer.system_text = Some(rendered);
     }
+    let digest = catalog_content_digest(
+        serde_json::to_value(&answer).expect("catalog is JSON"),
+        preset,
+    );
+    answer.generation = digest.clone();
+    answer.catalog_digest = digest;
+    Ok((answer, registration))
+}
+
+fn catalog_content_digest(mut content: Value, preset: CatalogPreset) -> String {
     // Exclude generation and catalog_digest to avoid hashing the digest itself.
-    // The commons helper canonicalizes the remaining JSON before hashing it.
-    let mut content = serde_json::to_value(&answer).expect("catalog is JSON");
     content.as_object_mut().unwrap().remove("generation");
     content.as_object_mut().unwrap().remove("catalog_digest");
     // The preset is part of the fingerprint, so two presets can never share a
@@ -1550,19 +1608,7 @@ fn render_catalog(
             .unwrap()
             .insert("preset".into(), json!(preset.name()));
     }
-    let digest = composition_digest(&content).expect("catalog has canonical bytes");
-    answer.generation = digest.clone();
-    answer.catalog_digest = digest.clone();
-    if request.digest_only == Some(true) {
-        return Ok((
-            json!({"generation": digest, "catalog_digest": digest}),
-            registration,
-        ));
-    }
-    Ok((
-        serde_json::to_value(answer).expect("catalog is JSON"),
-        registration,
-    ))
+    composition_digest(&content).expect("catalog has canonical bytes")
 }
 
 pub(super) fn declare_result_format(tools: &mut [CatalogTool], enabled: bool) {
@@ -1612,6 +1658,19 @@ pub(super) fn admit_call_mode(
     );
     error.detail = Some(json!({"tool":name, "mode":mode}));
     Err(error)
+}
+
+pub(super) fn admit_pinned_mode(
+    call: &cortexkit_role_tool_provider::call::ToolCallRequest,
+    mode: &cortexkit_role_tool_provider::CallMode,
+) -> Result<(), ErrorBody> {
+    // Status supported classic and codemode, but was never a flow tool.
+    if *mode == cortexkit_role_tool_provider::CallMode::Codemode
+        && versions::accepts_retired_status_pin(call)
+    {
+        return Ok(());
+    }
+    admit_call_mode(&call.name, mode)
 }
 
 /// [`admit_for_session`] for a route whose catalog can only have served the
@@ -4157,6 +4216,7 @@ fn admit_as(
     role: CallerRole,
     hashline_route: bool,
 ) -> Result<(), ErrorBody> {
+    let retired_status = versions::accepts_retired_status_pin(call);
     admit_role_name(
         &call.name,
         disabled,
@@ -4164,7 +4224,22 @@ fn admit_as(
         session,
         trusted,
         role,
+        retired_status,
     )?;
+    if retired_status {
+        // The old status schema accepted an empty object and no other arguments.
+        let arguments = call
+            .arguments
+            .as_object()
+            .ok_or_else(|| errors::invalid_request("arguments", "arguments must be an object"))?;
+        if let Some(key) = arguments.keys().next() {
+            return Err(errors::invalid_request(
+                key,
+                "argument is absent from the served schema",
+            ));
+        }
+        return Ok(());
+    }
     if native_completion_ack(&call.name) {
         return Ok(());
     }
@@ -4180,8 +4255,10 @@ pub(super) fn admit_role_name(
     session: &str,
     trusted: bool,
     role: CallerRole,
+    retired_status: bool,
 ) -> Result<(), ErrorBody> {
-    if !native_completion_ack(name)
+    if !retired_status
+        && !native_completion_ack(name)
         && !METADATA
             .iter()
             .chain(PRESET_ONLY_METADATA)
@@ -4418,28 +4495,26 @@ fn head_catalog_name(name: &str) -> Option<&'static str> {
     METADATA
         .iter()
         .map(|(bare, _, _)| *bare)
-        .find(|bare| *bare != name && crate::tool_gate::canonical_tool_name(bare) == Some(name))
+        .find(|bare| *bare != name && runner_tool_name(bare) == name)
 }
 
-/// Give a head's call made by a runner-head name the catalog tool it names.
-///
-/// Every v1 call is passed through here where it is decoded, before anything
-/// admits, records or dispatches it, so the rest of the call path only sees
-/// catalog names. The call names no model, so a head's call is renamed
-/// whichever catalog its head fetched; worker and reader calls, whose
-/// catalogs keep the catalog names, are not. A schema pin names its tool
-/// too, so a pin naming the call's tool is renamed with it.
+/// Normalize a runner's tool name before admission, recording and dispatch.
+/// Heads may use their plugin-style names; any preset may send the old patch
+/// spelling from a pinned catalog. A matching schema pin is renamed with it.
 pub(super) fn route_head_call_name(
     call: &mut cortexkit_role_tool_provider::call::ToolCallRequest,
     scoped_route: bool,
 ) -> Option<String> {
-    if !matches!(
+    let catalog_name = if call.name == "apply_patch" {
+        "patch"
+    } else if matches!(
         resolve_caller_role(call.preset.as_deref(), scoped_route, false),
         Ok(CallerRole::Head)
     ) {
+        head_catalog_name(&call.name)?
+    } else {
         return None;
-    }
-    let catalog_name = head_catalog_name(&call.name)?;
+    };
     let renamed_pin = call
         .schema_pin
         .as_deref()
@@ -4532,13 +4607,12 @@ mod tests {
             CallMode,
         };
         let table = [
-            ("status", false),
             ("bash", false),
             ("powershell", false),
             ("read", true),
             ("write", false),
             ("edit", false),
-            ("apply_patch", false),
+            ("patch", false),
             ("grep", true),
             ("glob", true),
             ("search", true),
@@ -4647,10 +4721,7 @@ mod tests {
         for preset in [CatalogPreset::Head, CatalogPreset::Worker] {
             for (base, remote, revision) in build_tools(preset) {
                 for tool in std::iter::once(base).chain(remote).chain(revision) {
-                    if !matches!(
-                        tool.name.as_str(),
-                        "bash" | "edit" | "write" | "apply_patch"
-                    ) {
+                    if !matches!(tool.name.as_str(), "bash" | "edit" | "write" | "patch") {
                         continue;
                     }
                     let pin = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
@@ -4689,7 +4760,8 @@ mod tests {
 
     #[test]
     fn admission_requires_session() {
-        let error = admit_plain(&call("status", json!({})), &[], true, "", true).unwrap_err();
+        let error =
+            admit_plain(&call("grep", json!({"pattern":"x"})), &[], true, "", true).unwrap_err();
         assert_eq!(error.code, errors::INVALID_REQUEST);
         assert_eq!(error.detail.unwrap()["field"], "session");
     }
@@ -4697,7 +4769,7 @@ mod tests {
     #[test]
     fn admission_refuses_arguments_outside_served_schema() {
         let error = admit_plain(
-            &call("status", json!({"not_served": true})),
+            &call("grep", json!({"pattern":"x", "not_served": true})),
             &[],
             true,
             "session",
@@ -4731,7 +4803,7 @@ mod tests {
 
     #[test]
     fn admission_refuses_malformed_schema_pin() {
-        let mut request = call("status", json!({}));
+        let mut request = call("grep", json!({"pattern":"x"}));
         request.schema_pin = Some("malformed".into());
         let error = admit_plain(&request, &[], true, "session", true).unwrap_err();
         assert_eq!(error.code, errors::INVALID_REQUEST);
@@ -4778,17 +4850,19 @@ mod tests {
 
     #[test]
     fn system_text_names_exactly_the_tools_served_beside_it() {
-        for (disabled, available) in [
-            (vec![], false),
-            (vec![], true),
-            (vec!["aft_outline".to_string()], true),
+        let broca = json!({"system_text": {"preset": "broca", "params": {"worker": true}}});
+        let reader = json!({
+            "preset": "reader",
+            "params": {"tools": ["glob", "grep", "read", "search"]},
+            "system_text": {"preset": "reader"},
+        });
+        for (request, disabled, available) in [
+            (broca.clone(), vec![], false),
+            (broca.clone(), vec![], true),
+            (broca, vec!["aft_outline".to_string()], true),
+            (reader, vec![], true),
         ] {
-            let reply = catalog(
-                json!({"system_text": {"preset": "broca", "params": {"worker": true}}}),
-                &disabled,
-                available,
-            )
-            .unwrap();
+            let reply = catalog(request.clone(), &disabled, available).unwrap();
             let mut served: Vec<String> = reply["tools"]
                 .as_array()
                 .unwrap()
@@ -4799,7 +4873,10 @@ mod tests {
             served.dedup();
             let named: Vec<String> =
                 serde_json::from_value(reply["system_text"]["tool_names"].clone()).unwrap();
-            assert_eq!(named, served, "disabled={disabled:?} pwsh={available}");
+            assert_eq!(
+                named, served,
+                "{request} disabled={disabled:?} pwsh={available}"
+            );
         }
         // A reply without system text carries no tool names.
         let reply = catalog(json!({}), &[], true).unwrap();
@@ -5007,14 +5084,14 @@ mod tests {
     #[test]
     fn metadata_is_a_bijection_with_host_manifest_and_disable_keys() {
         let expected: BTreeSet<_> = METADATA.iter().map(|(name, _, _)| *name).collect();
-        assert_eq!(expected.len(), 24);
+        assert_eq!(expected.len(), 23);
         for available in [false, true] {
             let inventory = tools(&[], available);
-            assert_eq!(inventory.len(), if available { 24 } else { 23 });
+            assert_eq!(inventory.len(), if available { 23 } else { 22 });
             for tool in &inventory {
                 assert!(expected.contains(tool.name.as_str()));
                 assert_eq!(tool.semantics, if tool.name == "bash" { 3 } else { 1 });
-                assert_eq!(tool.capabilities.is_empty(), tool.name == "status");
+                assert!(!tool.capabilities.is_empty());
                 assert_eq!(
                     tool.result_ops,
                     matches!(tool.name.as_str(), "read" | "bash")
@@ -5027,13 +5104,10 @@ mod tests {
                     schema_digest(&tool.input_schema).unwrap(),
                     tool.schema_digest
                 );
-                if let Some(key) = crate::tool_gate::canonical_tool_name(&tool.name) {
-                    let filtered = tools(&[key.into()], available);
-                    assert!(!filtered.iter().any(|entry| entry.name == tool.name));
-                    assert_eq!(filtered.len(), inventory.len() - 1);
-                } else {
-                    assert_eq!(tool.name, "status");
-                }
+                let key = crate::tool_gate::canonical_tool_name(&tool.name).unwrap();
+                let filtered = tools(&[key.into()], available);
+                assert!(!filtered.iter().any(|entry| entry.name == tool.name));
+                assert_eq!(filtered.len(), inventory.len() - 1);
             }
             if available {
                 assert_eq!(
@@ -5132,8 +5206,10 @@ mod tests {
     }
 
     const REGENERATE_CATALOG: &str =
-        "cargo test -p aft-subc --lib regenerate_tool_provider_catalog --locked -- --ignored";
-    const NOTICE_TEMPLATE_VECTORS: &str = "../../test-vectors/aft-notice-templates-v1.2";
+        "cargo test -p aft-subc --lib --locked -- subc::tool_provider::tests::regenerate_tool_provider_catalog --exact --ignored";
+    const REGENERATE_PLATFORM_CATALOG: &str =
+        "cargo test -p aft-subc --lib --locked -- subc::tool_provider::tests::regenerate_tool_provider_catalog_platform --exact --ignored";
+    const NOTICE_TEMPLATE_VECTORS: &str = "../../test-vectors/aft-notice-templates-v1.3";
 
     fn notice_template_vectors() -> BTreeMap<String, String> {
         use crate::subc::runner_notices::notice_templates::{self as notices, Notice, Target};
@@ -5143,12 +5219,13 @@ mod tests {
         files.insert(
             "README.md".into(),
             concat!(
-                "# AFT notice templates v1.2\n\n",
+                "# AFT notice templates v1.3\n\n",
                 "These opt-in `tool.catalog` replies and example `session.send` requests follow\n",
-                "`aft-notice-templates-v1.1`. The head and worker catalogs have a new bash pin\n",
-                "for completion output tails, which also changes their `generation` and\n",
-                "`catalog_digest`. The reader catalog and `*.sends.json` files are unchanged.\n",
-                "Versions 1 and 1.1 remain as published.\n\n",
+                "`aft-notice-templates-v1.2`. The head and worker catalogs advertise `patch`\n",
+                "instead of `apply_patch` and no longer advertise `status`. Catalogs explain\n",
+                "how `path` narrows `search` and `conflicts`, now at version 1.1.0, and mark\n",
+                "the tools available through federation with `remote: true`.\n",
+                "The `*.sends.json` files and earlier vector versions remain unchanged.\n\n",
                 "Regenerate with `cargo test -p aft-subc --lib regenerate_notice_template_vectors -- --ignored`;\n",
                 "`notice_template_vectors_match_samples` compares every byte.\n",
             ).into(),
@@ -5160,6 +5237,10 @@ mod tests {
                 false,
             )
             .unwrap();
+            let reply = catalog_with_linux_shell_mark(
+                reply,
+                CatalogPreset::parse("preset", Some(preset)).unwrap(),
+            );
             files.insert(
                 format!("{preset}.catalog.json"),
                 format!("{}\n", serde_json::to_string_pretty(&reply).unwrap()),
@@ -5308,17 +5389,7 @@ mod tests {
             let mut fixtures: Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             for fixture in fixtures.as_array_mut().unwrap() {
-                let disabled: Vec<String> =
-                    serde_json::from_value(fixture["disabled_tools"].clone()).unwrap();
-                fixture["reply"] = catalog_for_session_with(
-                    fixture["request"].clone(),
-                    &disabled,
-                    fixture["powershell_available"].as_bool().unwrap(),
-                    remote_runs(fixture),
-                    crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-                    head_settings(fixture),
-                )
-                .unwrap();
+                fixture["reply"] = render_catalog_fixture(fixture);
             }
             std::fs::write(
                 path,
@@ -5330,6 +5401,91 @@ mod tests {
             Path::new(crate::test_support::manifest_dir())
                 .join("../aft/tests/fixtures/tool_provider_bash_false_catalog.json"),
             serde_json::to_vec(&bash_false_catalog(BASH_FALSE_CONFIG)).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn render_catalog_fixture(fixture: &Value) -> Value {
+        let disabled: Vec<String> =
+            serde_json::from_value(fixture["disabled_tools"].clone()).unwrap();
+        catalog_for_session_with(
+            fixture["request"].clone(),
+            &disabled,
+            fixture["powershell_available"].as_bool().unwrap(),
+            remote_runs(fixture),
+            crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+            head_settings(fixture),
+        )
+        .unwrap()
+    }
+
+    mod catalog_platform {
+        include!("../../../aft/tests/fixtures/tool_provider_catalog_platform.rs");
+    }
+
+    const BASH_FALSE_FIXTURE: &[u8] =
+        include_bytes!("../../../aft/tests/fixtures/tool_provider_bash_false_catalog.json");
+
+    #[test]
+    #[ignore = "explicit fixture regeneration, not a verification gate"]
+    fn regenerate_tool_provider_catalog_platform() {
+        let host = std::env::consts::OS;
+        let os = match host {
+            "linux" => "windows",
+            "macos" | "windows" => host,
+            _ => panic!("no catalog goldens for {host}"),
+        };
+        let _legacy_catalog = versions::legacy_catalog();
+        let mut overrides = serde_json::Map::new();
+        let mut record = |name: &str, preset, linux: &Value, mut actual: Value| {
+            if host == "linux" {
+                assert_eq!(actual, *linux, "regenerate the Linux golden {name}");
+                // Windows renders the same guidance as Linux. Reproduce its
+                // catalog by omitting Bash's federation marker.
+                catalog_platform::omit_bash_remote(&mut actual);
+                let digest = catalog_content_digest(actual.clone(), preset);
+                actual["generation"] = json!(digest);
+                actual["catalog_digest"] = json!(digest);
+            }
+            let mut entry = json!({"digest": actual["catalog_digest"]});
+            if linux.get("system_text") != actual.get("system_text") {
+                entry["system_text"] = actual["system_text"].clone();
+            }
+            let expected = catalog_platform::apply_overrides(linux.clone(), &entry);
+            assert!(
+                serde_json::to_vec(&actual).unwrap() == serde_json::to_vec(&expected).unwrap(),
+                "{os}/{name}: {}",
+                catalog_golden_difference(&expected, &actual, "reply")
+            );
+            assert!(overrides.insert(name.into(), entry).is_none());
+        };
+        for (_, raw) in CATALOG_FIXTURES {
+            let fixtures: Value = serde_json::from_str(raw).unwrap();
+            for fixture in fixtures.as_array().unwrap() {
+                record(
+                    fixture["name"].as_str().unwrap(),
+                    CatalogPreset::parse("preset", fixture["request"]["preset"].as_str()).unwrap(),
+                    &fixture["reply"],
+                    render_catalog_fixture(fixture),
+                );
+            }
+        }
+        record(
+            "legacy_bash_false",
+            CatalogPreset::Head,
+            &serde_json::from_slice(BASH_FALSE_FIXTURE).unwrap(),
+            bash_false_catalog(BASH_FALSE_CONFIG),
+        );
+        let path = std::env::var_os("AFT_CATALOG_PLATFORM_OUTPUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(crate::test_support::manifest_dir()).join(format!(
+                    "../aft/tests/fixtures/tool_provider_catalog_{os}.json"
+                ))
+            });
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&overrides).unwrap()),
         )
         .unwrap();
     }
@@ -5363,6 +5519,7 @@ mod tests {
     #[test]
     fn full_catalog_goldens_and_digest_only_have_exact_identity() {
         let _legacy_catalog = versions::legacy_catalog();
+        let platform = catalog_platform::CatalogPlatform::native();
         let mut presets_seen = BTreeSet::new();
         for (_, raw) in CATALOG_FIXTURES {
             let fixtures: Value = serde_json::from_str(raw).unwrap();
@@ -5373,7 +5530,7 @@ mod tests {
                         .unwrap_or("head")
                         .to_string(),
                 );
-                check_catalog_golden(fixture);
+                check_catalog_golden(fixture, &platform);
             }
         }
         let every: BTreeSet<String> = CatalogPreset::ALL
@@ -5417,8 +5574,14 @@ mod tests {
         // In hashline edit mode the description names shell reads that mint
         // line tags only when Bash rewriting is enabled. Pin that wording and
         // the background tool list in the same catalog.
-        let expected =
-            include_bytes!("../../../aft/tests/fixtures/tool_provider_bash_false_catalog.json");
+        let platform = catalog_platform::CatalogPlatform::native();
+        let linux = serde_json::from_slice(BASH_FALSE_FIXTURE).unwrap();
+        let expected = platform.expected("legacy_bash_false", &linux);
+        let expected_bytes = if cfg!(target_os = "linux") {
+            BASH_FALSE_FIXTURE.to_vec()
+        } else {
+            serde_json::to_vec(&expected).unwrap()
+        };
         let rewritten = crate::config_fix::migrate_user_config_text(BASH_FALSE_CONFIG).unwrap();
         assert!(rewritten.changed);
         for (source, doc) in [
@@ -5428,13 +5591,9 @@ mod tests {
             let reply = bash_false_catalog(doc);
             let actual = serde_json::to_vec(&reply).unwrap();
             assert!(
-                actual.as_slice() == expected,
+                actual == expected_bytes,
                 "{source}: catalog bytes differ: {}",
-                catalog_golden_difference(
-                    &serde_json::from_slice(expected).unwrap(),
-                    &reply,
-                    "reply"
-                )
+                catalog_golden_difference(&expected, &reply, "reply")
             );
         }
     }
@@ -5459,7 +5618,31 @@ mod tests {
         }
     }
 
-    fn check_catalog_golden(fixture: &Value) {
+    // The published notice samples use the Linux catalog. Check the native
+    // omission before reconstructing those bytes on other platforms.
+    fn catalog_with_linux_shell_mark(mut reply: Value, preset: CatalogPreset) -> Value {
+        if !cfg!(target_os = "linux") {
+            if let Some(bash) = reply["tools"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|tool| tool["name"] == "bash")
+            {
+                assert!(bash.get("remote").is_none());
+                let fields = bash.as_object_mut().unwrap();
+                // CatalogTool serializes `remote` before the other members.
+                *fields = std::iter::once(("remote".into(), json!(true)))
+                    .chain(std::mem::take(fields))
+                    .collect();
+                let digest = catalog_content_digest(reply.clone(), preset);
+                reply["generation"] = json!(digest);
+                reply["catalog_digest"] = json!(digest);
+            }
+        }
+        reply
+    }
+
+    fn check_catalog_golden(fixture: &Value, platform: &catalog_platform::CatalogPlatform) {
         let disabled: Vec<String> =
             serde_json::from_value(fixture["disabled_tools"].clone()).unwrap();
         let available = fixture["powershell_available"].as_bool().unwrap();
@@ -5475,16 +5658,9 @@ mod tests {
             )
         };
         let request = fixture["request"].clone();
-        let mut actual = catalog(request.clone(), &disabled, available).unwrap();
-        let pristine = actual.clone();
-        // The worker Commands paragraph names the macOS setuid limit only
-        // when AFT itself runs on macOS. The committed fixtures hold the
-        // platform-neutral text, so expect the sentence exactly on a macOS
-        // worker that serves bash. Its digests cover the text and follow it;
-        // align them with the fixture for the byte comparison below. Their
-        // correctness stays pinned by the self-consistency checks on the
-        // unaligned values and by worker_preset_adds_bash_watch, which
-        // checks item_digest against the rendered text.
+        let actual = catalog(request.clone(), &disabled, available).unwrap();
+        // The Commands paragraph names the macOS setuid limit only for
+        // workers serving Bash on macOS.
         let generation = actual["generation"].clone();
         let catalog_digest = actual["catalog_digest"].clone();
         if let Some(text) = actual
@@ -5492,7 +5668,6 @@ mod tests {
             .and_then(|item| item.get("text"))
             .and_then(Value::as_str)
         {
-            let text = text.to_string();
             let serves_bash = actual["tools"]
                 .as_array()
                 .unwrap()
@@ -5506,17 +5681,6 @@ mod tests {
                 "{}",
                 fixture["name"]
             );
-            if text.contains(super::guidance::MACOS_PS_NOTE) {
-                actual["system_text"]["text"] = Value::String(
-                    text.replace(&format!(" {}", super::guidance::MACOS_PS_NOTE), ""),
-                );
-                actual["system_text"]["item_digest"] =
-                    fixture["reply"]["system_text"]["item_digest"].clone();
-                actual["system_text"]["preflight_digest"] =
-                    fixture["reply"]["system_text"]["preflight_digest"].clone();
-                actual["generation"] = fixture["reply"]["generation"].clone();
-                actual["catalog_digest"] = fixture["reply"]["catalog_digest"].clone();
-            }
         }
         // `runon` is in bash's schema exactly when the session may run remotely.
         let bash_has_runon = actual["tools"]
@@ -5536,12 +5700,17 @@ mod tests {
             "{}",
             fixture["name"]
         );
+        let expected = platform.expected(fixture["name"].as_str().unwrap(), &fixture["reply"]);
         assert!(
-            serde_json::to_vec(&actual).unwrap() == serde_json::to_vec(&fixture["reply"]).unwrap(),
+            serde_json::to_vec(&actual).unwrap() == serde_json::to_vec(&expected).unwrap(),
             "full catalog bytes differ for {}: {}; regenerate with: {}",
             fixture["name"],
-            catalog_golden_difference(&fixture["reply"], &actual, "reply"),
-            REGENERATE_CATALOG
+            catalog_golden_difference(&expected, &actual, "reply"),
+            if cfg!(target_os = "linux") {
+                REGENERATE_CATALOG
+            } else {
+                REGENERATE_PLATFORM_CATALOG
+            }
         );
         assert_eq!(generation, catalog_digest);
         let mut digest_request = request;
@@ -5552,7 +5721,7 @@ mod tests {
         );
         assert_eq!(
             catalog(fixture["request"].clone(), &disabled, available).unwrap(),
-            pristine
+            actual
         );
     }
 
@@ -6140,10 +6309,10 @@ mod tests {
         }
     }
 
-    /// The rule OpenCode's host uses to give a model `apply_patch` instead of
+    /// The rule OpenCode's host uses to give a model `patch` instead of
     /// `edit` and `write`, checked on real model ids and without regard to case.
     #[test]
-    fn apply_patch_goes_to_gpt_models_except_oss_and_gpt_4() {
+    fn patch_goes_to_gpt_models_except_oss_and_gpt_4() {
         for (model, uses_patch) in [
             ("gpt-6.1-sol", true),
             ("gpt-6", true),
@@ -6156,7 +6325,7 @@ mod tests {
             ("gemini-3-pro", false),
             ("kimi-k3", false),
         ] {
-            assert_eq!(model_uses_apply_patch(model), uses_patch, "{model}");
+            assert_eq!(model_uses_patch(model), uses_patch, "{model}");
         }
     }
 
@@ -6171,9 +6340,7 @@ mod tests {
 
     /// The name a runner head's catalog serves a catalog tool under.
     fn plugin_name(bare: &str) -> String {
-        crate::tool_gate::canonical_tool_name(bare)
-            .unwrap_or(bare)
-            .to_string()
+        runner_tool_name(bare).to_string()
     }
 
     /// A runner head gets one edit family chosen by its model, no `status`,
@@ -6183,13 +6350,12 @@ mod tests {
     /// it was not offered.
     #[test]
     fn a_runner_head_gets_its_models_edit_tools_and_the_plugin_names() {
-        const EDIT_FAMILY: [&str; 3] = ["edit", "write", "apply_patch"];
+        const EDIT_FAMILY: [&str; 3] = ["edit", "write", "patch"];
         for available in [false, true] {
             let without = catalog(preset_request("head"), &[], available).unwrap();
-            assert!(names(&without).contains(&"status".to_string()));
             for (model, served_edit_tools) in [
-                ("gpt-5.5", &["apply_patch"][..]),
-                ("gpt-6.1-sol", &["apply_patch"][..]),
+                ("gpt-5.5", &["patch"][..]),
+                ("gpt-6.1-sol", &["patch"][..]),
                 ("claude-opus-5-5", &["write", "edit"][..]),
                 ("gpt-oss-120b", &["write", "edit"][..]),
                 ("kimi-k3", &["write", "edit"][..]),
@@ -6198,9 +6364,8 @@ mod tests {
                 let mut expected: Vec<String> = names(&without)
                     .into_iter()
                     .filter(|name| {
-                        name != "status"
-                            && (!EDIT_FAMILY.contains(&name.as_str())
-                                || served_edit_tools.contains(&name.as_str()))
+                        !EDIT_FAMILY.contains(&name.as_str())
+                            || served_edit_tools.contains(&name.as_str())
                     })
                     .map(|name| plugin_name(&name))
                     .collect();
@@ -6251,9 +6416,6 @@ mod tests {
                                 tool["name"]
                             );
                         }
-                        if *name == "apply_patch" {
-                            assert!(!text.contains(name), "{model}: {}", tool["name"]);
-                        }
                     }
                     for bare in &renamed {
                         for (before, after) in BARE_TOOL_REFERENCE_FORMS {
@@ -6293,35 +6455,100 @@ mod tests {
         }
     }
 
-    /// `status` leaves only a runner head's catalog: a head without a model
-    /// (an older core, a read-only display route) and every worker keep it.
     #[test]
-    fn only_a_runner_head_loses_the_status_tool() {
-        let has_status = |request: Value| {
-            names(&catalog(request, &[], true).unwrap()).contains(&"status".to_string())
-        };
-        assert!(has_status(json!({})));
-        assert!(has_status(preset_request("head")));
-        assert!(has_status(preset_request("worker")));
-        assert!(has_status(model_request("worker", "gpt-5.5")));
-        assert!(!has_status(model_request("head", "gpt-5.5")));
-        assert!(!has_status(model_request("head", "claude-opus-5-5")));
-        let mut presetless = model_request("head", "gemini-3-pro");
-        presetless.as_object_mut().unwrap().remove("preset");
-        presetless.as_object_mut().unwrap().remove("system_text");
-        assert!(!has_status(presetless));
+    fn catalog_tools_match_the_preset_and_model_matrix() {
+        let reader = [
+            "read",
+            "grep",
+            "glob",
+            "search",
+            "outline",
+            "zoom",
+            "callgraph",
+            "inspect",
+        ];
+        let bare_extras = [
+            "conflicts",
+            "ast_search",
+            "ast_replace",
+            "delete",
+            "move",
+            "import",
+            "safety",
+        ];
+        let head_names = [
+            "read",
+            "grep",
+            "glob",
+            "aft_search",
+            "aft_outline",
+            "aft_zoom",
+            "aft_callgraph",
+            "aft_inspect",
+            "aft_conflicts",
+            "ast_grep_search",
+            "ast_grep_replace",
+            "aft_delete",
+            "aft_move",
+            "aft_import",
+            "aft_safety",
+        ];
+        for preset in ["head", "worker", "reader"] {
+            for (model, edits) in [
+                (Some("gpt-5.5"), &["patch"][..]),
+                (Some("claude-opus-5-5"), &["edit", "write"][..]),
+                (None, &["edit", "write", "patch"][..]),
+            ] {
+                let request = model.map_or_else(
+                    || preset_request(preset),
+                    |model| model_request(preset, model),
+                );
+                let mut expected = if preset == "head" && model.is_some() {
+                    head_names.to_vec()
+                } else {
+                    reader.to_vec()
+                };
+                if preset != "reader" {
+                    expected.extend([
+                        "bash",
+                        "powershell",
+                        "bash_status",
+                        "bash_kill",
+                        "bash_write",
+                    ]);
+                    if preset == "worker" || model.is_some() {
+                        expected.push("bash_watch");
+                    }
+                    if preset == "worker" || model.is_none() {
+                        expected.extend(bare_extras);
+                    }
+                    expected.extend(edits.iter().copied());
+                }
+                expected.sort_unstable();
+                let reply = catalog(request, &[], true).unwrap();
+                let mut actual = names(&reply);
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "{preset} {model:?}");
+                assert!(
+                    !reply.to_string().contains("apply_patch"),
+                    "{preset} {model:?}"
+                );
+            }
+        }
+        assert!(!names(&catalog(json!({}), &[], true).unwrap())
+            .iter()
+            .any(|name| name == "status"));
     }
 
-    /// The model is applied only to the `head` preset. A worker or reader
-    /// request may name one, and is answered byte for byte as without it.
     #[test]
-    fn a_model_on_a_worker_or_reader_request_changes_nothing() {
-        for preset in ["worker", "reader"] {
-            assert_eq!(
-                catalog(model_request(preset, "gpt-5.5"), &[], true).unwrap(),
-                catalog(preset_request(preset), &[], true).unwrap(),
-                "{preset}"
-            );
+    fn catalog_legacy_disable_key_hides_patch() {
+        for preset in ["head", "worker"] {
+            let request = model_request(preset, "gpt-5.5");
+            assert!(names(&catalog(request.clone(), &[], true).unwrap())
+                .iter()
+                .any(|name| name == "patch"));
+            let filtered = catalog(request, &["apply_patch".into()], true).unwrap();
+            assert!(!names(&filtered).iter().any(|name| name == "patch"));
         }
     }
 
@@ -6398,7 +6625,91 @@ mod tests {
                 errors::invalid_request_field(&error),
                 Some("params.capabilities")
             );
+            assert_eq!(error.message, "unsupported catalog parameter");
         }
+    }
+
+    #[test]
+    fn catalog_tools_selects_final_model_names_and_keeps_their_entries() {
+        let mut request = model_request("head", "gpt-5.5");
+        let full = catalog(request.clone(), &[], true).unwrap();
+        assert!(names(&full).contains(&"aft_search".to_owned()));
+        request["params"]["tools"] = json!(["aft_search", "read"]);
+        let selected = catalog(request.clone(), &[], true).unwrap();
+        let expected: Vec<_> = full["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| matches!(tool["name"].as_str(), Some("read" | "aft_search")))
+            .collect();
+        assert_eq!(selected["tools"], json!(expected));
+        assert_eq!(
+            selected["system_text"]["tool_names"],
+            json!(["aft_search", "read"])
+        );
+        let guidance = selected["system_text"]["text"].as_str().unwrap();
+        assert!(guidance.contains("aft_search"));
+        assert!(!guidance.contains("aft_outline"));
+        assert!(!guidance.contains("**Commands**"));
+        assert_ne!(selected["catalog_digest"], full["catalog_digest"]);
+        request["digest_only"] = json!(true);
+        assert_eq!(
+            catalog(request.clone(), &[], true).unwrap(),
+            json!({
+                "generation": selected["generation"],
+                "catalog_digest": selected["catalog_digest"],
+            })
+        );
+
+        request["params"]["tools"] = json!(["search", false]);
+        let error = catalog(request, &[], true).unwrap_err();
+        assert_eq!(error.code, errors::INVALID_REQUEST);
+        assert_eq!(
+            errors::invalid_request_field(&error),
+            Some("params.tools[0]")
+        );
+    }
+
+    #[test]
+    fn catalog_remote_marks_shell_and_edit_only_where_their_calls_can_run() {
+        let (_, preset) = validate_catalog_request(json!({"preset":"head"})).unwrap();
+        let render = |hashline| {
+            let (request, _) =
+                validate_catalog_request(model_request("head", "claude-opus-5-5")).unwrap();
+            catalog_for_route(
+                request,
+                preset,
+                &[],
+                true,
+                (true, true),
+                crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+                false,
+                HeadSettings {
+                    hashline,
+                    ..HeadSettings::UNCONFIGURED
+                },
+            )
+            .unwrap()
+            .answer
+        };
+        let ordinary = render(false);
+        assert_eq!(tool(&ordinary, "edit")["remote"], true);
+        assert_eq!(tool(&ordinary, "write")["remote"], true);
+        assert!(tool(&ordinary, "read")["input_schema"]["properties"]
+            .get("ref")
+            .is_some());
+        assert_eq!(tool(&ordinary, "read")["remote"], true);
+        let bash = tool(&ordinary, "bash");
+        assert!(bash["input_schema"]["properties"].get("runon").is_some());
+        if cfg!(target_os = "linux") {
+            assert_eq!(bash["remote"], true);
+        } else {
+            assert!(bash.get("remote").is_none());
+        }
+        let hashline = render(true);
+        let edit = tool(&hashline, "edit");
+        assert!(edit["input_schema"]["properties"].get("patch").is_some());
+        assert!(edit.get("remote").is_none());
     }
 
     fn catalog_with(body: Value, head: HeadSettings) -> Value {
@@ -6570,7 +6881,11 @@ mod tests {
         };
         let body = model_request("head", "claude-opus-5-5");
         let (request, preset) = validate_catalog_request(body.clone()).unwrap();
-        let (reply, registration) = catalog_for_route(
+        let RenderedCatalog {
+            answer: reply,
+            registration,
+            ..
+        } = catalog_for_route(
             request,
             preset,
             &[],
@@ -6628,7 +6943,11 @@ mod tests {
             (preset_request("head"), vec![]),
         ] {
             let (request, preset) = validate_catalog_request(body.clone()).unwrap();
-            let (reply, registration) = catalog_for_route(
+            let RenderedCatalog {
+                answer: reply,
+                registration,
+                ..
+            } = catalog_for_route(
                 request,
                 preset,
                 &disabled,
@@ -6765,7 +7084,7 @@ mod tests {
         assert_eq!(
             errors::invalid_request_field(
                 &admit_plain(
-                    &call("status", json!({"preset": "worker"})),
+                    &call("grep", json!({"pattern":"x", "preset": "worker"})),
                     &[],
                     true,
                     "session",
@@ -6777,7 +7096,7 @@ mod tests {
         );
         // Through admission, the call's own `preset` member decides.
         let with_preset = |preset: Option<&str>| {
-            let mut request = call("status", json!({}));
+            let mut request = call("safety", json!({"op":"list"}));
             request.preset = preset.map(str::to_string);
             request
         };
@@ -6934,7 +7253,7 @@ mod tests {
             ("write", json!({})),
             ("edit", json!({})),
             ("delete", json!({})),
-            ("status", json!({})),
+            ("move", json!({})),
         ] {
             let error = admit_reader(name, arguments).unwrap_err();
             assert_eq!(error.code, errors::UNKNOWN_TOOL, "{name}");
@@ -6945,7 +7264,7 @@ mod tests {
         // The same tools stay admitted for every other role.
         for role in [CallerRole::Head, CallerRole::Worker] {
             assert!(admit_as(
-                &call("status", json!({})),
+                &call("safety", json!({"op":"list"})),
                 &[],
                 true,
                 "session",
@@ -7279,12 +7598,7 @@ pub(in crate::subc) mod route_tests {
 
         let tools: Vec<_> = tools_for_session(CatalogPreset::Head, &[], false, true, false)
             .into_iter()
-            .filter(|tool| {
-                matches!(
-                    tool.name.as_str(),
-                    "bash" | "edit" | "write" | "apply_patch"
-                )
-            })
+            .filter(|tool| matches!(tool.name.as_str(), "bash" | "edit" | "write" | "patch"))
             .collect();
         assert_eq!(tools.len(), 4);
         let pins: Vec<_> = tools
@@ -7316,6 +7630,50 @@ pub(in crate::subc) mod route_tests {
             assert_eq!(manifest.record_schema, legacy_view.record_schema);
             assert_eq!(manifest.template, legacy_view.template);
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_tools_serves_exact_reader_names_on_the_real_handler() {
+        let (_dir, root) = test_support::test_root("reader-tool-catalog");
+        let root = &root;
+        let fetch = |search_name: &'static str| async move {
+            exchange_with_actor(
+                json!({
+                    "op": "tool.catalog",
+                    "preset": "reader",
+                    "params": {"tools": ["read", "grep", "glob", search_name]},
+                    "system_text": {"preset": "reader"},
+                }),
+                test_support::route_identity(root, "reader-tool-catalog"),
+                test_support::test_ctx(),
+                &Arc::new(DispatchPathMetrics::new()),
+                |_, _| panic!("catalog must not dispatch a tool call"),
+            )
+            .await
+        };
+        let reply = fetch("search").await;
+        let answer: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response, "{answer}");
+        let names: Vec<_> = answer["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["read", "grep", "glob", "search"]);
+        assert_eq!(
+            answer["system_text"]["tool_names"],
+            json!(["glob", "grep", "read", "search"])
+        );
+
+        let reply = fetch("aft_search").await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(error.code, errors::INVALID_REQUEST);
+        assert_eq!(
+            errors::invalid_request_field(&error),
+            Some("params.tools[3]")
+        );
     }
 
     #[tokio::test]
@@ -9186,9 +9544,8 @@ pub(in crate::subc) mod route_tests {
         let renamed: Vec<_> = METADATA
             .iter()
             .filter_map(|(bare, _, _)| {
-                crate::tool_gate::canonical_tool_name(bare)
-                    .filter(|plugin| plugin != bare)
-                    .map(|plugin| (*bare, plugin))
+                let plugin = runner_tool_name(bare);
+                (plugin != *bare).then_some((*bare, plugin))
             })
             .collect();
         let arguments = |bare: &str| match bare {
@@ -9947,7 +10304,7 @@ pub(in crate::subc) mod route_tests {
         let _guard = EXCHANGE_LOCK.lock().await;
         ACTIONS.store(0, Ordering::SeqCst);
         let reply = exchange_with_scope(
-            json!({"name":"status", "arguments":{}}),
+            json!({"name":"grep", "arguments":{"pattern":"x"}}),
             RouteRole::ToolProviderV1,
             "session",
             vec![],
@@ -10711,7 +11068,7 @@ pub(in crate::subc) mod route_tests {
                 for scope in [None, Some(stamp("worker")), Some(stamp("head"))] {
                     ACTIONS.store(0, Ordering::SeqCst);
                     let scoped = scope.is_some();
-                    let mut body = json!({"name": "status", "arguments": {}});
+                    let mut body = json!({"name": "grep", "arguments": {"pattern":"x"}});
                     if let Some(preset) = preset {
                         body["preset"] = json!(preset);
                     }
@@ -10795,7 +11152,7 @@ pub(in crate::subc) mod route_tests {
                 let label = format!("{role:?} scoped={}", scope.is_some());
                 let unknown = error_body(
                     &exchange_with_scope(
-                        json!({"name": "status", "arguments": {}, "preset": "main"}),
+                        json!({"name": "write", "arguments": {}, "preset": "main"}),
                         role,
                         "session",
                         vec![],
@@ -10812,7 +11169,7 @@ pub(in crate::subc) mod route_tests {
                 );
                 let refused = error_body(
                     &exchange_with_scope(
-                        json!({"name": "status", "arguments": {}, "preset": "reader"}),
+                        json!({"name": "write", "arguments": {}, "preset": "reader"}),
                         role,
                         "session",
                         vec![],
@@ -10822,7 +11179,7 @@ pub(in crate::subc) mod route_tests {
                 );
                 assert_eq!(refused.code, "unknown_tool", "{label}");
                 let detail = refused.detail.unwrap();
-                assert_eq!(detail["tool"], "status", "{label}");
+                assert_eq!(detail["tool"], "write", "{label}");
                 assert_eq!(detail["preset"], "reader", "{label}");
                 assert_eq!(ACTIONS.load(Ordering::SeqCst), 0, "{label} dispatched");
                 let reply = exchange_with_scope(

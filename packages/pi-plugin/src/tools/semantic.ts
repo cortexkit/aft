@@ -154,7 +154,7 @@ const SearchParams = Type.Object(
     path: Type.Optional(
       Type.String({
         description:
-          "Only set this to search a different project or plain folder (absolute or ~ path). Omit it for the current configured workspace, including non-Git workspace roots; this is not a subdirectory filter. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
+          "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project. Unindexed external folders use a bounded lexical fallback; filesystem roots, home and its ancestors are refused.",
       }),
     ),
   },

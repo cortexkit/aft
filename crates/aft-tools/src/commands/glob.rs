@@ -36,10 +36,6 @@ pub const DEFAULT_MAX_RESULTS: usize = 100;
 const GLOB_TRUNCATED_MESSAGE: &str =
     "(Results are truncated: showing first 100 results. Consider using a more specific path or pattern.)";
 const MAX_FLAT_FILES: usize = 20;
-const MAX_FILES_PER_DIRECTORY: usize = 7;
-const MAX_DISPLAY_FILES_PER_DIRECTORY: usize = 5;
-const MAX_DIRECTORY_SECTIONS: usize = MAX_DISPLAY_DIRECTORIES;
-const MAX_DISPLAY_DIRECTORIES: usize = 6;
 
 pub fn handle_glob(req: &RawRequest, ctx: &AppContext) -> Response {
     let config = ctx.config();
@@ -914,13 +910,34 @@ fn format_glob_output(
     truncated: bool,
     total: crate::list_envelope::Total,
 ) -> (String, usize) {
-    // The existing file-prefix selector must fit long paths too, not only a
-    // fixed number of names. The envelope counts only filenames actually printed.
+    // Grouping is only a layout choice. Prefer the flat layout to dropping
+    // names if directory headings would put the grouped layout over budget.
     let mut end = files.len();
     loop {
-        let output = format_glob_selected(&files[..end], total, pattern, project_root, truncated);
-        if output.0.len() <= crate::tool_output::LIST_BODY_BYTES || end == 0 {
-            return output;
+        let group = end > MAX_FLAT_FILES;
+        let text = format_glob_selected(
+            &files[..end],
+            total,
+            pattern,
+            project_root,
+            truncated,
+            group,
+        );
+        if text.len() <= crate::tool_output::LIST_BODY_BYTES || end == 0 {
+            return (text, end);
+        }
+        if group {
+            let flat = format_glob_selected(
+                &files[..end],
+                total,
+                pattern,
+                project_root,
+                truncated,
+                false,
+            );
+            if flat.len() <= crate::tool_output::LIST_BODY_BYTES {
+                return (flat, end);
+            }
         }
         end -= 1;
     }
@@ -932,7 +949,8 @@ fn format_glob_selected(
     pattern: &str,
     project_root: &Path,
     truncated: bool,
-) -> (String, usize) {
+    group: bool,
+) -> String {
     // Convert to relative paths within project
     let relative_files: Vec<PathBuf> = files
         .iter()
@@ -944,11 +962,9 @@ fn format_glob_selected(
     let unit = if reported_files == 1 { "file" } else { "files" };
     let header = format!("{bound}{reported_files} {unit} matching {pattern}");
 
-    let mut shown = 0;
     let text = if relative_files.is_empty() {
         header
-    } else if relative_files.len() <= MAX_FLAT_FILES {
-        shown = relative_files.len();
+    } else if !group {
         let body = relative_files
             .iter()
             .map(|path| path.display().to_string())
@@ -957,76 +973,25 @@ fn format_glob_selected(
         format!("{}\n\n{}", header, body)
     } else {
         let grouped = group_files_by_directory(&relative_files);
-        let total_directories = grouped.len();
-        let displayed_directories = if total_directories > MAX_DIRECTORY_SECTIONS {
-            MAX_DISPLAY_DIRECTORIES
-        } else {
-            total_directories
-        };
-
         let mut sections = Vec::new();
-        for (directory, names) in grouped.iter().take(displayed_directories) {
-            shown += if names.len() > MAX_FILES_PER_DIRECTORY {
-                MAX_DISPLAY_FILES_PER_DIRECTORY
-            } else {
-                names.len()
-            };
+        for (directory, names) in grouped {
             let file_word = if names.len() == 1 { "file" } else { "files" };
-            let names_text = if names.len() > MAX_FILES_PER_DIRECTORY {
-                format!(
-                    "{}, ...",
-                    names
-                        .iter()
-                        .take(MAX_DISPLAY_FILES_PER_DIRECTORY)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            } else {
-                names.join(", ")
-            };
             sections.push(format!(
                 "{} ({} {})\n  {}",
                 directory,
                 names.len(),
                 file_word,
-                names_text
+                names.join(", ")
             ));
         }
 
-        let mut body = format!("{}\n\n{}", header, sections.join("\n\n"));
-
-        if total_directories > MAX_DIRECTORY_SECTIONS {
-            let hidden_directories = &grouped[displayed_directories..];
-            let hidden_file_count: usize = hidden_directories
-                .iter()
-                .map(|(_, names)| names.len())
-                .sum();
-            let hidden_directory_count = total_directories - displayed_directories;
-            body.push_str(&format!(
-                "\n\n... and {} more {} in {} {}",
-                hidden_file_count,
-                if hidden_file_count == 1 {
-                    "file"
-                } else {
-                    "files"
-                },
-                hidden_directory_count,
-                if hidden_directory_count == 1 {
-                    "directory"
-                } else {
-                    "directories"
-                }
-            ));
-        }
-
-        body
+        format!("{}\n\n{}", header, sections.join("\n\n"))
     };
 
     if truncated {
-        (format!("{}\n\n{}", text, GLOB_TRUNCATED_MESSAGE), shown)
+        format!("{}\n\n{}", text, GLOB_TRUNCATED_MESSAGE)
     } else {
-        (text, shown)
+        text
     }
 }
 
@@ -1057,6 +1022,24 @@ fn format_directory_label(directory: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glob_uses_flat_layout_when_directory_headings_would_hide_names() {
+        let root = Path::new("/project");
+        let files: Vec<_> = (0..21)
+            .map(|i| root.join(format!("dir_{i:02}/{}.rs", "a".repeat(1930))))
+            .collect();
+        let (text, shown) = format_glob_output(
+            &files,
+            "**/*.rs",
+            root,
+            false,
+            crate::list_envelope::Total::Exact(files.len()),
+        );
+        assert_eq!(shown, files.len());
+        assert_eq!(text.lines().skip(2).count(), files.len());
+        assert!(text.len() <= crate::tool_output::LIST_BODY_BYTES);
+    }
 
     #[test]
     fn list_body_budget_glob_counts_the_long_path_prefix_it_renders() {
@@ -1174,7 +1157,7 @@ mod tests {
             "{body}"
         );
         assert_eq!(body["files_list_envelope"]["reason"], "time_limit");
-        let trailer = "shown 1 of ≥1 files (time limit) · narrow: path";
+        let trailer = "shown 1 of ≥1 files (time limit) · narrow: path, pattern";
         assert!(
             body["text"].as_str().unwrap().ends_with(trailer),
             "{}",
@@ -1432,7 +1415,7 @@ mod tests {
     }
 
     #[test]
-    fn glob_groups_directories_and_summarizes_overflow() {
+    fn glob_groups_directories_without_omitting_names() {
         let text = format_glob_text(
             &files(&[
                 "dir1/a.rs",
@@ -1465,10 +1448,10 @@ mod tests {
         );
 
         assert!(text.starts_with("23 files matching **/*.rs\n\n"));
-        assert!(text.contains("dir1/ (8 files)\n  a.rs, b.rs, c.rs, d.rs, e.rs, ..."));
+        assert!(text.contains("dir1/ (8 files)\n  a.rs, b.rs, c.rs, d.rs, e.rs, f.rs, g.rs, h.rs"));
         assert!(text.contains("dir6/ (2 files)\n  a.rs, b.rs"));
-        assert!(!text.contains("dir7/ (2 files)\n  a.rs, b.rs"));
-        assert!(text.ends_with("... and 5 more files in 3 directories"));
+        assert!(text.contains("dir7/ (2 files)\n  a.rs, b.rs"));
+        assert!(text.ends_with("dir9/ (1 file)\n  a.rs"));
     }
 
     #[test]

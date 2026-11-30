@@ -76,6 +76,27 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
     {
         current::append_bash_neutral_stop(entry);
     }
+    // The new name uses the same file records and templates. Keep the old
+    // view entry for OpenCode 1 and transcripts pinned before the rename.
+    let patch_view = shipped
+        .values()
+        .find(|entry| entry.tool.name == "apply_patch")
+        .and_then(|entry| entry.history.last())
+        .expect("shipped patch view")
+        .clone();
+    for tool in versions::current_pin_tools().filter(|tool| tool.name == "patch") {
+        let pin = SchemaPin::new(&tool.name, &tool.schema_digest, tool.semantics)
+            .encode()
+            .expect("current patch schema pin");
+        shipped.entry(pin).or_insert_with(|| Shipped {
+            tool: Definition {
+                name: tool.name.clone(),
+                semantics: tool.semantics,
+                input_schema: tool.input_schema.clone(),
+            },
+            history: vec![patch_view.clone()],
+        });
+    }
     shipped
 });
 
@@ -298,6 +319,35 @@ mod tests {
     }
 
     #[test]
+    fn patch_views_use_the_same_current_templates_as_opencode_one() {
+        let tool = versions::current_pin_tools()
+            .find(|tool| tool.name == "patch")
+            .unwrap();
+        let new_pin = tool.schema_pin().encode().unwrap();
+        let legacy_pin = SchemaPin::new("apply_patch", &tool.schema_digest, tool.semantics)
+            .encode()
+            .unwrap();
+        let current = view(&new_pin).unwrap();
+        let legacy = view(&legacy_pin).unwrap();
+        assert!(current.check_pin(&new_pin).unwrap());
+        assert!(legacy.check_pin(&legacy_pin).unwrap());
+        assert_eq!(current.template, legacy.template);
+        assert_eq!(current.record_schema, legacy.record_schema);
+        for (slot, source) in [
+            ("row", include_str!("tool_views/patch.row.ui")),
+            ("page", include_str!("tool_views/patch.page.ui")),
+        ] {
+            assert_eq!(
+                current.template[slot]["catalog"]["digest"],
+                current::CATALOG_DIGEST
+            );
+            assert_eq!(current.template[slot]["source"], source);
+        }
+        assert!(!current.template.to_string().contains("apply_patch"));
+        assert!(bus_snapshot().iter().any(|(pin, _)| pin == &new_pin));
+    }
+
+    #[test]
     fn versioned_views_include_the_current_hashline_edit_schema() {
         let hashline = versions::current_pin_tools()
             .find(|tool| {
@@ -387,6 +437,10 @@ mod tests {
             occipital_registry::view::tool_catalog_digest()
         );
         for (pin, entry) in SHIPPED.iter() {
+            if entry.tool.name == "patch" {
+                // The new catalog name starts at the current template revision.
+                continue;
+            }
             let view = view(pin).unwrap();
             let mut schema = if entry.tool.name == "bash" {
                 crate::subc::rich_ui::records::bash_schema()

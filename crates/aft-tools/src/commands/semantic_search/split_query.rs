@@ -1225,6 +1225,7 @@ mod tests {
     fn key() -> CanonicalListKey {
         CanonicalListKey {
             project_root: PathBuf::from("/p"),
+            search_folder: None,
             snapshot_generation: "g".to_string(),
             normalized_query: "how are loads scheduled".to_string(),
             include_tests: false,

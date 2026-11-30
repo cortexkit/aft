@@ -395,11 +395,18 @@ impl StandingRoots {
         // A failed namespace switch must not inherit an earlier empty fast path.
         let entries = resolve_entries(config, force)?;
         #[cfg(any(test, feature = "test-support"))]
-        conn.trace(Some(|sql| {
-            if sql == "BEGIN IMMEDIATE" {
-                RECONCILE_IMMEDIATE.with(|count| count.set(count.get() + 1));
-            }
-        }));
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event: rusqlite::trace::TraceEvent<'_>| {
+                if matches!(
+                    event,
+                    rusqlite::trace::TraceEvent::Stmt(_, "BEGIN IMMEDIATE")
+                ) {
+                    RECONCILE_IMMEDIATE.with(|count| count.set(count.get() + 1));
+                }
+            }),
+        )
+        .map_err(standing_roots::StandingRootError::from)?;
 
         let mut state = self.inner.state.lock();
         state.reconciled_empty = false;

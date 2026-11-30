@@ -193,6 +193,7 @@ fn root_reclaim_identity_is_resolved_before_spawn_admission() {
                     false,
                     Some(root.path().into()),
                     false,
+                    None,
                 )
                 .map_err(|error| error.to_string()),
             _ => unreachable!(),

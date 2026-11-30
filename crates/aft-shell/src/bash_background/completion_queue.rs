@@ -377,16 +377,19 @@ impl BgTaskRegistry {
             .map(|state| state.metadata.command.clone())
             .unwrap_or_default();
         *last_reminder_at = Some(now);
-        self.emit_bash_long_running(BashLongRunningFrame::new(
-            task.task_id.clone(),
-            task.session_id.clone(),
-            command,
-            task.started.elapsed().as_millis() as u64,
-        ));
+        self.emit_bash_long_running(
+            task,
+            BashLongRunningFrame::new(
+                task.task_id.clone(),
+                task.session_id.clone(),
+                command,
+                task.started.elapsed().as_millis() as u64,
+            ),
+        );
     }
 
-    pub(super) fn emit_bash_long_running(&self, mut frame: BashLongRunningFrame) {
-        frame.launching_identity = self.task_launching_identity(&frame.session_id, &frame.task_id);
+    pub(super) fn emit_bash_long_running(&self, task: &BgTask, mut frame: BashLongRunningFrame) {
+        frame.launching_identity = task.launching_identity.clone();
         if !self.originating_session_has_live_route(&frame.session_id) {
             return;
         }
@@ -399,8 +402,23 @@ impl BgTaskRegistry {
             return;
         };
         if let Some(sender) = progress_sender.as_ref() {
-            sender(PushFrame::BashLongRunning(frame));
+            #[cfg(all(test, unix))]
+            tests::BEFORE_REMINDER_SEND.with(|hook| {
+                if let Some(hook) = hook.take() {
+                    hook();
+                }
+            });
+            // The task can finish while this pass prepares the reminder.
+            if task.is_running() {
+                sender(PushFrame::BashLongRunning(frame));
+            }
         }
+    }
+
+    /// Check an already-queued reminder without reading task state or artifacts.
+    pub fn task_has_published_terminal(&self, task_id: &str) -> bool {
+        self.task(task_id)
+            .is_some_and(|task| task.terminal_published.load(Ordering::Acquire))
     }
 }
 
@@ -622,6 +640,95 @@ impl BgTaskRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    thread_local! {
+        pub(super) static BEFORE_REMINDER_SEND: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_runon_reminder_is_not_enqueued_after_inline_result() {
+        use super::super::remote::{fixture, seams::wait_for};
+        use crate::bash_background::{watchdog, HardKill};
+        use crate::exec_remote::wire_fixture::{daemon, Script};
+
+        let server = daemon(Script::GatedStages { position: 1 }, "exec-remote/v1").await;
+        let dir = tempfile::tempdir().unwrap();
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let captured = frames.clone();
+        let sender: aft_base::progress_sender::ProgressSender = Arc::new(Box::new(move |frame| {
+            captured.lock().unwrap().push(frame);
+        }));
+        let registry = BgTaskRegistry::new(Arc::new(Mutex::new(Some(sender))));
+        // Drive watchdog passes directly so the scheduler cannot win the reminder slot.
+        registry
+            .inner
+            .watchdog_started
+            .store(true, Ordering::SeqCst);
+        registry.configure_long_running_reminders(true, 1_000);
+        let mut launch = fixture::launch(server.connection.clone());
+        launch.explicit_runon = true;
+        let id = fixture::start_with_launch(
+            &registry,
+            dir.path(),
+            launch,
+            HardKill::After(Duration::from_secs(30)),
+        );
+        let task = registry.task(&id).unwrap();
+        server.output_gate.notify_one();
+        wait_for("the job must have emitted its output", || {
+            registry
+                .status(&id, "session", None, None, 8192)?
+                .output_preview
+                .contains("started")
+                .then_some(())
+        })
+        .await;
+        let make_due = || {
+            *task.last_reminder_at.lock().unwrap() = Some(Instant::now() - Duration::from_secs(60))
+        };
+        let is_reminder = |frame: &PushFrame| matches!(frame, PushFrame::BashLongRunning(frame) if frame.task_id == id);
+        make_due();
+        watchdog::run_pass(&registry, WatchdogPassCause::Tick, &mut HashMap::new());
+        assert!(
+            frames.lock().unwrap().iter().any(is_reminder),
+            "running jobs still get reminders"
+        );
+        frames.lock().unwrap().clear();
+
+        make_due();
+        let (reached, at_send) = tokio::sync::oneshot::channel();
+        let (resume, held) = std::sync::mpsc::channel();
+        let watchdog_registry = registry.clone();
+        let pass = tokio::task::spawn_blocking(move || {
+            BEFORE_REMINDER_SEND.set(Some(Box::new(move || {
+                reached.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(15)).unwrap();
+            })));
+            watchdog::run_pass(
+                &watchdog_registry,
+                WatchdogPassCause::Tick,
+                &mut HashMap::new(),
+            );
+        });
+        tokio::time::timeout(Duration::from_secs(10), at_send)
+            .await
+            .unwrap()
+            .unwrap();
+        server.completion_gate.notify_one();
+        fixture::remote_worker_exited(&id).await;
+        let result = registry.status(&id, "session", None, None, 8192).unwrap();
+        assert_eq!(result.info.status, BgTaskStatus::Completed);
+        assert!(result.output_preview.contains("started"));
+        resume.send(()).unwrap();
+        pass.await.unwrap();
+        assert!(
+            !frames.lock().unwrap().iter().any(is_reminder),
+            "watchdog enqueued a reminder after the terminal result"
+        );
+    }
 
     struct Notice(String, String);
 

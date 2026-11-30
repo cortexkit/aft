@@ -34,6 +34,10 @@ mod name_key_tests;
 #[path = "dispatch/tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "dispatch/rust_scope_tests.rs"]
+mod rust_scope_tests;
+
 #[path = "dispatch/projected.rs"]
 #[cfg(test)]
 pub mod projected;

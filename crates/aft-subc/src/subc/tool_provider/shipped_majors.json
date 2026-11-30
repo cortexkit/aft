@@ -17,6 +17,7 @@
   "inspect": 1,
   "move": 1,
   "outline": 1,
+  "patch": 1,
   "powershell": 1,
   "read": 1,
   "safety": 1,

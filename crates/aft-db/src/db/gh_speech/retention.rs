@@ -161,7 +161,7 @@ pub(crate) fn sweep(
             break;
         }
         let batch = crate::db::maintenance_write(db, BUSY_WAIT, |conn| {
-            if conn.is_readonly(rusqlite::DatabaseName::Main)? {
+            if conn.is_readonly("main")? {
                 return Ok(None);
             }
             delete_revoked_batch(conn, cursor.as_str(), cutoff_ms, batch_rows).map(Some)

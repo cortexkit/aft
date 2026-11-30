@@ -3879,6 +3879,34 @@ fn remote_enabled_catalog_is_rendered_once_after_validation() {
 }
 
 #[test]
+fn catalog_tools_refusal_does_not_freeze_a_pending_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let ctx = context(root.path(), storage.path(), None);
+    let worker = identity(root.path(), "named-catalog-worker", 7, true);
+    let source = RemoteSource::Worker(key(&worker, Some("worker")));
+    let mut request = json!({
+        "preset": "worker",
+        "params": {"confine": "root", "tools": ["read", "bash"]},
+    });
+    let error = catalog(request.clone(), &worker, &ctx).unwrap_err();
+    assert_eq!(error.code, "invalid_request");
+    assert_eq!(
+        cortexkit_role_tool_provider::errors::invalid_request_field(&error),
+        Some("params.tools[1]")
+    );
+    assert!(lookup(&ctx, &source).is_none());
+    assert!(!confined(&ctx, &worker).unwrap());
+
+    request["params"]["tools"] = json!(["read"]);
+    let reply = catalog(request, &worker, &ctx).unwrap();
+    let tools = reply["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "read");
+    assert!(confined(&ctx, &worker).unwrap());
+}
+
+#[test]
 fn malformed_routing_policy_is_refused_before_freeze_and_valid_retry_can_freeze() {
     let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();

@@ -1553,6 +1553,33 @@ impl Widget {
 }
 
 #[test]
+fn outline_and_zoom_see_macro_definition_with_expression_arm() {
+    let source = "macro_rules! fixture {\n    ($value:expr) => { ($value + 1) };\n}";
+    let dir = TempDir::new().unwrap();
+    let file = write_file(dir.path(), "fixture.rs", source);
+    let mut aft = AftProcess::spawn();
+    assert_eq!(aft.configure(dir.path())["success"], true);
+
+    let outline = send(
+        &mut aft,
+        json!({"id": "outline-macro", "command": "outline", "file": file}),
+    );
+    assert_eq!(outline["success"], true, "outline: {outline:?}");
+    let text = outline["text"].as_str().expect("outline text");
+    assert!(text.contains("macro_rules! fixture"), "outline: {text}");
+
+    let zoom = send(
+        &mut aft,
+        json!({"id": "zoom-macro", "command": "zoom", "file": file, "symbol": "fixture"}),
+    );
+    assert_eq!(zoom["success"], true, "zoom: {zoom:?}");
+    assert_eq!(zoom["name"], "fixture");
+    assert_eq!(zoom["kind"], "macro");
+    assert_eq!(zoom["content"].as_str().unwrap().trim_end(), source);
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn outline_and_zoom_see_functions_inside_macro_bodies() {
     // Shaped like a runtime whose methods live in a `macro_rules!` arm that an
     // empty invocation elsewhere expands, plus an item-position invocation.

@@ -16,7 +16,7 @@ pub(super) fn render_warning(
     metadata: &super::PersistedTask,
     note: Option<String>,
 ) -> Option<String> {
-    let Some(warning) = metadata.remote.as_ref().map(|remote| &remote.copy_warning) else {
+    let Some(warning) = metadata.remote.as_ref().map(|remote| &remote.capture_notes) else {
         return note;
     };
     if !warning.active {
@@ -41,8 +41,8 @@ pub(super) fn store_warning(task: &BgTask, remote: &mut RemoteTask) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !overlaps.is_empty() {
-        remote.copy_warning.active = true;
-        remote.copy_warning.commands.extend(overlaps.clone());
+        remote.capture_notes.active = true;
+        remote.capture_notes.commands.extend(overlaps.clone());
     }
 }
 

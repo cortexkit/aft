@@ -1116,7 +1116,8 @@ fn read_body_limit(options: RenderOptions, header_bytes: usize, total_lines: usi
     )
 }
 
-fn truncate_display_line(content: &str, max_length: usize) -> (String, bool) {
+/// Clip a line for display without splitting a UTF-8 character.
+pub fn truncate_display_line(content: &str, max_length: usize) -> (String, bool) {
     if content.chars().count() <= max_length {
         return (content.to_string(), false);
     }

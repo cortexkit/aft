@@ -88,7 +88,7 @@ fn held_update_migration_preserves_schema_24_calls() {
             .unwrap(),
         crate::db::CURRENT_SCHEMA_VERSION
     );
-    let count: u64 = db
+    let count: i64 = db
         .query_row("SELECT count(*) FROM call_ledger_updates", [], |row| {
             row.get(0)
         })
@@ -246,7 +246,7 @@ async fn approval_held_update_is_gated_durable_and_followed_by_one_terminal() {
             .query_row(
                 "SELECT seq FROM call_ledger_updates WHERE carrier=?1 AND call_key=?2",
                 rusqlite::params![key.carrier, key.call_key],
-                |row| row.get(0),
+                |row| aft_base::private_storage::sqlite_integer::read_u64(row, 0),
             )
             .unwrap();
         let cursor = cortexkit_role_tool_provider::late_results::Cursor {

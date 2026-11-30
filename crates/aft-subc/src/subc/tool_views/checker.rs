@@ -25,7 +25,27 @@ fn fixture_json<T: serde::de::DeserializeOwned>(relative: &str) -> T {
 fn export_occipital_check_inputs() {
     let dir = std::path::Path::new(crate::test_support::manifest_dir())
         .join("../../target/tool-views-check");
-    std::fs::create_dir_all(&dir).unwrap();
+    export_occipital_check_inputs_to(&dir);
+}
+
+#[test]
+fn export_includes_every_served_tool_and_notice_view() {
+    let directory = tempfile::tempdir().unwrap();
+    export_occipital_check_inputs_to(directory.path());
+    for pin in SHIPPED
+        .keys()
+        .chain(VERSIONED_VIEW_PINS.iter())
+        .chain(notice_view_pins())
+    {
+        let file = directory
+            .path()
+            .join(format!("{}.json", pin.replace(':', "_")));
+        assert!(file.is_file(), "missing export for {pin}");
+    }
+}
+
+fn export_occipital_check_inputs_to(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
     for pin in SHIPPED
         .keys()
         .chain(VERSIONED_VIEW_PINS.iter())
@@ -90,10 +110,11 @@ fn tool_samples(name: &str, schema: &Value, record_schema: &RecordSchema) -> Vec
                 "detail":{"schema":"aft/files-detail/1","revision":1,"files":[{"change":"modified","path":path}],"hunks":[{"title":"Change 1 · line 1","oldStart":1,"newStart":1,"lines":[{"kind":"delete","text":"old"},{"kind":"add","text":"new"}]}]},
             })]
         }
-        "write" | "apply_patch" => {
+        "write" | "patch" | "apply_patch" => {
             let files: BTreeMap<String, Vec<Value>> =
                 fixture_json("tool_views/write-and-apply-patch-samples.json");
-            files[name].clone()
+            let samples = if name == "patch" { "apply_patch" } else { name };
+            files[samples].clone()
         }
         _ => unreachable!(),
     }

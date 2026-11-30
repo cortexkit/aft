@@ -119,6 +119,15 @@ describe("Pi/OMP feature-config registration", () => {
     }
   }
 
+  test("Pi and OMP do not expose status or a patch tool", () => {
+    for (const harness of ["pi", "omp"] as const) {
+      const names = registeredNames({ disabled_tools: [] }, harness);
+      expect(names).not.toContain("status");
+      expect(names).not.toContain("patch");
+      expect(names).not.toContain("apply_patch");
+    }
+  });
+
   test("the only per-adapter difference is the recorded unimplemented set", () => {
     const config = loadWithUserConfig({ disabled_tools: [] });
     const missing = CANONICAL_TOOLS.filter((tool) => !registeredNames(config, "pi").includes(tool));

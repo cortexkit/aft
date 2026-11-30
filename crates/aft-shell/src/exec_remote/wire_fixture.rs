@@ -112,6 +112,13 @@ pub fn signer_refusal(detail: &str, retry_after_ms: Option<u64>) -> TerminalReco
 // Most scripts drive the Unix-only remote bash tests.
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
+pub enum AdmissionCancel {
+    Confirm,
+    ReceiptOnly,
+    Refuse,
+}
+
+#[derive(Clone, Copy)]
 pub enum Script {
     ReturnCapRefusal {
         code: &'static str,
@@ -235,6 +242,16 @@ pub enum Script {
     /// a job id. Only exec.cancel stops the job; attach confirms it never ran.
     PlacementWait {
         job_id: bool,
+    },
+    PlacementCancelStalls {
+        started: bool,
+    },
+    PlacementCancelStallsWithOutput,
+    AcceptedCancelStalls,
+    AcceptedCancelStallsWithOutput,
+    GatedAdmissionBackstop {
+        connect: bool,
+        cancel: AdmissionCancel,
     },
     /// Delay route opening before the client can submit exec.run.
     GatedRoute,
@@ -427,6 +444,7 @@ pub(super) async fn daemon_with_route_restart(
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut producers = Vec::new();
             let mut cancelled = false;
+            let placement_cancelled = Arc::new(tokio::sync::Notify::new());
             let mut route_epoch = 0;
             let mut route_closed = false;
             let mut warming = false;
@@ -661,6 +679,108 @@ pub(super) async fn daemon_with_route_restart(
                                 replies.push(reply(FrameType::StreamEnd, Value::Null));
                             }
                         }
+                         "exec.run" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput) => {
+                             replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap()));
+                         }
+                         "exec.attach" if matches!(script, Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput) => {
+                             assert_eq!(body["params"]["job_id"], id().to_string());
+                             let output = matches!(script, Script::AcceptedCancelStallsWithOutput).then(|| {
+                                 reply(FrameType::StreamData, serde_json::to_value(late_cancel_output()).unwrap())
+                             });
+                             let terminal = TerminalRecord::new(id(), Outcome::Exit { code: 7 }, u64::from(output.is_some()), 0, 0).with_ran(Ran::Remote);
+                             let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(terminal)).unwrap());
+                             let end = reply(FrameType::StreamEnd, Value::Null);
+                             let writer = writer.clone();
+                             let output_gate = server_output_gate.clone();
+                             let gate = server_completion_gate.clone();
+                             producers.push(tokio::spawn(async move {
+                                 if let Some(output) = output {
+                                     output_gate.notified().await;
+                                     if subc_transport::write_frame(&mut *writer.lock().await, &output).await.is_err() {
+                                         return;
+                                     }
+                                 }
+                                 gate.notified().await;
+                                 let mut writer = writer.lock().await;
+                                 let _ = subc_transport::write_frame(&mut *writer, &terminal).await;
+                                 let _ = subc_transport::write_frame(&mut *writer, &end).await;
+                             }));
+                         }
+                         "exec.run" | "exec.attach" if matches!(script, Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput) => {
+                            if body["method"] == "exec.run" {
+                                let progress = Progress::new(ProgressPhase::PlacementWait, 0, None).unwrap().with_job_id(id());
+                                replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(progress)).unwrap()));
+                            } else {
+                                assert_eq!(body["params"]["job_id"], id().to_string());
+                                let queued = Progress::new(ProgressPhase::QueueWait, 11, None).unwrap().with_job_id(id());
+                                replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(queued)).unwrap()));
+                                let (outcome, ran) = if matches!(script, Script::PlacementCancelStalls { started: true }) {
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap()));
+                                    replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(0, 123, 1))).unwrap()));
+                                     (Outcome::OutcomeUnknown, Ran::Remote)
+                                 } else {
+                                     (Outcome::Exit { code: 0 }, Ran::Remote)
+                                };
+                                 let output = matches!(script, Script::PlacementCancelStallsWithOutput).then(|| {
+                                     reply(FrameType::StreamData, serde_json::to_value(late_cancel_output()).unwrap())
+                                 });
+                                 let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), outcome, u64::from(output.is_some()), 0, 0).with_ran(ran))).unwrap());
+                                 let end = reply(FrameType::StreamEnd, Value::Null);
+                                 let writer = writer.clone();
+                                 let output_gate = server_output_gate.clone();
+                                 let gate = server_completion_gate.clone();
+                                 producers.push(tokio::spawn(async move {
+                                     if let Some(output) = output {
+                                         output_gate.notified().await;
+                                         if subc_transport::write_frame(&mut *writer.lock().await, &output).await.is_err() {
+                                             return;
+                                         }
+                                     }
+                                     gate.notified().await;
+                                    let mut writer = writer.lock().await;
+                                    let _ = subc_transport::write_frame(&mut *writer, &terminal).await;
+                                    let _ = subc_transport::write_frame(&mut *writer, &end).await;
+                                }));
+                            }
+                        }
+                        "exec.run" | "exec.attach" if matches!(script, Script::GatedAdmissionBackstop { .. }) => {
+                            let phase = if matches!(script, Script::GatedAdmissionBackstop { connect: true, .. }) {
+                                ProgressPhase::Connect
+                            } else {
+                                ProgressPhase::PlacementWait
+                            };
+                            let progress = Progress::new(phase, 0, None).unwrap().with_job_id(id());
+                            replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Progress(progress)).unwrap()));
+                            let accepted = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Accepted(Accepted::new(id(), 1))).unwrap());
+                            let started = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(0, 123, 1))).unwrap());
+                             let terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 0, 0, 0).with_ran(Ran::Remote))).unwrap());
+                             let cancelled_terminal = reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::Cancelled, 0, 0, 0).with_ran(Ran::None))).unwrap());
+                            let end = reply(FrameType::StreamEnd, Value::Null);
+                            let writer = writer.clone();
+                             let acceptance = server_acceptance_gate.clone();
+                             let completion = server_completion_gate.clone();
+                             let cancelled = placement_cancelled.clone();
+                             producers.push(tokio::spawn(async move {
+                                 tokio::select! {
+                                     _ = acceptance.notified() => {},
+                                     _ = cancelled.notified() => {
+                                         let mut writer = writer.lock().await;
+                                         let _ = subc_transport::write_frame(&mut *writer, &cancelled_terminal).await;
+                                         let _ = subc_transport::write_frame(&mut *writer, &end).await;
+                                         return;
+                                     }
+                                 }
+                                {
+                                    let mut writer = writer.lock().await;
+                                    let _ = subc_transport::write_frame(&mut *writer, &accepted).await;
+                                    let _ = subc_transport::write_frame(&mut *writer, &started).await;
+                                }
+                                completion.notified().await;
+                                let mut writer = writer.lock().await;
+                                let _ = subc_transport::write_frame(&mut *writer, &terminal).await;
+                                let _ = subc_transport::write_frame(&mut *writer, &end).await;
+                            }));
+                        }
                         "exec.attach" if matches!(script, Script::AttachUntilCancelled) && !cancelled => {},
                         "exec.run" | "exec.attach" => {
                             let attaching = body["method"] == "exec.attach";
@@ -861,13 +981,20 @@ pub(super) async fn daemon_with_route_restart(
                             }
                             }
                         },
-                        "exec.cancel" if matches!(script, Script::CancelRefused) => replies.push(reply(FrameType::Error, json!({"code":"cancel_refused","message":"runner unavailable"}))),
-                        "exec.cancel" => { cancelled = true; stop.store(true,std::sync::atomic::Ordering::SeqCst); replies.push(reply(FrameType::Response, serde_json::to_value(CancelReply::new(id())).unwrap())); },
+                        "exec.cancel" if matches!(script, Script::CancelRefused | Script::GatedAdmissionBackstop { cancel: AdmissionCancel::Refuse, .. }) => replies.push(reply(FrameType::Error, json!({"code":"cancel_refused","message":"runner unavailable"}))),
+                        "exec.cancel" => {
+                            if matches!(script, Script::GatedAdmissionBackstop { cancel: AdmissionCancel::Confirm, .. }) {
+                                placement_cancelled.notify_one();
+                            }
+                            cancelled = true;
+                            stop.store(true,std::sync::atomic::Ordering::SeqCst);
+                            replies.push(reply(FrameType::Response, serde_json::to_value(CancelReply::new(id())).unwrap()));
+                        },
                         "exec.status" => replies.push(reply(FrameType::Response, serde_json::to_value(StatusReply::new(0, vec![], true, vec![], "rustc test")).unwrap())),
                         _ => panic!("unexpected caller operation {body}"),
                     }
                 },
-                FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::AttachUntilCancelled) => {},
+                 FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput | Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
                 FrameType::Cancel => {cancelled = true; stop.store(true,std::sync::atomic::Ordering::SeqCst);},
                 _ => {},
             }
@@ -1787,16 +1914,42 @@ impl OutageDaemon {
     }
 }
 
+pub(crate) const LATE_CANCEL_OUTPUT: &str = "late-runner-output\n";
+
+fn late_cancel_output() -> StreamRecord {
+    StreamRecord::Output(Output::new(
+        0,
+        OutputStream::Stdout,
+        BytePayload(LATE_CANCEL_OUTPUT.as_bytes().to_vec()),
+    ))
+}
+
 /// Check the packaged acceptance bytes, independent of the workspace lockfile.
 pub fn assert_accepted_021_vector() {
     use sha2::{Digest, Sha256};
+    // These hashes come from the published Prefrontal corpus in SOURCE.md,
+    // not from the local fixture or a re-encoding with the caller crate.
+    let source = include_bytes!("fixtures/frames/accepted.json");
     let canonical = include_bytes!("fixtures/frames/accepted.jcs");
-    assert_eq!(
-        format!("{:x}", Sha256::digest(canonical)),
-        include_str!("fixtures/frames/accepted.sha256")
-    );
-    let mut value: serde_json::Value =
-        serde_json::from_slice(include_bytes!("fixtures/frames/accepted.json")).unwrap();
+    let checksum = include_str!("fixtures/frames/accepted.sha256");
+    for (bytes, published) in [
+        (
+            source.as_slice(),
+            "8e8f473e8a9a1138f6a6a3490a6dbb0eb7e55110cf98561588582c4ba3f9df40",
+        ),
+        (
+            canonical.as_slice(),
+            "7ee77dd3db1fb24f5c4bf7af02ba1c8af39c9d5ecfcbb55dcf68f62954705d4c",
+        ),
+        (
+            checksum.as_bytes(),
+            "26a2ee885f7b0a9e2ad59451bd41c3768b363af9ebe0e2e9853a96fc3b6f2d43",
+        ),
+    ] {
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), published);
+    }
+    assert_eq!(format!("{:x}", Sha256::digest(canonical)), checksum);
+    let mut value: serde_json::Value = serde_json::from_slice(source).unwrap();
     // This vector contains only ASCII strings and small integers. Sorting its
     // object keys checks the JSON Canonicalization Scheme order independently of serde.
     value.as_object_mut().unwrap().sort_keys();

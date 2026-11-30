@@ -390,7 +390,9 @@ fn run_cycle(source: &Path, rounds: usize, contended: bool) -> Cycle {
             .pragma_update(None, "cache_size", -8 * 1024_i64)
             .unwrap();
         let page_size: u64 = writer
-            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .pragma_query_value(None, "page_size", |row| {
+                aft_base::private_storage::sqlite_integer::read_u64(row, 0)
+            })
             .unwrap();
 
         let files = busiest_files(&writer);

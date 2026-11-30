@@ -74,7 +74,6 @@ describe("read OpenCode 2 scenarios", () => {
     try {
       for (const [suffix, model, names] of [
         ["non-gpt", "mock-model", ["read", "edit", "write"]],
-        // OpenCode 2 offers AFT's apply_patch as `patch`.
         ["gpt", "gpt-5-mock", ["read", "patch"]],
       ] as const) {
         const scenario = scenarios.find((entry) => entry.id === `read/T1/edit-family/${suffix}`)!;

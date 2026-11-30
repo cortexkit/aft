@@ -95,6 +95,7 @@ describe("OpenCode 2 registered surface", () => {
     expect(names.filter((name) => name === "patch")).toHaveLength(1);
     expect(names).not.toContain("bash");
     expect(names).not.toContain("apply_patch");
+    expect(names).not.toContain("status");
     for (const companion of ["bash_status", "bash_watch", "bash_kill", "bash_write"]) {
       expect(names).toContain(companion);
     }
@@ -128,6 +129,9 @@ describe("OpenCode 2 registered surface", () => {
 
   test("the OpenCode 1 definitions are left exactly as they were", () => {
     const shared = definitions();
+    expect(shared.apply_patch.description).toStartWith("Use the `apply_patch` tool to edit files.");
+    expect(Object.keys(shared)).not.toContain("patch");
+    expect(Object.keys(shared)).not.toContain("status");
     const before = Object.fromEntries(
       Object.entries(shared).map(([name, definition]) => [
         name,

@@ -141,7 +141,13 @@ fn shells_v1_saved_rows_follow_committed_store_changes_not_watch_revisions() {
     let (dir, _ctx, executor, app) = status_context();
     let db = app.db().unwrap();
     let first = collect_at_store_revision(&executor, Some(&db), true, DbFacts::default(), 10, 1);
-    db.lock().unwrap().trace(Some(trace_facts_sql));
+    db.lock()
+        .unwrap()
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_facts_sql),
+        )
+        .unwrap();
     FACTS_SQL_TRACE.with(|trace| trace.borrow_mut().clear());
     let unchanged = collect_at_store_revision(&executor, Some(&db), true, first.db, 11, 1);
     assert!(
@@ -165,7 +171,13 @@ fn shells_v1_saved_rows_follow_committed_store_changes_not_watch_revisions() {
     let committed = collect_at_store_revision(&executor, Some(&db), false, before_commit.db, 11, 1);
     assert!(committed.rows_refreshed);
     assert_eq!(committed.rows.len(), 1);
-    db.lock().unwrap().trace(None);
+    db.lock()
+        .unwrap()
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
 }
 
 #[test]

@@ -722,9 +722,9 @@ describe("scenario isolation and liveness", () => {
     }
   });
 
-  test("every apply_patch scenario including materialized T7 selects the registered GPT mock", async () => {
+  test("every patch scenario including materialized T7 selects the registered GPT mock", async () => {
     const scenarios = materializeParityScenarios(await loadScenarios(join(import.meta.dir, "../scenarios")))
-      .filter((entry) => entry.tool === "apply_patch");
+      .filter((entry) => entry.tool === "patch");
     expect(scenarios).toHaveLength(7);
     for (const entry of scenarios) expect(entry.model).toBe("openai/gpt-5-mock");
     const contract = await loadHostProviderConfigContract(join(import.meta.dir, "../contract"), "2.1.0");
@@ -751,7 +751,7 @@ describe("scenario isolation and liveness", () => {
     });
   });
 
-  // The surface check runs on the V2 leg, where AFT's apply_patch is `patch`.
+  // The surface check runs on the V2 leg and uses the model's registered names.
   test("non-GPT tool-surface scenario rejects a leaked patch", async () => {
     const cases = await loadScenarios(join(import.meta.dir, "../scenarios"));
     const selected = cases.find((entry) => entry.id === "read/T1/edit-family/non-gpt")!;
@@ -777,7 +777,7 @@ describe("scenario isolation and liveness", () => {
     expect(() => assertRequestToolSurface({ ...exchange, request: { model: "mock-model", tools: exchange.request.tools } }, expected)).toThrow("expected gpt-5-mock");
     expect(() => assertRequestToolSurface({ ...exchange, request: { model: "gpt-5-mock" } }, expected)).toThrow("contains no tools");
     expect(() => assertRequestToolSurface({ ...exchange, request: { model: "gpt-5-mock", tools: [{ function: { name: "read" } }] } }, expected)).toThrow("missing patch");
-    // AFT's OpenCode 1 name is not what an OpenCode 2 host offers.
+    // The legacy apply_patch name must not appear in the V2 catalog.
     expect(() => assertRequestToolSurface({ ...exchange, request: { model: "gpt-5-mock", tools: ["read", "patch", "apply_patch"].map((name) => ({ type: "function", function: { name } })) } }, expected)).toThrow("unexpectedly includes apply_patch");
   });
 
@@ -882,12 +882,11 @@ describe("scenario isolation and liveness", () => {
     expect(hostToolName("ast_search")).toBe("ast_grep_search");
     expect(hostToolName("ast_replace")).toBe("ast_grep_replace");
     expect(hostToolName("read")).toBe("read");
-    // OpenCode 1 keeps AFT's names; OpenCode 2 registers bash and apply_patch
-    // under its own `shell` and `patch`.
+    // The same scripted call uses the tool name actually exposed by each host.
     expect(hostToolName("bash", "v1")).toBe("bash");
-    expect(hostToolName("apply_patch", "v1")).toBe("apply_patch");
+    expect(hostToolName("patch", "v1")).toBe("apply_patch");
     expect(hostToolName("bash", "v2")).toBe("shell");
-    expect(hostToolName("apply_patch", "v2")).toBe("patch");
+    expect(hostToolName("patch", "v2")).toBe("patch");
     expect(hostToolName("bash_status", "v2")).toBe("bash_status");
     expect(hostToolName("ast_search", "v2")).toBe("ast_grep_search");
     expect(hostToolArguments("read", { filePath: "sample.txt", limit: 10 })).toEqual({
@@ -1295,14 +1294,12 @@ describe("source-of-truth derivation", () => {
     const projectedControls = ["bash_kill", "bash_status", "bash_watch", "bash_write"];
     const requiredRows = [
       ...projectedControls.map((tool) => ({ tool, trajectories: cells })),
-      { tool: "status", trajectories: cells },
       { tool: "powershell", trajectories: powershell },
     ];
     const projection = ["read", ...projectedControls];
     const schemas = {
       read: {},
       powershell: {},
-      status: {},
       bash_kill: {},
       bash_status: {},
       bash_write: {},
@@ -1323,14 +1320,14 @@ describe("source-of-truth derivation", () => {
           rows: [
             { tool: "read", trajectories: cells },
             ...requiredRows,
-            { tool: "removed", trajectories: cells },
+            { tool: "status", trajectories: cells },
           ],
         },
         schemas,
         "linux",
         projection,
       ),
-    ).toThrow("matrix row names removed tool: removed");
+    ).toThrow("matrix row names removed tool: status");
   });
 
   test("V2 projection inventory matches schema through explicit exclusions in both directions", async () => {
@@ -1352,7 +1349,7 @@ describe("source-of-truth derivation", () => {
         "n/a:platform",
       ]),
     ) as never;
-    const inventory = [...new Set([...projection, "powershell", "status"])].sort();
+    const inventory = [...new Set([...projection, "powershell"])].sort();
     const matrix = {
       schema_version: 1 as const,
       platform: "linux",
@@ -1363,6 +1360,13 @@ describe("source-of-truth derivation", () => {
     };
 
     expect(validateInventory(matrix, schemas, "linux", projection)).toEqual(inventory);
+    const oldPatchProjection = projection.map((tool) => tool === "patch" ? "apply_patch" : tool);
+    expect(() => validateInventory(matrix, schemas, "linux", oldPatchProjection)).toThrow(
+      "projection-only tools do not match the explicit exclusion table",
+    );
+    expect(() => validateInventory(matrix, { ...schemas, status: {} }, "linux", projection)).toThrow(
+      "schema-only tools do not match the explicit exclusion table",
+    );
     const schemaWithProjectedControl = { ...schemas, bash_watch: {} };
     expect(() => validateInventory(matrix, schemaWithProjectedControl, "linux", projection)).toThrow(
       "projection-only tools do not match the explicit exclusion table",
@@ -1387,7 +1391,9 @@ describe("source-of-truth derivation", () => {
     });
     expect(subset.matrix).toBeDefined();
     expect(subset.inventory).toContain("read");
-    expect(subset.inventory).toContain("apply_patch");
+    expect(subset.inventory).toContain("patch");
+    expect(subset.inventory).not.toContain("apply_patch");
+    expect(subset.inventory).not.toContain("status");
     // powershell stays in the inventory as a matrix row; on Linux every one of
     // its cells is n/a:platform and no scenario exists for it.
     const powershell = subset.matrix?.rows.find((row) => row.tool === "powershell");
@@ -1548,10 +1554,10 @@ describe("source-of-truth derivation", () => {
     expect(() => validateT6(matrix, fixtures, [surface])).toThrow("unknown T6 surface");
   });
 
-  test("all nineteen list surfaces and route requirements come from the Rust registry", async () => {
+  test("all twenty list surfaces and route requirements come from the Rust registry", async () => {
     const repo = join(import.meta.dir, "../../../..");
     const surfaces = await deriveListSurfaces(repo);
-    expect(surfaces).toHaveLength(19);
+    expect(surfaces).toHaveLength(20);
     expect(surfaces.find((surface) => surface.id === "ast_search.matches.payload.matches"))
       .toMatchObject({
         owner: "ast_search",
@@ -1560,7 +1566,11 @@ describe("source-of-truth derivation", () => {
         reasons: ["budget"],
         narrow: ["paths", "globs", "pattern"],
       });
-    expect(surfaces.filter((surface) => surface.requires == null)).toHaveLength(18);
+    expect(surfaces.filter((surface) => surface.requires == null)).toHaveLength(19);
+    expect(surfaces.find((surface) => surface.id === "conflicts..payload.lines"))
+      .toMatchObject({ owner: "conflicts", unit: "lines", reasons: ["budget"], narrow: ["path"] });
+    expect(surfaces.find((surface) => surface.id === "glob..payload.files")?.narrow)
+      .toEqual(["path", "pattern"]);
     for (const owner of ["search", "grep"]) {
       expect(surfaces.find((surface) => surface.id === `${owner}..payload.skipped_files`))
         .toMatchObject({ owner, unit: "files", reasons: ["cap"], narrow: ["path"] });
@@ -1615,16 +1625,30 @@ describe("source-of-truth derivation", () => {
     );
   });
 
+  test("a list surface with a missing narrow constant fails validation", async () => {
+    const repo = await root();
+    const source = join(repo, "crates/aft-base/src");
+    await mkdir(join(source, "list_surfaces"), { recursive: true });
+    await writeFile(join(source, "list_surfaces/glob.rs"), '// pub const MISSING: &[&str] = &["path"];');
+    await writeFile(join(source, "list_surfaces.rs"), `
+pub mod glob;
+pub static LIST_SURFACES: &[SurfaceEntry] = &[
+    SurfaceEntry { requires: None, command: "glob", mode: "", list_id: "payload.files",
+        unit: Unit::Files, narrow: glob::MISSING, reasons: &[] },
+];`);
+    await expect(deriveListSurfaces(repo)).rejects.toThrow("LIST_SURFACES render contract is incomplete");
+  });
+
   test("mutating tools derive from product permission metadata in both directions", async () => {
     const repo = join(import.meta.dir, "../../../..");
     expect([...(await deriveMutatingTools(repo))].sort()).toEqual([
-      "apply_patch",
       "ast_replace",
       "bash",
       "delete",
       "edit",
       "import",
       "move",
+      "patch",
       "safety",
       "write",
     ]);
@@ -2114,10 +2138,10 @@ describe("permission scenarios reach the host's own rules", () => {
   test("an ask scenario installs one ask rule for the operation it gates", () => {
     const rules = sessionPermissionRules(
       permissionScenario(
-        "apply_patch/T3/apply_patch_ask_allow",
-        "apply_patch",
+        "patch/T3/patch_ask_allow",
+        "patch",
         { operation: "apply_patch", reply: "once", requested_paths: ["patched.txt"] },
-        [call({ id: "mutate", name: "apply_patch", arguments: {} })],
+        [call({ id: "mutate", name: "patch", arguments: {} })],
       ),
     );
 
@@ -2156,10 +2180,10 @@ describe("permission scenarios reach the host's own rules", () => {
 
   test("the approved and the rejected prompt are both read off the host's event stream", () => {
     const approved = permissionScenario(
-      "apply_patch/T3/apply_patch_ask_allow",
-      "apply_patch",
+      "patch/T3/patch_ask_allow",
+      "patch",
       { operation: "apply_patch", reply: "once", requested_paths: ["patched.txt"] },
-      [call({ id: "mutate", name: "apply_patch", arguments: {} })],
+      [call({ id: "mutate", name: "patch", arguments: {} })],
     );
     const rejected = permissionScenario(
       "read/T3/read_ask_deny",
@@ -2477,7 +2501,7 @@ describe("a row may take one named thing out of its own verdict", () => {
   // issue for it would invent a defect that nobody filed.
   test("a subject that rests on host source is refused when it cites an issue instead", async () => {
     const directory = await matrixRoot({
-      tool: "apply_patch",
+      tool: "patch",
       verdict_exclusions: {
         T7: { subject: "v1_host_edit_family_gate", issue: UPSTREAM, reason: "The host gates it." },
       },
@@ -2490,7 +2514,7 @@ describe("a row may take one named thing out of its own verdict", () => {
 
   test("a subject that rests on host source is refused when it cites nothing", async () => {
     const directory = await matrixRoot({
-      tool: "apply_patch",
+      tool: "patch",
       verdict_exclusions: {
         T7: { subject: "v1_host_edit_family_gate", reason: "The host gates it." },
       },
@@ -2521,7 +2545,7 @@ describe("a row may take one named thing out of its own verdict", () => {
   test("the host-source subject reads back what the row cites", async () => {
     const matrix = await loadApplicabilityMatrix(
       await matrixRoot({
-        tool: "apply_patch",
+        tool: "patch",
         verdict_exclusions: {
           T7: {
             subject: "v1_host_edit_family_gate",

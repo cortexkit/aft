@@ -24,12 +24,17 @@ impl LedgerDatabase for SharedDatabase {
 }
 
 #[doc(hidden)]
-pub fn start(app: Arc<App>, connection: PathBuf, database: PathBuf) -> Option<Worker> {
+pub fn start(
+    app: Arc<App>,
+    connection: PathBuf,
+    database: PathBuf,
+    health: ConnectionHealth,
+) -> Option<Worker> {
     let database = Arc::new(SharedDatabase {
         app,
         path: database,
     });
-    aft_shell::late_result_bus::start(database, connection)
+    aft_shell::late_result_bus::start(database, connection, health)
 }
 
 #[cfg(test)]

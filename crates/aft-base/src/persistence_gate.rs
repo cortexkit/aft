@@ -21,7 +21,7 @@ pub(crate) fn classification(name: &str) -> Option<bool> {
         return Some(true);
     }
     match name {
-        "write" | "edit" | "edit_symbol" | "edit_match" | "apply_patch" | "delete"
+        "write" | "edit" | "edit_symbol" | "edit_match" | "patch" | "apply_patch" | "delete"
         | "delete_file" | "move" | "move_file" | "move_symbol" | "extract_function"
         | "inline_symbol" | "ast_replace" | "batch" | "import" | "add_import" | "remove_import"
         | "organize_imports" | "lsp_rename" | "hashline" | "hashline_edit" | "safety" | "undo"

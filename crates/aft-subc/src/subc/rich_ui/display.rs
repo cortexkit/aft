@@ -181,7 +181,7 @@ fn register_in(
     }
     if !matches!(
         call.name.as_str(),
-        "bash" | "edit" | "write" | "apply_patch"
+        "bash" | "edit" | "write" | "patch" | "apply_patch"
     ) {
         count(RegisterUnsupportedTool);
         return;

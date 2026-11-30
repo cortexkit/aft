@@ -1,4 +1,5 @@
 //! Frozen display.read replies committed before their bus wakes.
+use aft_base::private_storage::sqlite_integer::{bind_usize, read_usize};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Records stay protected for ten minutes after their wake is acknowledged,
@@ -47,7 +48,7 @@ pub fn now_ms() -> i64 {
 }
 
 fn available(conn: &Connection) -> rusqlite::Result<bool> {
-    if conn.is_readonly(rusqlite::DatabaseName::Main)? {
+    if conn.is_readonly("main")? {
         return Ok(false);
     }
     conn.query_row(
@@ -67,8 +68,8 @@ pub(crate) fn sweep(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
             "SELECT record_id, length(pull_bytes) FROM display_records
              WHERE {EXPIRY} < ?1 ORDER BY {EXPIRY}, record_id LIMIT ?2"
         ))?
-        .query_map(params![now_ms, SWEEP_LIMIT], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))
+        .query_map(params![now_ms, bind_usize(SWEEP_LIMIT)?], |row| {
+            Ok((row.get::<_, String>(0)?, read_usize(row, 1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let (mut count, mut bytes) = (0, 0);
@@ -118,7 +119,7 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
         let (mut count, mut used): (usize, usize) = tx.query_row(
             "SELECT count(*), coalesce(sum(length(pull_bytes)),0) FROM display_records",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((read_usize(row, 0)?, read_usize(row, 1)?)),
         )?;
         // Expired pages may remain after the first bounded sweep. Reclaim only
         // as many pages as admission needs; protected rows are never victims.
@@ -128,7 +129,7 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
             (count, used) = tx.query_row(
                 "SELECT count(*), coalesce(sum(length(pull_bytes)),0) FROM display_records",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((read_usize(row, 0)?, read_usize(row, 1)?)),
             )?;
         }
         if count >= MAX_RECORDS || used.saturating_add(bytes.len()) > MAX_BYTES {
@@ -281,7 +282,7 @@ pub fn count_pending_awaited_notices(conn: &Connection, now_ms: i64) -> rusqlite
          WHERE record_id >= ?1 AND record_id < 'notice:awaited;'
            AND wake_acked_at_ms IS NULL AND announced_at_ms + 86400000 >= ?2",
         params![AWAITED_NOTICE_PREFIX, now_ms],
-        |row| row.get(0),
+        |row| read_usize(row, 0),
     )
 }
 

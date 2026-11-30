@@ -2195,9 +2195,10 @@ fn watchdog_cost_live_shaped_cleanup_measurement() {
     }
     transaction.commit().unwrap();
     assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM bash_tasks", [], |row| row
-            .get::<_, usize>(0))
-            .unwrap(),
+        db.query_row("SELECT COUNT(*) FROM bash_tasks", [], |row| {
+            aft_base::private_storage::sqlite_integer::read_usize(row, 0)
+        })
+        .unwrap(),
         TASKS
     );
     registry.set_harness(Harness::Opencode);

@@ -59,7 +59,7 @@ pub struct NearestName {
     pub line_text: String,
 }
 
-/// A reply for an identifier that occurs nowhere in the searched project.
+/// A reply for an identifier that occurs nowhere in the search scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotFoundAnswer {
     /// The identifier as the user typed it.
@@ -71,9 +71,14 @@ impl NotFoundAnswer {
     /// The reply text, with paths shown relative to `display_root`.
     pub fn render(&self, display_root: &Path) -> String {
         let display_root = super::result_display_root(display_root);
+        let scope = if super::folder_scope::folder().is_some() {
+            "the requested folder"
+        } else {
+            "this project"
+        };
         if self.names.is_empty() {
             return format!(
-                "`{}` not found in this project, and no similar names were found.",
+                "`{}` not found in {scope}, and no similar names were found.",
                 self.query
             );
         }
@@ -92,7 +97,7 @@ impl NotFoundAnswer {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "`{}` not found in this project. Nearest names: {names}",
+            "`{}` not found in {scope}. Nearest names: {names}",
             self.query
         )
     }

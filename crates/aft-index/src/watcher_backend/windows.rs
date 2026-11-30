@@ -115,6 +115,7 @@ impl ProjectWatcher {
     ) -> notify::Result<Self> {
         let tx = tx.into();
         let root = std::fs::canonicalize(&root).unwrap_or(root);
+        tx.set_attachment_root(&root);
         // The handle setup belongs to the matcher state visible at this point.
         // Capture it before spawning: a bump before the backend's first
         // instruction must be observed as new work, not mistaken for the state

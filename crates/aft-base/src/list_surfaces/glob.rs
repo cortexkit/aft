@@ -2,23 +2,21 @@
 //!
 //! Governs the `payload.files` list surface:
 //! - Unit: files
-//! - Narrow: path
+//! - Narrow: path, pattern
 //! - Causes:
 //!   - `time_limit` (Bounding): the fallback walk's time budget expired
 //!   - `walk` (Bounding): the walk was otherwise truncated or skipped a mount
-//!   - `cap` (Selecting): `DEFAULT_MAX_RESULTS`, `MAX_DISPLAY_FILES_PER_DIRECTORY`, `MAX_DISPLAY_DIRECTORIES`
+//!   - `cap` (Selecting): `DEFAULT_MAX_RESULTS` or the rendered list-body byte budget
 
 use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
 
 pub const GLOB_LIST_ID: &str = "payload.files";
 pub const GLOB_UNIT: Unit = Unit::Files;
-pub const GLOB_NARROW: &[&str] = &["path"];
+pub const GLOB_NARROW: &[&str] = &["path", "pattern"];
 
 pub const DEFAULT_MAX_RESULTS: usize = 100;
-pub const MAX_DISPLAY_FILES_PER_DIRECTORY: usize = 5;
-pub const MAX_DISPLAY_DIRECTORIES: usize = 6;
 
-/// A completed discovery yields an exact total even when display limits hide rows.
+/// A completed discovery yields an exact total even when the byte budget hides rows.
 pub fn glob_total_bound(total: usize, executor_capped: bool, incomplete_walk: bool) -> Total {
     if executor_capped || incomplete_walk {
         Total::AtLeast(total)
@@ -30,7 +28,7 @@ pub fn glob_total_bound(total: usize, executor_capped: bool, incomplete_walk: bo
 /// Builds the `ListEnvelope` for a glob response when truncated, or returns `None` if complete.
 ///
 /// Parameters:
-/// - `shown`: rendered file count after display-only selectors (from the seam `rendered_glob_file_count`)
+/// - `shown`: rendered file count after the list-body byte budget is applied
 /// - `total`: matching paths checked on disk and admitted
 /// - `executor_capped`: true if the page/refill window left candidates unchecked
 /// - `walk_truncated`: true if directory traversal stopped early

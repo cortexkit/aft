@@ -205,7 +205,12 @@ thread_local! {
     static FACTS_SQL_TRACE: std::cell::RefCell<Vec<String>> = const {std::cell::RefCell::new(Vec::new())};
 }
 
-fn trace_facts_sql(sql: &str) {
+fn trace_facts_sql(event: rusqlite::trace::TraceEvent<'_>) {
+    let rusqlite::trace::TraceEvent::Stmt(stmt, sql) = event else {
+        return;
+    };
+    let expanded = stmt.expanded_sql();
+    let sql = expanded.as_deref().unwrap_or(sql);
     FACTS_SQL_TRACE.with(|trace| trace.borrow_mut().push(sql.to_owned()));
 }
 
@@ -289,9 +294,7 @@ fn shells_v1_database_facts_scale_with_shells_not_thirty_thousand_scope_rows() {
         db.lock()
             .unwrap()
             .query_row("SELECT COUNT(*) FROM access_scope_agents", [], |row| row
-                .get::<_, usize>(
-                0
-            ))
+                .get::<_, i64>(0))
             .unwrap(),
         30_003
     );
@@ -299,7 +302,7 @@ fn shells_v1_database_facts_scale_with_shells_not_thirty_thousand_scope_rows() {
         db.lock()
             .unwrap()
             .query_row("SELECT COUNT(*) FROM access_launch_params", [], |row| row
-                .get::<_, usize>(
+                .get::<_, i64>(
                 0
             ))
             .unwrap(),
@@ -307,7 +310,13 @@ fn shells_v1_database_facts_scale_with_shells_not_thirty_thousand_scope_rows() {
     );
     FACTS_SQL_TRACE.with(|trace| trace.borrow_mut().clear());
     DB_LOCK_DURATIONS.with(|durations| durations.borrow_mut().clear());
-    db.lock().unwrap().trace(Some(trace_facts_sql));
+    db.lock()
+        .unwrap()
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_facts_sql),
+        )
+        .unwrap();
     // Supply explicit revisions to isolate this cache test from other tests'
     // concurrent registry and store writes. Production reads both generations.
     let first = collect_at_store_revision(&executor, Some(&db), true, DbFacts::default(), 10, 1);
@@ -386,7 +395,13 @@ fn shells_v1_database_facts_scale_with_shells_not_thirty_thousand_scope_rows() {
         .rows
         .iter()
         .any(|row| row.holder.agent_id.as_deref() == Some("agent-renamed")));
-    db.lock().unwrap().trace(None);
+    db.lock()
+        .unwrap()
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::empty(),
+            None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+        )
+        .unwrap();
 }
 
 #[test]

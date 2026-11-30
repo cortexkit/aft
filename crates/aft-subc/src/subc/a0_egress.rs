@@ -289,6 +289,12 @@ impl A0Egress {
             worker.activate();
         }
     }
+
+    pub(super) fn manifest_sync(
+        &self,
+    ) -> Option<std::sync::Weak<crate::gh_shim::manifest_sync::Worker>> {
+        self.manifest_sync.as_ref().map(Arc::downgrade)
+    }
     pub(super) fn reserve(
         &self,
         route: RouteChannel,

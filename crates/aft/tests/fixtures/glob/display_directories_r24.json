@@ -11,7 +11,7 @@
   ],
   "files_list_envelope": {
     "causes": ["cap"],
-    "narrow": ["path"],
+    "narrow": ["path", "pattern"],
     "reason": "cap",
     "shown": 18,
     "total": {
@@ -21,6 +21,7 @@
     "unit": "files"
   },
   "no_files_matched_scope": false,
+  "rendered_files": 18,
   "skipped_foreign_mounts": 0,
   "text": "21 files matching **/*.rs\n\nd1/ (3 files)\n  file1.rs, file2.rs, file3.rs\n\nd2/ (3 files)\n  file1.rs, file2.rs, file3.rs\n\nd3/ (3 files)\n  file1.rs, file2.rs, file3.rs\n\nd4/ (3 files)\n  file1.rs, file2.rs, file3.rs\n\nd5/ (3 files)\n  file1.rs, file2.rs, file3.rs\n\nd6/ (3 files)\n  file1.rs, file2.rs, file3.rs\n\n... and 3 more files in 1 directory",
   "total": 21,

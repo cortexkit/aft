@@ -5,6 +5,7 @@
 //! identity, and persists rows only when the active sink is OpenCode.
 
 use crate::harness::Harness;
+use crate::private_storage::sqlite_integer::{bind_u64, read_u64};
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -170,7 +171,7 @@ impl<'connection> AlertRecordSink<'connection> {
                     row.code,
                     row.wording_form.as_str(),
                     row.representation.as_str(),
-                    row.agent_visible_response_ordinal,
+                    bind_u64(row.agent_visible_response_ordinal)?,
                     row.lifecycle_episode_id,
                 ],
             )?;
@@ -192,8 +193,8 @@ impl<'connection> AlertRecordSink<'connection> {
                     row.producer_key,
                     row.identity_fingerprint,
                     row.lifecycle_episode_id,
-                    row.observation_ordinal,
-                    row.agent_visible_response_ordinal,
+                    bind_u64(row.observation_ordinal)?,
+                    bind_u64(row.agent_visible_response_ordinal)?,
                 ],
             )?;
         }
@@ -489,8 +490,8 @@ pub fn five_turn_resolution_rows(
             representation: row.get(1)?,
             producer_key: row.get(2)?,
             lifecycle_episode_id: row.get(3)?,
-            rendered_ordinal: row.get(4)?,
-            disappearance_ordinal: row.get(5)?,
+            rendered_ordinal: read_u64(row, 4)?,
+            disappearance_ordinal: read_u64(row, 5)?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)

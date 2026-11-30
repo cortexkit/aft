@@ -662,6 +662,7 @@ mod reexport_resolution_tests {
             module_targets: HashMap::new(),
             declared_module_targets: HashMap::new(),
             macro_use_module_targets: BTreeSet::new(),
+            rust_scopes: None,
             reexports: reexport_targets
                 .iter()
                 .map(|target| ReexportIndex {

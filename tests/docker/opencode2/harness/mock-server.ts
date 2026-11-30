@@ -75,26 +75,15 @@ export function materializeTurnPlaceholders(
 export type HostGeneration = "v1" | "v2";
 
 /**
- * AFT tools an OpenCode 2 host registers under its own names. OpenCode 2
- * renders its native command and diff rows only for `shell` and `patch`, so
- * AFT registers its `bash` and `apply_patch` under those names there (the
- * host's own shell and patch plugins are removed by the isolation config).
- * OpenCode 1 keeps AFT's names.
- */
-const V2_HOST_TOOL_NAMES: Readonly<Record<string, string>> = {
-  bash: "shell",
-  apply_patch: "patch",
-};
-
-/**
- * The name a host offers a scenario's tool under. Scenarios name AFT's tools
- * as AFT does on OpenCode 1; the model has to call them by the name the host
- * leg actually registered.
+ * The name a host offers a scenario's tool under. OpenCode 2 uses `shell`
+ * for AFT's bash so the host renders its native command rows. OpenCode 1
+ * exposes the patch tool as `apply_patch`; OpenCode 2 exposes it as `patch`.
  */
 export function hostToolName(name: string, generation: HostGeneration = "v1"): string {
   if (name === "ast_search") return "ast_grep_search";
   if (name === "ast_replace") return "ast_grep_replace";
-  if (generation === "v2") return V2_HOST_TOOL_NAMES[name] ?? name;
+  if (generation === "v2" && name === "bash") return "shell";
+  if (generation === "v1" && name === "patch") return "apply_patch";
   return name;
 }
 

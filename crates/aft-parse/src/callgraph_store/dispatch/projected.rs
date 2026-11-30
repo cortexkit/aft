@@ -41,6 +41,8 @@ pub struct ProjectedType {
     /// The file declaring the type and the type's position among that
     /// file's types, or `None` when the name names no project type.
     found: Option<(String, u32)>,
+    /// The exact Rust declaration reached by scope binding, kept out of the ordinary type table.
+    pub scope: Option<(String, String, bool)>,
     #[cfg(any(test, feature = "test-support"))]
     /// The keys the lookup recorded.
     pub dependencies: Box<[String]>,
@@ -179,7 +181,11 @@ impl FileRecord {
     pub fn projected_type(&self, name: &str) -> Recorded<'_, ProjectedType> {
         match self.projections.get(name) {
             Some(found) => Recorded::Found(found),
-            None if self.complete_names && !name.starts_with('@') => Recorded::NotProjectable,
+            None if name.starts_with(super::RUST_SCOPE_TYPE_PREFIX)
+                || (self.complete_names && !name.starts_with('@')) =>
+            {
+                Recorded::NotProjectable
+            }
             None => Recorded::Missing,
         }
     }
@@ -348,27 +354,41 @@ impl ProjectedType {
     fn encode_scratch(&self, out: &mut ScratchWriter<'_>) -> Result<(), String> {
         let Self {
             found,
+            scope,
             dependencies,
         } = self;
-        match found {
-            None => out.byte(0),
-            Some((file, index)) => {
+        match (found, scope) {
+            (None, None) => out.byte(0),
+            (Some((file, index)), None) => {
                 out.byte(1);
                 out.text(file)?;
                 out.number(*index);
+            }
+            (None, Some((file, symbol, interface))) => {
+                out.byte(2);
+                out.text(file)?;
+                out.text(symbol)?;
+                out.flag(*interface);
+            }
+            _ => {
+                return Err(
+                    "a projection cannot contain both an indexed type and a scope proof".into(),
+                )
             }
         }
         out.texts(dependencies)
     }
 
     fn decode_scratch(input: &mut ScratchReader<'_>) -> Result<Self, String> {
-        let found = match input.byte()? {
-            0 => None,
-            1 => Some((input.text()?, input.number()?)),
+        let (found, scope) = match input.byte()? {
+            0 => (None, None),
+            1 => (Some((input.text()?, input.number()?)), None),
+            2 => (None, Some((input.text()?, input.text()?, input.flag()?))),
             other => return Err(format!("a projected type reads {other}")),
         };
         Ok(Self {
             found,
+            scope,
             dependencies: input.texts()?.into_boxed_slice(),
         })
     }
@@ -642,6 +662,7 @@ fn declarations_of(
         callable_symbols: Vec::new(),
         imports: Vec::new(),
         python_bindings: Vec::new(),
+        rust_scopes: None,
         refs: Vec::new(),
     }
 }
@@ -676,6 +697,31 @@ fn rust_resolvable_names(
 }
 
 impl<'a> Resolver<'a> {
+    pub(super) fn replay_rust_scope_type(
+        &self,
+        projections: &'a (dyn Projections + 'a),
+        file: &str,
+        key: &str,
+    ) -> Option<(String, String, bool)> {
+        match projections.projected_type(file, key) {
+            Recorded::Found(projected) => {
+                for dependency in &projected.dependencies {
+                    self.depend(dependency.clone());
+                }
+                projected.scope.clone()
+            }
+            Recorded::NotProjectable => {
+                self.depend(dependency::file(file));
+                self.depend(dependency::type_name(file, key));
+                None
+            }
+            Recorded::Missing => {
+                projections.missing(format!("the Rust scope projection of {key} in {file}"));
+                None
+            }
+        }
+    }
+
     /// The source's recorded projections, when it serves them.
     pub(super) fn projections(&self) -> Option<&'a (dyn Projections + 'a)> {
         self.source.and_then(|source| source.projections())
@@ -763,7 +809,11 @@ impl<'a> Resolver<'a> {
     /// recorded, leaving the keys recorded so far as they were.
     fn record_projection(&self, file: &str, name: &str) -> ProjectedType {
         let outer = self.take_dependencies();
-        let found = if name.starts_with(super::STATIC_IMPORT_PREFIX) {
+        let mut scope = None;
+        let found = if let Some(name) = name.strip_prefix(super::RUST_SCOPE_TYPE_PREFIX) {
+            scope = self.compute_rust_scope_type(file, name, 0);
+            None
+        } else if name.starts_with(super::STATIC_IMPORT_PREFIX) {
             self.static_import_projection(file, name)
         } else {
             self.project_type(file, name).and_then(|(type_file, ty)| {
@@ -780,6 +830,7 @@ impl<'a> Resolver<'a> {
         *self.dependencies.borrow_mut() = outer;
         ProjectedType {
             found,
+            scope,
             dependencies: dependencies.into_iter().collect(),
         }
     }
@@ -901,6 +952,9 @@ impl<'a> Resolver<'a> {
                                 site.member.as_deref().expect("typed site has a member"),
                             );
                             project(&projection);
+                            if language == "rust" && projection.starts_with("@return:") {
+                                project(&super::rust_scope_type_key(&projection));
+                            }
                             typed_rust |= language == "rust";
                         }
                     }
@@ -916,6 +970,12 @@ impl<'a> Resolver<'a> {
                 project(&name);
             }
             complete_names = true;
+        } else if language == "rust" {
+            for name in
+                type_target_names.filter(|name| name.starts_with(super::RUST_SCOPE_TYPE_PREFIX))
+            {
+                project(name);
+            }
         }
         let resolvable_name_projections = inserted.get() - before;
         associated_ordinals.sort_unstable();
@@ -934,6 +994,7 @@ impl<'a> Resolver<'a> {
 
 aft_store::heap_bytes_of_fields!(ProjectedType {
     found,
+    scope,
     dependencies
 });
 aft_store::heap_bytes_of_fields!(ProjectedMro { mro, dependencies });
@@ -985,6 +1046,7 @@ impl FileRecord {
                 format!("Base{}", index / 2),
                 ProjectedType {
                     found: (index % 2 == 0).then(|| (format!("src/{index}.ts"), index)),
+                    scope: None,
                     dependencies: vec![format!("t:src/{index}.ts\tBase")].into_boxed_slice(),
                 },
             )]),

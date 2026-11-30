@@ -13,6 +13,7 @@ use ignore::gitignore::Gitignore;
 
 pub mod config_events;
 mod directory_arrival;
+mod intake;
 pub mod raw_inbox;
 
 pub use raw_inbox::{
@@ -417,20 +418,7 @@ impl WatcherBatchMetadata {
 }
 
 pub fn canonicalize_watcher_path(path: PathBuf) -> PathBuf {
-    #[cfg(all(target_os = "linux", test))]
-    crate::watcher_backend::block_path_resolution_for_test(&path);
-    if let Ok(canonical) = std::fs::canonicalize(&path) {
-        return canonical;
-    }
-
-    let parent = path.parent().map(Path::to_path_buf);
-    let file_name = path.file_name().map(std::ffi::OsStr::to_os_string);
-    match (parent, file_name) {
-        (Some(parent), Some(file_name)) => std::fs::canonicalize(parent)
-            .map(|canonical_parent| canonical_parent.join(file_name))
-            .unwrap_or(path),
-        _ => path,
-    }
+    intake::canonicalize_watcher_path(path)
 }
 
 pub(crate) fn watcher_path_is_ignored_by_matcher(
@@ -2641,6 +2629,7 @@ struct WatcherFilterThread {
     matcher_generation: Arc<AtomicU64>,
     dispatch_tx: Sender<WatcherDispatchEvent>,
     shutdown: Arc<AtomicBool>,
+    intake: intake::Intake,
     raw_paths: BTreeSet<PathBuf>,
     content_only_paths: BTreeSet<PathBuf>,
     recent_paths: VecDeque<(PathBuf, Instant)>,
@@ -2683,6 +2672,7 @@ impl WatcherFilterThread {
             matcher_generation,
             dispatch_tx,
             shutdown,
+            intake: intake::Intake::default(),
             raw_paths: BTreeSet::new(),
             content_only_paths: BTreeSet::new(),
             recent_paths: VecDeque::with_capacity(WATCHER_ATTRIBUTION_RING_CAPACITY),
@@ -2698,7 +2688,9 @@ impl WatcherFilterThread {
     }
 
     fn run(&mut self, raw_rx: RawEventReceiver) {
+        self.intake.attachment_root = raw_rx.attachment_root().map(Path::to_path_buf);
         self.run_until_stopped(raw_rx);
+        self.finish_intake_batch("stopped", None);
         self.flush_overflow_summary();
     }
 
@@ -2776,7 +2768,12 @@ impl WatcherFilterThread {
                         .as_ref()
                         .map(|counters| counters.directory_arrival_guard());
                     if arrival_counters.is_some() {
-                        match directory_arrival::expand(&self.config, &self.matcher, &event.paths) {
+                        match directory_arrival::expand(
+                            &self.config,
+                            &self.matcher,
+                            &event.paths,
+                            &mut self.intake,
+                        ) {
                             Ok(paths) => {
                                 if !paths.is_empty() {
                                     self.config.counters.note_directory_files_queued();
@@ -2821,6 +2818,7 @@ impl WatcherFilterThread {
                         // the ignore-rule scan can be skipped.
                         self.config.counters.note_overflow_ignore_relevance(true);
                         let during_rescan = self.log_overflow(reason);
+                        self.finish_intake_batch("overflow", None);
                         self.raw_paths.clear();
                         self.content_only_paths.clear();
                         self.flush_deadline = None;
@@ -2850,6 +2848,13 @@ impl WatcherFilterThread {
                         if !self.push_raw_paths_with_kind(event.paths, content_only) {
                             return;
                         }
+                    }
+                    // A skip-only burst does not arm a dispatch flush. Publish
+                    // its counts periodically without adding a receive wakeup.
+                    if self.raw_paths.is_empty()
+                        && self.intake.batch.occurrences() >= WATCHER_MAX_BATCH_PATHS as u64
+                    {
+                        self.finish_intake_batch("no_paths", Some(0));
                     }
                     for cookie in cookies {
                         if !self.flush_pending()
@@ -3163,9 +3168,9 @@ impl WatcherFilterThread {
             // Operating-system metadata files are dropped here too: the check is
             // a pure name comparison, and dropping them before they enter the
             // batch keeps a lone `.DS_Store` write from arming a flush.
-            if path
-                .strip_prefix(&self.config.project_root)
-                .is_ok_and(watcher_path_is_high_churn_infra)
+            if self
+                .intake
+                .skip_high_churn(&self.config.project_root, &path)
                 || crate::os_metadata::is_os_metadata_path(&path)
                 || crate::watcher_backend::cookie::is_cookie_path(&path)
             {
@@ -3176,7 +3181,7 @@ impl WatcherFilterThread {
             // /private/var aliasing and matches the callgraph/semantic/search
             // cache keys. Same-file repeats within the window still dedup here;
             // the high-churn flood is already dropped above, before this syscall.
-            let path = canonicalize_watcher_path(path);
+            let path = self.intake.canonicalize(&self.config.project_root, path);
             // Published before the flush window ends so that call-graph
             // answers in the meantime already know these files are changing.
             self.config
@@ -3238,6 +3243,17 @@ impl WatcherFilterThread {
         })
     }
 
+    fn finish_intake_batch(&mut self, end: &str, paths_after_gitignore: Option<usize>) {
+        let batch = std::mem::take(&mut self.intake.batch);
+        batch.publish(&self.config.counters);
+        batch.log(
+            &self.config.project_root,
+            self.intake.attachment_root.as_deref(),
+            end,
+            paths_after_gitignore,
+        );
+    }
+
     fn flush_pending_with_wait(&mut self, deadline: Instant, pause: impl FnMut()) -> bool {
         #[cfg(feature = "test-timing-hooks")]
         if !self.raw_paths.is_empty() {
@@ -3245,7 +3261,15 @@ impl WatcherFilterThread {
             // the thread before it takes in the event the test is waiting for.
             hold_watcher_flush_for_test(&self.shutdown);
         }
-        let flushed = self.flush_raw_paths_with_wait(deadline, pause);
+        let batch = std::mem::take(&mut self.intake.batch);
+        batch.publish(&self.config.counters);
+        let (flushed, paths_after_gitignore) = self.flush_raw_paths_with_wait(deadline, pause);
+        batch.log(
+            &self.config.project_root,
+            self.intake.attachment_root.as_deref(),
+            "flush",
+            paths_after_gitignore,
+        );
         // Paths kept for another window (an ignore-rule change still being
         // acknowledged) remain unflushed; everything else has been handed to
         // the dispatch channel or dropped by the filter.
@@ -3255,10 +3279,14 @@ impl WatcherFilterThread {
         flushed
     }
 
-    fn flush_raw_paths_with_wait(&mut self, deadline: Instant, pause: impl FnMut()) -> bool {
+    fn flush_raw_paths_with_wait(
+        &mut self,
+        deadline: Instant,
+        pause: impl FnMut(),
+    ) -> (bool, Option<usize>) {
         if self.raw_paths.is_empty() {
             self.flush_deadline = None;
-            return true;
+            return (true, Some(0));
         }
 
         let raw_paths = std::mem::take(&mut self.raw_paths);
@@ -3270,20 +3298,23 @@ impl WatcherFilterThread {
             match self.send_dispatch(WatcherDispatchEvent::IgnoreRulesChanged {
                 paths: initial.ignore_file_paths.into_iter().collect(),
             }) {
-                Dispatch::Closed => return false,
+                Dispatch::Closed => return (false, None),
                 // The consumer has not taken the events ahead of these rules,
                 // so it cannot acknowledge them before the deadline. A rescan
                 // held behind them covers this batch under the rebuilt
                 // matcher, so the batch itself need not wait.
                 Dispatch::Held => {
-                    return self.send_dispatch(WatcherDispatchEvent::RescanRequired(
-                        RescanReason::Unknown,
-                    )) != Dispatch::Closed;
+                    return (
+                        self.send_dispatch(WatcherDispatchEvent::RescanRequired(
+                            RescanReason::Unknown,
+                        )) != Dispatch::Closed,
+                        None,
+                    );
                 }
                 Dispatch::Sent => {}
             }
             if !self.wait_for_gitignore_rebuild_until(observed_generation, deadline, pause) {
-                return false;
+                return (false, None);
             }
             if self.matcher_generation.load(Ordering::SeqCst) == observed_generation {
                 // Keep the batch until the ignore matcher is acknowledged; a
@@ -3291,9 +3322,11 @@ impl WatcherFilterThread {
                 self.raw_paths.extend(raw_paths);
                 self.content_only_paths.extend(content_only_paths);
                 self.flush_deadline = Some(Instant::now() + WATCHER_FLUSH_WINDOW);
-                return self
-                    .send_dispatch(WatcherDispatchEvent::RescanRequired(RescanReason::Unknown))
-                    != Dispatch::Closed;
+                return (
+                    self.send_dispatch(WatcherDispatchEvent::RescanRequired(RescanReason::Unknown))
+                        != Dispatch::Closed,
+                    None,
+                );
             }
             filter_canonical_paths(&self.config, &self.matcher, raw_paths)
         } else {
@@ -3303,7 +3336,7 @@ impl WatcherFilterThread {
             .counters
             .note_paths_after_gitignore(filtered.changed.len());
         if filtered.changed.is_empty() {
-            return true;
+            return (true, Some(0));
         }
         let paths = filtered.changed.into_iter().collect::<Vec<_>>();
         let content_only = paths.iter().all(|path| content_only_paths.contains(path));
@@ -3314,10 +3347,10 @@ impl WatcherFilterThread {
             WatcherDispatchEvent::Paths(paths)
         };
         if self.send_dispatch(event) == Dispatch::Closed {
-            return false;
+            return (false, Some(path_count));
         }
         self.config.counters.note_paths_dispatched(path_count);
-        true
+        (true, Some(path_count))
     }
 
     fn wait_for_gitignore_rebuild_until(

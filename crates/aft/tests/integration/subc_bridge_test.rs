@@ -23,7 +23,7 @@ use aft::subc::{
     SubcError, SubcLifecycleEvent, SubcTestHealthRollupProbe, SubcTestLifecycleProbe,
 };
 use serde_json::{json, Value};
-use subc_protocol::manifest::{ModuleManifest, ProviderRole};
+use subc_protocol::manifest::ProviderRole;
 use subc_protocol::session::{
     HealthReport, ModuleControlRequest, ModuleControlResponse, MODULE_TO_SUBC_OP_CATALOG_UPDATE,
 };
@@ -4314,78 +4314,7 @@ pub(super) async fn open_fake_daemon_session_with_ops(
     input: FakeDaemonInput,
     advertised_ops: &[&str],
 ) -> (FakeDaemonSession, ModuleHelloBody) {
-    let FakeDaemonInput {
-        listener,
-        key,
-        daemon_id,
-        root1,
-        root2,
-        failed_root,
-        push_burst_root,
-        slow_root,
-        callgraph_root,
-        callgraph_file,
-        state,
-        app,
-        executor,
-        user_config_path: _,
-        lifecycle_events,
-        lifecycle_probe: _,
-        health_rollup_probe: _,
-    } = input;
-    let (mut stream, _) = listener.accept().await.expect("accept aft client");
-    authenticate_server(
-        &mut stream,
-        &key,
-        &daemon_id,
-        FAKE_DAEMON_VERSION,
-        Duration::from_secs(5),
-    )
-    .await
-    .expect("authenticate aft client");
-
-    let hello = read_any_frame_timeout(&mut stream, "ModuleHello").await;
-    assert_eq!(hello.header.ty, FrameType::Hello);
-    let hello_body: ModuleHelloBody = serde_json::from_slice(&hello.body).expect("hello body");
-    let _: &ModuleManifest = &hello_body.manifest;
-    send_frame(
-        &mut stream,
-        Frame::build(
-            FrameType::HelloAck,
-            control_flags(),
-            0,
-            0,
-            hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: advertised_ops.iter().map(|op| (*op).into()).collect(),
-                subc_capabilities: Vec::new(),
-                storage: None,
-                machine_id: None,
-            })
-            .expect("hello ack body"),
-        )
-        .expect("hello ack frame"),
-    )
-    .await;
-
-    (
-        FakeDaemonSession {
-            stream,
-            root1,
-            root2,
-            failed_root,
-            push_burst_root,
-            slow_root,
-            callgraph_root,
-            callgraph_file,
-            state,
-            app,
-            executor,
-            lifecycle_events,
-        },
-        hello_body,
-    )
+    readiness::open_fake_daemon_session_with_features(input, advertised_ops, &[]).await
 }
 
 pub(super) async fn open_fake_daemon_session(input: FakeDaemonInput) -> FakeDaemonSession {
@@ -13309,19 +13238,9 @@ async fn drive_health_check_daemon(input: FakeDaemonInput) {
     let executor = Arc::clone(&input.executor);
     let FakeDaemonSession {
         mut stream, root1, ..
-    } = open_fake_daemon_session(input).await;
+    } = readiness::open_healthy_fake_daemon_session(input).await;
 
-    send_route_bind_with_doc(
-        &mut stream,
-        1,
-        10,
-        &root1,
-        json!({
-            "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-            "inspect": { "enabled": false },
-        }),
-    )
-    .await;
+    send_route_bind(&mut stream, 1, 10, &root1).await;
     expect_route_bind_ack(&mut stream, 10).await;
 
     // Bind acknowledgement follows configure commit, not health publication.

@@ -35,16 +35,6 @@ impl display::ReadyPublisher for ReadyEvents {
     }
 }
 
-#[derive(Default)]
-struct ViewWrites(Vec<(String, Vec<u8>)>);
-
-impl views::Writer for ViewWrites {
-    async fn put(&mut self, key: &str, value: Vec<u8>) -> Result<(), &'static str> {
-        self.0.push((key.to_owned(), value));
-        Ok(())
-    }
-}
-
 #[test]
 fn daemon_startup_hooks_publish_display_and_shipped_views() {
     const CHILD: &str = "AFT_TEST_DAEMON_DISPLAY_HOOK_CHILD";
@@ -255,7 +245,7 @@ async fn assert_publications(storage: &Path) {
     let actual = display_records::read(&retained, &id, display_records::now_ms()).unwrap();
     assert_eq!(actual, Some(expected));
 
-    let mut writer = ViewWrites::default();
+    let mut writer = views::RecordingWriter::default();
     views::Publication::new(&crate::late_result_bus::NoticeViewsReady::default())
         .sync_with_hooks(&mut writer, Some(hooks))
         .await
@@ -265,7 +255,7 @@ async fn assert_publications(storage: &Path) {
         .find(|(candidate, _)| candidate == pin)
         .unwrap();
     assert!(writer
-        .0
+        .writes()
         .iter()
         .any(|(key, value)| key == &views::key(pin) && value == bytes));
 }

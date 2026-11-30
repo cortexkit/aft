@@ -1,5 +1,5 @@
 //! AFT is the only writer of its per-pin tool.views replies. ck-bus owns bucket
-//! provisioning, retention and permissions; AFT only attaches and puts.
+//! provisioning, retention and permissions; AFT attaches and reconciles its keys.
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use cortexkit_bus_client::BusClient;
@@ -58,6 +58,11 @@ fn status(attached: bool, reason: Option<&'static str>) {
 }
 
 pub trait Writer {
+    fn get(
+        &mut self,
+        key: &str,
+    ) -> impl std::future::Future<Output = Result<Option<bytes::Bytes>, &'static str>> + Send;
+
     fn put(
         &mut self,
         key: &str,
@@ -67,6 +72,10 @@ pub trait Writer {
 
 struct RealWriter(async_nats::jetstream::kv::Store);
 impl Writer for RealWriter {
+    async fn get(&mut self, key: &str) -> Result<Option<bytes::Bytes>, &'static str> {
+        self.0.get(key).await.map_err(|_| "views_get")
+    }
+
     async fn put(&mut self, key: &str, value: Vec<u8>) -> Result<(), &'static str> {
         self.0
             .put(key, value.into())
@@ -80,6 +89,7 @@ pub struct Publication<'a> {
     notice_views: &'a NoticeViewsReady,
     written: HashSet<(String, blake3::Hash)>,
     skipped: HashSet<(String, blake3::Hash)>,
+    verify_on_next_sync: bool,
 }
 
 impl<'a> Publication<'a> {
@@ -88,7 +98,15 @@ impl<'a> Publication<'a> {
             notice_views,
             written: HashSet::new(),
             skipped: HashSet::new(),
+            verify_on_next_sync: false,
         }
+    }
+
+    fn begin_attachment(&mut self) {
+        // The same bucket name can refer to a new store after a reconnect.
+        self.written.clear();
+        self.verify_on_next_sync = true;
+        self.notice_views.invalidate();
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -138,12 +156,22 @@ impl<'a> Publication<'a> {
                 }
                 continue;
             }
-            if self.written.contains(&identity) {
+            if !self.verify_on_next_sync && self.written.contains(&identity) {
                 continue;
             }
-            tokio::time::timeout(IO_TIMEOUT, writer.put(&key(pin), bytes.clone()))
-                .await
-                .map_err(|_| "views_put_timeout")??;
+            let key = key(pin);
+            let matches = self.verify_on_next_sync
+                && tokio::time::timeout(IO_TIMEOUT, writer.get(&key))
+                    .await
+                    .map_err(|_| "views_get_timeout")??
+                    .as_deref()
+                    == Some(bytes.as_slice());
+            if !matches {
+                tokio::time::timeout(IO_TIMEOUT, writer.put(&key, bytes.clone()))
+                    .await
+                    .map_err(|_| "views_put_timeout")??;
+                HEALTH.lock().views.writes += 1;
+            }
             self.written.insert(identity);
             if pin.starts_with("nv1:")
                 && notice_pins
@@ -152,8 +180,8 @@ impl<'a> Publication<'a> {
             {
                 self.notice_views.confirm();
             }
-            HEALTH.lock().views.writes += 1;
         }
+        self.verify_on_next_sync = false;
         Ok(())
     }
 }
@@ -172,6 +200,7 @@ pub(super) async fn run(client: Arc<BusClient>) {
         let context = async_nats::jetstream::new(client.connection().client());
         match tokio::time::timeout(IO_TIMEOUT, context.get_key_value(&bucket)).await {
             Ok(Ok(store)) => {
+                publication.begin_attachment();
                 status(true, None);
                 let mut writer = RealWriter(store);
                 loop {
@@ -183,17 +212,17 @@ pub(super) async fn run(client: Arc<BusClient>) {
                             delay = Duration::from_secs(1);
                         }
                         Err(reason) => {
-                            status(false, Some(reason));
+                            invalidate_attachment(reason);
                             break;
                         }
                     }
                     tokio::select! {
-                        _ = changes.changed() => { status(false, Some("views_connection_changed")); break; },
+                        _ = changes.changed() => { invalidate_attachment("views_connection_changed"); break; },
                         _ = tokio::time::sleep(super::readers::BACKSTOP) => {},
                     }
                 }
             }
-            _ => status(false, Some("views_attach")),
+            _ => invalidate_attachment("views_attach"),
         }
         tokio::time::sleep(delay).await;
         delay = backoff(delay);
@@ -201,9 +230,17 @@ pub(super) async fn run(client: Arc<BusClient>) {
 }
 
 pub(super) fn detached() {
-    status(false, Some("bus_disconnected"));
+    invalidate_attachment("bus_disconnected");
 }
+
+fn invalidate_attachment(reason: &'static str) {
+    NOTICE_VIEWS_READY.invalidate();
+    unavailable(reason);
+}
+
 pub(super) fn unavailable(reason: &'static str) {
+    // Another bus operation can fail while the views publisher still has its
+    // KV store. Only close the notice gate when the publisher must reattach.
     status(false, Some(reason));
 }
 
@@ -212,19 +249,38 @@ mod tests;
 
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
-pub struct RecordingWriter(pub(crate) Vec<(String, Vec<u8>)>);
+pub struct RecordingWriter {
+    stored: std::collections::HashMap<String, bytes::Bytes>,
+    writes: Vec<(String, Vec<u8>)>,
+    #[cfg(test)]
+    reads: Vec<String>,
+    #[cfg(test)]
+    reject_put: Option<String>,
+}
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 impl RecordingWriter {
     pub fn writes(&self) -> &[(String, Vec<u8>)] {
-        &self.0
+        &self.writes
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl Writer for RecordingWriter {
+    async fn get(&mut self, key: &str) -> Result<Option<bytes::Bytes>, &'static str> {
+        #[cfg(test)]
+        self.reads.push(key.into());
+        Ok(self.stored.get(key).cloned())
+    }
+
     async fn put(&mut self, key: &str, value: Vec<u8>) -> Result<(), &'static str> {
-        self.0.push((key.into(), value));
+        #[cfg(test)]
+        if self.reject_put.as_deref() == Some(key) {
+            return Err("put_not_acknowledged");
+        }
+        self.stored
+            .insert(key.into(), bytes::Bytes::copy_from_slice(&value));
+        self.writes.push((key.into(), value));
         Ok(())
     }
 }

@@ -21,6 +21,8 @@ pub const MAX_OFFSET: usize = 100_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanonicalListKey {
     pub project_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_folder: Option<PathBuf>,
     pub snapshot_generation: String,
     pub normalized_query: String,
     pub include_tests: bool,

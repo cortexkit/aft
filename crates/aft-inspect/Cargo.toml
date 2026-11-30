@@ -45,7 +45,7 @@ oxc_span = "0.126"
 oxc_str = "0.126"
 parking_lot = "0.12"
 rayon = "1"
-rusqlite = { version = "0.32", features = ["bundled", "backup", "trace", "functions"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

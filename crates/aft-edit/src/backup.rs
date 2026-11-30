@@ -8016,7 +8016,12 @@ mod tests {
     static MIRROR_SQL_TRACE: LazyLock<Mutex<Vec<String>>> =
         LazyLock::new(|| Mutex::new(Vec::new()));
 
-    fn capture_mirror_sql(sql: &str) {
+    fn capture_mirror_sql(event: rusqlite::trace::TraceEvent<'_>) {
+        let rusqlite::trace::TraceEvent::Stmt(stmt, sql) = event else {
+            return;
+        };
+        let expanded = stmt.expanded_sql();
+        let sql = expanded.as_deref().unwrap_or(sql);
         MIRROR_SQL_TRACE.lock().unwrap().push(sql.to_string());
     }
 
@@ -8380,12 +8385,26 @@ mod tests {
         }
 
         MIRROR_SQL_TRACE.lock().unwrap().clear();
-        shared.lock().unwrap().trace(Some(capture_mirror_sql));
+        shared
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(capture_mirror_sql),
+            )
+            .unwrap();
         fs::write(&file, "version-4").unwrap();
         store
             .snapshot(DB_MIRROR_SESSION, &file, "measured append")
             .unwrap();
-        shared.lock().unwrap().trace(None);
+        shared
+            .lock()
+            .unwrap()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
 
         let traced = MIRROR_SQL_TRACE.lock().unwrap().clone();
         let dml = traced
@@ -9017,20 +9036,18 @@ mod tests {
 
         let next = project.path().join("next-edit.txt");
         fs::write(&next, b"another edit").unwrap();
-        let started = Instant::now();
+        let sleeps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (result, logs) = crate::logging::capture_log_lines(|| {
+            let _observer = crate::fs_lock::observe_retry_sleeps_for_test(Arc::clone(&sleeps));
             store.snapshot("next-edit", &next, "snapshot while cleanup is busy")
         });
-        let elapsed = started.elapsed();
         drop(held);
-        result.unwrap();
-        // The cleanup lock is held for the whole call, so a retry that waited
-        // for it would spend the full cleanup allowance. Comparing against the
-        // allowance rather than a fixed small bound keeps a slow disk (Windows
-        // CI took 824 ms for the snapshot's own writes) from failing it.
-        assert!(
-            elapsed < ROLLBACK_CLEANUP_ALLOWANCE,
-            "snapshot waited for queued cleanup: {elapsed:?}"
+        assert!(result.unwrap().is_some());
+        // Count waits for the filesystem lock, not time spent doing disk I/O.
+        assert_eq!(
+            sleeps.load(Ordering::SeqCst),
+            0,
+            "snapshot waited for queued cleanup: {logs:?}"
         );
         assert_eq!(store.pending_discards.len(), 1);
         assert_eq!(store.history(session, &path).len(), 2);
@@ -9041,7 +9058,8 @@ mod tests {
         );
         assert!(
             logs.iter().any(|line| line.starts_with("DEBUG ")
-                && line.contains("operation backup cleanup incomplete")),
+                && line.contains("operation backup cleanup incomplete")
+                && line.contains("timed out acquiring filesystem lock")),
             "{logs:?}"
         );
         assert_eq!(store.restore_last_operation(session).unwrap().op_id, "good");

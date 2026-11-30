@@ -22,7 +22,9 @@ mod freshness;
 pub use file_language::dynamic_language_for_extension;
 mod grammar_selection;
 mod navigation_symbols;
+mod rust_macro_bodies;
 pub use grammar_selection::grammar_for;
+use rust_macro_bodies::{parse_rust_macro_body, rust_token_tree_interior};
 pub mod dead_code_facts;
 pub mod outline_facts;
 mod reusable;
@@ -2338,7 +2340,18 @@ pub fn extract_symbols_from_tree_with<'tree>(
     lang: LangId,
     nav: impl Nav<'tree>,
 ) -> Result<Vec<Symbol>, AftError> {
-    let mut symbols = extract_symbols_from_tree_unbounded(source, tree, lang, nav)?;
+    extract_tree_symbols_with(source, tree, lang, nav, false)
+}
+
+pub(crate) fn extract_tree_symbols_with<'tree>(
+    source: &str,
+    tree: &'tree Tree,
+    lang: LangId,
+    nav: impl Nav<'tree>,
+    include_macro_definitions: bool,
+) -> Result<Vec<Symbol>, AftError> {
+    let mut symbols =
+        extract_symbols_from_tree_unbounded(source, tree, lang, nav, include_macro_definitions)?;
     for symbol in &mut symbols {
         if let Some(signature) = symbol.signature.as_mut() {
             truncate_signature(signature);
@@ -2366,11 +2379,16 @@ fn extract_symbols_from_tree_unbounded<'tree>(
     tree: &'tree Tree,
     lang: LangId,
     nav: impl Nav<'tree>,
+    include_macro_definitions: bool,
 ) -> Result<Vec<Symbol>, AftError> {
     let root = tree.root_node();
 
     if lang == LangId::Rust {
-        return extract_rs_symbols(source, &root, nav);
+        return if include_macro_definitions {
+            extract_rs_symbols_impl(source, root, nav, true)
+        } else {
+            extract_rs_symbols(source, &root, nav)
+        };
     }
     if lang == LangId::Html {
         return extract_html_symbols(source, &root);
@@ -3965,13 +3983,6 @@ fn split_rust_use_items(inner: &str) -> Vec<&str> {
     items
 }
 
-thread_local! {
-    // Macro bodies are parsed with included ranges; keeping that parser apart
-    // from the shared per-language parsers means a leftover range restriction
-    // can never leak into an ordinary whole-file parse.
-    static RUST_MACRO_BODY_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
-}
-
 /// Navigation includes trait members already known to the call graph without
 /// changing the parser table persisted in content records. Both stored and
 /// freshly parsed tables use the same ownership and duplicate checks.
@@ -4039,9 +4050,26 @@ fn extract_rs_symbols<'tree>(
     root: &Node<'tree>,
     nav: impl Nav<'tree>,
 ) -> Result<Vec<Symbol>, AftError> {
+    extract_rs_symbols_impl(source, *root, nav, false)
+}
+}
+
+fn extract_rs_symbols_impl<'tree>(
+    source: &str,
+    root: Node<'tree>,
+    nav: impl Nav<'tree>,
+    include_macro_definitions: bool,
+) -> Result<Vec<Symbol>, AftError> {
     let mut symbols = Vec::new();
     let mut macro_bodies = Vec::new();
-    extract_rs_symbols_from_root(source, *root, &mut symbols, &mut macro_bodies, nav);
+    extract_rs_symbols_from_root(
+        source,
+        root,
+        &mut symbols,
+        &mut macro_bodies,
+        nav,
+        include_macro_definitions,
+    );
 
     // Bodies found inside a macro body are queued on the same worklist rather
     // than handled by recursion, so deeply nested macros cannot exhaust the
@@ -4058,6 +4086,7 @@ fn extract_rs_symbols<'tree>(
             &mut symbols,
             &mut macro_bodies,
             Direct,
+            include_macro_definitions,
         );
         found_macro_symbols |= symbols.len() > before;
     }
@@ -4069,53 +4098,6 @@ fn extract_rs_symbols<'tree>(
     }
     dedup_symbols(&mut symbols);
     Ok(symbols)
-}
-}
-
-/// The byte span strictly inside a token tree's delimiters, or `None` when the
-/// tree holds nothing but whitespace.
-fn rust_token_tree_interior(source: &str, token_tree: &Node) -> Option<tree_sitter::Range> {
-    let open = token_tree.child(0)?;
-    let last = u32::try_from(token_tree.child_count().checked_sub(1)?).ok()?;
-    let close = token_tree.child(last)?;
-    if open.id() == close.id() || !matches!(open.kind(), "{" | "(" | "[") {
-        return None;
-    }
-    let start_byte = open.end_byte();
-    let end_byte = close.start_byte();
-    if source.get(start_byte..end_byte)?.trim().is_empty() {
-        return None;
-    }
-    Some(tree_sitter::Range {
-        start_byte,
-        end_byte,
-        start_point: open.end_position(),
-        end_point: close.start_position(),
-    })
-}
-
-/// Parse one macro body as Rust items. The parse is restricted to the body's
-/// byte range of the original source, so it costs only the body's size and
-/// every node position already refers to the original file; line ranges and
-/// symbol text need no remapping. A body that does not parse cleanly (for
-/// example a template using `$(...)*` repetitions) yields `None` and
-/// contributes nothing.
-fn parse_rust_macro_body(source: &str, body: tree_sitter::Range) -> Option<Tree> {
-    RUST_MACRO_BODY_PARSER.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            let mut parser = Parser::new();
-            parser.set_language(&grammar_for(LangId::Rust).ok()?).ok()?;
-            *slot = Some(parser);
-        }
-        let parser = slot.as_mut()?;
-        parser.set_included_ranges(&[body]).ok()?;
-        let tree = parser.parse(source, None)?;
-        if tree.root_node().has_error() {
-            return None;
-        }
-        Some(tree)
-    })
 }
 
 fn rust_value_or_type_kind(kind: &str) -> Option<SymbolKind> {
@@ -4134,6 +4116,7 @@ fn extract_rs_symbols_from_root<'tree>(
     symbols: &mut Vec<Symbol>,
     macro_bodies: &mut Vec<tree_sitter::Range>,
     nav: impl Nav<'tree>,
+    include_macro_definitions: bool,
 ) {
     let lang = LangId::Rust;
     let is_pub = |node: &Node| -> bool {
@@ -4180,6 +4163,14 @@ fn extract_rs_symbols_from_root<'tree>(
     nav.walk(root, |node, kind| {
         match kind {
             "macro_definition" => {
+                if include_macro_definitions {
+                    if let Some(mut symbol) = item_symbol(node, SymbolKind::Macro) {
+                        symbol.signature = Some(format!("macro_rules! {}", symbol.name));
+                        symbol.scope_chain = rust_mod_scope_chain(&node, source, nav);
+                        symbol.parent = symbol.scope_chain.last().cloned();
+                        symbols.push(symbol);
+                    }
+                }
                 let mut rule_cursor = node.walk();
                 for rule in node.children(&mut rule_cursor) {
                     if rule.kind() != "macro_rule" {

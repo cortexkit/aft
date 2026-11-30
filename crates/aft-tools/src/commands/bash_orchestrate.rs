@@ -250,7 +250,9 @@ pub fn kill_deadline_note_from_parts(
 /// not killed: the caller must get control back so it can notice a stuck
 /// command, but a long build it still wants must keep running. This names
 /// `bash_watch` only when the caller's catalog includes it; otherwise it points
-/// the caller at `bash_status` to inspect the task. The host plugins append any
+/// the caller at `bash_status` to inspect the task. A delegated worker
+/// (`worker_session`) is told the task won't wake it; a primary session is
+/// promised the automatic completion reminder instead. The host plugins append any
 /// additional guidance they provide.
 ///
 /// `ran_ms` is how long the command has run and `tail` its most recent
@@ -263,6 +265,7 @@ pub fn format_worker_wait_limit_message(
     // reply prepared ahead of time so it needs no task lock). Saying "No output
     // yet" there would be a false claim about a command that may have printed.
     tail: Option<&str>,
+    worker_session: bool,
     bash_watch_available: bool,
 ) -> String {
     let limit = format_wait_limit(limit_ms);
@@ -278,14 +281,22 @@ pub fn format_worker_wait_limit_message(
         format!(
             "Wait for it again to keep waiting (each wait lasts up to {limit}, and while you keep waiting it is not killed for running long), inspect it with bash_status({{ taskId: \"{task_id}\" }})"
         )
-    } else {
+    } else if worker_session {
         format!(
             "Use bash_status({{ taskId: \"{task_id}\" }}) to check whether it has finished or inspect output"
         )
+    } else {
+        format!("Inspect its output with bash_status({{ taskId: \"{task_id}\" }})")
     };
-    format!(
-        "The command is still running after {limit}, the worker wait limit (bash.worker_wait_max_ms), so it now runs in the background as {task_id}; it was not killed. It has run for {ran}. It won't wake you when it finishes. {next_step}, or stop it with bash_kill({{ taskId: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
-    )
+    if worker_session {
+        format!(
+            "The command is still running after {limit}, the worker wait limit (bash.worker_wait_max_ms), so it now runs in the background as {task_id}; it was not killed. It has run for {ran}. It won't wake you when it finishes. {next_step}, or stop it with bash_kill({{ taskId: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+        )
+    } else {
+        format!(
+            "The command is still running after {limit}, the wait limit (bash.worker_wait_max_ms), so it now runs in the background as {task_id}; it was not killed. It has run for {ran}. A completion reminder will be delivered automatically when it finishes; don't poll bash_status. {next_step}, or stop it with bash_kill({{ taskId: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}"
+        )
+    }
 }
 
 /// Port of OpenCode `packages/opencode-plugin/src/tools/bash.ts` `formatPromotionMessage` (lines 603-614).
@@ -851,6 +862,7 @@ pub fn promote_bash(
                             wait_window_ms,
                             ran_ms,
                             Some(tail),
+                            worker_session,
                             bash_watch_available,
                         )
                     ),
@@ -1916,14 +1928,15 @@ mod tests {
             5_401_000,
             Some("line 1\nline 2\n"),
             true,
+            true,
         );
         assert!(text.contains("It has run for 5401s"), "{text}");
         assert!(text.ends_with("Recent output:\nline 1\nline 2"), "{text}");
         assert!(
-            format_worker_wait_limit_message("bash-cap", 60_000, 60_000, Some(""), true)
+            format_worker_wait_limit_message("bash-cap", 60_000, 60_000, Some(""), true, true)
                 .ends_with("No output yet.")
         );
-        let unread = format_worker_wait_limit_message("bash-cap", 60_000, 60_000, None, true);
+        let unread = format_worker_wait_limit_message("bash-cap", 60_000, 60_000, None, true, true);
         assert!(
             unread.ends_with(
                 "Its output was not read for this reply; use bash_status({ taskId: \"bash-cap\" }) to see it."
@@ -1944,6 +1957,80 @@ mod tests {
         assert_eq!(format_wait_limit(1_800_000), "30 minutes");
         assert_eq!(format_wait_limit(60_000), "1 minute");
         assert_eq!(format_wait_limit(1_500), "1.5s");
+    }
+
+    /// A main session is woken by a completion reminder, so its wait-limit
+    /// reply must promise one instead of saying the task won't wake it.
+    #[test]
+    fn main_session_wait_limit_reply_promises_completion_reminder() {
+        let text =
+            format_worker_wait_limit_message("bash-main", 120_000, 120_100, Some(""), false, false);
+        assert!(
+            !text.contains("won't wake you"),
+            "main-session reply must not say the task won't wake it: {text}"
+        );
+        assert!(
+            text.contains("A completion reminder will be delivered automatically when it finishes; don't poll bash_status."),
+            "main-session reply must promise the reminder: {text}"
+        );
+        assert!(
+            !text.contains("the worker wait limit"),
+            "main-session reply names the wait limit without the worker prefix: {text}"
+        );
+        assert!(
+            text.contains("Inspect its output with bash_status({ taskId: \"bash-main\" })"),
+            "main-session reply points at output inspection, not a finish check: {text}"
+        );
+    }
+
+    /// The worker wording stays byte-identical: it names the worker wait
+    /// limit and says the task won't wake the worker.
+    #[test]
+    fn worker_wait_limit_message_stays_byte_identical() {
+        assert_eq!(
+            format_worker_wait_limit_message(
+                "bash-cap",
+                5_400_000,
+                5_401_000,
+                Some("line 1\nline 2\n"),
+                true,
+                true,
+            ),
+            "The command is still running after 90 minutes, the worker wait limit (bash.worker_wait_max_ms), so it now runs in the background as bash-cap; it was not killed. It has run for 5401s. It won't wake you when it finishes. Wait for it again to keep waiting (each wait lasts up to 90 minutes, and while you keep waiting it is not killed for running long), inspect it with bash_status({ taskId: \"bash-cap\" }), or stop it with bash_kill({ taskId: \"bash-cap\" }) if it should have finished by now. Don't report a result until it finishes.\nRecent output:\nline 1\nline 2"
+        );
+        assert_eq!(
+            format_worker_wait_limit_message(
+                "bash-1",
+                1_800_000,
+                1_800_000,
+                Some(""),
+                true,
+                false,
+            ),
+            "The command is still running after 30 minutes, the worker wait limit (bash.worker_wait_max_ms), so it now runs in the background as bash-1; it was not killed. It has run for 1800s. It won't wake you when it finishes. Use bash_status({ taskId: \"bash-1\" }) to check whether it has finished or inspect output, or stop it with bash_kill({ taskId: \"bash-1\" }) if it should have finished by now. Don't report a result until it finishes.\nNo output yet."
+        );
+    }
+
+    /// Both main-session forms promise the completion reminder; the watch
+    /// form keeps its keep-waiting step and the no-watch form points at
+    /// output inspection.
+    #[test]
+    fn main_session_wait_limit_message_both_forms() {
+        assert_eq!(
+            format_worker_wait_limit_message(
+                "bash-main",
+                120_000,
+                120_100,
+                Some("line 1"),
+                false,
+                true,
+            ),
+            "The command is still running after 2 minutes, the wait limit (bash.worker_wait_max_ms), so it now runs in the background as bash-main; it was not killed. It has run for 120.1s. A completion reminder will be delivered automatically when it finishes; don't poll bash_status. Wait for it again to keep waiting (each wait lasts up to 2 minutes, and while you keep waiting it is not killed for running long), inspect it with bash_status({ taskId: \"bash-main\" }), or stop it with bash_kill({ taskId: \"bash-main\" }) if it should have finished by now. Don't report a result until it finishes.\nRecent output:\nline 1"
+        );
+        assert_eq!(
+            format_worker_wait_limit_message("bash-main", 120_000, 120_100, None, false, false),
+            "The command is still running after 2 minutes, the wait limit (bash.worker_wait_max_ms), so it now runs in the background as bash-main; it was not killed. It has run for 120.1s. A completion reminder will be delivered automatically when it finishes; don't poll bash_status. Inspect its output with bash_status({ taskId: \"bash-main\" }), or stop it with bash_kill({ taskId: \"bash-main\" }) if it should have finished by now. Don't report a result until it finishes.\nIts output was not read for this reply; use bash_status({ taskId: \"bash-main\" }) to see it."
+        );
     }
 
     #[test]
@@ -2146,7 +2233,14 @@ mod tests {
             format_promotion_message("bash-123", None, 8_000, true, true),
             format_wait_detach_message("bash-123", true, true),
             format_module_drain_detach_message("bash-123", true, true),
-            format_worker_wait_limit_message("bash-123", 1_800_000, 1_800_000, Some(""), true),
+            format_worker_wait_limit_message(
+                "bash-123",
+                1_800_000,
+                1_800_000,
+                Some(""),
+                true,
+                true,
+            ),
         ];
         for text in &worker {
             assert!(!text.contains("completion reminder"), "{text}");
@@ -2172,7 +2266,7 @@ mod tests {
             format_promotion_message("bash-1", None, 15_000, true, false),
             format_wait_detach_message("bash-1", true, false),
             format_module_drain_detach_message("bash-1", true, false),
-            format_worker_wait_limit_message("bash-1", 1_800_000, 1_800_000, Some(""), false),
+            format_worker_wait_limit_message("bash-1", 1_800_000, 1_800_000, Some(""), true, false),
         ];
         for text in &without_watch {
             assert!(!text.contains("bash_watch"), "{text}");
@@ -2205,7 +2299,7 @@ mod tests {
             format_promotion_message("bash-1", None, 15_000, true, true),
             format_wait_detach_message("bash-1", true, true),
             format_module_drain_detach_message("bash-1", true, true),
-            format_worker_wait_limit_message("bash-1", 1_800_000, 1_800_000, Some(""), true),
+            format_worker_wait_limit_message("bash-1", 1_800_000, 1_800_000, Some(""), true, true),
         ];
         for text in &with_watch {
             assert!(!text.contains("completion reminder"), "{text}");

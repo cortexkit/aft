@@ -128,6 +128,7 @@ impl FileFacts {
             exported_symbols: Vec::new(),
             callable_symbols: Vec::new(),
             python_bindings: Vec::new(),
+            rust_scopes: None,
             imports: self
                 .imports
                 .iter()

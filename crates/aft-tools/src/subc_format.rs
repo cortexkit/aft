@@ -425,7 +425,7 @@ pub(crate) fn format_response_unbounded(
     let mut text = match bare_name {
         "edit" => format_edit_response(data),
         "write" => format_write_response(data),
-        "apply_patch" => format_apply_patch(data),
+        "patch" | "apply_patch" => format_apply_patch(data),
         "read" => format_read(data, ctx.agent_specified_range),
         "grep" => format_grep(data),
         "glob" => format_glob_response(data),
@@ -4411,44 +4411,15 @@ pub(crate) use crate::list_surfaces::render_envelope_trailer;
 
 pub use crate::list_surfaces::grep::rendered_grep_match_count;
 
-/// Count of rendered file rows in a glob response after applying display-only selectors (R24).
+/// Count the rendered paths, falling back to the full list when no count was recorded.
 pub fn rendered_glob_file_count(data: &Value) -> usize {
-    if let Some(shown) = data.get("rendered_files").and_then(Value::as_u64) {
-        return (shown as usize).min(
-            data.get("files")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len),
-        );
-    }
-    let files = data.get("files").and_then(Value::as_array);
-    let Some(files) = files else {
-        return 0;
-    };
-    const MAX_FLAT_FILES: usize = 20;
-    const MAX_DISPLAY_DIRECTORIES: usize = 6;
-    const MAX_DISPLAY_FILES_PER_DIRECTORY: usize = 5;
-
-    if files.len() <= MAX_FLAT_FILES {
-        return files.len();
-    }
-    let mut dir_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut dir_order: Vec<String> = Vec::new();
-    for f in files {
-        let path_str = f.as_str().unwrap_or("");
-        let dir = std::path::Path::new(path_str)
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if !dir_counts.contains_key(&dir) {
-            dir_order.push(dir.clone());
-        }
-        *dir_counts.entry(dir).or_default() += 1;
-    }
-    dir_order
-        .iter()
-        .take(MAX_DISPLAY_DIRECTORIES)
-        .map(|d| dir_counts[d].min(MAX_DISPLAY_FILES_PER_DIRECTORY))
-        .sum()
+    let total = data
+        .get("files")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    data.get("rendered_files")
+        .and_then(Value::as_u64)
+        .map_or(total, |shown| (shown as usize).min(total))
 }
 
 /// Generic rendered-row count reporting for list surfaces (R24).

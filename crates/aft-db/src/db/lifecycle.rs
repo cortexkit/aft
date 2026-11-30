@@ -4,6 +4,7 @@
 //! leaked SQLite handles keep file descriptors, WAL state, and page caches alive even
 //! while idle. Callers must use [`TrackedConnection`] at one of the documented seams.
 
+use aft_base::private_storage::sqlite_integer::read_u64;
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::os::raw::{c_char, c_int, c_void};
@@ -736,7 +737,7 @@ impl TrackedConnection {
             .filter(|path| !path.is_empty() && *path != ":memory:")
             .map(|path| crate::db::file_identity::note_open(Path::new(path), store.label()));
         let page_size = connection
-            .pragma_query_value(None, "page_size", |row| row.get::<_, u64>(0))
+            .pragma_query_value(None, "page_size", |row| read_u64(row, 0))
             .unwrap_or(4096);
         let root_id = root_id.into();
         let write_counter = crate::write_ledger::register(
@@ -863,19 +864,13 @@ impl TrackedConnection {
     /// Keep the connection alive until its final checkpoint and close happen
     /// on the maintenance thread. Used by request-local SQLite owners.
     pub fn close_in_background(&self) {
-        if !self
-            .is_readonly(rusqlite::DatabaseName::Main)
-            .unwrap_or(true)
-        {
+        if !self.is_readonly("main").unwrap_or(true) {
             self.background_close.store(true, Ordering::Relaxed);
         }
     }
 
     pub(crate) fn set_checkpoint_owner(&self, work: Box<dyn Fn() -> bool + Send + Sync>) {
-        if self
-            .is_readonly(rusqlite::DatabaseName::Main)
-            .unwrap_or(true)
-        {
+        if self.is_readonly("main").unwrap_or(true) {
             return;
         }
         let Some(path) = self
@@ -1208,7 +1203,7 @@ mod tests {
             .unwrap();
         conn.sample_write_pages();
         let tx = conn.unchecked_transaction().unwrap();
-        for id in 0..128_u64 {
+        for id in 0..128_i64 {
             tx.execute(
                 "INSERT INTO nodes(id, payload) VALUES (?1, zeroblob(1024))",
                 [id],
@@ -1223,7 +1218,7 @@ mod tests {
             "an idle follow-up sample must not recount prior page writes"
         );
         let page_size: u64 = conn
-            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .pragma_query_value(None, "page_size", |row| read_u64(row, 0))
             .unwrap();
         let mut wal = path.as_os_str().to_owned();
         wal.push("-wal");
@@ -1508,7 +1503,7 @@ mod tests {
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .unwrap();
         let page_size: u64 = builtin
-            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .pragma_query_value(None, "page_size", |row| read_u64(row, 0))
             .unwrap();
         raw_cache_write_bytes(&builtin, page_size, true);
         builtin
@@ -1573,7 +1568,7 @@ mod tests {
         conn.sample_write_pages();
 
         let page_size: u64 = conn
-            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .pragma_query_value(None, "page_size", |row| read_u64(row, 0))
             .unwrap();
         let main_before = std::fs::metadata(&path).unwrap().len();
         let credited_before = crate::write_ledger::pending_for_test(WriteDomain::AftDb, &root).1;
@@ -1633,7 +1628,7 @@ mod tests {
             conn.pragma_update(None, "journal_mode", "WAL").unwrap();
             conn.set_wal_autocheckpoint(1_000_000).unwrap();
             let page_size: u64 = conn
-                .pragma_query_value(None, "page_size", |row| row.get(0))
+                .pragma_query_value(None, "page_size", |row| read_u64(row, 0))
                 .unwrap();
 
             let tx = conn.unchecked_transaction().unwrap();
@@ -1794,7 +1789,7 @@ mod tests {
         )
         .unwrap();
         let page_size: u64 = conn
-            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .pragma_query_value(None, "page_size", |row| read_u64(row, 0))
             .unwrap();
         conn.set_wal_autocheckpoint(THRESHOLD).unwrap();
         conn.enable_inline_checkpoint_for_attribution_test();

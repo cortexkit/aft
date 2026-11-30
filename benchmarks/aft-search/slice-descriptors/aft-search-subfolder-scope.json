@@ -1,0 +1,12 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "schema_description_change": {
+    "before": "fb03f2fd0877263b017debcbdfb36ae46ff7552297f8eeadc4c65cbd6d186fad",
+    "after": "cf3d377cb68989860d3bdc350982b3dd46282554372ce7fc743eddebc609740e",
+    "reason": "The path description now explains that a current-project folder scopes the search."
+  },
+  "note": "Only explicit in-project folder searches change their candidate scope. Searches without path must retain the reference ranking and result order."
+}

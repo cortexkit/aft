@@ -39,7 +39,7 @@ pub fn canonical_tool_name(call_name: &str) -> Option<&'static str> {
         "read" => "read",
         "write" => "write",
         "edit" => "edit",
-        "apply_patch" => "apply_patch",
+        "patch" | "apply_patch" => "apply_patch",
         "grep" => "grep",
         "glob" => "glob",
         "bash" => "bash",
@@ -112,13 +112,18 @@ fn refusal_for_tool(
     if !disabled.iter().any(|name| name == tool) {
         return None;
     }
-    let called_as = if call_name == tool {
+    let public_name = if call_name == "patch" {
+        call_name
+    } else {
+        tool
+    };
+    let called_as = if call_name == public_name {
         String::new()
     } else {
         format!(" (called as `{call_name}`)")
     };
     let message = format!(
-        "{TOOL_DISABLED_CODE} {tool}: `{tool}`{called_as} is disabled by `disabled_tools` in aft.jsonc. \
+        "{TOOL_DISABLED_CODE} {public_name}: `{public_name}`{called_as} is disabled by `disabled_tools` in aft.jsonc. \
          To enable it, remove \"{tool}\" from `disabled_tools` in ~/.config/cortexkit/aft.jsonc \
          (or the project's .cortexkit/aft.jsonc), or run `npx @cortexkit/aft setup`, then restart \
          the host so the session reconnects."
@@ -127,7 +132,7 @@ fn refusal_for_tool(
         request_id,
         TOOL_DISABLED_CODE,
         message,
-        json!({ "tool": tool }),
+        json!({ "tool": public_name }),
     ))
 }
 
@@ -154,6 +159,7 @@ mod tests {
             ("aft_write", "write"),
             ("edit", "edit"),
             ("aft_edit", "edit"),
+            ("patch", "apply_patch"),
             ("apply_patch", "apply_patch"),
             ("aft_apply_patch", "apply_patch"),
             ("grep", "grep"),

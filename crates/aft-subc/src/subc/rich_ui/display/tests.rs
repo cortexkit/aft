@@ -760,7 +760,7 @@ fn created_deleted_moved_and_repeated_hunks_count_actual_final_states() {
 
 #[test]
 fn exact_file_producer_matches_frozen_example_before_the_canonical_limit() {
-    for tool in ["write", "apply_patch", "edit"] {
+    for tool in ["write", "patch", "apply_patch", "edit"] {
         let f = fixture(tool, &format!("display-file-exact-{tool}"));
         let _active = enter(Some(&f.key));
         let path = f._dir.path().join("src/a.rs");
@@ -1708,9 +1708,10 @@ async fn display_read_protected_capacity_retries_past_eight_deferrals_then_annou
     assert_eq!(published.load(std::sync::atomic::Ordering::Relaxed), 0);
     let conn = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM display_records", [], |row| row
-            .get::<_, usize>(0))
-            .unwrap(),
+        conn.query_row("SELECT count(*) FROM display_records", [], |row| {
+            aft_base::private_storage::sqlite_integer::read_usize(row, 0)
+        })
+        .unwrap(),
         crate::db::display_records::test_support::MAX_RECORDS
     );
     assert!(crate::db::display_records::read(&conn, &id, now)

@@ -14,6 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
 
+#[cfg(unix)]
+pub(crate) mod worker_shell;
+
 pub const GIT_HOOKS_DIR_NAME: &str = "git-hooks";
 const ALFONSO_TEST_THREADS_FILE: &str = "alfonso-test-threads";
 const DEFAULT_WORKER_TEST_THREADS: u32 = 4;
@@ -693,6 +696,8 @@ pub fn ensure_git_hooks(storage_root: &Path) -> Result<(), String> {
 /// the gh-shim invocation path (which legitimately reads the shims marker)
 /// dispatches before this runs.
 pub fn scrub_inherited_process_markers() {
+    #[cfg(unix)]
+    worker_shell::scrub_inherited_path();
     if let Some(stale) = crate::environment::non_empty_os_var(GH_SHIMS_DIR_ENV).map(PathBuf::from) {
         if let Some(inherited) = std::env::var_os("PATH") {
             let cleaned: Vec<_> = std::env::split_paths(&inherited)
@@ -729,6 +734,20 @@ pub fn scrub_inherited_process_markers() {
             std::env::set_var(key, value);
         }
     }
+}
+
+/// Add the worker-only shims before the environment is approved for execution outside the sandbox.
+#[doc(hidden)]
+pub fn inject_worker_host_shims(
+    storage_root: &Path,
+    environment: &mut HashMap<String, String>,
+) -> Result<(), String> {
+    // Windows has no native `yes`; the Unix shims are not installed there.
+    #[cfg(unix)]
+    worker_shell::install(storage_root)?.prepend_path(environment)?;
+    #[cfg(not(unix))]
+    let _ = (storage_root, environment);
+    Ok(())
 }
 
 /// True for environment variables reserved for subc's supervised-spawn

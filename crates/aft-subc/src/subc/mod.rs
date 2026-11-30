@@ -4109,29 +4109,6 @@ pub fn exit_log_flush_wait() -> Duration {
     exit_tail_remaining().max(EXIT_LOG_FLUSH_FLOOR)
 }
 
-/// Queries live roots and flips the module ready using the same control
-/// connection and correlation counter as scope.describe.
-fn spawn_readiness(
-    control: Arc<readiness::DaemonControl>,
-    spawn_role: readiness::SpawnRole,
-    hello_at: tokio::time::Instant,
-    settings: Option<Arc<settings::Session>>,
-) -> Option<JoinHandle<()>> {
-    if !control.supports_ready_flip() {
-        log::info!("readiness: daemon does not advertise catalog.update; no flip is sent");
-        return None;
-    }
-    Some(tokio::spawn(async move {
-        let report =
-            readiness::run_readiness(control.as_ref(), &readiness::NoWarmer, spawn_role, hello_at)
-                .await;
-        if let Some(settings) = settings {
-            settings.mark_ready();
-        }
-        log::info!("{report}");
-    }))
-}
-
 /// Maps how the module loop ended onto the process outcome the supervisor
 /// reads. Only a daemon-requested stop may exit 0: the supervisor never
 /// respawns a clean exit, so every other ending must surface as an error.
@@ -4624,6 +4601,8 @@ where
         observer(writer_tx.clone());
     }
     let control_replies = readiness::PendingControlReplies::default();
+    let dependencies =
+        health::dependencies::Dependencies::from_hello_ack(hello.ack.as_ref(), manage_settings);
     let (negotiated_ver, advertised_ops) = hello.ack.map_or((PROTOCOL_VERSION, vec![]), |ack| {
         (ack.negotiated_ver, ack.subc_ops)
     });
@@ -4717,7 +4696,7 @@ where
             Arc::clone(&speech),
         );
     let (run_ready_tx, mut run_ready_rx) = mpsc::unbounded_channel();
-    let readiness_task = spawn_readiness(control.clone(), spawn_role, hello_at, session.clone());
+    let readiness_task = readiness::spawn(control.clone(), spawn_role, hello_at, session.clone());
 
     let shutdown = Arc::new(Notify::new());
     // Drain-tick deadline is tracked manually and checked at the TOP of every
@@ -4789,7 +4768,7 @@ where
     consent::install_subc_transport(connection_file_path);
     let _expiry = consent::expiry::start(shared_app.clone(), storage_dir.join("aft.db"));
     let a0 = gh_shim_session::with_refresh_worker(a0, connection_file_path, control.clone());
-    let bus_worker = task_scope_runtime::start_publication_services(
+    let (bus_worker, bus_health) = task_scope_runtime::start_publication_services(
         connection_file_path,
         &shared_app,
         storage_dir,
@@ -4848,7 +4827,9 @@ where
     let pending_deferred_setups = Arc::new(PendingDeferredSetups::default());
     let mut pending_responses = PendingSubcResponses::default();
     let mut database_waits = persistence::DatabaseWaits::default();
-    let health_rollup_cache = Arc::new(HealthRollupCache::new());
+    let health_rollup_cache = Arc::new(HealthRollupCache::new().with_dependencies(
+        dependencies.attach(bus_health, agent_commands.is_some(), a0.manifest_sync()),
+    ));
     let health_rollup_worker = match lifecycle_probe
         .as_ref()
         .and_then(|probe| probe.health_rollup.clone())
@@ -10360,7 +10341,7 @@ async fn handle_tool_call_with_capabilities(
             Ok(pin) => pin,
             Err(error) => return send_provider_error(tx, metrics, frame, error).await,
         };
-        if let Err(error) = tool_provider::admit_call_mode(&call.name, &identity.call_mode) {
+        if let Err(error) = tool_provider::admit_pinned_mode(&call, &identity.call_mode) {
             return send_provider_error(tx, metrics, frame, error).await;
         }
         if let Err(error) = rich_ui::admission::reject_non_carrier(&call.arguments) {

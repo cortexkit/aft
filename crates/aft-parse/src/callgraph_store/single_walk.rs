@@ -187,6 +187,7 @@ pub(super) fn extract_tree(
             .map(|(name, _)| name.clone())
             .collect(),
         dispatch: dispatch::DispatchFacts::default(),
+        rust_scopes: None,
         extractor_version,
         language: language.to_string(),
         ast_nodes,

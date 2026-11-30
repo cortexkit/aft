@@ -408,7 +408,7 @@ async fn approved_running_command_does_not_spend_the_permission_allowance() {
     let request = controlled.request(0).await;
     controlled.answer(&request, "allow_once");
     let task = task_for(&f, &run, 9130).await;
-    let updates: u64 = f.ctx.db().unwrap().lock().unwrap().query_row("SELECT count(*) FROM call_ledger_updates WHERE call_key='program-9130' AND json_extract(entry,'$.held.reason')='running'", [], |row| row.get(0)).unwrap();
+    let updates: i64 = f.ctx.db().unwrap().lock().unwrap().query_row("SELECT count(*) FROM call_ledger_updates WHERE call_key='program-9130' AND json_extract(entry,'$.held.reason')='running'", [], |row| row.get(0)).unwrap();
     assert_eq!(updates, 1);
     let _kill = KillTask(f.ctx.bash_background().clone(), task, run.session.clone());
     run.run_scope

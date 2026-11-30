@@ -365,6 +365,7 @@ fn audit_task_limit_cleans_unarmed_proxy_and_scratch() {
         let reply = crate::bash_background::spawn_with_secrets(
             "audit",
             "secret-bash",
+            false,
             "echo '{{ck-secret:test}}'",
             crate::bash_background::BashShell::default(),
             "/bin/sh".into(),

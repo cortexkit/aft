@@ -1,8 +1,61 @@
 use super::*;
 
+pub(super) async fn prepare_worktree_inputs(
+    client: &ExecRemoteClient,
+    request: &mut RunRequest,
+    timings: &mut exec::LaunchTimings,
+) -> Option<String> {
+    timings.enter("worktree_include");
+    if !client.supports_named_ignored_files().await {
+        return None;
+    }
+    // Use the checkout the runner snapshots, not the repository or command cwd.
+    // Save these paths so retrying with the same submission key sends the same inputs.
+    let root = PathBuf::from(&request.workspace_key);
+    let inputs = tokio::task::spawn_blocking(move || worktree_inputs::select(&root))
+        .await
+        .unwrap_or_else(|_| worktree_inputs::unavailable());
+    request.ignored_files = inputs.paths;
+    inputs.report
+}
+
+/// Report snapshot inputs and what the runner reported after the command.
+pub(crate) fn remote_report(metadata: &PersistedTask) -> Option<String> {
+    let remote = metadata.remote.as_ref()?;
+    let mut reports: Vec<String> = remote
+        .capture_notes
+        .worktree_include_report
+        .clone()
+        .into_iter()
+        .collect();
+    if let Some(terminal) = remote.terminal.as_ref().filter(|terminal| {
+        !matches!(terminal.outcome, Outcome::RefusedBeforeStart { .. })
+            && terminal.ran != Some(Ran::None)
+    }) {
+        use super::super::return_files::{self, ReturnOutcome};
+        let returned = remote.returned_files.as_deref().unwrap_or_default();
+        // Both the runner and the return report name files relative to the
+        // checkout. Do not list a copied-back file as left on the server.
+        let copied_back: Vec<&str> = returned
+            .iter()
+            .filter(|entry| matches!(entry.outcome, ReturnOutcome::Returned { .. }))
+            .filter_map(|entry| entry.checkout_path.as_deref())
+            .collect();
+        if !returned.is_empty() {
+            reports.push(return_files::render_report_with_cap(
+                returned,
+                remote.return_max_bytes,
+            ));
+        }
+        reports.extend(render_terminal_report(terminal, &copied_back));
+    }
+    (!reports.is_empty()).then(|| reports.join("\n"))
+}
+
 /// Send a retry's resubmission. Tests can make it fail as a call that never
 /// reached the runner (see `seams::refuse_resubmission`).
 pub(super) async fn resubmit(
+    registry: &BgTaskRegistry,
     client: &ExecRemoteClient,
     task: &Arc<BgTask>,
     request: &RunRequest,
@@ -15,10 +68,11 @@ pub(super) async fn resubmit(
             "test: resubmission failed before it was sent".into(),
         ));
     }
-    run_diagnosed(client, task, request, timings).await
+    run_diagnosed(registry, client, task, request, timings).await
 }
 
 pub(super) async fn run_diagnosed(
+    registry: &BgTaskRegistry,
     client: &ExecRemoteClient,
     task: &Arc<BgTask>,
     request: &RunRequest,
@@ -37,7 +91,7 @@ pub(super) async fn run_diagnosed(
                 )
             })
     });
-    client
+    let stream = client
         .run_with_diagnostics(
             request,
             Some(exec::RunDiagnostics {
@@ -47,7 +101,87 @@ pub(super) async fn run_diagnosed(
                 timings,
             }),
         )
-        .await
+        .await?;
+    registry.record_admission_deadline(task, request);
+    Ok(stream)
+}
+
+pub(super) enum RemoteFinish {
+    Runner(Verdict),
+    AdmissionExpired,
+    AdmissionUnconfirmed,
+    KillUnconfirmed(source_cancel::KillDeadline),
+}
+
+impl RemoteFinish {
+    pub(super) fn outcome(
+        self,
+        error: Option<String>,
+    ) -> (BgTaskStatus, Option<i64>, Option<String>) {
+        match self {
+            Self::Runner(verdict) => terminal_outcome(verdict, error),
+            Self::AdmissionExpired => (BgTaskStatus::Failed, None, None),
+            Self::AdmissionUnconfirmed => (
+                BgTaskStatus::FateUnknown,
+                None,
+                Some(admission::ADMISSION_UNCONFIRMED_NOTE.into()),
+            ),
+            Self::KillUnconfirmed(deadline) => (
+                BgTaskStatus::FateUnknown,
+                None,
+                Some(deadline.unconfirmed_note().into()),
+            ),
+        }
+    }
+}
+
+impl From<Verdict> for RemoteFinish {
+    fn from(verdict: Verdict) -> Self {
+        Self::Runner(verdict)
+    }
+}
+
+pub(super) fn terminal_outcome(
+    verdict: Verdict,
+    error: Option<String>,
+) -> (BgTaskStatus, Option<i64>, Option<String>) {
+    match verdict {
+        Verdict::Exited { code } => (
+            if code == 0 {
+                BgTaskStatus::Completed
+            } else {
+                BgTaskStatus::Failed
+            },
+            Some(code),
+            None,
+        ),
+        Verdict::Signalled { signal } => (
+            BgTaskStatus::Failed,
+            128_i32.checked_add(signal).map(i64::from),
+            Some(format!("remote signal {signal}")),
+        ),
+        Verdict::DeadlineKilled => (
+            BgTaskStatus::TimedOut,
+            Some(124),
+            Some("remote deadline kill".into()),
+        ),
+        Verdict::Cancelled | Verdict::CancelKilled => {
+            (BgTaskStatus::Killed, None, Some("remote cancel".into()))
+        }
+        Verdict::HistoryExpired => (
+            BgTaskStatus::FateUnknown,
+            None,
+            Some("remote history_expired; prior outcome unavailable; command not rerun".into()),
+        ),
+        Verdict::RunLocally { .. } => (BgTaskStatus::Failed, None, error),
+        _ => (
+            BgTaskStatus::FateUnknown,
+            None,
+            error.or_else(|| {
+                Some("remote terminal proof reported outcome unknown; command not rerun".into())
+            }),
+        ),
+    }
 }
 
 impl BgTaskRegistry {
@@ -61,6 +195,21 @@ impl BgTaskRegistry {
             );
         }
     }
+}
+
+/// Keep the subscription and its output cursor when the local wait finishes,
+/// so the worker can still account for the runner's terminal result.
+#[derive(Default)]
+pub(super) struct ActiveRemote {
+    pub(super) client: Option<ExecRemoteClient>,
+    pub(super) stream: Option<exec::RemoteStream>,
+    pub(super) sink: Option<TaskSink>,
+}
+
+enum WorkerEnd {
+    Runner(Result<(), String>),
+    KillDeadline(source_cancel::KillDeadline),
+    AdmissionExpired(Uuid),
 }
 
 pub(super) fn run(
@@ -78,7 +227,35 @@ pub(super) fn run(
             .enable_all()
             .build()
             .map_err(|e| e.to_string())
-            .and_then(|rt| rt.block_on(registry.run_remote_task(task.clone(), initial, timings)))
+            .and_then(|rt| {
+                rt.block_on(async {
+                    let mut active = ActiveRemote::default();
+                    if task.state.lock().is_ok_and(|state| terminal_proof::awaiting_proof(&state.metadata)) {
+                        terminal_proof::follow(&registry, &task, &mut active).await;
+                        return Ok(());
+                    }
+                    let result = tokio::select! {
+                        biased;
+                        result = registry.run_remote_task(task.clone(), initial, timings, &mut active) => WorkerEnd::Runner(result),
+                        deadline = source_cancel::wait_kill_deadline(&task) => WorkerEnd::KillDeadline(deadline),
+                        job_id = admission::wait_admission(&task) => WorkerEnd::AdmissionExpired(job_id),
+                    };
+                    match result {
+                        WorkerEnd::Runner(result) => return result,
+                        WorkerEnd::KillDeadline(deadline) => {
+                            if let Some(sink) = active.sink.as_mut() {
+                                let _ = sink.checkpoint_progress();
+                            }
+                            registry.remote_terminal_with_note(&task, RemoteFinish::KillUnconfirmed(deadline), None, None);
+                            terminal_proof::follow(&registry, &task, &mut active).await;
+                        }
+                        WorkerEnd::AdmissionExpired(job_id) => {
+                            admission::expire(&registry, &task, &mut active, job_id).await;
+                        }
+                    }
+                    Ok(())
+                })
+            })
     };
     #[cfg(any(test, feature = "test-support"))]
     let result = seams::capture_remote_launch_logs(&task, run);

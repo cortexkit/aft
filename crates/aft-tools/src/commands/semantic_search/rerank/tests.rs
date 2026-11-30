@@ -720,6 +720,7 @@ fn tiny_list(project: &Path, count: usize) -> CanonicalList {
             snapshot_generation: "g1".to_string(),
             normalized_query: "q".to_string(),
             include_tests: false,
+            search_folder: None,
             split: None,
         },
         blocks: vec![FrozenBlock {
