@@ -134,7 +134,7 @@ fn bash_admission_accepts_legacy_pins_without_description() {
 fn bash_admission_only_relaxes_the_advertised_description_requirement() {
     let served = head_tool("bash");
     for tool in [&served.catalog, served.with_runon.as_ref().unwrap()] {
-        assert_eq!(tool.version, Some(ToolVersion::new(1, 2, 0)));
+        assert_eq!(tool.version, Some(ToolVersion::new(1, 3, 0)));
         assert_eq!(
             tool.input_schema["required"],
             json!(["command", "description"])

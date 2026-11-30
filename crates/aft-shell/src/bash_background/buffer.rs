@@ -331,6 +331,14 @@ impl BgBuffer {
             .unwrap_or_else(empty_bounded_read)
     }
 
+    /// Count the retained lines when a terminal preview did not read the full capture.
+    pub(super) fn retained_piped_line_count(&self) -> Option<usize> {
+        let Self::Pipes { stdout, stderr } = self else {
+            return None;
+        };
+        Some(count_source_lines(stdout).ok()? + count_source_lines(stderr).ok()?)
+    }
+
     pub(super) fn stderr_reader(&self) -> Option<impl io::BufRead> {
         let source = self.source(StreamKind::Stderr)?;
         #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -572,6 +580,29 @@ fn read_source_tail(source: &ArtifactSource, max_bytes: usize) -> io::Result<(Ve
 #[cfg(test)]
 pub(crate) fn read_file_tail(path: &Path, max_bytes: usize) -> io::Result<(Vec<u8>, bool)> {
     read_source_tail(&ArtifactSource::Exact(path.to_path_buf()), max_bytes)
+}
+
+fn count_source_lines(source: &ArtifactSource) -> io::Result<usize> {
+    use std::io::{BufRead, Read};
+
+    let (file, len) = source.sampled()?;
+    let mut reader = io::BufReader::new(file.take(len));
+    let mut lines = 0;
+    let mut last = None;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        lines += chunk.iter().filter(|&&byte| byte == b'\n').count();
+        last = chunk.last().copied();
+        let count = chunk.len();
+        reader.consume(count);
+    }
+    if reader.get_ref().limit() != 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(lines + usize::from(last.is_some_and(|byte| byte != b'\n')))
 }
 
 fn read_source_bounded(source: &ArtifactSource, max_bytes: usize) -> io::Result<BoundedRead> {

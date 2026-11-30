@@ -615,7 +615,10 @@ impl BgTaskRegistry {
             .as_ref()
             .map(|(stdout, stderr)| combine_streams(stdout, stderr))
             .unwrap_or_default();
-        normalize_piped_display_output(&mut raw);
+        let plain_blob = matches!(cache.kind, TerminalOutputKind::PlainBlob { .. });
+        if !plain_blob {
+            normalize_piped_display_output(&mut raw);
+        }
         let masked_raw = secrets.redact(&raw);
         let secret_redaction_changed = matches!(&masked_raw, Cow::Owned(_));
         let mut safe_cache = cache.clone();
@@ -656,17 +659,26 @@ impl BgTaskRegistry {
             // Restore recovery notes and pipeline warnings before the smaller
             // completion cap, including when the new body fits under that cap.
             safe_cache.output_preview = if let Some(recovery) = &mut safe_cache.recovery {
-                let (preview, truncated) = if cache.kind == TerminalOutputKind::Raw {
-                    render_raw_body_with_recovery_marker(&body, recovery)
-                } else {
-                    render_body_with_recovery_marker(&body, recovery)
+                let (preview, truncated) = match cache.kind {
+                    TerminalOutputKind::Raw => {
+                        render_raw_body_with_recovery_marker(&body, recovery)
+                    }
+                    TerminalOutputKind::PlainBlob { .. } => {
+                        let (preview, truncated, shown_lines) =
+                            git_blob::cap_git_blob_prefix(&body, recovery);
+                        safe_cache.kind = TerminalOutputKind::PlainBlob { shown_lines };
+                        (preview, truncated)
+                    }
+                    _ => render_body_with_recovery_marker(&body, recovery),
                 };
                 safe_cache.output_truncated |= truncated;
                 preview
             } else {
                 body
             };
-            normalize_piped_display_output(&mut safe_cache.output_preview);
+            if !plain_blob {
+                normalize_piped_display_output(&mut safe_cache.output_preview);
+            }
             append_pipeline_warning(
                 &mut safe_cache,
                 metadata,
