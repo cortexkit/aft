@@ -8857,6 +8857,7 @@ mod policy_tests {
         use std::fs::OpenOptions;
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::process::ExitStatusExt;
         use std::process::Stdio;
         use std::sync::{Arc, Barrier};
 
@@ -8903,7 +8904,7 @@ mod policy_tests {
             let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
                 barrier.wait();
-                for _ in 0..ITERATIONS {
+                for iteration in 0..ITERATIONS {
                     let exit = tempfile::tempfile().unwrap();
                     let failure = tempfile::tempfile().unwrap();
                     crate::bash_background::persistence::set_close_on_exec(exit.as_raw_fd(), false)
@@ -8922,7 +8923,12 @@ mod policy_tests {
                         .stderr(Stdio::null())
                         .status()
                         .unwrap();
-                    assert!(status.success());
+                    assert!(
+                        status.success(),
+                        "marker child iteration {iteration}: {status}; code={:?}, signal={:?}",
+                        status.code(),
+                        status.signal(),
+                    );
                 }
             })
         };
