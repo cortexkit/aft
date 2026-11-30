@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "aft-subc test only: one positive wait in a runner-notice test goes from 500 ms to 30 s. No product or ranking change."
+}

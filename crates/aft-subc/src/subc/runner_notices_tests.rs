@@ -2390,7 +2390,9 @@ fn runner_notices_route_bind_expedites_retry_without_parallel_send() {
     );
     let (entered, release) = capture.block_next();
     route_bound(task.registry.clone(), &task.route);
-    entered.recv_timeout(Duration::from_millis(500)).unwrap();
+    // A positive wait: it ends as soon as the expedited retry starts. A hosted
+    // Windows runner has taken longer than 500 ms to schedule it.
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
     for _ in 0..20 {
         route_bound(task.registry.clone(), &task.route);
     }
