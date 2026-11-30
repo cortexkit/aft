@@ -535,7 +535,11 @@ fn unquoted_body_with_expansion_syntax_is_never_masked() {
     // A literal unquoted body (no `$`, backtick or backslash) is still
     // repaired.
     let literal = "cat <<E\nEffect.forkScoped(x)\nE\ngit stash show";
-    assert!(reaches(literal, "git stash show"), "{:?}", patterns(literal));
+    assert!(
+        reaches(literal, "git stash show"),
+        "{:?}",
+        patterns(literal)
+    );
 }
 
 #[test]
@@ -613,4 +617,104 @@ fn expansions_without_hidden_substitutions_are_unaffected() {
             patterns(command)
         );
     }
+}
+
+/// `levels` nested subshells around `inner`. With a one-word command name in
+/// `inner`, the deepest node (that word) sits `levels + 3` below the root:
+/// subshells, then `command`, `command_name` and `word`.
+fn nested_subshells(levels: usize, inner: &str) -> String {
+    format!("{}{inner}{}", "( ".repeat(levels), " )".repeat(levels))
+}
+
+/// Deepest subshell nesting the parse still accepts.
+const AT_CAP: usize = super::MAX_TREE_DEPTH - 3;
+
+/// Run `check` on a thread with a 2 MiB stack, the smallest stack the
+/// scanner's callers run it on, so a recursion that outgrows it crashes the
+/// test.
+fn on_two_mib_stack(check: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(check)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn depth_cap_scan_accepts_the_cap_and_fails_closed_past_it() {
+    on_two_mib_stack(|| {
+        let at = nested_subshells(AT_CAP, "git stash show");
+        assert!(super::parse_checked(&at).is_some());
+        assert!(reaches(&at, "git stash show"), "{:?}", patterns(&at));
+        let past = nested_subshells(AT_CAP + 1, "git stash show");
+        assert!(super::parse_checked(&past).is_none());
+        assert!(super::parse_unchecked(&past).is_none());
+        assert!(fails_closed(&past), "{:?}", patterns(&past));
+    });
+}
+
+#[test]
+fn depth_cap_synthetic_load_guard_reads_the_cap_and_skips_past_it() {
+    on_two_mib_stack(|| {
+        let at = format!("{}; stress --cpu 4", nested_subshells(AT_CAP, "true"));
+        assert!(crate::bash_permissions::synthetic_load::is_synthetic_load(
+            &at
+        ));
+        let past = format!("{}; stress --cpu 4", nested_subshells(AT_CAP + 1, "true"));
+        assert!(!crate::bash_permissions::synthetic_load::is_synthetic_load(
+            &past
+        ));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn depth_cap_runon_walker_reads_the_cap_and_skips_past_it() {
+    on_two_mib_stack(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().canonicalize().unwrap();
+        let walk = |levels: usize| {
+            let command = format!(
+                "{}; cd '{}'",
+                nested_subshells(levels, "true"),
+                target.display()
+            );
+            top_level_directory_targets(&command, Path::new("/"), &|_| true)
+                .into_iter()
+                .map(|target| target.path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(walk(AT_CAP), [target.clone()]);
+        assert!(walk(AT_CAP + 1).is_empty());
+    });
+}
+
+/// Nesting far past the cap, deeper than the recursive tree walks survive on
+/// a 2 MiB stack without the cap.
+#[test]
+fn depth_far_past_cap_never_overflows_the_stack() {
+    on_two_mib_stack(|| {
+        for command in [
+            nested_subshells(1000, "git stash show"),
+            nested_subshells(1000, "cat <<'E'\nEx\nE\n"),
+            format!(
+                "{}git stash show{}",
+                "echo $(".repeat(1000),
+                ")".repeat(1000)
+            ),
+        ] {
+            assert!(fails_closed(&command));
+            assert!(!crate::bash_permissions::synthetic_load::is_synthetic_load(
+                &format!("{command}; stress --cpu 4")
+            ));
+            #[cfg(unix)]
+            assert!(top_level_directory_targets(
+                &format!("{command}; cd /"),
+                Path::new("/"),
+                &|_| true
+            )
+            .is_empty());
+        }
+    });
 }
