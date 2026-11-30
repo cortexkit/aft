@@ -84,6 +84,13 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
 /// Every name the store renames to is new, so the rename never replaces a
 /// file. That keeps it correct on volumes without atomic rename-over.
 pub(crate) fn rename_new_durable(from: &Path, to: &Path) -> io::Result<()> {
+    rename_new(from, to)?;
+    sync_parent(to)
+}
+
+/// Installs a file atomically without syncing the parent. The name is new,
+/// so a plain rename is enough: there is nothing to replace on Windows.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     if to.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -91,8 +98,7 @@ pub(crate) fn rename_new_durable(from: &Path, to: &Path) -> io::Result<()> {
         ));
     }
     fault::point("rename")?;
-    std::fs::rename(from, to)?;
-    sync_parent(to)
+    std::fs::rename(from, to)
 }
 
 /// Flushes the directory holding `path`, so a file created, renamed or
