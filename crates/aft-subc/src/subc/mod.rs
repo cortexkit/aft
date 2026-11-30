@@ -12642,7 +12642,9 @@ pub(crate) mod test_support {
     }
 
     fn wait_for_navigation_terminal(pending: &mut PendingResponse, ctx: &AppContext) -> Response {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        // A hang watchdog like the setup wait above: the fake server's first
+        // answer can take seconds on a slow hosted runner.
+        let deadline = Instant::now() + DEFERRED_NAVIGATION_SETUP_WATCHDOG;
         loop {
             if let Some(response) = (pending.poll)(ctx) {
                 return response;
