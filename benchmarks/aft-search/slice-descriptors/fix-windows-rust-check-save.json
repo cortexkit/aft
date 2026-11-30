@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Inspect only: on Windows a finished Rust check is saved after one end fingerprint capture instead of two. No search code, ranking input or reference changes."
+}
