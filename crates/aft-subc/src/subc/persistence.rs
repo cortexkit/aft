@@ -1126,6 +1126,12 @@ mod tests {
             let (dir, root) = test_support::test_root("preset-catalog-database-wait");
             let ctx = test_support::test_ctx();
             ctx.mark_database_runtime_initializing_for_test();
+            // Open the fixture database before the request's admission clock
+            // starts (the frame below records when it was received). Install
+            // the handle only after the request is waiting.
+            let opened_db = Arc::new(std::sync::Mutex::new(
+                crate::db::open(&dir.path().join("aft.db")).unwrap(),
+            ));
             let executor = Arc::new(Executor::new());
             assert!(executor.register_actor(root.clone(), ctx.clone()));
             let (mut identity, mut decoded) = head_catalog(&root, None);
@@ -1165,9 +1171,7 @@ mod tests {
                 std::task::Poll::Ready(())
             })
             .await;
-            ctx.set_db(Arc::new(std::sync::Mutex::new(
-                crate::db::open(&dir.path().join("aft.db")).unwrap(),
-            )));
+            ctx.set_db(opened_db);
             ctx.finish_database_runtime(Ok(()));
             let reply = head_catalog_reply(resumed.await, identity.clone(), &executor).await;
             assert_eq!(

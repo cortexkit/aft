@@ -10,8 +10,8 @@ AFT is a Rust tool (`agent-file-tools`, binary `aft`) that gives coding agents
 structure-aware reading, editing, search, navigation, inspection, and bash.
 Agents reach it in three ways:
 
-- **Harness plugins.** `packages/opencode-plugin` (the OpenCode V1 plugin plus
-  the OpenCode V2 runtime in `src/entry/server-runtime.mjs`) and
+- **Harness plugins.** `packages/opencode-plugin` (OpenCode V1 and the OpenCode V2
+  runtime in `packages/opencode-plugin/src/entry/server-runtime.mjs`) and
   `packages/pi-plugin` (Pi and the Pi-compatible OMP host). Both share
   `packages/aft-bridge`, which resolves or downloads the binary and owns the
   transport.
@@ -46,8 +46,8 @@ Below the engine, five area crates own the implementations:
 
 | Area crate | Owns | Allowed dependencies on other areas |
 |---|---|---|
-| `aft-edit` | File edits, formatting, patches, hashline, imports, backups and checkpoints | None |
-| `aft-index` | Search, index maintenance, embeddings, runtime grammars and file watchers | `aft-edit` |
+| `aft-edit` | File edits, formatting, patches, hashline, backups and checkpoints | None |
+| `aft-index` | Search, index maintenance, embeddings and file watchers | `aft-edit` |
 | `aft-inspect` | Inspection, language servers and alert state | `aft-index`, `aft-edit` |
 | `aft-github` | GitHub reads, the `gh` shim and the worker broker client and protocol | `aft-edit` |
 | `aft-shell` | Shell execution, sandbox spawning, task tracking and worker broker provisioning | `aft-github`, `aft-inspect`, `aft-index`, `aft-edit` |
@@ -61,10 +61,9 @@ reasons for these interfaces, compatibility paths and other cross-crate items.
 
 The three packages above the engine are:
 
-- **`aft-tools`** (`crates/aft-tools/`, library `aft_tools`) owns the native CLI,
-  command handlers, and tool-call pipeline shared by both modes. Its
-  `data_layer.rs` adapts the engine and exposes the measurement runner in
-  `trace_measure_run.rs`, next to the pipeline it calls.
+- **`aft-tools`** (`crates/aft-tools/src/`, library `aft_tools`) owns the native
+  CLI, command handlers, and tool-call pipeline shared by both modes. Its
+  index adapter exposes the measurement runner next to the pipeline it calls.
 - **`aft-subc`** (`crates/aft-subc/`, library `aft_subc`) owns the `subc` module:
   daemon connections, routing, and the tool catalog. It calls the shared
   pipeline in `aft-tools`; `aft-tools` does not depend on `aft-subc`. See the
@@ -85,255 +84,150 @@ through `aft_engine::test_bridge` with `aft-engine/test-support`.
 
 ## Subsystems
 
-**Tool-call pipeline.** Every tool call, from a plugin or a runner, becomes one
-`tool_call` request (standalone) or one route call (subc). `run_tool_call.rs`
-drives the same sequence for both: `subc_translate.rs` maps agent arguments
-(including path aliases) onto a native command, the handler in `commands/`
-runs, `subc_format.rs` renders the agent-visible text on the server, and
-`response_finalize.rs` appends trailing lines such as alert reminders and the
-status bar. Because the text is rendered on the server, every host shows the
-same output. List-shaped results carry a truncation envelope
-(`crates/aft-base/src/list_envelope.rs`, `crates/aft-base/src/list_surfaces/`)
-whose trailer reads `shown N of M <unit> (<reason>) · narrow: <knobs>`.
+**Tool-call pipeline.** A tool call is a `tool_call` request in standalone mode
+or a route call in subc mode. Both use the pipeline in `aft-tools`: map
+arguments and path aliases to a native command, run the handler, format the
+result on the server, and append alerts and the status bar. List results use
+the truncation envelope in `crates/aft-base/src/list_envelope.rs`, whose
+trailer reads `shown N of M <unit> (<reason>) · narrow: <knobs>`.
 
-**Tool-provider role.** `subc/tool_provider.rs` serves the CortexKit
-tool-provider contract to runners: `role.describe`, `tool.catalog`,
-`tool.views`, `tool.call`, `tool.withdraw` and `late_results`. A catalog is
-chosen by preset (`head`, `worker` with `bash_watch`, `reader` with read and
-search tools only) and, when the runner names the model, by model: GPT models
-get `apply_patch`, others `edit` and `write`. A runner fetches a worker's
-catalog once, so the preset's parameters (remote execution, sibling checkouts)
-are frozen at that fetch and kept in `aft.db`, keyed on the session's bind
-identity and scope (`subc/remote_policy.rs`); later calls only look them up.
-Keyed calls are admitted and settled in the call ledger
-(`crates/aft-db/src/db/call_ledger.rs`), so a reply lost to a restart is still
-delivered as a late result. Long calls send invisible keepalives
-(`subc/keepalive.rs`). A finished background command is pushed only to the
-caller that launched it (`subc/push.rs`).
+**Tool-provider role.** `crates/aft-subc/src/subc/tool_provider.rs` serves
+`role.describe`, `tool.catalog`, `tool.views`, `tool.call`, `tool.withdraw`,
+and `late_results`. The preset (`head`, `worker`, `reader`) selects the tools;
+when the runner names the model, GPT gets `apply_patch` and other models get
+`edit` and `write`. The worker's catalog fetch freezes remote execution and
+sibling checkout settings for that bind identity and scope. The call ledger
+makes keyed replies available as late results after a restart. Long calls
+send keepalives; background completions go only to the launching caller.
 
-**Remote calls.** The federation service Callosum routes tool calls from paired computers
-onto project-free `RemoteTools` routes (`subc/remote_calls.rs`,
-`subc/remote_call_service.rs`). A `fed:` harness alone is untrusted but does
-not make a local route remote. Admission resolves the portable project key
-through the Entorhinal project registry (`agent_data/transport.rs`), requires a non-federated local
-bind on that canonical folder, validates the caller's `schema_pin`
-(`subc/remote_pins.rs`), and checks or asks the Cingulate consent service for per-caller folder
-consent (`subc/remote_consent.rs`, `crates/aft-db/src/db/remote_grant_rows.rs`).
-Calls are audited (`crates/aft-db/src/db/remote_audit_rows.rs`), and the call
-ledger handles keyed admission and replay. File
-tools run in confined single-request sessions (`subc/remote_dispatch.rs`), and
-remote shells run as Linux-only foreground sandboxed commands without local
-background task IDs (`subc/remote_bash.rs`, `sandbox_spawn/remote.rs`,
-`cli/sandbox_launch/landlock_backend/remote_writes.rs`).
+**Remote calls.** Callosum routes federated calls to project-free `RemoteTools`
+routes; a `fed:` harness alone does not make a local route remote. Admission
+resolves the portable project key through Entorhinal, requires a non-federated
+bind to the canonical folder, validates `schema_pin`, and consults Cingulate
+for per-caller folder consent. The daemon edge audits calls and uses the call
+ledger for keyed calls. File tools run in confined single-request sessions;
+`aft-shell` runs remote shell commands in a Linux sandbox, in the foreground
+and without local task IDs.
 
-**Scopes and runs.** The daemon stamps each route with the scope it serves: a
-head, a worker, a flow, or a code-mode run. The stamp decides the catalog
-preset, which saved grants apply and which processes belong to whom. When a
-scope ends, AFT asks the daemon (`scope.describe`, `subc/scope_describe.rs`)
-and kills that scope's shell processes only on a definite answer; a route
-closing or a module restart alone kills nothing. Code mode (`subc/codemode.rs`,
-`subc/run_scope.rs`) serves programs that BASAL runs: an agent run acts with
-its head agent's access, a worker run with only its worker's. Background
-commands a program starts belong to the agent it ran for. Flows get read-only
-operations on call-scoped routes, never general tools (`subc/flow_read.rs`).
+**Scopes and runs.** The daemon stamps each route as a head, worker, flow, or
+code-mode run, choosing its catalog, saved grants, and process ownership. AFT
+kills a scope's shells only when `scope.describe` confirms the scope ended, not
+when a route closes or a module restarts. Code mode runs with the access of the
+head or worker it serves, and its background commands belong to that agent.
+Flows get read-only operations on call-scoped routes, not general tools.
 
-**Access policy.** Every path a tool touches goes through
-`AppContext::validate_path` (writes) or `validate_read_path` (reads) in
-`crates/aft-db/src/access_policy.rs`. `subc/call_policy.rs` installs each
-call's environment first: the route's ask route, the scope whose saved grants
-apply, forced project-root restriction for an untrusted bind, and a confined
-worker's root fence. When the policy says ask for a worker's call, the call is
-held and the question goes to the Cingulate consent service through the daemon (`subc/consent.rs`),
-never to a host prompt; answers saved as grants live in `aft.db`
-(`subc/access_grants.rs`). Plugin heads ask through their host's permission
-prompt instead.
+**Access policy.** `AppContext::validate_path` (writes) and
+`AppContext::validate_read_path` (reads) apply the policy from
+`crates/aft-db/src/access_policy.rs`. The daemon edge installs the call's ask
+route and saved-grant scope and enforces the root restrictions for untrusted
+binds and confined workers. Workers ask Cingulate through the daemon, and
+approved grants can be saved in `aft.db`. Plugin heads use the host's
+permission prompt instead.
 
-**Executor.** `crates/aft-base/src/executor/` schedules work per project root
-(an "actor"). Jobs run on lanes: `PureRead`, `SerialLspStatus`, `HeavyInit`,
-`Mutating` (a writer barrier reserved for configure and user mutations; a route
-bind starts with only a shared hold beside readers and maintenance, and takes the
-barrier only if it must change the root), and `MaintenanceCommit` (background
-drains that must never block reads). Jobs are classed `Interactive` or
-`Maintenance` so maintenance cannot starve tool calls; the maintenance queue is
-bounded and idempotent drains coalesce. Long work checks a `JobCancellation`
-token at phase boundaries. Process-wide heavy builds share slots through
-`crates/aft-base/src/cold_build_limiter.rs`.
+**Executor.** `crates/aft-base/src/executor/` schedules jobs per project root.
+The `Mutating` lane is a writer barrier; a route bind starts with a shared
+hold and takes the barrier only if it must change the root. Maintenance uses
+a bounded queue, coalesces repeat drains, and cannot starve tool calls. Long
+jobs check a cancellation token at phase boundaries, and heavy builds share
+process-wide slots.
 
-**Index store.** Text search, the call graph and meaning search live in one
-index store per repository (`indexes.trigram`, `indexes.callgraph`,
-`indexes.semantic`; each on by default). `crates/aft-store` owns the formats:
-immutable segment files of checksummed sections, read with positioned reads
-through one process-wide block cache, with at most 1,024 segment files open at
-once. A segment can hold text units with trigram postings, content records
-(each file's parsed symbols, references and outline, keyed by content,
-language and extractor version), call-graph fragments, and vectors (int8 rows
-scanned, f32 rows for rescoring). Worktrees and clones of one repository share
-a store under `storage/data/<family>`, keyed by the repository's root commits;
-each checkout keeps its own state file naming its paths and their units. A
-manifest is the commit record of each publication, readers lease the
-generation they read, and cleanup never removes a file a live lease or the
-newest manifest names.
+**Index store.** Text, call-graph, and meaning indexes are on by default.
+`aft-store` owns their immutable segments and publication manifests. Worktrees
+and clones with the same root commits share segments but keep separate checkout
+state; leases protect generations in use. `crates/aft-index/src/data_layer/`
+builds, refreshes, and queries that state, reusing a close sibling checkout when
+possible. Text publishes first and updates on edits; `grep` and `glob` walk
+the folder until it is ready. The call graph refreshes after two quiet minutes
+or on demand, using the shared resolver in `aft-parse`; readers wait up to 30
+seconds and report building rather than serving an old graph. `aft_search`
+blends lexical and meaning results, with embeddings from fastembed, an
+OpenAI-compatible endpoint, Ollama, or Synapse. Parent-folder sessions query
+child checkouts; standing roots are indexed independently of sessions.
 
-`crates/aft-index/src/data_layer/` builds and reads checkout state using those
-formats. A checkout binds to its published state and rescans against disk
-before serving. A new worktree starts from the sibling checkout whose state
-differs least and processes only the files that differ; farther than a quarter
-of its paths, it builds cold, still
-reusing stored records. Builds, refreshes and meaning-search fill run in small
-process-wide pools (`data_layer/runtime.rs`); under the daemon the root's executor admits
-each job, so an unbound root starts nothing. A first build publishes text
-before the call graph, so `grep` is ready in about a second. Edits update text
-at once; the call graph refreshes after two quiet minutes, or at once when a
-call-graph reader asks (it waits up to 30 s, then reports building). The
-incremental engine (`data_layer/incremental.rs`) re-resolves only files whose
-recorded inputs changed, and changes are published as small segments once
-enough accumulate. The resolver itself (`crates/aft-parse/src/callgraph_store/`:
-extraction, binding, dispatch) is shared with the gates that compare incremental
-results with cold builds. `aft_search` blends lexical and meaning lanes
-(`commands/semantic_search/`, `search_b2/`, `search_state/`); embeddings come
-from fastembed (local ONNX), an OpenAI-compatible endpoint, Ollama, or the
-Synapse embedding service over subc (`synapse_embed.rs`, chunking in
-`semantic_index.rs`). An index that is still building says so: `grep` and `glob` walk the folder until text is
-ready, and call-graph tools answer "building" rather than from an old graph.
-Parent-folder sessions (`parent_search/`, `commands/parent_query/`) answer from
-each child repository's checkout. User-configured standing roots (`index.roots`,
-`standing_roots.rs`, `scoped_key.rs`) are indexed by the subc standing actor
-independent of sessions.
+**Edit, patch, and hashline.** `aft-edit` provides the shared snapshot, mutate,
+diff, and validate path for writes, edits, and refactors. It runs configured
+formatters and checkers. `apply_patch` rejects invalid patches before
+execution. Replacements are atomic per file, not across a patch: successful
+changes are kept if another hunk fails, with snapshots available to undo them.
+In hashline mode, `read` tags lines and `edit` applies one patch addressed by
+those tags as a two-phase transaction.
 
-**Edit, patch, and hashline.** `edit.rs` holds the shared snapshot, mutate,
-diff, and validate path used by `write`, `edit`, symbol edits, and refactors;
-`format.rs` runs formatters and type checkers when configured. `patch/` parses
-and applies `apply_patch` hunks (add, delete, update, move) with fuzzy matching.
-An invalid patch is rejected before execution. File replacements are atomic,
-but execution is not atomic across the patch: if a hunk fails, successful
-changes are kept, with snapshots available to the `aft_safety` undo action.
-With `edit_mode: "hashline"`, `read` renders tagged lines and `edit` accepts
-a single patch addressed by those tags; `hashline/`
-scans, verifies, composes, and applies it as a two-phase transaction
-(`commands/hashline.rs`). Mutations record undo snapshots before writing (see
-Backups).
+**Bash.** `aft-shell` owns rewrite rules, permission scans, spawn policy, and
+foreground, background, and PTY execution. The engine dispatches accepted
+rewrites to AFT tools without falling back to native bash. The native launcher
+enforces the sandbox with Seatbelt on macOS or Landlock on Linux; a required
+sandbox that cannot be enforced fails closed. The child environment strips
+daemon credentials and puts the `gh` shim and managed git hooks on `PATH`.
+Foreground commands that outlast their wait window become background tasks.
+`aft-base` compresses finished output, using project filters only for trusted
+projects; running output stays raw.
 
-**Bash.** Foreground, background, and PTY commands share one spawn path.
-`bash_rewrite/` turns simple reads and searches (`cat`, `grep`, `ls`, ...)
-into the equivalent AFT tool before anything runs; once a rewrite is accepted,
-native bash is never run as a fallback. `bash_permissions/` scans the parsed
-command for external paths and permission rules. `sandbox_spawn.rs` decides
-the spawn plan: `sandbox.profile` sets a mode per role (`off`, `relaxed`,
-`strict`; workers default to relaxed, heads to off), commands run under
-Seatbelt on macOS or Landlock on Linux (`cli/sandbox_launch/`), and a mode that
-cannot be enforced fails closed with `sandbox_unavailable`.
-`agent_child_env.rs` builds the child environment: it strips daemon
-credentials and puts the `gh` shim and managed git hooks on the child's path.
-A foreground command that outlives its wait window becomes a background task in
-`bash_background/` (task registry, PTY runtime, watchdog, pattern watches,
-persistence across restarts). Output from a finished command is compressed by
-`crates/aft-base/src/compress/`: tool-specific Rust compressors, output-shape
-sniffers, package-manager compressors, TOML filters (builtin, user, and
-project; project filters load only for trusted projects), then a generic
-fallback. Output from a task that is still running is shown raw.
-`bash_db_hints/` adds a schema hint when a database CLI fails on an unknown
-table or column.
+**Remote execution.** With user-tier `remote_exec.enabled`, `aft-shell` sends
+bash calls with `runon` to the daemon's `exec-remote/v1` capability. The job gets
+a copy of the checkout; only output, exit status, and files in `return_paths`
+come back. AFT refuses commands that would edit tracked files before submitting
+them. Secret resolution and the proxy live in `aft-base`; the daemon consent
+adapter lives in `aft-subc`.
 
-**Remote execution.** With `remote_exec.enabled` (user tier), a bash call with
-`runon` runs on a build server through the daemon's `exec-remote/v1`
-capability (`exec_remote/`, `bash_background/remote.rs`). The job
-gets a copy of the checkout; only output, the exit code and the files named in
-`return_paths` come back, and AFT refuses a command that would edit tracked
-files before submitting it. Commands may name secret placeholders; the vault
-seam (`crates/aft-base/src/secret/`, `crates/aft-base/src/secret_proxy/`,
-`subc/secret_consent.rs`) resolves them per call, but the production vault
-is not wired yet, so none resolve today.
+**Inspect.** `crates/aft-inspect/src/inspect/` reports diagnostics, metrics,
+and TODOs, plus cross-file results such as dead code, unused exports, duplicates,
+and cycles. JS/TS liveness uses Oxc. Cross-file results are cached per file and
+computed on demand; the background scheduler refreshes only the status bar's
+TODO count. Each call waits for current analysis and returns `FRESH`, `PARTIAL`
+with named gaps, `INTERRUPTED`, or `PHASE-FAILED`. `scope` narrows reporting and
+diagnostic collection, not which files the cross-file analysis considers.
 
-**Inspect.** `aft_inspect` (`commands/inspect.rs`, `inspect/`) reports
-diagnostics, metrics, and TODOs (tier 1) and cross-file categories such as dead
-code, unused exports, duplicates, and cycles (tier 2). JS/TS liveness uses the
-Oxc engine in `inspect/oxc_engine/`. Tier-2 results are cached per file and
-computed only when an `aft_inspect` call asks for them; the background
-scheduler (`inspect/tier2_scheduler.rs`, named for when it also refreshed
-those analyses) refreshes only the status bar's TODO count. An inspect call blocks until the
-analysis is current and returns one terminal result (`FRESH`, `PARTIAL` with
-named gaps, `INTERRUPTED`, or `PHASE-FAILED`), tracked by `inspect/phase_log.rs`.
-`scope` narrows what is reported and which files get diagnostics; cross-file
-categories are still computed over the whole project.
+**LSP.** `crates/aft-inspect/src/lsp/` discovers and runs language servers per
+workspace root, handles JSON-RPC and document sync, and stores diagnostics.
+Servers start when needed and shut down after the idle TTL. They supply
+diagnostics to inspect and edits, and support navigation. Plugins can install
+missing servers.
 
-**LSP.** `lsp/` manages language-server processes per workspace root:
-discovery and registry (`registry.rs`, `roots.rs`), JSON-RPC transport,
-document sync, and a diagnostics store. Servers start lazily when a request
-needs them and shut down after the idle TTL; `child_registry.rs` tracks and
-reaps their processes. Plugins can auto-install missing servers. LSP-backed
-features include diagnostics for inspect and edits, and navigation.
+**Config and trust.** AFT reads user and project JSONC, each with optional
+harness overrides. In subc mode it reads the project file itself and gets
+approved user settings from `config.gate`, or from the user file when the gate
+is unavailable. `crates/aft-base/src/config_resolve.rs` merges the two tiers:
+project values may tighten security settings but not weaken them. The daemon
+edge grants first-party binds full replies; reserved modules qualify only for
+checked module and harness pairs. Untrusted binds get text-only replies,
+forced project-root restriction, no bash-state observation, and bash only after
+a host grant. See [docs/config.md](docs/config.md).
 
-**Config and trust.** Config is JSONC at two tiers: user
-`~/.config/cortexkit/aft.jsonc` and project `<root>/.cortexkit/aft.jsonc`,
-each with optional `harnesses.<name>` overrides. In subc mode AFT ignores config
-from callers, reads the project file itself, and either receives approved user
-settings from the daemon via `config.gate` (`subc/settings.rs`,
-`config_live/schema.rs`) or reads the user file itself when `config.gate` is
-unavailable. `crates/aft-base/src/config_resolve.rs` parses both strictly and
-merges them, and it drops project values for security-relevant keys: path
-restriction, semantic backend endpoints and credentials, LSP executables, subc
-transport, remote execution, GitHub capabilities, and anything that weakens the
-sandbox. For these keys a project can only tighten: raise a sandbox mode or add
-read denies, switch an index or remote execution off, or disable tools other
-than `aft_safety` and the host tool slots. Retired key names are translated
-with a notice, and AFT rewrites the user file to current keys when it loads it.
-Separately, the subc edge assigns each route bind a `BindTrust` (`subc/mod.rs`):
-first-party principals get full replies; a reserved module is first-party only
-for the exact (module, harness) pairs it has been checked for; untrusted binds
-(MCP facades, unverified principals, `fed:` harnesses) get text-only replies,
-forced project-root path restriction, no bash-state observation, and bash only
-after a host permission grant. See [docs/config.md](docs/config.md).
+**`gh` shim and GitHub reads.** `aft-github` owns the shim that the binary runs
+as `gh` or `aft gh-shim`. Governed commands use a signed routing manifest;
+other commands pass through to the real `gh`. The shim exits 86 if governance
+cannot be established. Bot writes use a per-command relay ticket bound to the
+launching session, not daemon credentials in the child. With `github.read`, the
+read and navigation tools fetch issues and pull requests, number discussion
+entries, and disclose when they fall back to the last good SQLite render. See
+[docs/gh-shim.md](docs/gh-shim.md).
 
-**`gh` shim and GitHub reads.** The same binary acts as a `gh` shim when
-invoked as `gh` or `aft gh-shim` (`gh_shim.rs`). Governed children find it
-first on their `PATH`. It routes governed commands through the daemon under a
-signed routing manifest, passes other commands to the real `gh`, and refuses
-with exit 86 when governance cannot be established. Bot writes from an agent's
-child go through `gh_shim_relay/`: the shim holds no daemon credentials, so it
-sends a per-command ticket and the daemon makes the call as AFT;
-`gh_shim_speech/` binds that write authority to the launching session. With
-`github.read` enabled, `read`, `aft_outline`, and `aft_zoom` accept `issue://N`
-and `pr://N`; `github_read/` fetches live through `gh`, compresses bot comments,
-renders numbered discussion ordinals, and keeps the last good render in SQLite
-as a disclosed fallback. See [docs/gh-shim.md](docs/gh-shim.md).
+**Apps: display records and page bundles.** The daemon edge keeps display
+records, checks app reads against the caller's session and scope, and serves
+view templates keyed by the exact tool definition used. The engine's
+`crates/aft-engine/src/page_collect/` reads HTML and its referenced files into a
+private snapshot under the agent's read policy.
 
-**Apps: display records and page bundles.** For the Alfonso apps,
-`subc/rich_ui/` keeps display records of tool calls and checks every app read
-against the caller's session and scope; `subc/tool_views.rs` serves the view
-templates (`tool.views`) keyed by the exact tool definition each call was made
-with. `page_collect/` reads an HTML page an agent wrote, and every file it
-names, under that agent's read policy into a private snapshot for a sealed
-page bundle.
+**Backups and checkpoints.** `aft-edit` records bounded undo snapshots per
+session and path; `aft_safety undo` pops them. Named checkpoints are scoped to
+the session, with count and retention limits. The same crate's
+`crates/aft-edit/src/agent_data/` carries both kinds of session data through
+engram's session door.
 
-**Backups and checkpoints.** `backup.rs` records an undo snapshot for every
-mutation in a per-session, per-path store under the storage root (bounded
-depth and file size, configured under `backup`); `aft_safety undo` pops it.
-`checkpoint.rs` keeps named, session-scoped checkpoints on disk with a
-per-session count limit and time-based retention. `agent_data/` carries a
-session's undo and checkpoint data out through engram's session door.
+**Health and alerts.** `aft-inspect` ingests authoritative LSP diagnostics.
+`aft-tools` tracks what is new per session and root, appends reminders and the
+status bar to tool results, and warns about repeat calls. The management
+operation `health.digest` returns current counts with freshness evidence. The
+subc health report exposes readiness, memory, and anything keeping an idle
+root from being reclaimed.
 
-**Health and alerts.** `alert_state.rs` ingests authoritative LSP diagnostic
-snapshots, `alert_render.rs` tracks what is new per session and root, and the
-response finalizer appends `<system-reminder>` alerts and the
-`[AFT E.. W.. | ..]` status bar to tool results. `repeat_breaker.rs` adds a
-reminder when an agent repeats the same call. `crates/aft-base/src/fleet_status.rs`
-publishes the status segment to the fleet status holder when one is live.
-`health.digest` (`commands/health_digest.rs`) is a management operation, not an
-agent tool, that returns current counts with freshness evidence such as document
-versions or verified artifact generations. The subc health
-report (`subc/health.rs`) exposes readiness, memory (`crates/aft-base/src/memory.rs`),
-and anything that keeps an idle root from being reclaimed.
-
-**Lifecycle and storage.** `commands/configure.rs` binds a root: it resolves
-config, starts the platform watcher (`watcher_backend/`: FSEvents, inotify, or
-Windows), and schedules index warmup after acknowledging the bind. The home
-folder and filesystem roots are never indexed. When a root loses its last route
-it is quiesced: queued maintenance is cancelled, index builders are retired,
-and warm artifacts are kept for a quick rebind. After `idle.root_ttl_minutes`
-the artifacts are evicted. SQLite state (backups, bash tasks, watches, call
-ledger, access grants, standing roots, GitHub cache, breaker rows) lives in
-`aft.db` (`crates/aft-db/src/db/`); storage defaults to `~/.local/share/cortexkit/aft/`
-(override with `AFT_STORAGE_DIR`).
+**Lifecycle and storage.** Configure binds a root, resolves its config,
+starts the platform watcher in `aft-index`, and schedules index warmup after
+acknowledging the bind. AFT never indexes the home folder or filesystem roots.
+When the last route leaves, maintenance is cancelled and builders retire;
+warm artifacts remain until `idle.root_ttl_minutes` expires. SQLite state lives
+in `aft.db` under `~/.local/share/cortexkit/aft/` by default; set
+`AFT_STORAGE_DIR` to use a different directory.
 
 ## Code map
 
@@ -346,36 +240,36 @@ ledger, access grants, standing roots, GitHub cache, breaker rows) lives in
 | Subc edge (binds, trust, push, drain) | `crates/aft-subc/src/subc/` |
 | Tool-call pipeline | `crates/aft-tools/src/` (`run_tool_call.rs`, `subc_translate.rs`, `subc_format.rs`, `response_finalize.rs`, `bounded_io_command.rs`, `tool_output.rs`, `commands/tool_call.rs`), `crates/aft-base/src/list_surfaces/` |
 | Tool-provider role | `crates/aft-subc/src/subc/` (`tool_provider.rs`, `remote_policy.rs`, `keepalive.rs`), `crates/aft-db/src/db/call_ledger.rs`, `crates/aft-db/src/db/catalog_edit_modes.rs` |
-| Remote calls (federated) | `crates/aft-subc/src/subc/` (`remote_calls.rs`, `remote_call_service.rs`, `remote_consent.rs`, `remote_bash.rs`), `crates/aft-shell/src/sandbox_spawn/remote.rs`, `crates/aft-db/src/db/remote_grant_rows.rs`, `crates/aft-db/src/db/remote_audit_rows.rs` |
+| Remote calls (federated) | `crates/aft-subc/src/subc/` (`remote_calls.rs`, `remote_call_service.rs`, `remote_consent.rs`, `remote_bash.rs`), `crates/aft-edit/src/agent_data/transport.rs` (project registry), `crates/aft-shell/src/sandbox_spawn/remote.rs`, `crates/aft-db/src/db/` (`remote_grant_rows.rs`, `remote_audit_rows.rs`) |
 | Scopes, runs, code mode | `crates/aft-subc/src/subc/` (`scope_describe.rs`, `run_scope.rs`, `codemode.rs`, `flow_read.rs`) |
-| Access policy, consent, grants | `crates/aft-db/src/access_policy.rs`, `crates/aft-subc/src/subc/` (`call_policy.rs`, `consent.rs`, `access_grants.rs`), `crates/aft-db/src/db/access_grants.rs` |
+| Access policy, consent, grants | `crates/aft-db/src/` (`access_policy.rs`, `db/access_grants.rs`), `crates/aft-subc/src/subc/` (`call_policy.rs`, `consent.rs`, `access_grants.rs`) |
 | Command handlers | `crates/aft-tools/src/commands/` |
 | Executor | `crates/aft-base/src/executor/`, `crates/aft-base/src/cold_build_limiter.rs` |
 | Runtime state | `crates/aft-engine/src/context.rs` (`AppContext`) |
 | Index store formats | `crates/aft-store/` |
-| Index store in AFT | `crates/aft-index/src/data_layer/` (checkout, runtime, incremental, meaning), `crates/aft-inspect/src/inspect/data_sources.rs`; `crates/aft-tools/src/` adapters (`data_layer.rs`, `commands/data_callgraph.rs`, `commands/data_search.rs`) |
+| Index store in AFT | `crates/aft-index/src/data_layer/` (checkout, runtime, incremental, meaning), `crates/aft-inspect/src/inspect/data_sources.rs`, `crates/aft-tools/src/` (`data_layer.rs`, `trace_measure_run.rs`, `commands/data_callgraph.rs`, `commands/data_search.rs`) |
 | Text search | `crates/aft-index/src/grep_executor.rs`, `crates/aft-index/src/data_layer/text_scope.rs` |
 | Semantic search | `crates/aft-tools/src/commands/semantic_search/`; `crates/aft-index/src/` (`search_b2/`, `search_state/`, `synapse_embed.rs`, `semantic_index.rs`, `data_layer/vectors.rs`) |
 | Call graph | `crates/aft-parse/src/callgraph_store/` (resolver), `crates/aft-index/src/data_layer/callgraph.rs`, `crates/aft-tools/src/commands/data_callgraph.rs`, `crates/aft-parse/src/callgraph.rs`, `crates/aft-index/src/calls.rs` |
 | Parent-folder sessions | `crates/aft-tools/src/commands/parent_query/`, `crates/aft-engine/src/parent_search/`, `crates/aft-index/src/data_layer/` (`parent_session.rs`, `parent_query.rs`, `parent.rs`) |
 | Standing roots | `crates/aft-db/src/` (`standing_roots.rs`, `scoped_key.rs`, `db/standing_roots.rs`), `crates/aft-subc/src/subc/standing.rs` |
-| Parsing and symbols | `crates/aft-parse/src/` (`parser.rs`, `grammar/`, `imports/`), `crates/aft-index/src/grammar/`, `crates/aft-base/src/` (`symbols.rs`, `language.rs`) |
+| Parsing and symbols | `crates/aft-parse/src/` (`parser.rs`, `grammar/`, `imports/`), `crates/aft-base/src/` (`symbols.rs`, `language.rs`) |
 | Edit, patch, hashline | `crates/aft-edit/src/` (`edit.rs`, `format.rs`, `patch/`, `hashline/`), `crates/aft-parse/src/fuzzy_match.rs` |
-| Bash | `crates/aft-shell/src/` (`bash_rewrite/`, `bash_permissions/`, `bash_background/`, `bash_db_hints/`, `sandbox_spawn.rs`, `agent_child_env.rs`), `crates/aft-engine/src/bash_rewrite/` (context wiring), `crates/aft-db/src/sandbox_profile.rs`, `crates/aft-base/src/pty_render.rs` |
-| Remote execution, secrets | `crates/aft-shell/src/` (`exec_remote/`, `bash_background/remote.rs`, `secret_proxy/`), `crates/aft-base/src/secret/`, `crates/aft-subc/src/subc/secret_consent.rs` |
+| Bash | `crates/aft-shell/src/` (`bash_rewrite/`, `bash_permissions/`, `bash_background/`, `bash_db_hints/`, `sandbox_spawn.rs`, `agent_child_env.rs`), `crates/aft-engine/src/bash_rewrite/` (context wiring), `crates/aft-db/src/sandbox_profile.rs`, `crates/aft-tools/src/cli/sandbox_launch/`, `crates/aft-base/src/pty_render.rs` |
+| Remote execution, secrets | `crates/aft-shell/src/` (`exec_remote/`, `bash_background/remote.rs`), `crates/aft-base/src/` (`secret/`, `secret_proxy/`), `crates/aft-subc/src/subc/secret_consent.rs` |
 | Output compression | `crates/aft-base/src/compress/` |
 | Inspect | `crates/aft-inspect/src/inspect/`, `crates/aft-tools/src/commands/inspect.rs` |
-| LSP | `crates/aft-inspect/src/lsp/` |
-| Config | `crates/aft-base/src/config.rs`, `crates/aft-base/src/config_resolve.rs`, `crates/aft-base/src/feature_config.rs`, `crates/aft-base/src/config_fix.rs`, `crates/aft-base/src/subc_config.rs` |
-| GitHub | `crates/aft-github/src/` (`gh_shim.rs`, `gh_shim_relay/`, `gh_shim_speech/`, `github_read/`), `crates/aft-shell/src/gh_shim_worker_broker.rs` (provisioning), `crates/aft-db/src/db/github_read_cache.rs` |
+| LSP | `crates/aft-inspect/src/` (`lsp/`, `lsp_hints.rs`) |
+| Config | `crates/aft-base/src/` (`config.rs`, `config_resolve.rs`, `feature_config.rs`, `config_fix.rs`, `subc_config.rs`), `crates/aft-engine/src/config_live/` (reloads) |
+| GitHub | `crates/aft-github/src/` (`gh_shim.rs`, `gh_shim_relay/`, `gh_shim_speech/`, `github_read/`, `gh_shim_worker_broker.rs`), `crates/aft-shell/src/gh_shim_worker_broker.rs` (provisioning), `crates/aft-db/src/db/github_read_cache.rs` |
 | Apps: display records, page bundles | `crates/aft-subc/src/subc/` (`rich_ui/`, `tool_views.rs`), `crates/aft-engine/src/page_collect/`, `crates/aft-db/src/db/rich_ui.rs` |
-| Backups, checkpoints | `crates/aft-engine/src/` (`backup.rs`, `checkpoint.rs`, `agent_data/`), `crates/aft-db/src/db/backups.rs` |
-| Health, alerts | `crates/aft-engine/src/` (`status_snapshot.rs`, `alert_state.rs`), `crates/aft-tools/src/` (`alert_render.rs`, `commands/health_digest.rs`), `crates/aft-subc/src/subc/health.rs`, `crates/aft-base/src/` (`alert_records.rs`, `fleet_status.rs`, `memory.rs`) |
-| Watcher | `crates/aft-engine/src/` (`watcher_backend/`, `watcher_filter.rs`, `watcher_filter/`) |
+| Backups, checkpoints | `crates/aft-edit/src/` (`backup.rs`, `checkpoint.rs`, `agent_data/`), `crates/aft-db/src/db/backups.rs` |
+| Health, alerts | `crates/aft-engine/src/status_snapshot.rs`, `crates/aft-inspect/src/alert_state.rs`, `crates/aft-tools/src/` (`alert_render.rs`, `commands/health_digest.rs`), `crates/aft-subc/src/subc/health.rs`, `crates/aft-base/src/` (`alert_records.rs`, `fleet_status.rs`, `memory.rs`) |
+| Watcher | `crates/aft-index/src/` (`watcher_backend/`, `watcher_filter.rs`, `watcher_filter/`), `crates/aft-engine/src/context/watcher_changes.rs` (context wiring) |
 | Persistence | `crates/aft-db/src/db/` |
 
 Paths in the table start at the repository root unless grouped under a source
-directory. The subsystem descriptions above use module names as shorthand.
+directory.
 
 ## Honest Reporting Convention
 
@@ -419,7 +313,7 @@ The canonical field list is the `Response` doc comment in
 - **Every subc request gets a terminal frame.** The daemon holds a request's
   credit until the module sends `Response`, `Error`, or `StreamEnd` for it. Any
   path that stops tracking a request (cancel, root reclaim, drain) must send
-  that frame itself (`subc/drain.rs`).
+  that frame itself (`crates/aft-subc/src/subc/drain.rs`).
 - **Kill only on a confirmed scope end.** A closed route, a drain or a module
   restart is not a scope end; only the daemon's `scope.describe` answer is.
 - **Test doubles are no more capable than the real thing.** A fake that

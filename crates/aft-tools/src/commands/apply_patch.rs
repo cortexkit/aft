@@ -1986,6 +1986,33 @@ mod write_warning_tests {
 
     #[test]
     fn rolled_back_hunk_reports_its_write_warnings() {
+        const CHILD: &str = "AFT_TEST_ROLLBACK_WRITE_WARNINGS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Protected roots accumulate for the life of the process. Give
+            // the hard-linked fixture a small index, independent of the
+            // runner's credential folders and other tests' policies.
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commands::apply_patch::write_warning_tests::rolled_back_hunk_reports_its_write_warnings",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env_remove("SUBC_CONNECTION_FILE")
+                .env_remove("XDG_RUNTIME_DIR")
+                .env_remove("XDG_DATA_HOME")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "write-warning child failed: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.ts");
         let original = "export const value = 1;\n";

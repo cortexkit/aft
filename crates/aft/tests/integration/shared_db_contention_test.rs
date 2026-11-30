@@ -388,8 +388,8 @@ fn retention_does_not_warn_per_attempt_while_another_process_holds_the_write_loc
         gate.path().join("paused").exists()
     });
 
-    // The child has the read connection but has not queried the index yet.
-    // Commit before BEGIN IMMEDIATE so the row is visible through the WAL.
+    // Retention has not tried to acquire the connection yet. Commit before
+    // BEGIN IMMEDIATE so the row is visible through the WAL.
     const TASK: &str = "bash-0123456789abcdef";
     aft::db::compression_events::tests::insert_eligible_retention_task(&contended.conn, TASK);
     assert!(contended.conn.is_autocommit());
