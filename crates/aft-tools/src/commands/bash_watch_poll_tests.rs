@@ -28,7 +28,7 @@ struct HookGuard;
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
-        HOOK.with(|hook| hook.borrow_mut().take());
+        HOOK.with(|hook| hook.replace(None));
     }
 }
 
