@@ -1,14 +1,13 @@
 import { expect, mock, test } from "bun:test";
 import {
-  acquireBridge,
   type AftTransportPool,
+  acquireBridge,
   releaseBridge,
   SubcRouteClosedMidCallError,
 } from "@cortexkit/aft-bridge";
 import { Effect } from "effect";
-
-import { createBashTool } from "../tools/bash.js";
 import { executeV2Bash } from "../tools/bash/executor.js";
+import { createBashTool } from "../tools/bash.js";
 import { projectV2Tool } from "../tools/definitions/v2.js";
 
 const location = { directory: process.cwd() };
@@ -74,16 +73,23 @@ function startShell(
   return { failure, requestPermission };
 }
 
-test("V2 shell reports safe retry when reload releases its lease before dispatch", async () => {
+test.each([
+  false,
+  true,
+])("V2 shell reports safe retry when reload releases its lease before dispatch (host_fallback=%s)", async (hostFallback) => {
   const lookupStarted = deferred();
   const resumeLookup = deferred();
   const send = mock(async () => ({ success: true }));
   const pool = await acquireLocation(send);
-  const { failure, requestPermission } = startShell(pool, "shell-reload-unsent", false, () =>
-    Effect.promise(async () => {
-      lookupStarted.resolve();
-      await resumeLookup.promise;
-    }),
+  const { failure, requestPermission } = startShell(
+    pool,
+    `shell-reload-unsent-${hostFallback}`,
+    hostFallback,
+    () =>
+      Effect.promise(async () => {
+        lookupStarted.resolve();
+        await resumeLookup.promise;
+      }),
   );
 
   await lookupStarted.promise;
