@@ -3021,6 +3021,73 @@ mod normalize_command_tests {
         assert!(compressed.contains("Finished `dev` profile"));
     }
 
+    const RELEASE_BUILD: &str = "cargo build --locked --release -p probe-demo --bin headless-probe";
+    const RELEASE_BUILD_OUTPUT: &str =
+        include_str!("../../tests/fixtures/cargo_build_release_warnings.txt");
+    const RELEASE_BUILD_SUMMARY: &str = concat!(
+        "    Finished `release` profile [optimized] target(s) in 0.16s\n",
+        "37 warnings\n",
+        "src/main.rs:2: variable does not need to be mutable\n",
+        "src/main.rs:3: variable does not need to be mutable\n",
+        "src/main.rs:4: variable does not need to be mutable\n",
+        "src/main.rs:5: variable does not need to be mutable\n",
+        "src/main.rs:6: variable does not need to be mutable\n",
+        "src/main.rs:7: variable does not need to be mutable\n",
+        "src/main.rs:8: variable does not need to be mutable\n",
+        "src/main.rs:9: variable does not need to be mutable\n",
+        "src/main.rs:10: variable does not need to be mutable\n",
+        "src/main.rs:11: variable does not need to be mutable",
+    );
+
+    #[test]
+    fn cargo_build_release_transcript_has_exact_success_summary() {
+        let result = compress_with_registry_exit_code(
+            RELEASE_BUILD,
+            RELEASE_BUILD_OUTPUT,
+            Some(0),
+            &empty_registry(),
+        );
+
+        assert_eq!(result.text, RELEASE_BUILD_SUMMARY);
+        assert_eq!(
+            result.dropped_by_class,
+            [(caps::DropClass::Warning, 27)].into()
+        );
+        assert_eq!(result.input_line_count(), 301);
+        let mut displayed = result.text;
+        crate::list_surfaces::bash::append_envelope_trailer(&mut displayed, 301).unwrap();
+        assert!(displayed.ends_with("\nshown 12 of 301 lines (cap)"));
+    }
+
+    #[test]
+    fn assigned_cargo_build_compresses_warning_heavy_output_like_plain_build() {
+        let registry = empty_registry();
+        let compress = |command: &str| {
+            compress_with_registry_exit_code(command, RELEASE_BUILD_OUTPUT, Some(0), &registry)
+        };
+        let assigned = compress(&format!("RUSTUP_TOOLCHAIN=1.100.0 {RELEASE_BUILD}"));
+
+        assert_eq!(assigned.text, RELEASE_BUILD_SUMMARY);
+        assert_eq!(assigned, compress(RELEASE_BUILD));
+    }
+
+    #[test]
+    fn assigned_cargo_build_in_compound_command_uses_generic_output() {
+        let registry = empty_registry();
+        let generic = GenericCompressor::compress_output(RELEASE_BUILD_OUTPUT);
+
+        for suffix in [" | cat", " && true", "; true", "\ntrue"] {
+            let command = format!("RUSTUP_TOOLCHAIN=1.100.0 {RELEASE_BUILD}{suffix}");
+            let result = compress_with_registry_exit_code(
+                &command,
+                RELEASE_BUILD_OUTPUT,
+                Some(0),
+                &registry,
+            );
+            assert_eq!(result.text, generic, "{command}");
+        }
+    }
+
     #[test]
     fn timeout_prefix_cargo_build_still_routes_to_cargo() {
         let output =
