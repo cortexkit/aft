@@ -2707,6 +2707,15 @@ fn handle_configure_inner(
     }
     ctx.begin_configure_ack_step("source_tracking");
     if !recovery {
+        next_config.user_formatting = match bind_config.as_ref() {
+            Some(snapshot) if snapshot.daemon_managed() => {
+                snapshot.resolved().user_formatting.clone()
+            }
+            _ => crate::config::UserFormatting::resolve(
+                tiers.iter().find(|tier| tier.tier == "user"),
+                Some(&harness),
+            ),
+        };
         let sources = if let Some(snapshot) = bind_config.as_ref() {
             snapshot.sources(&next_config)
         } else {
@@ -3176,6 +3185,7 @@ fn handle_configure_inner(
         && !ctx.database_runtime_failed()
         && !ctx.artifact_identity_provisional()
         && current_fingerprint.as_ref() == Some(&requested_fingerprint)
+        && previous_config.user_formatting == next_config.user_formatting
         && ctx.configure_warm_key_matches(&preflight_warm_key)
         && ctx.is_worktree_bridge() == is_worktree_bridge
         && ctx.git_common_dir() == git_common_dir

@@ -226,17 +226,17 @@ fn format_outside_root_same_file_batch() {
     let fixture = Fixture::new(false, true);
     let mut aft = fixture.spawn(&fixture.project);
     let path = fixture.sibling.join("batch.ts");
-    fs::write(&path, BEFORE).unwrap();
+    fs::write(&path, format!("{BEFORE}export const other = 1;\n")).unwrap();
     let response = call(
         &mut aft,
         "edit",
         json!({"path": path, "edits": [
-            {"oldString": "OLD", "newString": "TEMP"},
-            {"oldString": "TEMP", "newString": "NEW"}
+            {"oldString": "OLD", "newString": "NEW"},
+            {"oldString": "other = 1", "newString": "other = 2"}
         ]}),
     );
     assert_skipped(&response);
-    assert_unformatted(&path, AFTER);
+    assert_unformatted(&path, &format!("{AFTER}export const other = 2;\n"));
     assert!(aft.shutdown().success());
 }
 
@@ -290,6 +290,7 @@ fn format_outside_root_user_on_uses_target_parent_and_path() {
 
 #[test]
 fn format_outside_root_daemon_uses_underlying_user_and_reloads_masked_changes() {
+    use aft::access_policy::{ask_route_guard, AccessGrant, AccessOperation, AskRoute, GrantKind};
     use aft::config::Config;
     use aft::config_live::reload_daemon_settings;
     use aft::config_resolve::ConfigTier;
@@ -338,6 +339,13 @@ fn format_outside_root_daemon_uses_underlying_user_and_reloads_masked_changes() 
     assert!(response.success, "{response:?}");
 
     let outside = fixture.sibling.join("daemon.ts");
+    let _route = ask_route_guard(Some(AskRoute::Elicitation {
+        once: vec![AccessGrant {
+            path: fixture.sibling.canonicalize().unwrap(),
+            kind: GrantKind::Subtree,
+            operation: AccessOperation::Write,
+        }],
+    }));
     let write_outside = || {
         let req = serde_json::from_value(json!({
             "id": "write", "command": "write", "file": outside, "content": AFTER,

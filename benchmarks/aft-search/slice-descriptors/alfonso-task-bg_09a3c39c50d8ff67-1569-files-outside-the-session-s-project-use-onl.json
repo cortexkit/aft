@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/format_outside_root_test.rs"],
+  "note": "Selects formatting settings per write target without changing search ranking, routing, or paging."
+}

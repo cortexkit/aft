@@ -898,10 +898,14 @@ fn rustfmt_args(file: &Path) -> Vec<String> {
     args
 }
 
-fn formatter_candidates(lang: LangId, config: &Config, path: &Path) -> Vec<ToolCandidate> {
-    let project_root = config.project_root.as_deref();
+fn formatter_candidates(
+    lang: LangId,
+    overrides: &HashMap<String, String>,
+    project_root: Option<&Path>,
+    path: &Path,
+) -> Vec<ToolCandidate> {
     let file_str = path.to_string_lossy();
-    if let Some(preferred) = config.formatter.get(lang_key(lang)) {
+    if let Some(preferred) = overrides.get(lang_key(lang)) {
         return explicit_formatter_candidate(preferred, &file_str);
     }
 
@@ -1328,9 +1332,10 @@ fn checker_args(candidate: &ToolCandidate) -> Vec<String> {
 }
 
 fn detect_formatter_for_path(path: &Path, lang: LangId, config: &Config) -> ToolDetection {
+    let root = config.project_root.as_deref();
     resolve_tool_candidates(
-        formatter_candidates(lang, config, path),
-        config.project_root.as_deref(),
+        formatter_candidates(lang, &config.formatter, root, path),
+        root,
     )
 }
 
@@ -1509,7 +1514,12 @@ pub fn detect_missing_tools(project_root: &Path, config: &Config) -> Vec<Missing
         let language = lang_key(lang);
         let placeholder = placeholder_file_for_language(project_root, lang);
         let file_str = placeholder.to_string_lossy().to_string();
-        for candidate in formatter_candidates(lang, config, &placeholder) {
+        for candidate in formatter_candidates(
+            lang,
+            &config.formatter,
+            config.project_root.as_deref(),
+            &placeholder,
+        ) {
             if let Some(warning) = missing_tool_warning(
                 "formatter_not_installed",
                 language,
@@ -1656,11 +1666,69 @@ pub fn auto_format(
     path: &Path,
     config: &Config,
 ) -> (bool, Option<String>) {
+    auto_format_with(
+        tool_policy,
+        path,
+        FormatInputs {
+            enabled: config.format_on_edit,
+            overrides: &config.formatter,
+            working_dir: config.project_root.as_deref(),
+            local_bin_root: config.project_root.as_deref(),
+            timeout_secs: config.formatter_timeout_secs,
+        },
+    )
+}
+
+/// Use project formatting inside the session's project and user formatting outside it.
+pub fn auto_format_write_target(
+    tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
+    path: &Path,
+    config: &Config,
+) -> (bool, Option<String>) {
+    use crate::path_identity::normalize_path;
+    use crate::system_temp::resolve_with_existing_ancestors;
+
+    if let Some(root) = &config.project_root {
+        let target = normalize_path(&resolve_with_existing_ancestors(path));
+        let root = normalize_path(&resolve_with_existing_ancestors(root));
+        if !target.starts_with(root) {
+            return auto_format_with(
+                tool_policy,
+                &target,
+                FormatInputs {
+                    enabled: config.user_formatting.format_on_edit,
+                    overrides: &config.user_formatting.formatter,
+                    working_dir: target.parent(),
+                    // Use AFT's process PATH and known installs. Authorizing a
+                    // write does not let a repository or agent shell add to it.
+                    local_bin_root: None,
+                    timeout_secs: config.formatter_timeout_secs,
+                },
+            );
+        }
+    }
+    auto_format(tool_policy, path, config)
+}
+
+struct FormatInputs<'a> {
+    enabled: bool,
+    overrides: &'a HashMap<String, String>,
+    // Detect a formatter and run it here so it can discover its style config.
+    working_dir: Option<&'a Path>,
+    local_bin_root: Option<&'a Path>,
+    timeout_secs: u32,
+}
+
+fn auto_format_with(
+    tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
+    path: &Path,
+    inputs: FormatInputs<'_>,
+) -> (bool, Option<String>) {
     if aft_db::read_fence::remote_mutation() {
         return (false, Some("sandbox_unavailable".into()));
     }
     // Check if formatting is disabled via plugin config
-    if !config.format_on_edit {
+    if !inputs.enabled {
         return (false, Some("no_formatter_configured".to_string()));
     }
 
@@ -1676,35 +1744,37 @@ pub fn auto_format(
         return (false, Some("unsupported_language".to_string()));
     }
 
-    let (formatter_tool, cmd, args) = match detect_formatter_for_path(path, lang, config) {
-        ToolDetection::Found {
-            tool,
-            command,
-            args,
-        } => (tool, command, args),
-        ToolDetection::NotConfigured => {
-            log::debug!(
-                "format: {} (skipped: no_formatter_configured)",
-                path.display()
-            );
-            return (false, Some("no_formatter_configured".to_string()));
-        }
-        ToolDetection::NotInstalled { tool } => {
-            crate::slog_warn!(
-                "format: {} (skipped: formatter_not_installed: {})",
-                path.display(),
-                tool
-            );
-            return (false, Some("formatter_not_installed".to_string()));
-        }
-    };
+    let candidates = formatter_candidates(lang, inputs.overrides, inputs.working_dir, path);
+    let (formatter_tool, cmd, args) =
+        match resolve_tool_candidates(candidates, inputs.local_bin_root) {
+            ToolDetection::Found {
+                tool,
+                command,
+                args,
+            } => (tool, command, args),
+            ToolDetection::NotConfigured => {
+                log::debug!(
+                    "format: {} (skipped: no_formatter_configured)",
+                    path.display()
+                );
+                return (false, Some("no_formatter_configured".to_string()));
+            }
+            ToolDetection::NotInstalled { tool } => {
+                crate::slog_warn!(
+                    "format: {} (skipped: formatter_not_installed: {})",
+                    path.display(),
+                    tool
+                );
+                return (false, Some("formatter_not_installed".to_string()));
+            }
+        };
 
     // Ruff's pre-0.1.2 formatter is only a stub. Do this version probe here,
     // immediately before the user/agent-initiated format operation—not during
     // configure or warm-time availability detection. The availability cache
     // makes a burst of formats probe once for this project generation.
     if formatter_tool == "ruff" {
-        match ruff_format_available(tool_policy, config.project_root.as_deref()) {
+        match ruff_format_available(tool_policy, inputs.local_bin_root) {
             RuffAvailability::Available => {}
             RuffAvailability::Unavailable => {
                 crate::slog_warn!(
@@ -1732,20 +1802,12 @@ pub fn auto_format(
 
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
-    // Run the formatter in the project root so tool-local config files
-    // (biome.json, .prettierrc, rustfmt.toml, etc.) are discovered. The
-    // type-checker path (`validate_full`) already does this via
-    // `path.parent()`; formatters need the same treatment. Without it,
-    // formatters silently fall back to built-in defaults when the aft
-    // process CWD differs from the project root.
-    let working_dir = config.project_root.as_deref();
-
     match run_external_tool(
         tool_policy,
         &cmd,
         &arg_refs,
-        working_dir,
-        config.formatter_timeout_secs,
+        inputs.working_dir,
+        inputs.timeout_secs,
     ) {
         Ok(_) => {
             crate::slog_info!("format: {} ({})", path.display(), cmd);
