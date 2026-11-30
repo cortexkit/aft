@@ -2,7 +2,7 @@ use serde::Serialize;
 
 pub(crate) const CODE: &str = "disk_full";
 
-pub const MESSAGE: &str = "Index storage is paused: {free} is free on this disk and AFT keeps {floor} free. Unused index data is being cleaned up; retry later.";
+pub const MESSAGE: &str = "Index storage is paused: the disk is full. AFT keeps serving the last complete index, if one exists, and retries only after more space is available. The index may not include the newest changes.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiskFullCondition {

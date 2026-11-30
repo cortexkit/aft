@@ -304,16 +304,20 @@ fn index_files(index: &Value, index_state: &contract::FactValue) -> contract::Fa
 }
 
 fn preview(snapshot: &Value, running: Option<usize>) -> contract::Preview {
-    if [
+    let planes = [
         "search_index",
         "callgraph_store",
         "semantic_index",
         "data_store",
-    ]
-    .iter()
-    .any(|key| snapshot[key]["reason"] == "disk_full")
-    {
-        return unavailable("paused_low_disk");
+    ];
+    let disk_full = planes
+        .iter()
+        .any(|key| snapshot[key]["reason"] == "disk_full");
+    let serving_with_pause = planes
+        .iter()
+        .any(|key| snapshot[key]["reason"] == "disk_full" && snapshot[key]["status"] == "ready");
+    if disk_full && !serving_with_pause {
+        return unavailable("paused_disk_full");
     }
     let text = state(&snapshot["search_index"]);
     let mut graph = state(&snapshot["callgraph_store"]);
@@ -326,11 +330,15 @@ fn preview(snapshot: &Value, running: Option<usize>) -> contract::Preview {
         errors.tone = Some("danger".into());
     }
     let mut reply = contract::Preview::new("status", true);
-    reply.effect = Some(format!(
-        "Search {}; code map {}",
-        text.state.as_deref().unwrap(),
-        graph.state.as_deref().unwrap()
-    ));
+    reply.effect = Some(if serving_with_pause {
+        "Indexing paused (disk full); the serving index may not include the newest changes.".into()
+    } else {
+        format!(
+            "Search {}; code map {}",
+            text.state.as_deref().unwrap(),
+            graph.state.as_deref().unwrap()
+        )
+    });
     reply.facts = Some(vec![
         contract::Fact::new("Text search", text.clone()),
         contract::Fact::new("Code map", graph.clone()),

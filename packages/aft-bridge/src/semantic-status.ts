@@ -146,17 +146,19 @@ function backendUnavailableLabel(detail?: SemanticBackendDetail): string {
   return label;
 }
 
-const DISK_RESERVE = "disk_reserve";
+const DISK_FULL = "disk_full";
 
 export function diskPausedIndexLabel(status: string, reason?: string | null): string | null {
-  return status === "unavailable" && reason === DISK_RESERVE ? "paused (low disk space)" : null;
+  return (status === "ready" || status === "unavailable") && reason === DISK_FULL
+    ? "paused (disk full)"
+    : null;
 }
 
 export function formatSearchIndexLabel(index: { status: string; reason?: string | null }): string {
   return diskPausedIndexLabel(index.status, index.reason) ?? index.status;
 }
 
-/** Returns one disk-reserve warning even if multiple indexes are unavailable. */
+/** Returns one disk-full notice even if several indexes have paused writes. */
 export function indexDiskPauseMessage(snapshot: Record<string, unknown>): string | undefined {
   for (const key of ["search_index", "callgraph_store", "semantic_index"]) {
     const plane = snapshot[key];
@@ -164,9 +166,9 @@ export function indexDiskPauseMessage(snapshot: Record<string, unknown>): string
       plane &&
       typeof plane === "object" &&
       "status" in plane &&
-      plane.status === "unavailable" &&
+      (plane.status === "ready" || plane.status === "unavailable") &&
       "reason" in plane &&
-      plane.reason === DISK_RESERVE &&
+      plane.reason === DISK_FULL &&
       "error" in plane &&
       typeof plane.error === "string" &&
       plane.error.length > 0

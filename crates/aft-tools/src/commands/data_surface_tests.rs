@@ -38,6 +38,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
+        write(&root, "src/lib.rs", "pub fn callee() {}\n");
         let ctx = context_with(&root, storage.path(), |config| {
             config.indexes.trigram = true;
             config.indexes.callgraph = true;
@@ -84,9 +85,9 @@ mod tests {
         let response = crate::commands::semantic_search::handle_semantic_search(&req, &ctx);
         let text = response.data["message"].as_str().unwrap();
         for line in [
-            "trigram: paused (low disk space)",
-            "semantic: paused (low disk space)",
-            paused,
+            "trigram: paused (disk full)",
+            "semantic: paused (disk full)",
+            paused.as_str(),
         ] {
             assert!(text.lines().any(|actual| actual == line), "{text}");
         }
@@ -112,6 +113,9 @@ mod tests {
             assert_eq!(snapshot[plane]["reason"], "disk_full", "{plane}");
             assert_eq!(snapshot[plane]["error"], paused, "{plane}");
         }
+        let response = crate::commands::semantic_search::handle_semantic_search(&req, &ctx);
+        assert!(response.success, "{:?}", response.data);
+        assert!(response.data["text"].as_str().unwrap().contains(&paused));
     }
 
     #[cfg(target_os = "linux")]
