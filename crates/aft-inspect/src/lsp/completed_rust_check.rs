@@ -1632,34 +1632,43 @@ impl CompletedRustCheck {
             );
             return None;
         };
-        let Some(mut current) = self
-            .runtime
-            .capture(&self.root, Some(&pending), deadline, None)
-        else {
+        let end = if require_exact_expanded_match {
+            // The expanded digest must match the pre-spawn digest anyway.
+            // Discover build inputs from that snapshot to avoid probing both
+            // tool versions twice under the same completion deadline.
+            None
+        } else {
+            let Some(current) = self
+                .runtime
+                .capture(&self.root, Some(&pending), deadline, None)
+            else {
+                #[cfg(feature = "test-hooks")]
+                trace::record(
+                    &self.root,
+                    format_args!("check refused: no end fingerprint"),
+                );
+                return None;
+            };
             #[cfg(feature = "test-hooks")]
             trace::record(
                 &self.root,
-                format_args!("check refused: no end fingerprint"),
+                format_args!(
+                    "fingerprint comparison: begin={} end={} matched={}",
+                    pending.digest,
+                    current.digest,
+                    pending.digest == current.digest,
+                ),
             );
-            return None;
+            if current.digest != pending.digest {
+                #[cfg(feature = "test-hooks")]
+                trace::record(&self.root, format_args!("check refused: inputs changed"));
+                return None;
+            }
+            Some(current)
         };
-        #[cfg(feature = "test-hooks")]
-        trace::record(
-            &self.root,
-            format_args!(
-                "fingerprint comparison: begin={} end={} matched={}",
-                pending.digest,
-                current.digest,
-                pending.digest == current.digest,
-            ),
-        );
-        if current.digest != pending.digest {
-            #[cfg(feature = "test-hooks")]
-            trace::record(&self.root, format_args!("check refused: inputs changed"));
-            return None;
-        }
         let Some((build_inputs, env_keys)) =
-            self.runtime.build_inputs(&self.root, &current, deadline)
+            self.runtime
+                .build_inputs(&self.root, end.as_ref().unwrap_or(&pending), deadline)
         else {
             #[cfg(feature = "test-hooks")]
             trace::record(
@@ -1700,6 +1709,8 @@ impl CompletedRustCheck {
                 }
             }
         }
+        let pre_spawn_digest = require_exact_expanded_match.then(|| pending.digest.clone());
+        let mut current = end.unwrap_or(pending);
         current.extra_inputs.extend(build_inputs);
         current.extra_env_keys.extend(env_keys);
         current.extra_env_keys.sort();
@@ -1723,13 +1734,13 @@ impl CompletedRustCheck {
             );
             return None;
         };
-        if require_exact_expanded_match && current.digest != pending.digest {
+        if let Some(_begin) = pre_spawn_digest.filter(|digest| *digest != current.digest) {
             #[cfg(feature = "test-hooks")]
             trace::record(
                 &self.root,
                 format_args!(
-                    "check refused: expanded fingerprint {} differs from begin {}",
-                    current.digest, pending.digest,
+                    "check refused: expanded fingerprint {} differs from begin {_begin}",
+                    current.digest,
                 ),
             );
             return None;
