@@ -943,9 +943,12 @@ pub struct ServerDiagnosticCapabilities {
 }
 
 /// rust-analyzer analysis state saved when AFT requests a workspace reload,
-/// so it can be put back if the server rejects the request.
+/// so it can be put back if the server rejects the request. It belongs to the
+/// server instance it was taken from: a replacement started at the same key
+/// while the reload request was outstanding never ran that load.
 #[derive(Debug)]
 pub(crate) struct RustWorkspaceState {
+    instance: ServerInstanceId,
     quiescent: bool,
     workspace_check_owed_since: Option<Instant>,
     failure: Option<String>,
@@ -2193,6 +2196,7 @@ impl LspClient {
         requested_at: SystemTime,
     ) -> RustWorkspaceState {
         let previous = RustWorkspaceState {
+            instance: self.instance,
             quiescent: self.rust_analyzer_quiescent,
             workspace_check_owed_since: self.rust_workspace_check_owed_since,
             failure: self.rust_analyzer_failure.take(),
@@ -2212,8 +2216,13 @@ impl LspClient {
     /// Put back the analysis state saved by
     /// [`Self::begin_rust_workspace_reload`] when the server rejected the
     /// reload request: no new load is running, so no quiescence report would
-    /// ever end the warming state.
+    /// ever end the warming state. State saved from another server instance
+    /// is ignored: putting its quiescence and owed check on a replacement
+    /// could let the replacement read as current before its first check.
     pub(crate) fn restore_rust_workspace_state(&mut self, previous: RustWorkspaceState) {
+        if previous.instance != self.instance {
+            return;
+        }
         self.rust_analyzer_quiescent = previous.quiescent;
         self.rust_workspace_check_owed_since = previous.workspace_check_owed_since;
         self.rust_analyzer_failure = previous.failure;
@@ -4339,6 +4348,39 @@ with open(sys.argv[1], 'w') as output:
         client.record_rust_progress("rust-analyzer/flycheck/4", "end", None, None);
         client.complete_rust_check_barrier_for_test();
         assert!(client.rust_check_completed_current(Instant::now(), Duration::ZERO));
+    }
+
+    /// A reload rejected after its server was replaced at the same key must
+    /// not put the old instance's saved state (quiescent, no check owed) on
+    /// the replacement, which has not run a check yet.
+    #[cfg(unix)]
+    #[test]
+    fn rejected_reload_state_from_another_instance_is_not_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spawn = || {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut client = spawn_long_lived_client(
+                "exec sleep 60",
+                tx,
+                LspChildRegistry::new(),
+                tmp.path().to_path_buf(),
+            );
+            client.kind = ServerKind::Rust;
+            client
+        };
+        let mut old = spawn();
+        let mut replacement = spawn();
+        assert_ne!(old.instance, replacement.instance);
+        old.rust_analyzer_quiescent = true;
+        let previous = old.begin_rust_workspace_reload(SystemTime::now());
+        replacement.restore_rust_workspace_state(previous);
+        assert!(!replacement.rust_analyzer_quiescent);
+        // Control: the instance that saved the state gets it back.
+        old.rust_analyzer_quiescent = true;
+        let previous = old.begin_rust_workspace_reload(SystemTime::now());
+        assert!(!old.rust_analyzer_quiescent);
+        old.restore_rust_workspace_state(previous);
+        assert!(old.rust_analyzer_quiescent);
     }
 
     /// Every event drain advances the barrier; a request already queued must
