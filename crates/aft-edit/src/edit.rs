@@ -2423,6 +2423,36 @@ pub fn validate_written_files(
     Some(format::validate_full_batch(tool_policy, paths, config))
 }
 
+/// Keep validation on the session config even when formatting depends on the target.
+pub struct WriteConfig<'a> {
+    session: &'a Config,
+    target_formatting: bool,
+}
+
+impl<'a> WriteConfig<'a> {
+    pub fn for_target(session: &'a Config) -> Self {
+        Self {
+            session,
+            target_formatting: true,
+        }
+    }
+}
+
+impl<'a> From<&'a Config> for WriteConfig<'a> {
+    fn from(session: &'a Config) -> Self {
+        Self {
+            session,
+            target_formatting: false,
+        }
+    }
+}
+
+impl<'a> From<&'a std::sync::Arc<Config>> for WriteConfig<'a> {
+    fn from(session: &'a std::sync::Arc<Config>) -> Self {
+        Self::from(session.as_ref())
+    }
+}
+
 /// Write content to disk, auto-format, then validate syntax.
 ///
 /// This is the shared tail for all mutation commands. The pipeline order is:
@@ -2447,7 +2477,7 @@ pub fn write_format_validate(
         tool_policy,
         path,
         content,
-        config,
+        config.into(),
         params,
         false,
         None,
@@ -2460,11 +2490,11 @@ pub fn write_format_validate(
 /// Reuse the captured original only while its strong file identity still matches.
 
 #[doc(hidden)]
-pub fn write_format_validate_observed(
+pub fn write_format_validate_observed<'a>(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
     path: &Path,
     content: &str,
-    config: &Config,
+    config: impl Into<WriteConfig<'a>>,
     params: &serde_json::Value,
     original: &str,
     observation: &EditObservation,
@@ -2481,11 +2511,11 @@ pub fn write_format_validate_observed(
 }
 
 #[doc(hidden)]
-pub fn write_format_validate_bytes_observed(
+pub fn write_format_validate_bytes_observed<'a>(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
     path: &Path,
     content: &str,
-    config: &Config,
+    config: impl Into<WriteConfig<'a>>,
     params: &serde_json::Value,
     original: Option<&str>,
     observation: &EditObservation,
@@ -2503,7 +2533,7 @@ pub fn write_format_validate_bytes_observed(
         tool_policy,
         path,
         content,
-        config,
+        config.into(),
         params,
         false,
         pre,
@@ -2519,11 +2549,11 @@ pub fn write_format_validate_bytes_observed(
 /// any later checks or language-server work.
 
 #[doc(hidden)]
-pub fn write_format_validate_admitted(
+pub fn write_format_validate_admitted<'a>(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
     path: &Path,
     content: &str,
-    config: &Config,
+    config: impl Into<WriteConfig<'a>>,
     params: &serde_json::Value,
     created: bool,
     after_syntax: &dyn Fn(),
@@ -2532,7 +2562,7 @@ pub fn write_format_validate_admitted(
         tool_policy,
         path,
         content,
-        config,
+        config.into(),
         params,
         true,
         None,
@@ -2554,7 +2584,7 @@ fn write_format_validate_impl(
     tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
     path: &Path,
     content: &str,
-    config: &Config,
+    config: WriteConfig<'_>,
     params: &serde_json::Value,
     defer_full_validation: bool,
     captured_original: Option<&str>,
@@ -2600,7 +2630,12 @@ fn write_format_validate_impl(
 
     // Step 2: Format (before validate so we validate the formatted content)
     let format_phase = crate::logging::time_edit_phase(crate::logging::EditPhase::Format);
-    let (formatted, format_skipped_reason) = format::auto_format(tool_policy, path, config);
+    let (formatted, format_skipped_reason) = if config.target_formatting {
+        format::auto_format_write_target(tool_policy, path, config.session)
+    } else {
+        format::auto_format(tool_policy, path, config.session)
+    };
+    let config = config.session;
     drop(format_phase);
 
     // Step 3: Validate syntax

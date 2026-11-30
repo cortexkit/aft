@@ -170,7 +170,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
         tool_policy,
         path.as_path(),
         content,
-        &ctx.config(),
+        edit::WriteConfig::for_target(&ctx.config()),
         &req.params,
         original,
         &observation,

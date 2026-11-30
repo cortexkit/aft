@@ -81,6 +81,8 @@ mod executable_warm_test;
 mod exported_boost_test;
 mod extract_function_test;
 mod extract_tokens_test;
+#[cfg(unix)]
+mod format_outside_root_test;
 mod format_test;
 mod fs_lock_audit_test;
 mod github_comment_write;

@@ -933,6 +933,31 @@ pub struct DurabilityConfig {
     pub macos_full_sync: bool,
 }
 
+/// Harness-resolved user formatting, without any project overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserFormatting {
+    pub format_on_edit: bool,
+    pub formatter: HashMap<String, String>,
+}
+
+impl UserFormatting {
+    pub fn resolve(
+        user: Option<&crate::config_resolve::ConfigTier>,
+        harness: Option<&crate::harness::Harness>,
+    ) -> Self {
+        let Some(user) = user else {
+            return Self::default();
+        };
+        let config =
+            crate::config_resolve::resolve_config_for_harness(std::slice::from_ref(user), harness)
+                .config;
+        Self {
+            format_on_edit: config.format_on_edit,
+            formatter: config.formatter,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -983,6 +1008,9 @@ pub struct Config {
     pub type_checker_timeout_secs: u32,
     /// Whether to auto-format files after edits (default: false).
     pub format_on_edit: bool,
+    /// The fallback for writes outside the bound project. Never read from wire settings.
+    #[serde(skip)]
+    pub user_formatting: UserFormatting,
     /// Whether `read`, `outline` and `zoom` accept a `ref` argument that reads
     /// a file as it is at a git revision (default: false). While it is off,
     /// the argument is neither advertised nor accepted.
@@ -1147,6 +1175,7 @@ impl Default for Config {
             // context for the next edit/patch. Agents that want formatting opt in
             // via `format_on_edit: true`.
             format_on_edit: false,
+            user_formatting: UserFormatting::default(),
             revision_reads: false,
             hashline_enabled: false,
             validate_on_edit: None,

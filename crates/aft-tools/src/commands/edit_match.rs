@@ -407,7 +407,7 @@ fn handle_append_with_open(
     let config = ctx.config();
     let tool_policy = &crate::sandbox_spawn::ToolLaunchPolicy::for_request(ctx);
     let (formatted, format_skipped_reason) =
-        format::auto_format(tool_policy, path.as_path(), &config);
+        format::auto_format_write_target(tool_policy, path.as_path(), &config);
     drop(config);
 
     // Re-read final content AFTER formatting so the LSP sees the formatted
@@ -1070,7 +1070,7 @@ fn handle_glob_edit_match_inner(
     for edit in &pending {
         let file_str = edit.path.display().to_string();
         let (formatted, format_skipped_reason) =
-            format::auto_format(tool_policy, &edit.path, &config);
+            format::auto_format_write_target(tool_policy, &edit.path, &config);
         if let Some(reason) = &format_skipped_reason {
             format_skipped_count += 1;
             format_skip_reasons.insert(reason.clone());
@@ -2197,7 +2197,7 @@ fn handle_single_file_edit_match(
         tool_policy,
         path.as_path(),
         &new_source,
-        &ctx.config(),
+        edit::WriteConfig::for_target(&ctx.config()),
         &req.params,
         &source,
         &observation,

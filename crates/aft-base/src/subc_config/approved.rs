@@ -41,12 +41,16 @@ impl ApprovedUser {
         }
     }
 
+    /// The approved user document, not a merged project view tagged as user.
+    pub fn user_snapshot(&self) -> ConfigTier {
+        match self.0.as_ref() {
+            Approved::User(tier) => tier.read().clone(),
+            Approved::Project(_, user) => user.user_snapshot(),
+        }
+    }
+
     pub fn user_lsp_limits(&self) -> (Option<usize>, Option<usize>) {
-        let user = match self.0.as_ref() {
-            Approved::User(_) => self,
-            Approved::Project(_, user) => user,
-        };
-        let config = crate::config_resolve::resolve_config(&[user.snapshot()]).config;
+        let config = crate::config_resolve::resolve_config(&[self.user_snapshot()]).config;
         (
             config.lsp_user_max_servers,
             config.lsp_user_worker_rust_analyzers,
@@ -57,6 +61,13 @@ impl ApprovedUser {
         Arc::ptr_eq(&self.0, &changed.0)
             || matches!(self.0.as_ref(), Approved::Project(tier, user)
                 if tier.read().is_none() && user.uses(changed))
+    }
+
+    pub fn uses_user(&self, changed: &Self) -> bool {
+        match self.0.as_ref() {
+            Approved::User(_) => Arc::ptr_eq(&self.0, &changed.0),
+            Approved::Project(_, user) => user.uses_user(changed),
+        }
     }
 }
 

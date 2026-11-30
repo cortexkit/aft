@@ -104,6 +104,10 @@ impl PreparedBindConfig {
                 resolution.config.lsp_user_max_servers,
                 resolution.config.lsp_user_worker_rust_analyzers,
             ) = approved.user_lsp_limits();
+            resolution.config.user_formatting = crate::config::UserFormatting::resolve(
+                Some(&approved.user_snapshot()),
+                Some(harness),
+            );
         }
         let tiers = files.map(|file| file.tier.clone()).collect();
         if let Some(user) = user {

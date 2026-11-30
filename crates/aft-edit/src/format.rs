@@ -826,10 +826,9 @@ fn has_checker_support(lang: LangId) -> bool {
     )
 }
 
-fn nearest_package_manifest(file: &Path) -> Option<PathBuf> {
-    let mut directory = file.parent();
-    while let Some(current) = directory {
-        let manifest = current.join("Cargo.toml");
+fn nearest_package_manifest<'a>(directories: impl Iterator<Item = &'a Path>) -> Option<PathBuf> {
+    for directory in directories {
+        let manifest = directory.join("Cargo.toml");
         if let Ok(source) = std::fs::read_to_string(&manifest) {
             if let Ok(value) = toml::from_str::<toml::Value>(&source) {
                 if value.get("package").is_some() {
@@ -837,7 +836,6 @@ fn nearest_package_manifest(file: &Path) -> Option<PathBuf> {
                 }
             }
         }
-        directory = current.parent();
     }
     None
 }
@@ -858,10 +856,9 @@ fn cargo_package_edition(manifest: &Path) -> Option<CargoPackageEdition> {
         .map(|_| CargoPackageEdition::WorkspaceInherited)
 }
 
-fn workspace_package_edition(manifest: &Path) -> Option<String> {
-    let mut directory = manifest.parent();
-    while let Some(current) = directory {
-        let workspace_manifest = current.join("Cargo.toml");
+fn workspace_package_edition<'a>(directories: impl Iterator<Item = &'a Path>) -> Option<String> {
+    for directory in directories {
+        let workspace_manifest = directory.join("Cargo.toml");
         if let Ok(source) = std::fs::read_to_string(&workspace_manifest) {
             if let Ok(value) = toml::from_str::<toml::Value>(&source) {
                 if let Some(workspace) = value.get("workspace") {
@@ -873,7 +870,6 @@ fn workspace_package_edition(manifest: &Path) -> Option<String> {
                 }
             }
         }
-        directory = current.parent();
     }
     None
 }
@@ -883,13 +879,20 @@ fn workspace_package_edition(manifest: &Path) -> Option<String> {
 /// Manifests are read for each format request rather than cached: rustfmt's
 /// process startup dominates one or two small local reads, and this makes
 /// Cargo.toml edits take effect immediately.
-fn rustfmt_args(file: &Path) -> Vec<String> {
-    let manifest = nearest_package_manifest(file);
+fn rustfmt_args<'a>(
+    file: &Path,
+    directories: impl Iterator<Item = &'a Path> + Clone,
+) -> Vec<String> {
+    let manifest = nearest_package_manifest(directories.clone());
     let mut args = match manifest.as_deref().and_then(cargo_package_edition) {
         Some(CargoPackageEdition::Explicit(edition)) => vec!["--edition".to_string(), edition],
         Some(CargoPackageEdition::WorkspaceInherited) => manifest
             .as_deref()
-            .and_then(workspace_package_edition)
+            .and_then(|manifest| {
+                workspace_package_edition(
+                    directories.skip_while(|directory| Some(*directory) != manifest.parent()),
+                )
+            })
             .map(|edition| vec!["--edition".to_string(), edition])
             .unwrap_or_default(),
         None => Vec::new(),
@@ -898,16 +901,77 @@ fn rustfmt_args(file: &Path) -> Vec<String> {
     args
 }
 
-fn formatter_candidates(lang: LangId, config: &Config, path: &Path) -> Vec<ToolCandidate> {
-    let project_root = config.project_root.as_deref();
-    let file_str = path.to_string_lossy();
-    if let Some(preferred) = config.formatter.get(lang_key(lang)) {
-        return explicit_formatter_candidate(preferred, &file_str);
+enum FormatterConfigSearch<'a> {
+    Project(Option<&'a Path>),
+    OutsideAncestors,
+}
+
+fn outside_formatter_config_dirs<'a>(file: &'a Path, home: Option<&Path>) -> Vec<&'a Path> {
+    const MAX_ANCESTOR_DIRS: usize = 64;
+    let mut dirs = Vec::new();
+    let mut next = file.parent();
+    for _ in 0..MAX_ANCESTOR_DIRS {
+        let Some(dir) = next.filter(|dir| Some(*dir) != home) else {
+            break;
+        };
+        dirs.push(dir);
+        // Include the repository root, including a linked worktree's .git file.
+        // If a marker can't be checked, don't assume it's safe to search higher.
+        match std::fs::symlink_metadata(dir.join(".git")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => next = dir.parent(),
+            _ => break,
+        }
     }
+    dirs
+}
+
+fn formatter_candidates(
+    lang: LangId,
+    overrides: &HashMap<String, String>,
+    search: FormatterConfigSearch<'_>,
+    path: &Path,
+) -> Vec<ToolCandidate> {
+    if let Some(preferred) = overrides.get(lang_key(lang)) {
+        return explicit_formatter_candidate(preferred, &path.to_string_lossy());
+    }
+
+    match search {
+        FormatterConfigSearch::Project(root) => {
+            detected_formatter_candidates(lang, root, path, || {
+                rustfmt_args(path, path.parent().into_iter().flat_map(Path::ancestors))
+            })
+        }
+        FormatterConfigSearch::OutsideAncestors => {
+            let home = std::env::home_dir().map(|home| {
+                crate::path_identity::normalize_path(
+                    &crate::system_temp::resolve_with_existing_ancestors(&home),
+                )
+            });
+            let directories = outside_formatter_config_dirs(path, home.as_deref());
+            for dir in &directories {
+                let candidates = detected_formatter_candidates(lang, Some(dir), path, || {
+                    rustfmt_args(path, directories.iter().copied())
+                });
+                if !candidates.is_empty() {
+                    return candidates;
+                }
+            }
+            Vec::new()
+        }
+    }
+}
+
+fn detected_formatter_candidates(
+    lang: LangId,
+    config_dir: Option<&Path>,
+    path: &Path,
+    rust_args: impl FnOnce() -> Vec<String>,
+) -> Vec<ToolCandidate> {
+    let file_str = path.to_string_lossy();
 
     match lang {
         LangId::TypeScript | LangId::JavaScript | LangId::Tsx => {
-            if has_project_config(project_root, &["biome.json", "biome.jsonc"]) {
+            if has_project_config(config_dir, &["biome.json", "biome.jsonc"]) {
                 vec![ToolCandidate {
                     tool: "biome".to_string(),
                     source: "biome.json".to_string(),
@@ -919,7 +983,7 @@ fn formatter_candidates(lang: LangId, config: &Config, path: &Path) -> Vec<ToolC
                     required: true,
                 }]
             } else if has_project_config(
-                project_root,
+                config_dir,
                 &[".oxfmtrc.json", ".oxfmtrc.jsonc", "oxfmt.config.ts"],
             ) {
                 vec![ToolCandidate {
@@ -929,7 +993,7 @@ fn formatter_candidates(lang: LangId, config: &Config, path: &Path) -> Vec<ToolC
                     required: true,
                 }]
             } else if has_project_config(
-                project_root,
+                config_dir,
                 &[
                     ".prettierrc",
                     ".prettierrc.json",
@@ -950,7 +1014,7 @@ fn formatter_candidates(lang: LangId, config: &Config, path: &Path) -> Vec<ToolC
                     args: vec!["--write".to_string(), file_str.to_string()],
                     required: true,
                 }]
-            } else if has_project_config(project_root, &["deno.json", "deno.jsonc"]) {
+            } else if has_project_config(config_dir, &["deno.json", "deno.jsonc"]) {
                 vec![ToolCandidate {
                     tool: "deno".to_string(),
                     source: "deno.json".to_string(),
@@ -962,8 +1026,8 @@ fn formatter_candidates(lang: LangId, config: &Config, path: &Path) -> Vec<ToolC
             }
         }
         LangId::Python => {
-            if has_project_config(project_root, &["ruff.toml", ".ruff.toml"])
-                || has_pyproject_tool(project_root, "ruff")
+            if has_project_config(config_dir, &["ruff.toml", ".ruff.toml"])
+                || has_pyproject_tool(config_dir, "ruff")
             {
                 vec![ToolCandidate {
                     tool: "ruff".to_string(),
@@ -971,7 +1035,7 @@ fn formatter_candidates(lang: LangId, config: &Config, path: &Path) -> Vec<ToolC
                     args: vec!["format".to_string(), file_str.to_string()],
                     required: true,
                 }]
-            } else if has_pyproject_tool(project_root, "black") {
+            } else if has_pyproject_tool(config_dir, "black") {
                 vec![ToolCandidate {
                     tool: "black".to_string(),
                     source: "pyproject.toml".to_string(),
@@ -983,11 +1047,11 @@ fn formatter_candidates(lang: LangId, config: &Config, path: &Path) -> Vec<ToolC
             }
         }
         LangId::Rust => {
-            if has_project_config(project_root, &["Cargo.toml"]) {
+            if has_project_config(config_dir, &["Cargo.toml"]) {
                 vec![ToolCandidate {
                     tool: "rustfmt".to_string(),
                     source: "Cargo.toml".to_string(),
-                    args: rustfmt_args(path),
+                    args: rust_args(),
                     required: true,
                 }]
             } else {
@@ -995,7 +1059,7 @@ fn formatter_candidates(lang: LangId, config: &Config, path: &Path) -> Vec<ToolC
             }
         }
         LangId::Go => {
-            if has_project_config(project_root, &["go.mod"]) {
+            if has_project_config(config_dir, &["go.mod"]) {
                 vec![
                     ToolCandidate {
                         tool: "goimports".to_string(),
@@ -1328,9 +1392,15 @@ fn checker_args(candidate: &ToolCandidate) -> Vec<String> {
 }
 
 fn detect_formatter_for_path(path: &Path, lang: LangId, config: &Config) -> ToolDetection {
+    let root = config.project_root.as_deref();
     resolve_tool_candidates(
-        formatter_candidates(lang, config, path),
-        config.project_root.as_deref(),
+        formatter_candidates(
+            lang,
+            &config.formatter,
+            FormatterConfigSearch::Project(root),
+            path,
+        ),
+        root,
     )
 }
 
@@ -1509,7 +1579,12 @@ pub fn detect_missing_tools(project_root: &Path, config: &Config) -> Vec<Missing
         let language = lang_key(lang);
         let placeholder = placeholder_file_for_language(project_root, lang);
         let file_str = placeholder.to_string_lossy().to_string();
-        for candidate in formatter_candidates(lang, config, &placeholder) {
+        for candidate in formatter_candidates(
+            lang,
+            &config.formatter,
+            FormatterConfigSearch::Project(config.project_root.as_deref()),
+            &placeholder,
+        ) {
             if let Some(warning) = missing_tool_warning(
                 "formatter_not_installed",
                 language,
@@ -1656,11 +1731,72 @@ pub fn auto_format(
     path: &Path,
     config: &Config,
 ) -> (bool, Option<String>) {
+    auto_format_with(
+        tool_policy,
+        path,
+        FormatInputs {
+            enabled: config.format_on_edit,
+            overrides: &config.formatter,
+            search: FormatterConfigSearch::Project(config.project_root.as_deref()),
+            working_dir: config.project_root.as_deref(),
+            local_bin_root: config.project_root.as_deref(),
+            timeout_secs: config.formatter_timeout_secs,
+        },
+    )
+}
+
+/// Use project formatting inside the session's project and user formatting outside it.
+pub fn auto_format_write_target(
+    tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
+    path: &Path,
+    config: &Config,
+) -> (bool, Option<String>) {
+    use crate::path_identity::normalize_path;
+    use crate::system_temp::resolve_with_existing_ancestors;
+
+    if let Some(root) = &config.project_root {
+        let target = normalize_path(&resolve_with_existing_ancestors(path));
+        let root = normalize_path(&resolve_with_existing_ancestors(root));
+        if !target.starts_with(root) {
+            return auto_format_with(
+                tool_policy,
+                &target,
+                FormatInputs {
+                    enabled: config.user_formatting.format_on_edit,
+                    overrides: &config.user_formatting.formatter,
+                    search: FormatterConfigSearch::OutsideAncestors,
+                    working_dir: target.parent(),
+                    // Use AFT's process PATH and known installs. Authorizing a
+                    // write does not let a repository or agent shell add to it.
+                    local_bin_root: None,
+                    timeout_secs: config.formatter_timeout_secs,
+                },
+            );
+        }
+    }
+    auto_format(tool_policy, path, config)
+}
+
+struct FormatInputs<'a> {
+    enabled: bool,
+    overrides: &'a HashMap<String, String>,
+    search: FormatterConfigSearch<'a>,
+    // The formatter starts here even when AFT finds the formatter's config higher up.
+    working_dir: Option<&'a Path>,
+    local_bin_root: Option<&'a Path>,
+    timeout_secs: u32,
+}
+
+fn auto_format_with(
+    tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
+    path: &Path,
+    inputs: FormatInputs<'_>,
+) -> (bool, Option<String>) {
     if aft_db::read_fence::remote_mutation() {
         return (false, Some("sandbox_unavailable".into()));
     }
     // Check if formatting is disabled via plugin config
-    if !config.format_on_edit {
+    if !inputs.enabled {
         return (false, Some("no_formatter_configured".to_string()));
     }
 
@@ -1676,35 +1812,37 @@ pub fn auto_format(
         return (false, Some("unsupported_language".to_string()));
     }
 
-    let (formatter_tool, cmd, args) = match detect_formatter_for_path(path, lang, config) {
-        ToolDetection::Found {
-            tool,
-            command,
-            args,
-        } => (tool, command, args),
-        ToolDetection::NotConfigured => {
-            log::debug!(
-                "format: {} (skipped: no_formatter_configured)",
-                path.display()
-            );
-            return (false, Some("no_formatter_configured".to_string()));
-        }
-        ToolDetection::NotInstalled { tool } => {
-            crate::slog_warn!(
-                "format: {} (skipped: formatter_not_installed: {})",
-                path.display(),
-                tool
-            );
-            return (false, Some("formatter_not_installed".to_string()));
-        }
-    };
+    let candidates = formatter_candidates(lang, inputs.overrides, inputs.search, path);
+    let (formatter_tool, cmd, args) =
+        match resolve_tool_candidates(candidates, inputs.local_bin_root) {
+            ToolDetection::Found {
+                tool,
+                command,
+                args,
+            } => (tool, command, args),
+            ToolDetection::NotConfigured => {
+                log::debug!(
+                    "format: {} (skipped: no_formatter_configured)",
+                    path.display()
+                );
+                return (false, Some("no_formatter_configured".to_string()));
+            }
+            ToolDetection::NotInstalled { tool } => {
+                crate::slog_warn!(
+                    "format: {} (skipped: formatter_not_installed: {})",
+                    path.display(),
+                    tool
+                );
+                return (false, Some("formatter_not_installed".to_string()));
+            }
+        };
 
     // Ruff's pre-0.1.2 formatter is only a stub. Do this version probe here,
     // immediately before the user/agent-initiated format operation—not during
     // configure or warm-time availability detection. The availability cache
     // makes a burst of formats probe once for this project generation.
     if formatter_tool == "ruff" {
-        match ruff_format_available(tool_policy, config.project_root.as_deref()) {
+        match ruff_format_available(tool_policy, inputs.local_bin_root) {
             RuffAvailability::Available => {}
             RuffAvailability::Unavailable => {
                 crate::slog_warn!(
@@ -1732,20 +1870,12 @@ pub fn auto_format(
 
     let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
 
-    // Run the formatter in the project root so tool-local config files
-    // (biome.json, .prettierrc, rustfmt.toml, etc.) are discovered. The
-    // type-checker path (`validate_full`) already does this via
-    // `path.parent()`; formatters need the same treatment. Without it,
-    // formatters silently fall back to built-in defaults when the aft
-    // process CWD differs from the project root.
-    let working_dir = config.project_root.as_deref();
-
     match run_external_tool(
         tool_policy,
         &cmd,
         &arg_refs,
-        working_dir,
-        config.formatter_timeout_secs,
+        inputs.working_dir,
+        inputs.timeout_secs,
     ) {
         Ok(_) => {
             crate::slog_info!("format: {} ({})", path.display(), cmd);
@@ -3689,6 +3819,52 @@ mod tests {
             auto_format(&crate::edit::test_launcher::Unconfined, &path, &config);
         assert!(!formatted);
         assert_eq!(reason.as_deref(), Some("unsupported_language"));
+    }
+
+    #[test]
+    fn outside_formatter_ancestor_walk_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = (0..65).fold(dir.path().to_path_buf(), |dir, _| dir.join("d"));
+        std::fs::create_dir_all(&parent).unwrap();
+        let file = parent.join("main.rs");
+        let directories = outside_formatter_config_dirs(&file, None);
+        assert_eq!(directories.len(), 64);
+        assert_eq!(directories[0], parent);
+        assert!(!directories.contains(&dir.path()));
+    }
+
+    #[test]
+    fn outside_formatter_rustfmt_keeps_edition_lookup_inside_git_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace.package]\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nedition.workspace = true\n",
+        )
+        .unwrap();
+        let file = repo.join("src/main.rs");
+        let args = |search| {
+            formatter_candidates(LangId::Rust, &HashMap::new(), search, &file)
+                .remove(0)
+                .args
+        };
+        let filename = file.to_string_lossy().into_owned();
+
+        assert_eq!(
+            args(FormatterConfigSearch::OutsideAncestors),
+            [filename.clone()]
+        );
+        assert_eq!(
+            args(FormatterConfigSearch::Project(Some(&repo))),
+            ["--edition".to_string(), "2024".to_string(), filename],
+        );
     }
 
     #[test]

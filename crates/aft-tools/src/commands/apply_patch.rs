@@ -464,7 +464,7 @@ fn write_patched_file(
         tool_policy,
         path,
         content,
-        &ctx.config(),
+        edit::WriteConfig::for_target(&ctx.config()),
         params,
         created_in_call,
         &|| admission.written(path),
