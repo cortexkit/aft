@@ -1610,6 +1610,15 @@ impl CompletedRustCheck {
         deadline: Instant,
         captured_before_spawn: bool,
     ) -> Option<SavedCheck> {
+        self.complete_with_proof(deadline, captured_before_spawn, cfg!(not(unix)))
+    }
+
+    fn complete_with_proof(
+        &mut self,
+        deadline: Instant,
+        captured_before_spawn: bool,
+        require_exact_expanded_match: bool,
+    ) -> Option<SavedCheck> {
         if !self.finished {
             return None;
         }
@@ -1714,8 +1723,7 @@ impl CompletedRustCheck {
             );
             return None;
         };
-        #[cfg(not(unix))]
-        if current.digest != pending.digest {
+        if require_exact_expanded_match && current.digest != pending.digest {
             #[cfg(feature = "test-hooks")]
             trace::record(
                 &self.root,
@@ -3491,7 +3499,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn live_fixture() -> (tempfile::TempDir, CompletedRustCheck) {
+    fn configured_live_fixture() -> (tempfile::TempDir, CompletedRustCheck) {
         let (temp, mut cache) = fixture();
         let compiler = temp.path().join("compiler");
         crate::executable_cache::write_executable(
@@ -3526,6 +3534,12 @@ mod tests {
         );
         cache.saved = None;
         fs::remove_file(&cache.path).unwrap();
+        (temp, cache)
+    }
+
+    #[cfg(unix)]
+    fn live_fixture() -> (tempfile::TempDir, CompletedRustCheck) {
+        let (temp, mut cache) = configured_live_fixture();
         cache.begin_until(
             begin_after_fixture_inputs(),
             Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET,
@@ -3541,6 +3555,80 @@ mod tests {
             "control: a completed unchanged check is actually saved"
         );
         (temp, cache)
+    }
+
+    #[cfg(unix)]
+    fn write_counted_version_probe(cache: &CompletedRustCheck, version: u8) {
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$AFT_TEST_VERSION_PROBES\"\nprintf 'fixture version {version}\\n'\n"
+        );
+        crate::executable_cache::write_executable(&cache.runtime.binary, script.as_bytes())
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn pre_spawn_proof_fixture() -> (tempfile::TempDir, CompletedRustCheck, PathBuf) {
+        let (temp, mut cache) = configured_live_fixture();
+        let probes = temp.path().join("probes");
+        cache.runtime.env.insert(
+            "AFT_TEST_VERSION_PROBES".into(),
+            probes.to_string_lossy().into_owned(),
+        );
+        cache.runtime.launch_env = Some(cache.runtime.effective_env().unwrap());
+        write_counted_version_probe(&cache, 1);
+        cache.pending = cache.runtime.capture(
+            &cache.root,
+            None,
+            Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET,
+            None,
+        );
+        assert!(
+            cache.pending.is_some(),
+            "the pre-spawn capture must succeed"
+        );
+        assert_eq!(fs::read_to_string(&probes).unwrap(), "-vV\n--version\n");
+        fs::write(&probes, "").unwrap();
+        // Leave room for an edited input to pass the timestamp guard. The
+        // changed digest itself must veto saving, even on a coarse clock.
+        cache.began = Some(SystemTime::now() + Duration::from_secs(3600));
+        cache.finished = true;
+        (temp, cache, probes)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_spawn_completion_runs_one_pair_of_end_version_probes() {
+        let (_temp, mut cache, probes) = pre_spawn_proof_fixture();
+        let record = cache
+            .complete_with_proof(Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET, false, true)
+            .expect("unchanged inputs must certify a check");
+        assert!(record
+            .fingerprint
+            .extra_inputs
+            .contains(&cache.root.join("member/build.rs")));
+        assert!(cache.path.is_file(), "the clean result must reach disk");
+        assert_eq!(fs::read_to_string(&probes).unwrap(), "-vV\n--version\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_spawn_completion_refuses_changed_toolchain_and_input() {
+        for change in ["toolchain", "source"] {
+            let (_temp, mut cache, probes) = pre_spawn_proof_fixture();
+            if change == "toolchain" {
+                write_counted_version_probe(&cache, 2);
+            } else {
+                write(&cache.root, "member/src/lib.rs", "pub fn b() {}\n");
+            }
+            assert!(
+                cache
+                    .complete_with_proof(Instant::now() + LIVE_FIXTURE_CAPTURE_BUDGET, false, true)
+                    .is_none(),
+                "an altered {change} must not certify a check"
+            );
+            assert!(!cache.path.exists(), "an altered {change} reached disk");
+            assert_eq!(fs::read_to_string(&probes).unwrap(), "-vV\n--version\n");
+        }
     }
 
     #[cfg(unix)]
