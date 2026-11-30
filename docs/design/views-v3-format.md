@@ -389,6 +389,8 @@ post-checkpoint empty file.
 - Free-space floor: refused as `device_free_space_floor` when free space,
   minus the request and every outstanding `reserved` row in all
   `blobs/v3/*/members.sqlite`, would fall below max(4 GiB, 5% of capacity).
+  This is a historical design rule, not current behavior: AFT no longer
+  enforces a free-disk floor for index writes.
   Free space and capacity come from `statvfs` (`f_bavail*f_frsize`,
   `f_blocks*f_frsize`). Other families are summed through ledger reads; a
   registry that cannot be opened or read refuses as

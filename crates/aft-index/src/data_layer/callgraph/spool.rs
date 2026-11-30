@@ -150,10 +150,6 @@ impl ResolutionSpool {
             body.extend_from_slice(entry);
             lengths.push(length);
         }
-        self.dir
-            .workspace()
-            .check_space(resume::framed_len(&header, body.len()))
-            .map_err(std::io::Error::other)?;
         let name = resume::member_name("resolutions", paths.iter().map(|path| path.as_bytes()));
         let path = self.dir.path().join(name);
         // Closed and renamed before the range is listed. Not synced: a
@@ -368,35 +364,6 @@ mod tests {
         assert!(
             adopt([1; 32], [2; 32], &batches[..1]).is_err(),
             "fewer batches"
-        );
-        workspace.remove().unwrap();
-    }
-
-    #[test]
-    fn a_range_the_disk_floor_refuses_is_not_written() {
-        let root = tempfile::tempdir().unwrap();
-        let workspace = workspace(root.path(), |bytes| {
-            if bytes <= 400 {
-                Ok(())
-            } else {
-                Err(DataError::DiskFloor("below the floor".to_string()))
-            }
-        });
-        let mut spool = ResolutionSpool::new(&workspace, [1; 32], [2; 32]).unwrap();
-        spool
-            .write_range(&paths(&["a"]), &[b"four".to_vec()])
-            .unwrap();
-        let error = spool
-            .write_range(&paths(&["b"]), &[vec![0; 500]])
-            .unwrap_err();
-        assert!(error.to_string().contains("below the floor"), "{error}");
-        assert_eq!(spool.ranges.len(), 1);
-        assert_eq!(
-            std::fs::read_dir(workspace.path().join("runs"))
-                .unwrap()
-                .count(),
-            1,
-            "only the admitted range is on disk"
         );
         workspace.remove().unwrap();
     }

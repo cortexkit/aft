@@ -65,7 +65,7 @@ pub mod config_sources;
 pub mod cross_volume;
 pub mod developer_tools;
 pub mod dir_identity;
-pub mod disk_floor;
+pub mod disk_full;
 pub mod durability;
 pub mod durable_dir;
 pub mod effective_path;
@@ -195,7 +195,7 @@ pub mod tool_gate;
 pub mod tool_path;
 pub mod tool_progress;
 pub mod url_fetch;
-pub mod view_storage_reserve;
+pub mod view_disk_full;
 pub mod volume;
 pub mod walk_boundary;
 #[cfg(any(test, feature = "test-support"))]

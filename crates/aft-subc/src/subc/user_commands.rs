@@ -311,7 +311,7 @@ fn preview(snapshot: &Value, running: Option<usize>) -> contract::Preview {
         "data_store",
     ]
     .iter()
-    .any(|key| snapshot[key]["reason"] == "disk_reserve")
+    .any(|key| snapshot[key]["reason"] == "disk_full")
     {
         return unavailable("paused_low_disk");
     }

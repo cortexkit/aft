@@ -13,6 +13,7 @@ thread_local! {
     static COUNTDOWN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FULL_AT: std::cell::Cell<Option<(&'static str, u64)>> = const { std::cell::Cell::new(None) };
 }
 
 /// One step that changes a file. Fails when an armed countdown reaches it.
@@ -21,6 +22,13 @@ pub(crate) fn point(step: &'static str) -> io::Result<()> {
     #[cfg(test)]
     {
         STEPS.set(STEPS.get() + 1);
+        if let Some((name, skip)) = FULL_AT.get().filter(|(name, _)| *name == step) {
+            if skip == 0 {
+                FULL_AT.set(None);
+                return Err(io::Error::from(io::ErrorKind::StorageFull));
+            }
+            FULL_AT.set(Some((name, skip - 1)));
+        }
         match COUNTDOWN.get() {
             Some(0) => {
                 FIRED.set(true);
@@ -33,6 +41,11 @@ pub(crate) fn point(step: &'static str) -> io::Result<()> {
     #[cfg(not(test))]
     let _ = step;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn disk_full_at(step: &'static str, skip: u64) {
+    FULL_AT.set(Some((step, skip)));
 }
 
 /// Lets `steps` more steps succeed on this thread, then fails every one.

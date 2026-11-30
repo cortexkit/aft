@@ -386,13 +386,18 @@ fn from_health_with_budget(
                 ));
                 continue;
             }
-            if let Some(reserves) = root["view_storage_reserve"].as_object() {
+            if let Some(reserves) = root["view_disk_full"].as_object() {
                 for (plane, reserve) in reserves {
                     if let Some(message) = reserve["message"].as_str() {
                         findings.push(condition(
-                            "storage_reserve", &format!("{key}/{plane}"), Severity::Warn,
-                            1, observed, now, message,
-                            vec![json!({"code": reserve["code"], "free_bytes": reserve["free_bytes"], "floor_bytes": reserve["floor_bytes"]})],
+                            "disk_full",
+                            &format!("{key}/{plane}"),
+                            Severity::Warn,
+                            1,
+                            observed,
+                            now,
+                            message,
+                            vec![json!({"code": reserve["code"]})],
                             "",
                         ));
                     }

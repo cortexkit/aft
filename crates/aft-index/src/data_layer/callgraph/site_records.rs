@@ -52,7 +52,6 @@ const SEGMENT_BYTES: u64 = 4 << 30;
 
 /// Disk admission is asked for this many bytes at a time, before the
 /// appends that use them.
-const ADMIT_BYTES: u64 = 64 << 20;
 
 /// The block cache the record segments are read through. Records are read
 /// mostly out of order, so it is kept small: it saves a second read of a
@@ -68,8 +67,12 @@ fn records_section() -> SectionId {
     SectionId::new(RECORDS, KeySpace::new(0))
 }
 
-fn record_error(error: impl std::fmt::Display) -> ManifestJoinError {
-    ManifestJoinError::Parse(format!("pass-4 records: {error}"))
+fn record_error(error: impl std::fmt::Display + 'static) -> ManifestJoinError {
+    let message = format!("pass-4 records: {error}");
+    if matches!(DataError::store(error), DataError::DiskFull) {
+        return ManifestJoinError::DiskFull;
+    }
+    ManifestJoinError::Parse(message)
 }
 
 /// Where one file's record lies, and the heap its decoded record holds.
@@ -116,7 +119,6 @@ pub(crate) struct RecordWriter {
     segment_records: u64,
     /// Bytes appended, and bytes disk admission allowed so far.
     written: u64,
-    admitted: u64,
     paths: Vec<String>,
     placed: Vec<Placed>,
     /// Method name to the files declaring it, in path order.
@@ -142,7 +144,6 @@ impl RecordWriter {
             segment_bytes: 0,
             segment_records: 0,
             written: 0,
-            admitted: 0,
             paths: Vec::new(),
             placed: Vec::new(),
             methods: HashMap::new(),
@@ -230,14 +231,6 @@ impl RecordWriter {
             )));
         }
         let len = record.bytes.len() as u64;
-        if self.written + len > self.admitted {
-            let more = len.max(ADMIT_BYTES);
-            self.dir
-                .workspace()
-                .check_space(more)
-                .map_err(record_error)?;
-            self.admitted += more;
-        }
         if self.writer.is_some()
             && self.segment_records > 0
             && self.segment_bytes + len > SEGMENT_BYTES

@@ -181,11 +181,16 @@ impl Checkout {
     /// When the store cannot be written, or a newer build wrote a file it
     /// names. Nothing is published then, and the publication keeps serving.
     pub fn fold(&self) -> Result<Folded, DataError> {
+        let result = self.fold_inner();
+        self.note_write_pause("fold", &result);
+        result
+    }
+
+    fn fold_inner(&self) -> Result<Folded, DataError> {
         let _alloc_label =
             crate::alloc_trace::scope(crate::alloc_trace::Label::SEGMENT_FOLD, Some(self.root()));
         let started = Instant::now();
         self.family.check_formats().map_err(DataError::store)?;
-        self.check_disk_floor()?;
         checkpoint()?;
         let Some(published) = self
             .live
@@ -275,9 +280,11 @@ impl Checkout {
         checkpoint()?;
 
         let mut pending = session.create_segment().map_err(DataError::store)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::disk_full::inject_for_test(self.family.dir(), "fold").map_err(DataError::store)?;
         if let Err(error) = write(pending.writer(), &segments, &plan) {
             return match DataError::store(error) {
-                refused @ DataError::NewerFormat(_) => Err(refused),
+                refused @ (DataError::NewerFormat(_) | DataError::DiskFull) => Err(refused),
                 error => Ok(Err(format!("a stored unit could not be copied: {error}"))),
             };
         }
@@ -341,12 +348,17 @@ impl Checkout {
     /// When the store cannot be read or written, or a newer build wrote a
     /// file it names. Nothing is published then.
     pub fn fold_other(&self) -> Result<OtherFoldReport, DataError> {
+        let result = self.fold_other_inner();
+        self.note_write_pause("fold_other", &result);
+        result
+    }
+
+    fn fold_other_inner(&self) -> Result<OtherFoldReport, DataError> {
         let _alloc_label =
             crate::alloc_trace::scope(crate::alloc_trace::Label::SEGMENT_FOLD, Some(self.root()));
         let started = Instant::now();
         let mut report = OtherFoldReport::default();
         self.family.check_formats().map_err(DataError::store)?;
-        self.check_disk_floor()?;
         checkpoint()?;
         // What checkouts bound here read now, published or not, read
         // before the writer is held.

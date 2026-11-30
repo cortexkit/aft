@@ -99,7 +99,7 @@ pub(crate) use aft_base::test_gate;
 pub(crate) use aft_base::test_support;
 pub(crate) use aft_base::tool_gate;
 pub(crate) use aft_base::tool_progress;
-pub(crate) use aft_base::view_storage_reserve;
+pub(crate) use aft_base::view_disk_full;
 #[cfg(test)]
 pub(crate) use aft_base::walk_boundary;
 #[cfg(all(test, windows))]

@@ -105,7 +105,7 @@ pub mod database_open;
 pub mod db;
 pub use aft_base::developer_tools;
 pub(crate) use aft_base::dir_identity;
-pub use aft_base::disk_floor;
+pub use aft_base::disk_full;
 pub mod edit;
 #[cfg(test)]
 mod edit_composed_tests;
@@ -289,7 +289,7 @@ pub(crate) mod test_storage;
 pub use aft_base::tool_call_result;
 pub use aft_base::tool_gate;
 pub use aft_base::tool_path;
-use aft_base::view_storage_reserve;
+use aft_base::view_disk_full;
 #[allow(unused_imports)]
 pub(crate) use aft_base::volume;
 pub(crate) use aft_base::walk_boundary;

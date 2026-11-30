@@ -1813,7 +1813,11 @@ pub(crate) fn resolve_checkout_bounded(
 /// A spool that could not be written or read back fails the build: pass 4
 /// must never run on a resolution that is missing or changed.
 fn spool_error(error: std::io::Error) -> ManifestJoinError {
-    ManifestJoinError::Parse(format!("spooled resolutions: {error}"))
+    if crate::disk_full::is_disk_full(&error) {
+        ManifestJoinError::DiskFull
+    } else {
+        ManifestJoinError::Parse(format!("spooled resolutions: {error}"))
+    }
 }
 
 /// What a cold build does with its `passes-2-3` checkpoint (see
@@ -1932,16 +1936,12 @@ pub(crate) fn resolve_checkout_into(
         }
         started = std::time::Instant::now();
     };
-    // At each stage boundary: a staged record that could not be read fails
-    // the build, and so does a disk that fell below the free-space floor
-    // (the build then pauses; see `checkout::graph_spill_error`).
+    // A staged record that could not be read fails the build at each stage boundary.
     let boundary = |inputs: &CheckoutInputs| -> Result<(), ManifestJoinError> {
         if let Some(records) = inputs.parses.staged_records() {
             records.check().map_err(ManifestJoinError::Parse)?;
         }
-        workspace
-            .check_space(0)
-            .map_err(|error| ManifestJoinError::Parse(error.to_string()))
+        Ok(())
     };
     let bind_batch_bytes = crate::memory::profile::current().bind_batch_bytes;
     crate::alloc_trace::install(&pool(threads)?, || {
@@ -2058,9 +2058,7 @@ pub(crate) fn resolve_checkout_into(
             boundary(inputs)?;
             // Every resolution is spooled and no staged read failed: passes 2-3
             // are a complete stage a later attempt may adopt.
-            spool
-                .commit()
-                .map_err(|error| ManifestJoinError::Parse(error.to_string()))?;
+            spool.commit().map_err(super::checkout::DataError::join)?;
             // Pass 4 reads each file's own inputs, built above from its parse
             // and resolution, and never the bound surfaces.
             drop(bound);

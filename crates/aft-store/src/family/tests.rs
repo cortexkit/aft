@@ -573,9 +573,9 @@ fn manifest_crash_before_install_keeps_old_publication_and_sweeps_temp() {
     // The next step, installing it at the public name, is interrupted.
     crate::fault::fail_after(4);
     let result = session.publish(&Publication::default());
+    drop(session);
     crate::fault::disarm();
     assert!(result.unwrap_err().to_string().contains("crash at rename"));
-    drop(session);
     assert!(!family.layout.manifest(Generation::new(2)).exists());
     let snapshot = family.snapshot().unwrap();
     assert_eq!(snapshot.generation(), Generation::new(1));
@@ -584,6 +584,44 @@ fn manifest_crash_before_install_keeps_old_publication_and_sweeps_temp() {
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1);
     drop(family.try_write().unwrap().unwrap());
     assert_eq!(std::fs::read_dir(tmp).unwrap().count(), 0);
+}
+
+#[test]
+fn disk_full_during_manifest_install_removes_all_unpublished_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    publish(&family, b"base", b"base state");
+    let mut session = family.try_write().unwrap().unwrap();
+    let id = segment(&mut session, b"next").unwrap();
+    let state = session
+        .write_state(checkout("main"), b"next state")
+        .unwrap();
+    // Let the staged segment move into place, then fail the manifest rename.
+    crate::fault::disk_full_at("rename", 1);
+    let error = session
+        .publish(&Publication {
+            add_segments: vec![id],
+            states: vec![state],
+            ..Publication::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, FamilyError::Io { source, .. } if source.kind() == std::io::ErrorKind::StorageFull)
+    );
+    drop(session);
+    assert!(!family.layout.segment(id).exists());
+    assert!(!family.layout.state(state.checkout, state.number).exists());
+    assert!(!family.layout.manifest(Generation::new(2)).exists());
+    assert_eq!(
+        std::fs::read_dir(family.layout.tmp_dir()).unwrap().count(),
+        0
+    );
+    assert_eq!(read_section(&family.snapshot().unwrap()), b"base");
+    assert_eq!(
+        publish(&family, b"retry", b"retry state"),
+        Generation::new(2)
+    );
+    assert_eq!(read_section(&family.snapshot().unwrap()), b"retry");
 }
 
 /// Crashes a writer at every file step in turn and checks, after each, that
