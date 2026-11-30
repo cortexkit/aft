@@ -166,3 +166,11 @@ pub(super) fn cap_git_blob_prefix(
     }
     (text, recovery.has_visible_drop(), prefix.lines().count())
 }
+
+pub(super) fn notice_line_count(preview: &str) -> usize {
+    // The notice cap can put the recovery marker before or between file lines.
+    preview
+        .lines()
+        .filter(|line| !is_recovery_marker(line.trim()))
+        .count()
+}

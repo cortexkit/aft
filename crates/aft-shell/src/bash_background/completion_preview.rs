@@ -545,7 +545,7 @@ impl BgTaskRegistry {
         metadata: &PersistedTask,
         cache: &TerminalOutputCache,
         paths: Option<&TaskPaths>,
-    ) -> (String, bool) {
+    ) -> (String, bool, Option<usize>) {
         self.masked_terminal_preview(metadata, cache, paths, true)
     }
 
@@ -560,7 +560,8 @@ impl BgTaskRegistry {
         if cache.output_preview.is_empty() {
             return (String::new(), cache.output_truncated);
         }
-        self.masked_terminal_preview(metadata, cache, paths, false)
+        let (text, truncated, _) = self.masked_terminal_preview(metadata, cache, paths, false);
+        (text, truncated)
     }
 
     fn masked_terminal_preview(
@@ -569,7 +570,7 @@ impl BgTaskRegistry {
         cache: &TerminalOutputCache,
         paths: Option<&TaskPaths>,
         notice: bool,
-    ) -> (String, bool) {
+    ) -> (String, bool, Option<usize>) {
         let task = self.task(&metadata.task_id);
         let guard = task.as_ref().map(|task| {
             task.completion_secrets
@@ -586,7 +587,9 @@ impl BgTaskRegistry {
             return withheld_preview(RESTART_PREVIEW_WITHHELD, cache);
         };
         if cache.output_preview.is_empty() {
-            return (String::new(), cache.output_truncated);
+            let blob_lines =
+                matches!(cache.kind, TerminalOutputKind::PlainBlob { .. }).then_some(0);
+            return (String::new(), cache.output_truncated, blob_lines);
         }
         if cache
             .recovery
@@ -695,8 +698,20 @@ impl BgTaskRegistry {
                 safe_cache.output_truncated,
             )
         };
+        let blob_lines = match safe_cache.kind {
+            TerminalOutputKind::PlainBlob { shown_lines } if notice => Some(
+                if safe_cache.output_preview.len()
+                    > completion_preview_threshold(metadata.exit_code == Some(0))
+                {
+                    git_blob::notice_line_count(&preview.text)
+                } else {
+                    shown_lines
+                },
+            ),
+            _ => None,
+        };
         let Some(digest) = metadata.completion_ticket_digest.as_deref() else {
-            return (preview.text, truncated);
+            return (preview.text, truncated, blob_lines);
         };
         let intact_cache = !safe_cache
             .recovery
@@ -749,7 +764,7 @@ impl BgTaskRegistry {
             digest,
             plain_blob,
         ) {
-            Ok(preview) => (preview, truncated),
+            Ok(preview) => (preview, truncated, blob_lines),
             Err(RenderedTicketPreviewError::UnmappedEdge(remaining)) if notice && scanned_clean => {
                 raw_ending_notice(
                     &buffer,
@@ -760,7 +775,10 @@ impl BgTaskRegistry {
                     digest,
                     remaining,
                 )
-                .map(|preview| (preview, true))
+                .map(|preview| {
+                    let blob_lines = plain_blob.then(|| git_blob::notice_line_count(&preview));
+                    (preview, true, blob_lines)
+                })
                 .unwrap_or_else(|| withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache))
             }
             Err(_) => withheld_preview(TRUNCATED_PREVIEW_WITHHELD, cache),
@@ -1410,7 +1428,7 @@ mod keep_pattern_tests {
     }
 }
 
-fn withheld_preview(reason: &str, cache: &TerminalOutputCache) -> (String, bool) {
+fn withheld_preview(reason: &str, cache: &TerminalOutputCache) -> (String, bool, Option<usize>) {
     let mut text = reason.to_string();
     for path in [&cache.output_path, &cache.stderr_path]
         .into_iter()
@@ -1419,7 +1437,8 @@ fn withheld_preview(reason: &str, cache: &TerminalOutputCache) -> (String, bool)
         text.push_str("\nOutput file: ");
         text.push_str(&aft_redactor(path));
     }
-    (text, true)
+    let blob_lines = matches!(cache.kind, TerminalOutputKind::PlainBlob { .. }).then_some(0);
+    (text, true, blob_lines)
 }
 
 fn align_watch_range(text: &str, range: &mut std::ops::Range<usize>) {

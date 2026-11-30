@@ -86,6 +86,7 @@ mod recovered_output;
 mod saved_delivery;
 mod terminal_preview;
 use saved_delivery::list_delivery_gaps;
+use terminal_preview::append_bash_output_envelope;
 mod live_delivery;
 mod live_process_count;
 use live_delivery::LiveDelivery;
@@ -3225,7 +3226,7 @@ impl BgTaskRegistry {
         if let Some(render) = render {
             snapshot.output_preview = render.output_preview.clone();
             snapshot.bash_output_list_envelope =
-                append_bash_output_envelope(&render, &mut snapshot.output_preview);
+                append_bash_output_envelope(&render, &mut snapshot.output_preview, None);
             snapshot.output_truncated = render.output_truncated;
         }
         let ledger_key = crate::db::call_ledger::Key {
@@ -9963,7 +9964,7 @@ impl BgTaskRegistry {
             let mut output_preview = cache.output_preview.clone();
             self.append_db_hint(&task.task_id, &mut output_preview);
             push_read_only_note(&mut output_preview, cache.read_only_note.as_deref());
-            let envelope = append_bash_output_envelope(&cache, &mut output_preview);
+            let envelope = append_bash_output_envelope(&cache, &mut output_preview, None);
             snapshot.output_preview = output_preview;
             snapshot.bash_output_list_envelope = envelope;
             snapshot.output_truncated = cache.output_truncated;
@@ -11253,21 +11254,22 @@ impl BgTaskRegistry {
                     saved.bash_output_list_envelope,
                 )
             } else {
-                let (mut output_preview, output_truncated, cache) =
+                let (mut output_preview, output_truncated, blob_lines, cache) =
                     if snapshot.info.mode == BgMode::Pty {
-                        (String::new(), false, None)
+                        (String::new(), false, None, None)
                     } else {
                         let metadata = task.lock_state().ok()?.metadata.clone();
                         self.ensure_terminal_output_cache(task)
                             .map(|cache| {
-                                let (preview, truncated) = self.completion_preview_for_notice(
-                                    &metadata,
-                                    &cache,
-                                    Some(&task.paths),
-                                );
-                                (preview, truncated, Some(cache))
+                                let (preview, truncated, blob_lines) = self
+                                    .completion_preview_for_notice(
+                                        &metadata,
+                                        &cache,
+                                        Some(&task.paths),
+                                    );
+                                (preview, truncated, blob_lines, Some(cache))
                             })
-                            .unwrap_or_else(|| (String::new(), false, None))
+                            .unwrap_or_else(|| (String::new(), false, None, None))
                     };
                 if let Ok(state) = task.lock_state() {
                     if let Some(note) = rendered_execution_note(&state.metadata) {
@@ -11279,9 +11281,9 @@ impl BgTaskRegistry {
                     .and_then(|cache| cache.read_only_note.as_deref());
                 push_read_only_note(&mut output_preview, note);
                 self.append_db_hint(&task.task_id, &mut output_preview);
-                let bash_output_list_envelope = cache
-                    .as_ref()
-                    .and_then(|cache| append_bash_output_envelope(cache, &mut output_preview));
+                let bash_output_list_envelope = cache.as_ref().and_then(|cache| {
+                    append_bash_output_envelope(cache, &mut output_preview, blob_lines)
+                });
                 self.mask_completion_text(&task.task_id, &mut output_preview);
                 let saved = self.save_completion_preview(
                     &task.task_id,
@@ -15181,25 +15183,6 @@ fn is_plain_truncation_marker(line: &str) -> bool {
         return false;
     };
     !bytes.is_empty() && bytes.chars().all(|ch| ch.is_ascii_digit())
-}
-
-fn append_bash_output_envelope(
-    cache: &TerminalOutputCache,
-    output: &mut String,
-) -> Option<ListEnvelope> {
-    use crate::list_surfaces::bash;
-
-    let total = cache.compression_input_line_count?;
-    if let TerminalOutputKind::PlainBlob { shown_lines } = cache.kind {
-        let envelope = bash::build_bash_output_envelope(shown_lines, total)?;
-        if !output.is_empty() && !output.ends_with('\n') {
-            output.push('\n');
-        }
-        output.push_str(&bash::envelope_trailer(&envelope));
-        Some(envelope)
-    } else {
-        bash::append_envelope_trailer(output, total)
-    }
 }
 
 /// The completion preview of `cache`, with the cache byte range every copied

@@ -10,7 +10,7 @@ fn render(command: &str, text: &str) -> String {
     task.lock_state().unwrap().metadata.command = command.into();
     let cache = registry.ensure_terminal_output_cache(&task).unwrap();
     let mut preview = cache.output_preview.clone();
-    append_bash_output_envelope(&cache, &mut preview);
+    append_bash_output_envelope(&cache, &mut preview, None);
     preview.replace(
         &super::super::super::output::quote_path(&task.paths.stdout.display().to_string()),
         "\"<stdout-path>\"",
@@ -78,6 +78,36 @@ fn ckdesk_git_show_blob_crlf_ticket_masks_without_withholding_reply() {
     let expected = format!("{}\r\n{line}", crate::log_redact::SECRET_PLACEHOLDER);
     assert!(preview.starts_with(&expected), "reply: {preview:.200}");
     assert!(!preview.contains(TICKET));
+}
+
+#[test]
+fn ckdesk_git_show_blob_notice_counts_only_the_displayed_file_lines() {
+    let (_dir, registry, task) = terminal_blob_fixture();
+    let line = "ordinary blob line long enough that a notice only fits a few\n";
+    std::fs::write(&task.paths.stdout, line.repeat(531)).unwrap();
+    task.lock_state().unwrap().metadata.execution_note = Some("execution note".into());
+
+    let completion = registry.completion_snapshot_for_task(&task).unwrap();
+    assert!(completion.output_preview.contains("execution note\n"));
+    let status = registry.snapshot_with_terminal_cache(&task, RUNNING_OUTPUT_PREVIEW_BYTES);
+    for (output, envelope) in [
+        (
+            &completion.output_preview,
+            completion.bash_output_list_envelope,
+        ),
+        (&status.output_preview, status.bash_output_list_envelope),
+    ] {
+        let shown = output
+            .lines()
+            .filter(|line| line.ends_with("fits a few"))
+            .count();
+        assert!((1..531).contains(&shown), "{shown}: {output:.750}");
+        assert_eq!(
+            output.lines().last().unwrap(),
+            format!("shown {shown} of 531 lines (cap)")
+        );
+        assert_eq!(envelope.unwrap().shown, shown);
+    }
 }
 
 #[test]

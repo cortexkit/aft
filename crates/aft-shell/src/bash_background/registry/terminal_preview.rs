@@ -4,6 +4,27 @@ use super::*;
 #[path = "git_blob_tests.rs"]
 mod git_blob_tests;
 
+pub(super) fn append_bash_output_envelope(
+    cache: &TerminalOutputCache,
+    output: &mut String,
+    notice_blob_lines: Option<usize>,
+) -> Option<ListEnvelope> {
+    use crate::list_surfaces::bash;
+
+    let total = cache.compression_input_line_count?;
+    if let TerminalOutputKind::PlainBlob { shown_lines } = cache.kind {
+        let shown = notice_blob_lines.unwrap_or(shown_lines);
+        let envelope = bash::build_bash_output_envelope(shown, total)?;
+        if !output.is_empty() && !output.ends_with('\n') {
+            output.push('\n');
+        }
+        output.push_str(&bash::envelope_trailer(&envelope));
+        Some(envelope)
+    } else {
+        bash::append_envelope_trailer(output, total)
+    }
+}
+
 #[cfg(unix)]
 impl BgTaskState {
     pub(super) fn invalidate_terminal_preview(&mut self) {
