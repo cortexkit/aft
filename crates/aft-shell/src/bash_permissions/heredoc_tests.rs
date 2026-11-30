@@ -147,8 +147,9 @@ fn delimiter_later_in_a_body_line_does_not_end_the_heredoc() {
 #[test]
 fn backslash_newline_in_an_unquoted_body_is_never_followed() {
     // The shell reads `foo\` + `E` as the body line `fooE`, so the heredoc
-    // ends at the later `E` and `cat <<X` is body text. The scanner does not
-    // model the join, so it refuses the parse instead.
+    // ends at the later `E` and `cat <<X` is body text. The grammar ends the
+    // body at the first `E`; the two readings disagree, so the scanner
+    // refuses the parse.
     let command = "cat <<E\nfoo\\\nE\ncat <<X\nE\ngit stash show\nX\n";
     assert!(fails_closed(command), "{:?}", patterns(command));
     // A quoted body has no line joining, so the first `E` ends it.
@@ -366,7 +367,7 @@ fn masking_runs_only_for_plainly_safe_input() {
 const UNCHECKED_SHAPES: [&str; 4] = [
     "cat <<\"$X\"\nx\n$X\n",
     "cat <<EOF\n`date`\nEOF\n",
-    "cat <<E\nfoo\\\\\nE\n",
+    "cat <<E\nfoo\\\nE\n",
     "cat <<EOF\r\nx\nEOF\r\n",
 ];
 
@@ -789,6 +790,46 @@ fn escaped_backtick_inside_an_expansion_is_a_literal_character() {
     for command in [
         "echo ${PATH#\\\\`git stash show`}",
         "echo `echo ${PATH#\\`git stash show\\`}`",
+    ] {
+        never_hidden(command);
+    }
+}
+
+#[test]
+fn backslash_newline_that_keeps_the_same_terminator_is_accepted() {
+    // Bash joins `docker run \` to the next line before comparing, and no
+    // joined line equals the delimiter, so both readings end at `EOF`.
+    let docker = "cat > run.sh <<EOF\ndocker run \\\n  -v \"$PWD:/src\" \\\n  image:latest\nEOF\ngit stash show";
+    assert!(reaches(docker, "git stash show"), "{:?}", patterns(docker));
+    // An even run of backslashes is escaped backslashes and joins nothing.
+    let even = "cat <<E\nfoo\\\\\nE\ngit stash show";
+    assert!(reaches(even, "git stash show"), "{:?}", patterns(even));
+    let dash = "cat <<-EOF\n\tmake \\\n\t  all\n\tEOF\ngit stash show";
+    assert!(reaches(dash, "git stash show"), "{:?}", patterns(dash));
+    // A substitution on the joined line still reaches its rules.
+    let joined = "cat <<E\nfoo \\\n$(git stash show)\nE\n";
+    assert!(reaches(joined, "git stash show"), "{:?}", patterns(joined));
+}
+
+#[test]
+fn backslash_newline_that_forms_a_substitution_fails_closed() {
+    // Bash joins a line ending in `$\` to the next one, forming
+    // `$(git stash show)` or `${x:-$(git stash show)}`; the grammar reads the
+    // two lines as text.
+    for command in [
+        "cat <<E\n$\\\n(git stash show)\nE\n",
+        "cat <<E\nx$\\\n{x:-$(git stash show)}\nE\n",
+    ] {
+        never_hidden(command);
+        assert!(
+            fails_closed(command),
+            "{command:?}: {:?}",
+            patterns(command)
+        );
+    }
+    for command in [
+        "cat <<E\n${x:-\\\n$(git stash show)}\nE\n",
+        "cat <<E\n$(true; \\\ngit stash show)\nE\n",
     ] {
         never_hidden(command);
     }
