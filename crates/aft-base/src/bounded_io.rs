@@ -180,6 +180,13 @@ impl Budget {
         budget.deadline = budget.deadline.min(deadline);
         budget
     }
+    pub(crate) fn deadline_before_reply(&self, margin: Duration) -> Instant {
+        if self.reply_margin_kept {
+            self.deadline
+        } else {
+            self.deadline.checked_sub(margin).unwrap_or(self.deadline)
+        }
+    }
     pub fn after(duration: Duration) -> Self {
         Self {
             id: NEXT_BUDGET.fetch_add(1, Ordering::Relaxed),
@@ -942,11 +949,8 @@ pub fn keep_reply_margin(margin: Duration) {
     CURRENT.with(|current| {
         if let Some(budget) = current.borrow_mut().as_mut() {
             if !budget.reply_margin_kept {
+                budget.deadline = budget.deadline_before_reply(margin);
                 budget.reply_margin_kept = true;
-                budget.deadline = budget
-                    .deadline
-                    .checked_sub(margin)
-                    .unwrap_or(budget.deadline);
             }
         }
     });

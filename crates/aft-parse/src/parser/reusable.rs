@@ -145,11 +145,14 @@ pub fn parse_source_with_parser_deadline(
             };
             #[cfg(any(test, feature = "test-support"))]
             parser.note_parse();
-            let result = if let Some(deadline) = deadline {
-                let start = std::time::Instant::now();
+            let result = if let Some(limit) = deadline {
+                super::parse_deadline::check_work_deadline()?;
+                let deadline = std::time::Instant::now() + limit;
+                let deadline = aft_base::work_deadline::current()
+                    .map_or(deadline, |work_deadline| work_deadline.min(deadline));
                 let mut expired = false;
                 let mut progress = |_: &tree_sitter::ParseState| {
-                    if start.elapsed() >= deadline {
+                    if std::time::Instant::now() >= deadline {
                         expired = true;
                         std::ops::ControlFlow::Break(())
                     } else {
@@ -162,6 +165,7 @@ pub fn parse_source_with_parser_deadline(
                     None,
                     Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
                 );
+                super::parse_deadline::check_work_deadline()?;
                 // A cancelled parser retains partial native state. Discard it rather
                 // than resuming that state on the next unrelated header.
                 if expired {

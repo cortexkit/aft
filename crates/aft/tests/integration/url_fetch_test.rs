@@ -702,6 +702,8 @@ fn html_url_is_converted_to_markdown_before_cache_and_zoom_heading_is_clean() {
     .unwrap();
     assert_eq!(meta["extension"], ".md");
     assert_eq!(meta["contentType"], "text/markdown; charset=utf-8");
+    assert_eq!(meta["responseContentType"], "text/html; charset=utf-8");
+    assert_eq!(meta["html_converted"], true);
 
     assert!(aft.shutdown().success());
 }
@@ -1719,9 +1721,10 @@ export class Agent { run() {} }
         "should not be markdown heading outline: {text}"
     );
     assert!(
-        cache_content_path_for_url(storage.path(), &url, ".mjs").exists(),
-        "mjs URL should cache with .mjs extension"
+        cache_content_path_for_url(storage.path(), &url, ".js").exists(),
+        "explicit JavaScript media type should select the .js cache extension"
     );
+    assert!(!cache_content_path_for_url(storage.path(), &url, ".mjs").exists());
     assert!(aft.shutdown().success());
 }
 

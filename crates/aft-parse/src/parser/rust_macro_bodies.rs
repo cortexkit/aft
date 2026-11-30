@@ -1,4 +1,6 @@
-use super::{grammar_for, LangId, Node, Parser, RefCell, Tree};
+use std::path::Path;
+
+use super::{grammar_for, parse_with_parser, LangId, Node, Parser, RefCell, Tree};
 
 thread_local! {
     // Macro bodies are parsed with included ranges; keeping that parser apart
@@ -48,7 +50,9 @@ pub(super) fn parse_rust_macro_body(source: &str, body: tree_sitter::Range) -> O
         }
         let parser = slot.as_mut()?;
         parser.set_included_ranges(&[body]).ok()?;
-        let tree = parser.parse(source, None)?;
+        #[cfg(any(test, feature = "test-support"))]
+        parser.note_parse();
+        let tree = parse_with_parser(parser, Path::new(""), source, LangId::Rust, None).ok()?;
         if tree.root_node().has_error() {
             return None;
         }
