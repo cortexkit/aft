@@ -123,7 +123,7 @@ pub fn inspect_retrying_cold_deadline(
 pub fn poll_inspect_until(
     mut inspect: impl FnMut() -> serde_json::Value,
     expectation: &str,
-    ready: impl Fn(&serde_json::Value) -> bool,
+    mut ready: impl FnMut(&serde_json::Value) -> bool,
 ) -> serde_json::Value {
     use std::time::{Duration, Instant};
 
