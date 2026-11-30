@@ -12592,6 +12592,9 @@ pub(crate) mod test_support {
         .expect("navigation request")
     }
 
+    // Bounds a stuck setup without measuring executor or detached worker scheduling speed.
+    const DEFERRED_NAVIGATION_SETUP_WATCHDOG: Duration = Duration::from_secs(30);
+
     fn submit_deferred_navigation_setup(
         executor: &Arc<Executor>,
         root: &ProjectRootId,
@@ -12599,6 +12602,8 @@ pub(crate) mod test_support {
         source: &Path,
         request_id: &str,
     ) -> (PendingResponse, JobCancellation) {
+        use crate::commands::lsp_navigation::handle_lsp_navigation_deferred_with_reply_deadline;
+
         let (pending_tx, pending_rx) = std::sync::mpsc::sync_channel(1);
         let request = navigation_request(request_id, source);
         let navigation_ctx = Arc::clone(ctx);
@@ -12607,24 +12612,25 @@ pub(crate) mod test_support {
             Lane::SerialLspStatus,
             request_id.to_string(),
             Box::new(move |_| {
-                let DispatchOutcome::Deferred(pending) = crate::commands::lsp_navigation::
-                    handle_lsp_navigation_deferred_with_reply_deadline(
-                        &request,
-                        navigation_ctx,
-                        true,
-                        None,
-                    )
-                else {
-                    panic!("cold navigation setup must defer")
+                let pending = match handle_lsp_navigation_deferred_with_reply_deadline(
+                    &request,
+                    navigation_ctx,
+                    true,
+                    None,
+                ) {
+                    DispatchOutcome::Deferred(pending) => pending,
+                    DispatchOutcome::Immediate(response) => {
+                        panic!("cold navigation setup must defer, got Immediate({response:?})")
+                    }
                 };
                 pending_tx.send(pending).expect("send pending navigation");
                 Response::success("navigation-setup", json!({}))
             }),
         );
         let pending = pending_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_NAVIGATION_SETUP_WATCHDOG)
             .expect("navigation setup leaves the executor lane");
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + DEFERRED_NAVIGATION_SETUP_WATCHDOG;
         while !executor.actor_is_idle(root) {
             assert!(
                 Instant::now() < deadline,
@@ -14117,13 +14123,14 @@ pub(crate) mod test_support {
     fn module_drain_answers_deferred_inspect_and_navigation_with_terminals() {
         let _inspect_serial = crate::tools_test_support::deferred_inspect_test_lock();
         let _navigation_serial = crate::tools_test_support::deferred_navigation_test_lock();
-        let executor = Arc::new(Executor::new());
         let (inspect_dir, inspect_root) = test_root("drain-deferred-inspect");
         std::fs::write(inspect_dir.path().join("README.md"), "# Fixture\n").expect("fixture");
         let inspect_ctx = inspect_context(inspect_dir.path());
-        executor.register_actor(inspect_root.clone(), Arc::clone(&inspect_ctx));
         let (navigation_dir, navigation_root) = test_root("drain-deferred-navigation");
         let (navigation_ctx, source) = cold_navigation_context(navigation_dir.path());
+        // On unwind, drop the executor and join its workers before removing the fixture files.
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(inspect_root.clone(), Arc::clone(&inspect_ctx));
         executor.register_actor(navigation_root.clone(), Arc::clone(&navigation_ctx));
 
         let (inspect_started_rx, _inspect_release) =
@@ -14147,7 +14154,7 @@ pub(crate) mod test_support {
             "subc-navigation-drain",
         );
         navigation_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_NAVIGATION_SETUP_WATCHDOG)
             .expect("detached navigation reaches its gate");
 
         let route = RouteChannel {
