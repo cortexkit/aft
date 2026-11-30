@@ -1373,19 +1373,26 @@ impl<'f> WriteSession<'f> {
             checkouts.into_values().collect(),
         );
         let path = layout.manifest(generation);
+        // Readers only discover final names. A writer interrupted before the
+        // rename leaves its temp for the next writer's normal tmp/ sweep.
+        let temporary = layout.tmp_dir().join("manifest");
         record::write(
-            &path,
+            &temporary,
             Kind::Manifest,
             self.family.id,
             generation.get(),
             &manifest.encode(),
         )
-        .map_err(FamilyError::io(&path))?;
+        .map_err(FamilyError::io(&temporary))?;
+        crate::fs::rename_new(&temporary, &path).map_err(FamilyError::io(&path))?;
+        // The rename commits the generation, even if the subsequent sync
+        // fails. A reader may have already opened it.
         for state in &change.states {
             self.staged_states.remove(&(state.checkout, state.number));
         }
         self.base = manifest;
         self.next_generation = generation.next();
+        crate::fs::sync_parent(&path).map_err(FamilyError::io(&path))?;
         self.poisoned = false;
         Ok(generation)
     }
