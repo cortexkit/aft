@@ -1761,10 +1761,20 @@ impl VectorPlane {
     /// Whether the current text view still needs a fill for this plane's
     /// producer. Keep any new survey so the fill can reuse it if still current.
     pub(super) fn fill_waiting(&self) -> Result<bool, DataError> {
+        // Loading a new snapshot can need a lease file even before the
+        // model loads. A failure there must pause the fill as a write would.
+        self.checkout
+            .disk_write_if(|| self.survey_for_fill(), |_| false)
+    }
+
+    fn survey_for_fill(&self) -> Result<bool, DataError> {
         check_cancelled()?;
         let Some(view) = self.checkout.view() else {
             return Ok(false);
         };
+        #[cfg(test)]
+        crate::disk_full::inject_for_test(self.checkout.family_dir(), "vector survey")
+            .map_err(store_error)?;
         let loaded = self.load()?;
         {
             let cached = self.fill_queue.lock().expect("no panics while holding it");
@@ -2920,6 +2930,28 @@ mod tests {
         assert!(checkout.last_failure().is_some());
         space.set(Some(101));
         assert!(fill(&plane, &mut recorder, 100).segments_published > 0);
+        assert!(checkout.last_failure().is_none());
+    }
+
+    #[test]
+    fn disk_full_vector_survey_pauses_the_family_before_the_model_loads() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        project(root.path());
+        let checkout = bind(store.path(), root.path());
+        let plane = VectorPlane::new(Arc::clone(&checkout), producer(), 100);
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+        let full = crate::disk_full::fail_write_for_test(store.path(), "vector survey");
+        assert!(matches!(plane.fill_waiting(), Err(DataError::DiskFull)));
+        drop(full);
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+        space.set(Some(101));
+        assert!(plane.fill_waiting().unwrap());
+        assert!(
+            checkout.last_failure().is_some(),
+            "a survey is not a successful write"
+        );
+        assert!(fill(&plane, &mut Recorder::default(), 100).segments_published > 0);
         assert!(checkout.last_failure().is_none());
     }
 
