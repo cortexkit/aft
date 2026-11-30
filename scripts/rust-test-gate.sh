@@ -487,8 +487,11 @@ else
   }
 fi
 
-lib_archive_args=(--archive-file "${AFT_NEXTEST_ARCHIVE_FILE:-}")
-bin_archive_args=(--archive-file "${AFT_NEXTEST_ARCHIVE_BIN_FILE:-}")
+# An archive records the workspace path it was built in, and hosted runners do
+# not all check out on the same drive (Windows arm64 builds on D: and may test
+# on C:). Remap the workspace to this checkout so nextest finds the sources.
+lib_archive_args=(--archive-file "${AFT_NEXTEST_ARCHIVE_FILE:-}" --workspace-remap "$PWD")
+bin_archive_args=(--archive-file "${AFT_NEXTEST_ARCHIVE_BIN_FILE:-}" --workspace-remap "$PWD")
 if phase_enabled lib-shard \
   && [[ "$(uname)" == "Darwin" \
     && -n "${AFT_NEXTEST_ARCHIVE_FILE:-}" \
@@ -643,7 +646,7 @@ if phase_enabled nextest; then
     )
   elif [[ -n "${AFT_NEXTEST_ARCHIVE_FILE:-}" ]]; then
     nextest_label="cargo nextest run --archive-file $AFT_NEXTEST_ARCHIVE_FILE -E kind(test) - binary(=watcher_integration)"
-    nextest_args+=(--archive-file "$AFT_NEXTEST_ARCHIVE_FILE")
+    nextest_args+=(--archive-file "$AFT_NEXTEST_ARCHIVE_FILE" --workspace-remap "$PWD")
   else
     nextest_label="cargo nextest run --features wasm-grammars,test-hooks --workspace -E kind(test) - binary(=watcher_integration)"
     nextest_args+=(--workspace --features wasm-grammars,test-hooks)

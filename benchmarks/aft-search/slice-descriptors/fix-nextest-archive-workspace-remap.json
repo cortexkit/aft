@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "CI script only: scripts/rust-test-gate.sh passes --workspace-remap \"$PWD\" when nextest runs straight from an archive, because the Windows arm64 archive job checks out on D: while its test jobs may check out on C:. No search code or ranking input changes."
+}
