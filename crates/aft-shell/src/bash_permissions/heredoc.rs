@@ -528,14 +528,20 @@ fn masked_source(source: &str, tree: &Tree) -> Option<String> {
 /// no unclosed quote and no trailing backslash. Substitutions (`$(`, `$[`,
 /// backticks, `<(`, `>(`), `$'…'` quoting and any `${…}` other than
 /// `${NAME}` are refused outright rather than parsed, so the quote tracking
-/// here stays exact.
+/// here stays exact. An unquoted `#` after a space or tab starts a comment
+/// that runs to the newline, so quotes inside it do not count.
 fn line_rest_closes(rest: &str) -> bool {
     let bytes = rest.as_bytes();
     let mut quote: Option<u8> = None;
+    // Whether the previous byte was an unquoted, unescaped space or tab, so
+    // the current byte starts a word.
+    let mut word_start = false;
     let mut at = 0;
     while at < bytes.len() {
         let byte = bytes[at];
         let next = bytes.get(at + 1).copied();
+        let starts_word = word_start;
+        word_start = quote.is_none() && matches!(byte, b' ' | b'\t');
         match (quote, byte) {
             (Some(b'\''), b'\'') => quote = None,
             (Some(b'\''), _) => {}
@@ -565,6 +571,7 @@ fn line_rest_closes(rest: &str) -> bool {
             (Some(b'"'), b'"') => quote = None,
             (Some(_), _) => {}
             (None, b'<' | b'>') if next == Some(b'(') => return false,
+            (None, b'#') if starts_word => return true,
             (None, b'\'' | b'"') => quote = Some(byte),
             (None, _) => {}
         }
