@@ -62,6 +62,9 @@ fn replies(event: &str, status: &str, workflow: Result<&'static str, &'static st
 }
 
 /// The shape GitHub returns today for a fork run held for approval.
+// Only the non-Windows tests use it: Windows refuses fork-run approval
+// before any read.
+#[cfg(not(windows))]
 fn completed_replies(conclusion: &str, workflow: Result<&'static str, &'static str>) -> Replies {
     let mut replies = replies("pull_request", "completed", workflow);
     replies.run["conclusion"] = json!(conclusion);
