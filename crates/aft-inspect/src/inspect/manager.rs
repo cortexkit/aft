@@ -83,6 +83,7 @@ struct InFlightRegistration {
     // a replacement registered under the same key.
     identity: Arc<()>,
     waiters: Vec<Waiter>,
+    cancelling: bool,
 }
 
 impl InFlightRegistration {
@@ -90,6 +91,7 @@ impl InFlightRegistration {
         Self {
             identity: Arc::new(()),
             waiters,
+            cancelling: false,
         }
     }
 }
@@ -1368,19 +1370,28 @@ impl InspectManager {
         let wait_snapshot = snapshot.clone();
         match self.enqueue_with_waiter(
             snapshot,
-            category,
             caller_scope.clone(),
             key.clone(),
             waiter_tx,
             callgraph_snapshot,
+            deadline,
         ) {
-            Ok(()) => self.wait_for_outcome(
+            Ok(true) => self.wait_for_outcome(
                 key,
                 caller_scope,
                 cache,
                 waiter_rx,
                 wait_snapshot,
                 deadline,
+                wait_started,
+                wait_budget,
+            ),
+            Ok(false) => self.timeout_outcome(
+                &key,
+                &caller_scope,
+                &cache,
+                &wait_snapshot,
+                PendingWaitCause::DeadlineElapsed,
                 wait_started,
                 wait_budget,
             ),
@@ -2312,8 +2323,8 @@ impl InspectManager {
         let cancellation = crate::executor::current_job_cancellation().map(|token| token.fresh());
         pool.spawn_fifo(move || {
             let _cancellation = cancellation.map(crate::executor::install_job_cancellation);
-            let _callers = shared_flight::enter(&manager, job.key.clone());
-            let _flight = manager.tier2_flight_exit_guard(job.key.clone());
+            let flight = manager.tier2_flight_exit_guard(job.key.clone());
+            let _callers = shared_flight::enter(&manager, job.key.clone(), flight.identity.clone());
             let result = manager.tier2_run_with_reuse_job_result_catching(job, options, None);
             manager.route_tier2_reuse_completion(result);
         });
@@ -3472,50 +3483,6 @@ impl InspectManager {
             },
             aggregate,
         })
-    }
-
-    fn enqueue_with_waiter(
-        &self,
-        snapshot: InspectSnapshot,
-        category: InspectCategory,
-        caller_scope: JobScope,
-        key: JobKey,
-        waiter_tx: WaiterTx,
-        callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
-    ) -> Result<(), String> {
-        let mut in_flight = self
-            .in_flight
-            .lock()
-            .map_err(|_| "inspect in-flight map lock poisoned".to_string())?;
-        if let Some(registration) = in_flight.get_mut(&key) {
-            registration.waiters.push(Waiter::new(waiter_tx));
-            return Ok(());
-        }
-
-        in_flight.insert(
-            key.clone(),
-            InFlightRegistration::new(vec![Waiter::new(waiter_tx)]),
-        );
-        drop(in_flight);
-        self.record_flight_start(&key);
-
-        if let Err(message) = self.enqueue_new_job(
-            snapshot,
-            category,
-            caller_scope,
-            key.clone(),
-            callgraph_snapshot,
-        ) {
-            let outcome = JobOutcome::Failed {
-                message: message.clone(),
-            };
-            if let Some(waiters) = self.take_waiters(&key, None) {
-                Self::deliver_waiters(waiters, outcome);
-            }
-            self.clear_builder_state(&key);
-            return Ok(());
-        }
-        Ok(())
     }
 
     fn enqueue_without_waiter(
@@ -6439,11 +6406,11 @@ mod guard_tests {
         manager
             .enqueue_with_waiter(
                 snapshot.clone(),
-                InspectCategory::Metrics,
                 scope.clone(),
                 key.clone(),
                 waiter_tx,
                 None,
+                Instant::now() + Duration::from_secs(5),
             )
             .expect("enqueue metrics scan");
 
@@ -10433,10 +10400,14 @@ mod shared_flight_cancellation_tests {
         drop(flight.held_slot);
     }
 
-    #[test]
-    fn a_caller_arriving_after_the_cancellation_decision_gets_a_new_flight() {
-        let (_dir, manager, snapshot) = fixture();
-        manager.set_cold_build_limiter(test_limiter(1));
+    fn cancelled_unpublished_flight<'a>(
+        manager: &'a Arc<InspectManager>,
+        snapshot: &InspectSnapshot,
+    ) -> (
+        Tier2FlightExitGuard<'a>,
+        InspectResult,
+        Receiver<JobOutcome>,
+    ) {
         let category = InspectCategory::Duplicates;
         let job = manager.tier2_reuse_job(snapshot.clone(), category, None);
         let key = job.key.clone();
@@ -10450,11 +10421,11 @@ mod shared_flight_cancellation_tests {
         }
         // Run the first worker without routing its result yet. This leaves an
         // interval after the cancellation decision but before publication.
-        let _exit = manager.tier2_flight_exit_guard(key.clone());
+        let exit = manager.tier2_flight_exit_guard(key.clone());
         starter_cancellation.request_cancel();
         let stopped = {
             let _cancellation = install_job_cancellation(starter_cancellation.fresh());
-            let _callers = shared_flight::enter(&manager, key);
+            let _callers = shared_flight::enter(manager, key, exit.identity.clone());
             manager.tier2_run_with_reuse_job_result_catching(
                 job,
                 Tier2ReuseOptions::default(),
@@ -10462,9 +10433,16 @@ mod shared_flight_cancellation_tests {
             )
         };
         assert!(
-            stopped.outcome.is_err(),
-            "the first flight stops before publication"
+            matches!(&stopped.outcome, Err(message) if message == "tier2 pass cancelled before incremental scan")
         );
+        (exit, stopped, starter_rx)
+    }
+
+    #[test]
+    fn a_caller_arriving_after_the_cancellation_decision_gets_a_new_flight() {
+        let (_dir, manager, snapshot) = fixture();
+        manager.set_cold_build_limiter(test_limiter(1));
+        let (_exit, stopped, starter_rx) = cancelled_unpublished_flight(&manager, &snapshot);
 
         let (attempt_tx, attempt_rx) = bounded(1);
         let (joined_tx, joined_rx) = bounded(1);
@@ -10472,7 +10450,11 @@ mod shared_flight_cancellation_tests {
         std::thread::spawn(move || {
             REGISTRATION_ATTEMPT.with(|attempt| attempt.set(Some(attempt_tx)));
             let scope = JobScope::for_project(snapshot.project_root.clone());
-            let outcome = joined_manager.tier2_run_with_reuse_blocking(snapshot, category, scope);
+            let outcome = joined_manager.tier2_run_with_reuse_blocking(
+                snapshot,
+                InspectCategory::Duplicates,
+                scope,
+            );
             let _ = joined_tx.send(outcome);
         });
         attempt_rx
@@ -10489,5 +10471,30 @@ mod shared_flight_cancellation_tests {
             .expect("the new flight completes");
         assert!(matches!(joined, JobOutcome::Fresh { .. }), "{joined:?}");
         assert_eq!(manager.reuse_completion_count(), 2);
+    }
+
+    #[test]
+    fn a_deadline_bounded_caller_does_not_join_a_cancelling_flight() {
+        let (_dir, manager, snapshot) = fixture();
+        let (_exit, stopped, _starter_rx) = cancelled_unpublished_flight(&manager, &snapshot);
+        let scope = JobScope::for_project(snapshot.project_root.clone());
+        let outcome = manager.submit_category_until(
+            snapshot,
+            InspectCategory::Duplicates,
+            scope,
+            Instant::now(),
+        );
+        assert!(
+            matches!(&outcome, JobOutcome::Pending { in_flight: true, wait: Some(wait) }
+            if matches!(wait.cause, PendingWaitCause::DeadlineElapsed)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            manager.in_flight.lock().unwrap()[&stopped.key]
+                .waiters
+                .len(),
+            1
+        );
+        manager.route_tier2_reuse_completion(stopped);
     }
 }
