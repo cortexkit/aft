@@ -8,7 +8,10 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use super::{builder_failure_terminal, callgraph_unavailable_payload, InspectManager, Waiter};
+use super::{
+    builder_failure_terminal, callgraph_unavailable_payload, InFlightRegistration, InspectManager,
+    Waiter, WaiterTx,
+};
 use crate::executor::JobCancellation;
 use crate::inspect::job::{JobKey, JobOutcome};
 
@@ -31,6 +34,32 @@ impl Waiter {
 }
 
 impl InspectManager {
+    pub(super) fn register_tier2_reuse_waiter(
+        &self,
+        key: &JobKey,
+        waiter_tx: WaiterTx,
+    ) -> Result<bool, String> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .map_err(|_| "inspect in-flight map lock poisoned".to_string())?;
+        #[cfg(test)]
+        super::shared_flight_cancellation_tests::notify_registration_attempt();
+        if let Some(registration) = in_flight.get_mut(key) {
+            registration.waiters.push(Waiter::new(waiter_tx));
+            self.in_flight_changed.notify_all();
+            return Ok(false);
+        }
+
+        in_flight.insert(
+            key.clone(),
+            InFlightRegistration::new(vec![Waiter::new(waiter_tx)]),
+        );
+        drop(in_flight);
+        self.record_flight_start(key);
+        Ok(true)
+    }
+
     fn flight_callers_cancelled(&self, key: &JobKey) -> bool {
         let tokens = self.in_flight.lock().ok().and_then(|in_flight| {
             in_flight.get(key).map(|registration| {
