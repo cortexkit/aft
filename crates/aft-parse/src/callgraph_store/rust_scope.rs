@@ -698,7 +698,7 @@ fn resolve(
         if local.conditional {
             return Err(());
         }
-        let visible_to_readers = |visibility| {
+        let visible_to_readers = |visibility: &str| {
             visible(visibility, &location.segments, &reader)
                 && original.map_or(visibility == "pub", |reader| {
                     visible(visibility, &location.segments, reader)
