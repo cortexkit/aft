@@ -1482,11 +1482,17 @@ impl LspClient {
                     Ok(Some(ServerMessage::Notification { method, params })) => {
                         let receive_order = reader_writer.note_received();
                         #[cfg(feature = "test-hooks")]
-                        if reader_kind == ServerKind::Rust && method == "$/progress" {
-                            super::completed_rust_check::trace::progress_received(
+                        if reader_kind == ServerKind::Rust
+                            && matches!(
+                                method.as_str(),
+                                "$/progress" | "textDocument/publishDiagnostics"
+                            )
+                        {
+                            super::completed_rust_check::trace::notification_received(
                                 &reader_root,
                                 child_pid,
                                 receive_order,
+                                &method,
                                 params.as_ref(),
                             );
                         }

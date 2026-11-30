@@ -3288,6 +3288,9 @@ fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyze
     // before the pending save. Readiness must not depend on the rustc error.
     wait_for_rust_check_end(&ctx, &user, clean_check, &trace);
     let after = lsp_diagnostics_for(&ctx, "diag-after-removal", &user);
+    if std::env::var_os("AFT_TEST_DIAG").is_some() {
+        eprintln!("Rust check timeline:\n{trace}Diagnostics after write: {after:#}");
+    }
     let compiler_error = after["diagnostics"]
         .as_array()
         .into_iter()

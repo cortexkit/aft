@@ -62,13 +62,32 @@ impl Drop for CompletedRustCheckTrace {
     }
 }
 
-pub(crate) fn progress_received(
+pub(crate) fn notification_received(
     root: &Path,
     pid: u32,
     order: u64,
+    method: &str,
     params: Option<&serde_json::Value>,
 ) {
     let Some(params) = params else { return };
+    if method == "textDocument/publishDiagnostics" {
+        let diagnostics = params
+            .get("diagnostics")
+            .and_then(serde_json::Value::as_array);
+        let rustc = diagnostics
+            .into_iter()
+            .flatten()
+            .filter(|row| row["source"] == "rustc")
+            .count();
+        record(root, format_args!(
+            "reader pid={pid} order={order} publishDiagnostics uri={:?} version={:?} diagnostics={} rustc={rustc}",
+            params.get("uri"), params.get("version"), diagnostics.map_or(0, Vec::len),
+        ));
+        return;
+    }
+    if method != "$/progress" {
+        return;
+    }
     let Some(kind @ ("begin" | "end")) = params.pointer("/value/kind").and_then(|v| v.as_str())
     else {
         return;
