@@ -1357,22 +1357,26 @@ pub(crate) fn main() -> io::Result<()> {
                         std::process::exit(1);
                     }
 
-                    let cancel_pull = pull_cancel_mode.as_deref() == Some("always")
+                    let cancel_with_pending_check =
+                        pull_cancel_mode.as_deref() == Some("always-with-pending-check");
+                    let cancel_pull = cancel_with_pending_check
+                        || pull_cancel_mode.as_deref() == Some("always")
                         || (pull_cancel_mode.as_deref() == Some("once") && !pull_cancelled_once);
                     if cancel_pull {
+                        let check_stays_pending = cancel_with_pending_check && pull_cancelled_once;
                         pull_cancelled_once = true;
-                        write_json_message(
-                            &mut writer,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": {
-                                    "code": -32802,
-                                    "message": "server cancelled the request",
-                                    "data": { "retriggerRequest": true }
-                                }
-                            }),
-                        )?;
+                        let cancellation = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32802,
+                                "message": "server cancelled the request",
+                                "data": { "retriggerRequest": true }
+                            }
+                        });
+                        if !cancel_with_pending_check {
+                            write_json_message(&mut writer, &cancellation)?;
+                        }
                         let uri = document_uri(&params);
                         let version = uri
                             .as_str()
@@ -1380,13 +1384,20 @@ pub(crate) fn main() -> io::Result<()> {
                             .map(|(_, version)| version.clone())
                             .unwrap_or(Value::Null);
                         write_flycheck_progress(&mut writer, "begin")?;
-                        write_publish_diagnostics_versioned(
-                            &mut writer,
-                            uri,
-                            json!([fake_compile_error()]),
-                            version,
-                        )?;
-                        write_flycheck_progress(&mut writer, "end")?;
+                        if !check_stays_pending {
+                            write_publish_diagnostics_versioned(
+                                &mut writer,
+                                uri,
+                                json!([fake_compile_error()]),
+                                version,
+                            )?;
+                            write_flycheck_progress(&mut writer, "end")?;
+                        }
+                        if cancel_with_pending_check {
+                            // Queue progress before answering so the client sees the first
+                            // check finish and the retry's check stay in flight.
+                            write_json_message(&mut writer, &cancellation)?;
+                        }
                     } else if force_method_not_found || force_invalid_params {
                         let (code, message) = if force_method_not_found {
                             (-32601, "fake-lsp: pull method not found")

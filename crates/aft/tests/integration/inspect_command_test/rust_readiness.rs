@@ -231,3 +231,81 @@ fn cancelled_rust_check_is_never_saved() {
 fn failed_rust_check_is_never_saved() {
     assert_unsuccessful_rust_check_is_not_persisted(END_MESSAGE, "failed");
 }
+
+#[test]
+fn scoped_rust_inspect_does_not_certify_a_cancelled_pull_with_a_saved_compiler_check() {
+    let (temp, root, _) = single_crate_fixture("cancelled-pull-saved-check");
+    let storage = temp.path().join("storage");
+    write_file(
+        &root,
+        "Cargo.lock",
+        "version = 4\n[[package]]\nname = \"cancelled-pull-saved-check\"\nversion = \"0.1.0\"\n",
+    );
+    // Compiler proof rejects inputs written within two seconds of check start
+    // to allow for coarse filesystem timestamps.
+    thread::sleep(Duration::from_secs(2));
+    crate::helpers::disable_in_process_file_watcher();
+    let ctx = AppContext::new(
+        Box::new(TreeSitterProvider::new()),
+        Config {
+            storage_dir: Some(storage.clone()),
+            ..Config::default()
+        },
+    )
+    .with_test_checkpoint_store();
+    ctx.isolate_cold_build_limiter_for_test(2);
+    let configured = handle_configure(
+        &request(json!({
+            "id": "configure", "command": "configure", "project_root": root,
+            "storage_dir": storage, "harness": "opencode",
+            "config": crate::helpers::user_config(json!({
+                "indexes": { "trigram": false, "semantic": false }
+            }))
+        })),
+        &ctx,
+    );
+    assert!(configured.success, "{configured:?}");
+    configure_fake_rust_lsp(&ctx);
+    let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
+    {
+        let mut lsp = ctx.lsp();
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_PULL_CANCEL", "always-with-pending-check");
+    }
+
+    let response = scoped_diagnostics_inspect(&ctx, "cancelled-pull-saved-check", "src/lib.rs");
+    assert!(
+        response["text"]
+            .as_str()
+            .unwrap()
+            .contains("from the last completed check"),
+        "the compiler check must be saved before the cancelled retry: {response:#}\n{trace}"
+    );
+    let diagnostics = &response["summary"]["diagnostics"];
+    assert_eq!(diagnostics["coverage"]["files"], 1, "{response:#}");
+    assert_eq!(diagnostics["coverage"]["examined"], 1, "{response:#}");
+    assert_eq!(diagnostics["coverage"]["authoritative"], 0, "{response:#}");
+    assert_eq!(diagnostics["complete"], false, "{response:#}");
+    assert!(
+        uncovered_files(&response).iter().any(|(file, reason)| {
+            file == "src/lib.rs" && reason.contains("server cancelled the request")
+        }),
+        "the compiler result must not mask the native pull failure: {response:#}"
+    );
+    assert!(
+        response["details"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| {
+                item["file"] == "src/lib.rs"
+                    && item["source"] == "rustc"
+                    && item["message"]
+                        .as_str()
+                        .is_some_and(|message| message.starts_with("fake compile error"))
+                    && item["complete"] == false
+            }),
+        "the compiler result must remain visible without certifying the file: {response:#}"
+    );
+}
