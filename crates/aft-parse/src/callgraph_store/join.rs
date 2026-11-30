@@ -1402,6 +1402,9 @@ pub(super) fn resolve_dispatch_type_names<I: super::ResolverIndex>(
             .unwrap_or_else(|| vec![None]);
         let mut bindings = BTreeSet::new();
         let mut incomplete = false;
+        let mut exact_bindings = BTreeSet::new();
+        let mut exact_incomplete = false;
+        let mut scope_used = false;
         for site in sites {
             let raw = super::RawRef {
                 ref_id: String::new(),
@@ -1432,19 +1435,32 @@ pub(super) fn resolve_dispatch_type_names<I: super::ResolverIndex>(
                     &name,
                     data,
                     &raw,
-                    legacy,
+                    legacy.clone(),
                 )
             } else {
-                legacy
+                legacy.clone()
             };
-            if let Some((target_file, symbol)) = binding {
-                bindings.insert((target_file, symbol));
+            // A proven explicit shadow can replace a legacy binding. A new
+            // glob proof cannot feed the legacy approximate dispatch rules.
+            if legacy.is_some() {
+                bindings.extend(binding.iter().cloned());
             } else {
                 incomplete = true;
+            }
+            scope_used |= legacy.is_none() && binding.is_some();
+            if let Some(binding) = binding {
+                exact_bindings.insert(binding);
+            } else {
+                exact_incomplete = true;
             }
         }
         if !incomplete && bindings.len() == 1 {
             targets.insert(name, bindings.into_iter().next().unwrap());
+        } else if scope_used && !exact_incomplete && exact_bindings.len() == 1 {
+            targets.insert(
+                dispatch::rust_scope_type_key(&name),
+                exact_bindings.into_iter().next().unwrap(),
+            );
         }
     }
     targets

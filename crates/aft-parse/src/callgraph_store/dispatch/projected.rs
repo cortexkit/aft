@@ -179,7 +179,11 @@ impl FileRecord {
     pub fn projected_type(&self, name: &str) -> Recorded<'_, ProjectedType> {
         match self.projections.get(name) {
             Some(found) => Recorded::Found(found),
-            None if self.complete_names && !name.starts_with('@') => Recorded::NotProjectable,
+            None if name.starts_with(super::RUST_SCOPE_TYPE_PREFIX)
+                || (self.complete_names && !name.starts_with('@')) =>
+            {
+                Recorded::NotProjectable
+            }
             None => Recorded::Missing,
         }
     }
@@ -917,6 +921,12 @@ impl<'a> Resolver<'a> {
                 project(&name);
             }
             complete_names = true;
+        } else if language == "rust" {
+            for name in
+                type_target_names.filter(|name| name.starts_with(super::RUST_SCOPE_TYPE_PREFIX))
+            {
+                project(name);
+            }
         }
         let resolvable_name_projections = inserted.get() - before;
         associated_ordinals.sort_unstable();

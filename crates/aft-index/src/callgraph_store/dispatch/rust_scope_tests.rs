@@ -360,3 +360,66 @@ fn rust_unproven_macros_do_not_declare_types_through_callers_adapter() {
         assert_no_caller(&checkout, callee, caller);
     }
 }
+
+#[test]
+fn rust_function_local_named_type_still_resolves_inside_closure() {
+    let caller = "src/lib.rs";
+    let callee = "src/heap.rs";
+    let (_root, _store, checkout) = fixture(&[
+        (
+            caller,
+            "mod heap; #[cfg(test)] mod tests {
+            use super::*;
+            #[test] fn check() {
+                use crate::heap::{HeapBytes, Seen};
+                let retained = |current: &u8| {
+                    let mut seen = Seen::new();
+                    current.heap_bytes(&mut seen)
+                };
+                assert_eq!(retained(&0), 1);
+            }
+        }",
+        ),
+        (
+            callee,
+            "pub struct Seen; impl Seen { pub fn new() -> Self { Self } }
+            pub trait HeapBytes { fn heap_bytes(&self, seen: &mut Seen) -> usize; }
+            impl HeapBytes for u8 { fn heap_bytes(&self, _: &mut Seen) -> usize { 1 } }",
+        ),
+    ]);
+    let result = callers_named(&checkout, callee, "Seen::new");
+    assert_eq!(result.total_callers, 1, "{result:?}");
+    assert_path(
+        checkout.view().unwrap().root(),
+        &result.callers[0].file,
+        caller,
+    );
+    assert_eq!(result.callers[0].callers[0].symbol, "tests::check");
+}
+
+#[test]
+fn rust_scope_proofs_do_not_admit_unrelated_static_or_instance_methods() {
+    let caller = "src/outer/leaf.rs";
+    let fake = "src/outer/fakes.rs";
+    let (_root, _store, checkout) = fixture(&[
+        ("src/lib.rs", "mod outer;
+            pub(crate) struct Real; impl Real { pub fn card(&self, _: usize) {} pub fn land(&self, _: usize) {} }
+            pub(crate) trait Transport { fn send(&self); }"),
+        ("src/outer.rs", "use super::*; mod leaf; #[cfg(test)] mod fakes;"),
+        (caller, "use super::*; fn tick(receiver: Real) { receiver.card(1); receiver.land(1); }"),
+        (fake, "use super::*;
+            struct Fake; impl Transport for Fake { fn send(&self) {} }
+            impl Fake { fn card(_: &str) -> Self { Self } fn land(&mut self, _: &str) {} }"),
+    ]);
+    for member in ["card", "land"] {
+        let right = callers_named(&checkout, "src/lib.rs", &format!("Real::{member}"));
+        assert_eq!(right.total_callers, 1, "{right:?}");
+        assert_path(
+            checkout.view().unwrap().root(),
+            &right.callers[0].file,
+            caller,
+        );
+        let wrong = callers_named(&checkout, fake, &format!("Fake::{member}"));
+        assert_eq!(wrong.total_callers, 0, "{wrong:?}");
+    }
+}
