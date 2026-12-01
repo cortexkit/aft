@@ -3524,10 +3524,9 @@ impl BgTaskRegistry {
         let mut fallback = None;
         let mut hinted: Option<HintedRetry> = None;
         if remote.accepted && !platform_acknowledged(&remote) {
-            if let Some(job_id) = remote.job_id {
-                let _ = client.cancel_job(job_id).await;
-            }
-            return Err("remote outcome unknown: Windows platform was not acknowledged; cancel requested; result not trusted".into());
+            return self
+                .cancel_unacknowledged_platform(&task, client, None)
+                .await;
         }
         let stream = active.stream.insert(if resume_submission {
             let refusal = remote
@@ -3769,20 +3768,15 @@ impl BgTaskRegistry {
             // Old runners may ignore the platform field even when discovery
             // advertises it. Require the acceptance to acknowledge Windows.
             let platform_ok = if remote.requested_platform == Some(Platform::Windows) {
-                let (accepted, acknowledged, job_id) = {
+                let (accepted, acknowledged) = {
                     let state = task.state.lock().map_err(|_| "task lock poisoned")?;
                     let current = state.metadata.remote.as_ref().unwrap();
-                    (
-                        current.accepted,
-                        platform_acknowledged(current),
-                        current.job_id,
-                    )
+                    (current.accepted, platform_acknowledged(current))
                 };
                 if accepted && !acknowledged {
-                    if let Some(job_id) = job_id {
-                        let _ = client.cancel_job(job_id).await;
-                    }
-                    return Err("remote outcome unknown: Windows platform was not acknowledged; cancel requested; result not trusted".into());
+                    return self
+                        .cancel_unacknowledged_platform(&task, client, Some(stream))
+                        .await;
                 }
                 acknowledged
             } else {
@@ -4595,7 +4589,6 @@ impl BgTaskRegistry {
         let unknown = matches!(&finish, RemoteFinish::Runner(Verdict::OutcomeUnknown));
         let kill_unconfirmed = matches!(&finish, RemoteFinish::KillUnconfirmed(_));
         let cancel_owed = kill_unconfirmed || matches!(&finish, RemoteFinish::AdmissionUnconfirmed);
-        let (status, code, mut reason) = finish.outcome(error);
         let (session_id, job_id, status_label, late_proof) = {
             let mut db = DeferredDbWrites::new(self, task);
             let Ok(mut state) = task.state.lock() else {
@@ -4606,6 +4599,7 @@ impl BgTaskRegistry {
             if state.metadata.is_terminal() && !late_proof {
                 return;
             }
+            let (status, code, mut reason) = finish.outcome(error, &mut state.metadata);
             if let Some(remote) = state.metadata.remote.as_mut() {
                 runon_capture::store_warning(task, remote);
                 if cancel_owed {

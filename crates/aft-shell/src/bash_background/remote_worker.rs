@@ -108,6 +108,7 @@ pub(super) async fn run_diagnosed(
 
 pub(super) enum RemoteFinish {
     Runner(Verdict),
+    NeverStarted(TerminalRecord),
     AdmissionExpired,
     AdmissionUnconfirmed,
     KillUnconfirmed(source_cancel::KillDeadline),
@@ -117,9 +118,27 @@ impl RemoteFinish {
     pub(super) fn outcome(
         self,
         error: Option<String>,
+        metadata: &mut PersistedTask,
     ) -> (BgTaskStatus, Option<i64>, Option<String>) {
         match self {
             Self::Runner(verdict) => terminal_outcome(verdict, error),
+            Self::NeverStarted(record) => {
+                let cancelled = matches!(record.outcome, Outcome::Cancelled);
+                if let Some(remote) = metadata.remote.as_mut() {
+                    // Retain the no-start proof, not details about a run on an
+                    // unverified platform (such as pipeline statuses).
+                    remote.terminal = Some(
+                        TerminalRecord::new(record.job_id, record.outcome, 0, 0, 0)
+                            .with_ran(Ran::None),
+                    );
+                    remote.gap_recovery = None;
+                }
+                if cancelled {
+                    terminal_outcome(Verdict::Cancelled, None)
+                } else {
+                    (BgTaskStatus::Failed, None, None)
+                }
+            }
             Self::AdmissionExpired => (BgTaskStatus::Failed, None, None),
             Self::AdmissionUnconfirmed => (
                 BgTaskStatus::FateUnknown,
