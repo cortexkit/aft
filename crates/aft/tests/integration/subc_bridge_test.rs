@@ -42,7 +42,7 @@ use super::helpers::ReleaseOnDrop;
 mod management_surface;
 mod readiness;
 use management_surface::drive_management_surface_daemon;
-use readiness::{ack_catalog_update, read_ready_catalog_update};
+use readiness::{ack_catalog_update, empty_hello_ack, read_ready_catalog_update};
 
 static BRIDGE_STATE: OnceLock<Mutex<Option<Arc<BridgeState>>>> = OnceLock::new();
 static BRIDGE_TEST_SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
@@ -1943,14 +1943,7 @@ async fn complete_initial_attach(
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: Vec::new(),
-                subc_capabilities: Vec::new(),
-                storage: None,
-                machine_id: None,
-            })
-            .expect("hello ack body"),
+            empty_hello_ack(),
         )
         .expect("hello ack frame"),
     )
@@ -3983,14 +3976,7 @@ async fn drive_s1_rejection_daemon(
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: Vec::new(),
-                subc_capabilities: Vec::new(),
-                storage: None,
-                machine_id: None,
-            })
-            .expect("hello ack body"),
+            empty_hello_ack(),
         )
         .expect("hello ack frame"),
     )
@@ -4201,6 +4187,7 @@ async fn drive_readiness_daemon(
                 subc_capabilities: Vec::new(),
                 storage: None,
                 machine_id: None,
+                resume_token: None,
             })
             .expect("hello ack body"),
         )
@@ -8295,14 +8282,7 @@ async fn drive_without_discovered_status_line_surface_daemon(input: FakeDaemonIn
             0,
             0,
             hello_corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: Vec::new(),
-                subc_capabilities: Vec::new(),
-                storage: None,
-                machine_id: None,
-            })
-            .expect("hello ack body"),
+            empty_hello_ack(),
         )
         .expect("hello ack frame"),
     )
@@ -8424,14 +8404,7 @@ async fn drive_discovered_status_line_surface_daemon(input: FakeDaemonInput) {
             0,
             0,
             hello_corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: Vec::new(),
-                subc_capabilities: Vec::new(),
-                storage: None,
-                machine_id: None,
-            })
-            .expect("hello ack body"),
+            empty_hello_ack(),
         )
         .expect("hello ack frame"),
     )
@@ -8874,14 +8847,7 @@ async fn open_status_bar_module(input: &FakeDaemonInput) -> tokio::net::TcpStrea
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: Vec::new(),
-                subc_capabilities: Vec::new(),
-                storage: None,
-                machine_id: None,
-            })
-            .expect("hello ack body"),
+            empty_hello_ack(),
         )
         .expect("hello ack frame"),
     )
@@ -12437,14 +12403,7 @@ async fn drive_malformed_fed_harness_bind_production_daemon(
             0,
             0,
             hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: Vec::new(),
-                subc_capabilities: Vec::new(),
-                storage: None,
-                machine_id: None,
-            })
-            .expect("hello ack body"),
+            empty_hello_ack(),
         )
         .expect("hello ack frame"),
     )

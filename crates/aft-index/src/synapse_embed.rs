@@ -1381,7 +1381,10 @@ impl SynapseState {
                         connection
                             .consumer
                             .request(&connection.route, body.clone(), options);
-                    match request.await {
+                    match request
+                        .await
+                        .map_err(aft_base::protocol::preserve_module_call_error)
+                    {
                         Ok(response) => {
                             if response.len() > MAX_RESULT_PAGE_BYTES {
                                 return Err(SynapseEmbeddingError::InvalidEnvelope(format!(

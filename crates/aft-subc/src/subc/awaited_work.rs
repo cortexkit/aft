@@ -73,7 +73,7 @@ impl Failure {
 
 impl From<CallError> for Failure {
     fn from(error: CallError) -> Self {
-        match error {
+        match aft_base::protocol::preserve_module_call_error(error) {
             CallError::Module(body) => Self::Refused(body.code),
             other
                 if other.never_forwarded() == Some(true)

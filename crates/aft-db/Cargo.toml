@@ -30,7 +30,7 @@ parking_lot = "0.12"
 globset = "0.4"
 ignore = "0.4"
 sha2 = { version = "0.10", features = ["compress"] }
-subc-protocol = "=0.37.4"
+subc-protocol = "=0.37.12"
 cortexkit-role-tool-provider = "=0.15.23"
 tempfile = { version = "3", optional = true }
 

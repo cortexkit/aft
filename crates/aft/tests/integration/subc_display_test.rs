@@ -280,6 +280,7 @@ async fn run_display_case(switch: Option<&str>) {
                 subc_capabilities: vec![],
                 storage: None,
                 machine_id: None,
+                resume_token: None,
             })
             .unwrap(),
         )

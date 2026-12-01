@@ -1603,7 +1603,7 @@ fn notice_members_fallback(request: &SendRequest, outcome: &Outcome) -> Option<S
 }
 
 fn request_failure(error: CallError) -> Outcome {
-    match error {
+    match aft_base::protocol::preserve_module_call_error(error) {
         CallError::Module(error) => {
             let mut outcome = refusal(&error.code);
             if let Outcome::Final(failure) | Outcome::Retry(failure) = &mut outcome {

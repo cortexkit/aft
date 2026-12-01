@@ -61,6 +61,7 @@ async fn connection(mut stream: TcpStream, holder: Arc<Mutex<ReadHolder>>) {
                     subc_capabilities: vec![],
                     storage: None,
                     machine_id: None,
+                    resume_token: None,
                 })
                 .unwrap(),
             )),

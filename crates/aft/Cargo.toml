@@ -196,13 +196,13 @@ cortexkit-role-tool-provider = "=0.15.23"
 cortexkit-role-llm-runner = "=0.8.53"
 cortexkit-role-tool-display = "=0.1.15"
 jsonschema = { version = "0.33", default-features = false }
-subc-protocol = "=0.37.4"
+subc-protocol = "=0.37.12"
 subc-transport = "=0.18.0"
-subc-client-rs = "=0.41.4"
+subc-client-rs = "=0.45.0"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
-subc-os = { version = "=0.1.42", features = ["tokio"] }
+subc-os = { version = "=0.1.58", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -246,6 +246,6 @@ tempfile = "3"
 filetime = "0.2"
 
 [target.'cfg(unix)'.dev-dependencies]
-subc-daemon = "=0.49.0"
+subc-daemon = "=0.54.21"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

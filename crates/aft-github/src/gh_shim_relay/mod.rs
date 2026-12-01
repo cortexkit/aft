@@ -923,7 +923,7 @@ const READ_BULK_PROBE: &[u8] = br#"{"name":"role.describe","arguments":{}}"#;
 fn read_bulk_probe_outcome(
     reply: Result<Vec<u8>, subc_client_rs::CallError>,
 ) -> Result<bool, String> {
-    let bytes = match reply {
+    let bytes = match reply.map_err(aft_base::protocol::preserve_module_call_error) {
         Ok(bytes) => bytes,
         Err(subc_client_rs::CallError::Module(body)) => {
             return Err(format!("refused: {}", body.code))
@@ -2052,7 +2052,7 @@ async fn open_and_send(
         _ = canceled.changed() => return Err(CallFailure { error:TransportError::Unavailable("relay requester canceled".into()), reconnect:false }),
         reply = consumer.request(&route, bytes, CallOptions { timeout:reply_timeout, ..CallOptions::default() }) => reply,
     };
-    match reply {
+    match reply.map_err(aft_base::protocol::preserve_module_call_error) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| CallFailure {
             error: TransportError::OutcomeUnknown("the reply was not JSON".to_string()),
             reconnect: false,

@@ -77,7 +77,7 @@ impl Failure {
             CallError::DaemonTooOld { .. } => "DaemonTooOld",
             CallError::NotSent(_) => "NotSent",
             CallError::OutcomeUnknown(_) => "OutcomeUnknown",
-            CallError::Module(_) => "Module",
+            CallError::Module(_) | CallError::RouteDead(_) => "Module",
             CallError::SubscriptionBackpressure(_) => "SubscriptionBackpressure",
             CallError::StaleRouteHandle(_) => "StaleRouteHandle",
             CallError::CapabilityUnprovided { .. } => "CapabilityUnprovided",

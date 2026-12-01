@@ -179,6 +179,7 @@ async fn registration_fake_hello_and_no_shell_inherits_channel() {
         subc_capabilities: vec![],
         storage: None,
         machine_id: None,
+        resume_token: None,
     };
     send_frame(
         &mut channel,

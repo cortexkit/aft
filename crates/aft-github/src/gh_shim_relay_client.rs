@@ -1027,7 +1027,8 @@ impl<Io: ExchangeIo> Exchange<'_, Io> {
                 }
             });
         }
-        match self.io.request(bytes, options).await {
+        let reply = self.io.request(bytes, options).await;
+        match reply.map_err(aft_base::protocol::preserve_module_call_error) {
             Ok(bytes) => Ok(bytes),
             Err(CallError::NotSent(_)) => {
                 Err(SendFailure::Outcome(RouteOutcome::GovernanceUnavailable))

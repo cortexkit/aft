@@ -115,7 +115,7 @@ impl ModuleTransport {
             .close_handle(&route, CloseRouteOptions::default())
             .await;
         let _ = consumer.close().await;
-        match result {
+        match result.map_err(aft_base::protocol::preserve_module_call_error) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| DoorError::unavailable(error.to_string())),
             Err(CallError::Module(body)) => serde_json::to_value(body)

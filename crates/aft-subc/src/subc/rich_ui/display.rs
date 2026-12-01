@@ -946,6 +946,7 @@ async fn send_loop(connection_file: PathBuf, mut receiver: tokio::sync::mpsc::Re
                                 match client
                                     .request(&route, entry.frame.clone(), CallOptions::default())
                                     .await
+                                    .map_err(aft_base::protocol::preserve_module_call_error)
                                 {
                                     Ok(bytes) => {
                                         retry = retry_reply(&bytes);
