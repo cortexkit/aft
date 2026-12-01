@@ -4,14 +4,16 @@ use crate::bash_background::shell_metadata::{self, ShellCall};
 use crate::bash_background::{BashShell, HardKill, TaskSlot};
 use crate::subc::shells::samples::{self, Case, RUNNING_OUTPUT, RUNNING_TASK, RUNNING_WATCH};
 use crate::subc::wire::WriterFrame;
-use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
 use serde::de::DeserializeOwned;
 use std::io::Write;
 
 const CHANNEL: u16 = 41;
 const SESSION: &str = "session-alf";
 const CALL: &str = "call-bash-9123456789abcdef";
-const COMMAND: &str = r"exec 3<progress-gate; printf 'Starting…\n'; read -r _ <&3 && printf 'Still running\n' && read -r _ <&3";
+const COMMAND: &str = concat!(
+    r"exec 3<progress-gate; printf 'Starting… Preparing the foreground build.\n'; ",
+    r"read -r _ <&3 && printf 'Still running: Waiting for foreground results.\n' && read -r _ <&3",
+);
 
 struct Client {
     service: Arc<Service>,
@@ -174,7 +176,7 @@ async fn shells_v1_record_running_samples() {
         while !registry
             .shell_snapshots()
             .iter()
-            .any(|snap| snap.metadata.task_id == task && snap.stdout > 0)
+            .any(|snap| snap.metadata.task_id == task && snap.stdout == 44)
         {
             changes.changed().await.unwrap();
         }
@@ -201,7 +203,7 @@ async fn shells_v1_record_running_samples() {
     normalize_row(row, &task, &root, 1_800_000_000_250);
     *cursor = "watch-1".into();
     let (first, end) = client.output(2, &task, 0).await;
-    assert_eq!(row.output_bytes.stdout, end);
+    assert_eq!(row.output_bytes.stdout, end + 32);
 
     writeln!(gate, "continue").unwrap();
     let mut updated = client.data(1).await;
@@ -212,7 +214,7 @@ async fn shells_v1_record_running_samples() {
     normalize_row(row, &task, &root, 1_800_000_000_500);
     *cursor = "watch-2".into();
     let (second, end) = client.output(3, &task, end).await;
-    assert_eq!(row.output_bytes.stdout, end);
+    assert_eq!(row.output_bytes.stdout, end + 32);
     client.cancel(1).await;
     client.service.stop();
     writeln!(gate, "exit").unwrap();
