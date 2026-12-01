@@ -1,15 +1,30 @@
 use super::wire::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use subc_protocol::ErrorBody as Error;
 
-#[derive(Serialize)]
-struct Case<T> {
-    tag: &'static str,
-    method: &'static str,
+pub(super) const RUNNING_WATCH: &str = "running-watch.json";
+pub(super) const RUNNING_OUTPUT: &str = "running-output.json";
+pub(super) const RUNNING_TASK: &str = "bash-9123456789abcdef";
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Case<T, Label = &'static str> {
+    tag: Label,
+    method: Label,
     request: serde_json::Value,
     reply: T,
+}
+
+impl<T> Case<T> {
+    pub(super) fn new(method: &'static str, request: serde_json::Value, reply: T) -> Self {
+        Self {
+            tag: "shells-v1",
+            method,
+            request,
+            reply,
+        }
+    }
 }
 
 pub(super) fn row(task_id: &str, kind: &str, worker: bool) -> Row {
@@ -122,7 +137,7 @@ fn status() -> Status {
     }
 }
 
-fn bytes(value: &impl Serialize) -> Vec<u8> {
+pub(super) fn bytes(value: &impl Serialize) -> Vec<u8> {
     let mut bytes = serde_json::to_vec_pretty(value).unwrap();
     bytes.push(b'\n');
     bytes
@@ -398,12 +413,7 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         (
             "list.json",
-            bytes(&Case {
-                tag: "shells-v1",
-                method: "shells.list",
-                request: serde_json::json!({}),
-                reply: list,
-            }),
+            bytes(&Case::new("shells.list", serde_json::json!({}), list)),
         ),
         (
             "watch.json",
@@ -419,7 +429,7 @@ fn vectors() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-fn directory() -> PathBuf {
+pub(super) fn directory() -> PathBuf {
     PathBuf::from(crate::test_support::manifest_dir()).join("../../test-vectors/shells-v1")
 }
 
@@ -428,6 +438,20 @@ fn checksums(vectors: &[(&str, Vec<u8>)]) -> String {
         .iter()
         .map(|(name, data)| format!("{:x}  {name}\n", Sha256::digest(data)))
         .collect()
+}
+
+fn running_checksums(dir: &std::path::Path) -> String {
+    checksums(
+        &[RUNNING_WATCH, RUNNING_OUTPUT].map(|name| (name, std::fs::read(dir.join(name)).unwrap())),
+    )
+}
+
+pub(super) fn write_checksums(dir: &std::path::Path) {
+    std::fs::write(
+        dir.join("SHA256SUMS"),
+        checksums(&vectors()) + &running_checksums(dir),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -439,7 +463,7 @@ fn shells_v1_regenerate_samples() {
     for (name, data) in &vectors {
         std::fs::write(dir.join(name), data).unwrap();
     }
-    std::fs::write(dir.join("SHA256SUMS"), checksums(&vectors)).unwrap();
+    write_checksums(&dir);
 }
 
 #[test]
@@ -455,8 +479,104 @@ fn shells_v1_serializers_match_committed_samples() {
     }
     assert_eq!(
         std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
-        checksums(&vectors)
+        checksums(&vectors) + &running_checksums(&dir)
     );
+}
+
+#[test]
+fn shells_v1_replays_running_samples() {
+    let dir = directory();
+    let watch: Case<Vec<WatchFrame>, String> =
+        serde_json::from_slice(&std::fs::read(dir.join(RUNNING_WATCH)).unwrap()).unwrap();
+    assert_eq!(
+        (watch.tag.as_str(), watch.method.as_str()),
+        ("shells-v1", "shells.watch")
+    );
+    let request: WatchParams = serde_json::from_value(watch.request).unwrap();
+    assert!(request.cursor.is_none());
+    let [WatchFrame::Resync {
+        rows,
+        final_part: true,
+        reason,
+        part: 0,
+        cursor: Some(initial_cursor),
+        ..
+    }, WatchFrame::Upsert {
+        row: updated,
+        cursor,
+    }] = watch.reply.as_slice()
+    else {
+        panic!("expected an initial resync and an upsert");
+    };
+    let [initial] = rows.as_slice() else {
+        panic!("expected one foreground row");
+    };
+    assert_eq!(reason, "initial");
+    assert_ne!(cursor, initial_cursor);
+    assert!(updated.revision > initial.revision);
+    assert!(updated.last_output_at_ms.unwrap() > initial.last_output_at_ms.unwrap());
+
+    let output: [Case<Vec<OutputFrame>, String>; 2] =
+        serde_json::from_slice(&std::fs::read(dir.join(RUNNING_OUTPUT)).unwrap()).unwrap();
+    let mut previous_end = 0;
+    for ((case, row), expected) in output
+        .into_iter()
+        .zip([initial, updated])
+        .zip(["Starting…\n", "Still running\n"])
+    {
+        assert_eq!(
+            (case.tag.as_str(), case.method.as_str()),
+            ("shells-v1", "shells.output")
+        );
+        assert_eq!(
+            (row.kind.as_str(), row.state.as_str()),
+            ("foreground", "running")
+        );
+        assert_eq!(row.task_id, RUNNING_TASK);
+        assert_eq!(row.session.as_deref(), Some("session-alf"));
+        assert_eq!(row.call_id.as_deref(), Some("call-bash-9123456789abcdef"));
+        assert!(row.ended_at_ms.is_none() && row.exit.is_none() && row.end_reason.is_none());
+        let request: OutputParams = serde_json::from_value(case.request).unwrap();
+        assert_eq!(request.task_id, row.task_id);
+        assert_eq!(
+            request.from_offset,
+            Some(Offsets {
+                stdout: previous_end,
+                stderr: 0
+            })
+        );
+        let [OutputFrame::Start {
+            task_id,
+            truncated_before,
+            ansi,
+        }, OutputFrame::Chunk {
+            stream,
+            offset,
+            end_offset,
+            text,
+        }] = case.reply.as_slice()
+        else {
+            panic!("expected only a start and a chunk while the shell is running");
+        };
+        assert_eq!(task_id, &row.task_id);
+        assert_eq!(
+            *truncated_before,
+            request.from_offset.filter(|offset| offset.stdout > 0)
+        );
+        assert_eq!(ansi, "strip");
+        assert_eq!(stream, "stdout");
+        assert_eq!(*offset, previous_end);
+        assert_eq!(text, expected);
+        previous_end += expected.len() as u64;
+        assert_eq!(*end_offset, previous_end);
+        assert_eq!(
+            row.output_bytes,
+            Offsets {
+                stdout: previous_end,
+                stderr: 0
+            }
+        );
+    }
 }
 
 #[test]
