@@ -149,6 +149,169 @@ fn foreground_bash_exit_wakes_without_observation_ticks() {
 }
 
 #[test]
+fn foreground_bash_early_exit_wake_survives_pending_reap() {
+    // Darwin can publish a child's exit event before the child can be reaped.
+    // The hook supplies that event at once while the child is still held, so a
+    // waiter that reads status straight after the event finds it running.
+    let probe = tempfile::tempdir().unwrap();
+    let probe_dir = probe.path();
+    run_subc_with_env(
+        &[
+            ("AFT_TEST_BASH_EXIT_POLL_MS", "60000"),
+            ("AFT_TEST_BASH_WATCHDOG_INTERVAL_MS", "60000"),
+            ("AFT_TEST_BASH_EARLY_EXIT_DIR", probe_dir.to_str().unwrap()),
+            ("AFT_TEST_BASH_REAP_CONFIRM_BOUND_MS", "30000"),
+        ],
+        |mut h| async move {
+            let release = h.project.path().join("release-child");
+            let finished = h.project.path().join("command-finished");
+            let command = format!(
+                "for ((i = 0; i < 1500; i++)); do test -f {release} && break; sleep 0.02; done; \
+                 test -f {release} || exit 99; printf final-output; : > {finished}; exit 7",
+                release = shell_quote(&release),
+                finished = shell_quote(&finished),
+            );
+            let corr = 1903;
+            send_tool_call(
+                &mut h.stream,
+                corr,
+                "bash",
+                json!({"command": command, "wait": true}),
+            )
+            .await;
+
+            assert!(
+                wait_for_probe_file(&probe_dir.join("notified"), Duration::from_secs(10)).await,
+                "the observer did not report synthetic exit readiness"
+            );
+            // Hold the child until the wake path has looked at it after the
+            // early event: either the observer's reapability check found it
+            // not reapable yet (`reap-pending`), or, with that check missing,
+            // the waiter's status read found it still running
+            // (`not-reapable`). Releasing any earlier lets a slow waiter read
+            // the finished child and pass without the reapability check.
+            // Production stops waiting for reapability 1 s after the event;
+            // this test raises that to 30 s so a loaded runner's slow release
+            // and exit still land inside it.
+            let reap_pending = probe_dir.join("reap-pending");
+            let read_running = probe_dir.join("not-reapable");
+            let held_seen = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if reap_pending.is_file() {
+                        return "reapability check";
+                    }
+                    if read_running.is_file() {
+                        return "post-wake status read";
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            std::fs::write(&release, b"").unwrap();
+            let held_seen = held_seen.expect(
+                "within 30 s of the early exit event, neither the observer's reapability \
+                 check nor the waiter's status read reported the held child",
+            );
+            eprintln!("early exit wake injected; held child seen by the {held_seen}");
+            assert!(
+                wait_for_probe_file(&finished, Duration::from_secs(10)).await,
+                "the command did not reach exit after release"
+            );
+            eprintln!("command reached exit; waiting for its reply with both ticks delayed");
+            let reply = read_tool_response(&mut h.stream, corr, Duration::from_secs(10)).await;
+            let result = tool_response_json(&reply);
+            assert_eq!(result["status"], "failed", "{}", frame_body(&reply));
+            assert_eq!(result["exit_code"], 7, "{}", frame_body(&reply));
+            assert!(tool_response_text(&reply).contains("final-output"));
+            h
+        },
+    );
+}
+
+#[test]
+fn foreground_bash_exit_wake_survives_refused_observer_arm() {
+    // On Darwin, arming fails with ESRCH once the child has started exiting,
+    // yet waitpid keeps reporting it running until it becomes a zombie. The
+    // single status read after arming can then see a running child, and no
+    // exit event will follow. The hook refuses the arm while the child is
+    // held, so that read deterministically sees it running.
+    let probe = tempfile::tempdir().unwrap();
+    let probe_dir = probe.path();
+    run_subc_with_env(
+        &[
+            ("AFT_TEST_BASH_EXIT_POLL_MS", "60000"),
+            ("AFT_TEST_BASH_WATCHDOG_INTERVAL_MS", "60000"),
+            (
+                "AFT_TEST_BASH_EXIT_ARM_REFUSED_DIR",
+                probe_dir.to_str().unwrap(),
+            ),
+            ("AFT_TEST_BASH_REAP_CONFIRM_BOUND_MS", "30000"),
+        ],
+        |mut h| async move {
+            let release = h.project.path().join("release-child");
+            let finished = h.project.path().join("command-finished");
+            let command = format!(
+                "for ((i = 0; i < 300; i++)); do test -f {release} && break; sleep 0.1; done; \
+                 test -f {release} || exit 99; printf final-output; : > {finished}; exit 7",
+                release = shell_quote(&release),
+                finished = shell_quote(&finished),
+            );
+            let corr = 1904;
+            send_tool_call(
+                &mut h.stream,
+                corr,
+                "bash",
+                json!({"command": command, "wait": true}),
+            )
+            .await;
+
+            // Release the child only after the waiter's first status read
+            // after the refused arm has found it running: releasing earlier
+            // lets a slow read see the exit and pass without any wake. The
+            // child is released after 10 s regardless so it cannot hang the
+            // test, which then fails on the missing marker. The observer then
+            // waits for the child to become reapable, for up to 30 s here (1 s
+            // in production) so a loaded runner's slow exit still lands inside.
+            assert!(
+                wait_for_probe_file(&probe_dir.join("arm-refused"), Duration::from_secs(10)).await,
+                "the observer arm was never attempted"
+            );
+            let read_running = wait_for_probe_file(
+                &probe_dir.join("running-after-refused-arm"),
+                Duration::from_secs(10),
+            )
+            .await;
+            std::fs::write(&release, b"").unwrap();
+            assert!(
+                read_running,
+                "no status read after the refused arm reported the child running"
+            );
+            assert!(
+                wait_for_probe_file(&finished, Duration::from_secs(10)).await,
+                "the command did not reach exit after release"
+            );
+            eprintln!("command reached exit; waiting for its reply with both ticks delayed");
+            let reply = read_tool_response(&mut h.stream, corr, Duration::from_secs(10)).await;
+            let result = tool_response_json(&reply);
+            assert_eq!(result["status"], "failed", "{}", frame_body(&reply));
+            assert_eq!(result["exit_code"], 7, "{}", frame_body(&reply));
+            assert!(tool_response_text(&reply).contains("final-output"));
+            h
+        },
+    );
+}
+
+async fn wait_for_probe_file(path: &Path, limit: Duration) -> bool {
+    tokio::time::timeout(limit, async {
+        while !path.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[test]
 #[ignore = "foreground latency measurement; run explicitly with --ignored --nocapture"]
 fn foreground_bash_exit_latency_measurement() {
     run_subc(|mut h| async move {
