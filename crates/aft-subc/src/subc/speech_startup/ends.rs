@@ -1,10 +1,11 @@
 use super::{service, Arc, Instant, Readiness, Shared, Startup, State};
-use crate::gh_shim_speech::{scope::ValidatedEnd, Refusal};
+use crate::gh_shim_speech::{scope::ValidatedEnd, Code, Refusal};
 use std::{collections::VecDeque, time::Duration};
 use subc_protocol::scope::ScopeStamp;
 use tokio::sync::oneshot;
 
 const HANDOFF_WINDOW: Duration = Duration::from_secs(1);
+const PROOF_WINDOW: Duration = Duration::from_secs(5);
 const WRITE_BUSY_WAIT: Duration = Duration::from_millis(50);
 const WRITE_RETRY_DELAY: Duration = Duration::from_millis(100);
 
@@ -181,28 +182,47 @@ impl Shared {
         service: Option<&service::Service>,
         end: &End,
     ) -> Option<Result<(), Refusal>> {
-        // Keep this proof at the head until it commits or the handoff expires.
-        // The Ready service's retry thread would outlive the worker's deadline.
-        let mut logged_failure = false;
+        // A busy writer may recover, but its retries must finish before the
+        // next proof starts. The Ready service's retry thread has no such bound.
+        let proof_deadline = handoff_now() + PROOF_WINDOW;
+        let mut last_busy = None;
         loop {
-            let budget = self.handoff_budget(WRITE_BUSY_WAIT);
-            if budget.is_zero() {
+            let handoff = self.handoff_budget(WRITE_BUSY_WAIT);
+            if handoff.is_zero() {
                 return None;
+            }
+            let budget = handoff.min(proof_deadline.saturating_duration_since(handoff_now()));
+            if budget.is_zero() {
+                return Some(Err(last_busy.unwrap_or_else(|| {
+                    Refusal::new(Code::AuthorityUnavailable, "storage_busy")
+                })));
             }
             let result = opened.persist_end(&end.stamp, &end.proof, budget, service);
             #[cfg(test)]
             self.observe_end_write(&end.stamp, result.is_ok());
-            let Err(error) = &result else {
-                return Some(result);
+            let error = match result {
+                Ok(()) => return Some(Ok(())),
+                Err(error) => error,
             };
-            if !logged_failure {
+            if last_busy.is_none() {
                 log::warn!("speech scope-end persistence failed scope_ref={:?} scope_epoch={} code={:?} reason={}", end.stamp.scope_ref, end.stamp.scope_epoch, error.code, error.reason);
-                logged_failure = true;
             }
-            if !opened.store_opened() {
-                return Some(result);
+            // An unopened store also reports storage_busy, but has no
+            // connection to retry. With an open store this reason comes from
+            // SQLite BUSY or LOCKED errors; other failures settle immediately.
+            if !opened.store_opened()
+                || error.code != Code::AuthorityUnavailable
+                || error.reason != "storage_busy"
+            {
+                return Some(Err(error));
             }
-            std::thread::sleep(self.handoff_budget(WRITE_RETRY_DELAY));
+            last_busy = Some(error);
+            let delay = self
+                .handoff_budget(WRITE_RETRY_DELAY)
+                .min(proof_deadline.saturating_duration_since(handoff_now()));
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
         }
     }
 
