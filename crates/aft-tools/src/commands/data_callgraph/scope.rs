@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use aft_engine::data_layer::runtime::SideCopyFamily;
 
 use crate::access_policy::OutsideRoots;
-use crate::bounded_io::IsolatedPool;
+use crate::bounded_io::{timeout_code, IsolatedPool};
 use crate::context::{AppContext, WorkerSearchTool};
 use crate::path_identity::normalize_path;
 use crate::protocol::{RawRequest, Response};
@@ -14,12 +14,7 @@ static GIT_PROBES: LazyLock<IsolatedPool> = LazyLock::new(IsolatedPool::without_
 
 pub(in crate::commands) struct Target {
     pub path: PathBuf,
-    pub side: Option<SideTarget>,
-}
-
-pub(in crate::commands) struct SideTarget {
-    pub family: SideCopyFamily,
-    pub requested: PathBuf,
+    pub side: Option<SideCopyFamily>,
 }
 
 pub(in crate::commands) fn resolve(
@@ -40,7 +35,9 @@ pub(in crate::commands) fn resolve(
     if ctx.request_outside_roots(&req.id) == OutsideRoots::Deny {
         return Err(refuse());
     }
-    let (canonical, root) = git_location(&path).ok_or_else(refuse)?;
+    let (canonical, root) = git_location(&path)
+        .map_err(|error| probe_error(&req.id, error))?
+        .ok_or_else(refuse)?;
     let session = project_root.to_path_buf();
     // Both probes are read-only. A stalled lane can finish after the request
     // without opening an index or caching a refusal.
@@ -50,8 +47,7 @@ pub(in crate::commands) fn resolve(
             let root = marker.parent().expect(".git is inside the checkout");
             SideCopyFamily::probe(&session, root).map_err(io::Error::other)
         })
-        .ok()
-        .flatten()
+        .map_err(|error| probe_error(&req.id, error))?
         .ok_or_else(refuse)?;
 
     // As with aft_search, permission to read the named file does not grant
@@ -65,10 +61,7 @@ pub(in crate::commands) fn resolve(
     }
     Ok(Target {
         path: canonical,
-        side: Some(SideTarget {
-            family: side,
-            requested: path,
-        }),
+        side: Some(side),
     })
 }
 
@@ -94,8 +87,9 @@ pub(in crate::commands) fn validate_side_destination(
     source: &SideCopyFamily,
 ) -> Result<PathBuf, Response> {
     let path = read_for_search(req, ctx, path)?;
-    let Some((canonical, _)) =
-        git_location(&path).filter(|(file, root)| root == source.root() && file.starts_with(root))
+    let Some((canonical, _)) = git_location(&path)
+        .map_err(|error| probe_error(&req.id, error))?
+        .filter(|(file, root)| root == source.root() && file.starts_with(root))
     else {
         let config = ctx.config();
         return Err(outside(
@@ -120,24 +114,30 @@ fn read_for_search(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<Pa
     ctx.validate_search_path(&req.id, req.session(), path, WorkerSearchTool::AftSearch)
 }
 
-fn git_location(path: &Path) -> Option<(PathBuf, PathBuf)> {
-    GIT_PROBES
-        .run_probe(path, |path| {
-            let path = std::fs::canonicalize(path)?;
-            // A symbolic link may name a file in a different checkout.
-            let dir = if path.is_file() {
-                path.parent().unwrap_or(&path)
-            } else {
-                &path
-            };
-            aft_base::git_root_resolution::git_toplevel(dir)
-                .map(|root| (normalize_path(&path), normalize_path(&root)))
-                .map_err(io::Error::other)
-        })
-        .ok()
+fn git_location(path: &Path) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    GIT_PROBES.run_probe(path, |path| {
+        let path = std::fs::canonicalize(path)?;
+        // A symbolic link may name a file in a different checkout.
+        let dir = if std::fs::metadata(&path)?.is_file() {
+            path.parent().unwrap_or(&path)
+        } else {
+            &path
+        };
+        let Some(root) =
+            aft_base::git_root_resolution::git_toplevel(dir).map_err(io::Error::other)?
+        else {
+            return Ok(None);
+        };
+        let root = std::fs::canonicalize(root)?;
+        Ok(Some((normalize_path(&path), normalize_path(&root))))
+    })
 }
 
-pub(super) fn outside(req_id: &str, path: &Path, project_root: &Path) -> Response {
+fn probe_error(req_id: &str, error: io::Error) -> Response {
+    Response::error(req_id, timeout_code(&error), error.to_string())
+}
+
+fn outside(req_id: &str, path: &Path, project_root: &Path) -> Response {
     Response::error(
         req_id,
         "path_outside_project_root",

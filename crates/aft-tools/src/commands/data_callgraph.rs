@@ -11,8 +11,7 @@ use crate::callgraph_store::CallGraphStoreError;
 use crate::context::AppContext;
 use crate::data_layer::checkout::{CheckoutView, DataError};
 use crate::data_layer::query::{SliceReader, SliceSource};
-use crate::data_layer::runtime::{DataCheckout, Fresh};
-use crate::protocol::Response;
+use crate::data_layer::runtime::{DataCheckout, Fresh, SideCopyFamily};
 
 pub(super) mod scope;
 
@@ -58,38 +57,37 @@ fn fresh_graph(checkout: &DataCheckout) -> Access {
     match checkout.fresh_view(READ_WAIT) {
         Fresh::Ready(view) => Access::Ready(view.callgraph(), view),
         Fresh::Building => Access::Building,
-        Fresh::Failed(reason) => Access::Failed(CallGraphStoreError::Unavailable(format!(
-            "the call graph is unavailable: {reason}"
-        ))),
+        Fresh::Failed(reason) => unavailable(reason),
     }
 }
 
-fn access_side_copy(
-    req_id: &str,
-    ctx: &AppContext,
-    side: &scope::SideTarget,
-) -> Result<Access, Response> {
+fn unavailable(reason: impl std::fmt::Display) -> Access {
+    Access::Failed(CallGraphStoreError::Unavailable(format!(
+        "the call graph is unavailable: {reason}"
+    )))
+}
+
+fn access_side_copy(ctx: &AppContext, side: &SideCopyFamily) -> Access {
     let config = ctx.config();
     if !config.indexes.callgraph {
-        return Ok(Access::Off);
+        return Access::Off;
     }
     #[cfg(feature = "wasm-grammars")]
     crate::grammar::configure(&config);
-    let root = side.family.root();
-    let (checkout, already_open) = ctx.side_copy_callgraph(&side.family).map_err(|error| {
-        crate::slog_warn!("data layer could not bind {}: {error}", root.display());
-        scope::outside(
-            req_id,
-            &side.requested,
-            config.project_root.as_deref().unwrap_or(root),
-        )
-    })?;
+    let (checkout, already_open) = match ctx.side_copy_callgraph(side) {
+        Ok(opened) => opened,
+        Err(error) => {
+            crate::slog_warn!(
+                "data layer could not bind {}: {error}",
+                side.root().display()
+            );
+            return unavailable(error);
+        }
+    };
     if let Err(reason) = refresh_side_copy(&checkout, already_open) {
-        return Ok(Access::Failed(CallGraphStoreError::Unavailable(format!(
-            "the call graph is unavailable: {reason}"
-        ))));
+        return unavailable(reason);
     }
-    Ok(fresh_graph(&checkout))
+    fresh_graph(&checkout)
 }
 
 fn refresh_side_copy(checkout: &DataCheckout, already_open: bool) -> Result<(), DataError> {
@@ -165,7 +163,7 @@ pub(super) fn ops_graph(
         }
     }
     let graph = match &target.side {
-        Some(side) => access_side_copy(req_id, ctx, side)?,
+        Some(side) => access_side_copy(ctx, side),
         None => access(ctx),
     };
     match graph {

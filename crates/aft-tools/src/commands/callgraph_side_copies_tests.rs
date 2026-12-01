@@ -368,7 +368,7 @@ fn side_copies_other_navigation_ops_read_the_side_graph() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn side_copies_stalled_family_probe_refuses_within_budget_then_retries() {
+fn side_copies_stalled_family_probe_reports_read_blocked_then_retries() {
     use crate::bounded_io::{stall_running_helper, with_budget, Budget};
 
     let f = Fixture::new();
@@ -380,7 +380,8 @@ fn side_copies_stalled_family_probe_refuses_within_budget_then_retries() {
     let budget = Budget::after(Duration::from_secs(10))
         .with_path_access_budget(&marker, Duration::from_secs(1));
     let refused = with_budget(Some(budget), || callers(&ctx, &target));
-    assert_outside(&refused, &target, &f.main);
+    assert!(!refused.success, "{refused:?}");
+    assert_eq!(refused.data["code"], "read_blocked", "{refused:?}");
     stall
         .reached
         .try_recv()
@@ -389,4 +390,21 @@ fn side_copies_stalled_family_probe_refuses_within_budget_then_retries() {
     assert!(f.live_side().is_none());
     drop(stall);
     assert_caller(&settled(|| callers(&ctx, &target)), "side_caller");
+}
+
+#[test]
+fn side_copies_report_unavailable_when_a_confirmed_family_cannot_open() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let storage = ctx.storage_dir();
+    std::fs::create_dir_all(&storage).unwrap();
+    // The family directory cannot be created below a regular file.
+    std::fs::write(storage.join("data"), b"not a directory").unwrap();
+    let response = callers(&ctx, &f.side.join(TARGET));
+    assert!(!response.success, "{response:?}");
+    assert_eq!(
+        response.data["code"], "callgraph_unavailable",
+        "{response:?}"
+    );
+    assert!(f.live_side().is_none());
 }

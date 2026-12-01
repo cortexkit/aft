@@ -63,7 +63,7 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         Err(resp) => return resp,
     };
     let file_path = target.path.as_path();
-    let side = target.side.as_ref().map(|side| &side.family);
+    let side = target.side.as_ref();
     let query_root = side.map(|family| family.root()).or(project_root.as_deref());
 
     let to_file_arg = req.params.get("toFile").and_then(|v| v.as_str());
