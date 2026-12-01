@@ -138,12 +138,15 @@ fn open_with_lsp(ctx: &AppContext, file: &Path, content: &str) {
         !expected_versions.is_empty(),
         "fake LSP should match {file:?}"
     );
+    // A positive wait: it returns as soon as the fake server reports the
+    // notified versions. Its first answer can take seconds on a busy hosted
+    // Windows runner, so the limit only bounds a real hang.
     let result = aft::lsp::fresh_wait::wait_for_post_edit_diagnostics_unlocked(
         || ctx.lsp(),
         file,
         &expected_versions,
         &pre_snapshot,
-        std::time::Instant::now() + Duration::from_secs(2),
+        std::time::Instant::now() + Duration::from_secs(30),
     );
     assert!(
         result.complete(),
