@@ -125,6 +125,7 @@ impl Daemon {
                     subc_capabilities: vec![],
                     storage: None,
                     machine_id: None,
+                    resume_token: None,
                 })
                 .unwrap(),
             )

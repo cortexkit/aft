@@ -4,6 +4,15 @@ pub const RESULT_FORMAT: &str = "tool-result/v1";
 
 use crate::list_envelope::ListEnvelope;
 
+/// Keep existing request-error handling when SUBC reports a dead route separately.
+/// A dead route does not establish that the call was never delivered.
+pub fn preserve_module_call_error(error: subc_client_rs::CallError) -> subc_client_rs::CallError {
+    match error {
+        subc_client_rs::CallError::RouteDead(body) => subc_client_rs::CallError::Module(*body),
+        other => other,
+    }
+}
+
 /// Full payload returned by the `status` command and cached by status push frames.
 pub type StatusPayload = serde_json::Value;
 

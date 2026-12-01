@@ -130,6 +130,8 @@ async fn run_aft(fixture: &Path, connection: &Path) {
         protocol_ver: subc_protocol::PROTOCOL_VERSION,
         control_ops: None,
         launch_nonce: Some(aft::launch_nonce::current().unwrap().value().to_string()),
+        module_capabilities: None,
+        resume_token: None,
     };
     let flags = Flags::new(false, Priority::Interactive, false);
     write_frame(

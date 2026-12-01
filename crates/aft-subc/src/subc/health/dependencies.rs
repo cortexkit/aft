@@ -203,6 +203,7 @@ mod tests {
             subc_capabilities: vec![CONFIG_GATE_CAPABILITY.into()],
             storage: None,
             machine_id: None,
+            resume_token: None,
         };
         let missing = |deps: Dependencies| {
             deps.conditions()

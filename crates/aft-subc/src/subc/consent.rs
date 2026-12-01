@@ -632,7 +632,7 @@ impl SubcConsentTransport {
             ..CallOptions::default()
         };
         let reply = consumer.request(&route, body, options).await;
-        let result = match reply {
+        let result = match reply.map_err(aft_base::protocol::preserve_module_call_error) {
             Ok(bytes) => decode_result(&bytes),
             Err(CallError::Module(body)) => Err(ConsentError::Refused {
                 code: body.code,

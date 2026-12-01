@@ -15324,6 +15324,7 @@ INHERITED FLAGS
                                                         subc_capabilities: Vec::new(),
                                                         storage: None,
                                                         machine_id: None,
+                                                        resume_token: None,
                                                     })
                                                     .expect("hello ack body"),
                                                 )

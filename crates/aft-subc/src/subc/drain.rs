@@ -58,6 +58,21 @@ pub(super) const MODULE_DRAINING_WINDOW_CAP: Duration = Duration::from_secs(120)
 /// and subc clients already treat it as retryable.
 pub(super) const MODULE_DRAINING_ERROR_CODE: &str = "module_reloading";
 
+pub(super) fn decode_notice(body: &[u8]) -> Option<(subc_protocol::RouteCloseReason, u64)> {
+    match serde_json::from_slice::<ModuleControlCommand>(body) {
+        Ok(ModuleControlCommand::Draining {
+            reason,
+            deadline_ms,
+        }) => Some((reason, deadline_ms)),
+        // This connection does not advertise live-upgrade support.
+        Ok(ModuleControlCommand::Upgrading { .. }) => None,
+        Err(error) => {
+            log::debug!("subc attach: ignoring unrecognized channel-0 push: {error}");
+            None
+        }
+    }
+}
+
 /// Converts the daemon's wall-clock drain deadline (Unix milliseconds) into a
 /// local monotonic instant, capped by [`MODULE_DRAINING_WINDOW_CAP`]. A deadline
 /// already in the past yields `now`, which leaves no drain window open.

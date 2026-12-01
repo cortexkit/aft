@@ -342,7 +342,7 @@ impl Failure {
     }
 
     fn transport(error: subc_client_rs::CallError) -> Self {
-        match error {
+        match aft_base::protocol::preserve_module_call_error(error) {
             subc_client_rs::CallError::Module(body) => Self::new(&body.code, false),
             _ => Self::new("transport_unavailable", true),
         }

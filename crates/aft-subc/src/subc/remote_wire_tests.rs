@@ -135,6 +135,7 @@ async fn hello(daemon: &mut tokio::io::DuplexStream, ops: Vec<String>) {
                 subc_capabilities: vec![],
                 storage: None,
                 machine_id: None,
+                resume_token: None,
             })
             .unwrap(),
         )

@@ -4,6 +4,19 @@ thread_local! {
     pub(super) static TEST_SERVICE: std::cell::RefCell<Option<Arc<Service>>> = const { std::cell::RefCell::new(None) };
 }
 
+#[test]
+fn dead_route_reply_keeps_awaited_work_refusal_without_rediscovery() {
+    for code in [
+        subc_protocol::error_codes::UNKNOWN_CHANNEL,
+        subc_protocol::error_codes::STALE_ROUTE_EPOCH,
+    ] {
+        let body = subc_protocol::ErrorBody::new(code, "route no longer available");
+        let failure = Failure::from(CallError::RouteDead(Box::new(body)));
+        assert!(matches!(&failure, Failure::Refused(actual) if actual == code));
+        assert!(!failure.retry_discovery());
+    }
+}
+
 #[tokio::test]
 async fn published_card_link_request_samples_match_afts_finish_and_progress() {
     use serde_json::json;

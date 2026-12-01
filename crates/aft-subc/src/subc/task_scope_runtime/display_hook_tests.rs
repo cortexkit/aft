@@ -138,6 +138,7 @@ fn daemon_startup_hooks_publish_display_and_shipped_views() {
                         subc_capabilities: Vec::new(),
                         storage: None,
                         machine_id: None,
+                        resume_token: None,
                     })
                     .unwrap(),
                 )

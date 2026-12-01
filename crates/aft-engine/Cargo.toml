@@ -180,21 +180,21 @@ cortexkit-role-llm-runner = "=0.8.53"
 cortexkit-role-tool-display = "=0.1.15"
 cortexkit-role-agent-data = "=0.3.3"
 cortexkit-role-agent-orchestrator = "=0.2.0"
-cortexkit-project-identity = "=0.1.5"
+cortexkit-project-identity = "=0.1.6"
 cortexkit-agent-identity = "=0.1.1"
-cortexkit-bus-client = "=0.1.15"
+cortexkit-bus-client = "=0.2.3"
 cortexkit-bus-naming = "=0.4.6"
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "ring"] }
 schemars = "1"
-subc-protocol = "=0.37.4"
-subc-control = "=0.42.2"
+subc-protocol = "=0.37.12"
+subc-control = "=0.45.0"
 subc-transport = "=0.18.0"
-subc-client-rs = "=0.41.4"
+subc-client-rs = "=0.45.0"
 subc-config = "=0.1.12"
 # The one reader of the daemon's launch nonce (pipe first, environment copy
 # second). subc-client-rs reads through the same cached accessor, so this pin
 # must match the version subc-client-rs depends on.
-subc-os = { version = "=0.1.42", features = ["tokio"] }
+subc-os = { version = "=0.1.58", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 vt100 = "0.16"
 vte = "0.15"

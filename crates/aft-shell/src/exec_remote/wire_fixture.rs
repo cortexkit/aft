@@ -478,7 +478,7 @@ pub(super) async fn daemon_with_route_restart(
                 let mut replies = Vec::new();
                 match header.ty {
                 FrameType::Hello => replies.push(reply(FrameType::HelloAck, serde_json::to_value(ModuleHelloAckBody {
-                    negotiated_ver: PROTOCOL_VERSION, subc_ops: vec!["catalog.list".into()], subc_capabilities: vec![], storage: None, machine_id: None,
+                    negotiated_ver: PROTOCOL_VERSION, subc_ops: vec!["catalog.list".into()], subc_capabilities: vec![], storage: None, machine_id: None, resume_token: None,
                 }).unwrap())),
                 FrameType::Request if header.channel == 0 => match body["op"].as_str() {
                      Some("catalog.list") => {
@@ -1644,6 +1644,7 @@ async fn outage_daemon_with(
                                 subc_capabilities: vec![],
                                 storage: None,
                                 machine_id: None,
+                                resume_token: None,
                             })
                             .unwrap(),
                         )),
