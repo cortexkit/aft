@@ -316,8 +316,9 @@ mod tests {
             root,
             crate::path_identity::canonicalize_normalized(folder.path())
         );
-        // The plain-folder fallback can use the marker walk, but a checkout
-        // probe must not treat a failed Git spawn as confirmation of absence.
+        // The plain-folder fallback may look for a `.git` entry in parent
+        // folders instead, but a checkout probe must not treat a failed Git
+        // spawn as proof that the folder is not a checkout.
         let error =
             crate::git_probe::with_child_env_for_test(&[("PATH", bin.path().as_os_str())], || {
                 git_toplevel(folder.path())

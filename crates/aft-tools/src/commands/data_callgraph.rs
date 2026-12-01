@@ -94,7 +94,7 @@ fn refresh_side_copy(checkout: &DataCheckout, already_open: bool) -> Result<(), 
     if already_open {
         checkout.checkout().rescan()?;
     }
-    // A grammar download does not change file stamps. Recheck files skipped
+    // A grammar download does not change file timestamps. Recheck files skipped
     // for a missing parser now; no background thread refreshes this checkout.
     #[cfg(feature = "wasm-grammars")]
     checkout.checkout().retry_grammar_gaps()?;

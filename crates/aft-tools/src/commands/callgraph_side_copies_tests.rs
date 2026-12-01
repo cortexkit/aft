@@ -155,7 +155,8 @@ fn side_copies_same_family_answers_and_unrelated_keeps_refusal() {
     let outside_file = unrelated.join(TARGET);
     assert_outside(&callers(&ctx, &outside_file), &outside_file, &f.main);
 
-    // Warm the family from the main checkout before timing a small side-copy difference.
+    // Build the main checkout's call graph first, so the side copy can reuse it;
+    // the timed call below then measures only the one file that differs.
     assert_caller(
         &settled(|| callers(&ctx, &f.main.join(TARGET))),
         "main_caller",
