@@ -171,6 +171,9 @@ mod legacy;
 
 #[path = "runtime_idle_tests.rs"]
 mod idle;
+#[cfg(target_os = "linux")]
+#[path = "running_samples_tests.rs"]
+mod running_samples;
 
 fn status_context() -> (
     tempfile::TempDir,
