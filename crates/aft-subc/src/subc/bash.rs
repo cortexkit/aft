@@ -6926,8 +6926,9 @@ mod grant_path_tests {
             .unwrap();
         let response = done.response_for_test();
         assert!(response.success, "{response:?}");
-        // The reply clock includes time while the system is suspended. Check
-        // the reply's handback reason rather than comparing a separate clock.
+        // The call's timeout counts time spent while the system is suspended,
+        // so a test stopwatch can read slightly under it. Check the reply's
+        // handback reason instead of timing the call.
         let output = response.data["output"].as_str().unwrap();
         assert!(
             output.contains(
