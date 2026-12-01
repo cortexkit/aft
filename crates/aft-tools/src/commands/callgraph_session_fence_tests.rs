@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::config::Config;
-use crate::context::AppContext;
 use crate::path_identity::canonicalize_normalized;
 use crate::protocol::{RawRequest, Response};
 
