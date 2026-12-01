@@ -12483,6 +12483,11 @@ pub(crate) mod test_support {
         serde_json::from_value(json!({ "id": id, "command": "inspect" })).expect("inspect request")
     }
 
+    // How long these tests wait for something that must happen: a job to
+    // start, reach a gate or leave the executor lane. It only bounds a hang;
+    // hosted runners can take seconds, so it never measures speed.
+    const DEFERRED_TEST_WATCHDOG: Duration = Duration::from_secs(30);
+
     fn submit_deferred_inspect_setup(
         executor: &Arc<Executor>,
         root: &ProjectRootId,
@@ -12523,9 +12528,9 @@ pub(crate) mod test_support {
             }),
         );
         let pending = pending_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("inspect setup leaves the executor lane");
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + DEFERRED_TEST_WATCHDOG;
         while !executor.actor_is_idle(root) {
             assert!(
                 Instant::now() < deadline,
@@ -12592,6 +12597,9 @@ pub(crate) mod test_support {
         .expect("navigation request")
     }
 
+    // Bounds a stuck setup without measuring executor or detached worker scheduling speed.
+    const DEFERRED_NAVIGATION_SETUP_WATCHDOG: Duration = Duration::from_secs(30);
+
     fn submit_deferred_navigation_setup(
         executor: &Arc<Executor>,
         root: &ProjectRootId,
@@ -12599,6 +12607,8 @@ pub(crate) mod test_support {
         source: &Path,
         request_id: &str,
     ) -> (PendingResponse, JobCancellation) {
+        use crate::commands::lsp_navigation::handle_lsp_navigation_deferred_with_reply_deadline;
+
         let (pending_tx, pending_rx) = std::sync::mpsc::sync_channel(1);
         let request = navigation_request(request_id, source);
         let navigation_ctx = Arc::clone(ctx);
@@ -12607,24 +12617,25 @@ pub(crate) mod test_support {
             Lane::SerialLspStatus,
             request_id.to_string(),
             Box::new(move |_| {
-                let DispatchOutcome::Deferred(pending) = crate::commands::lsp_navigation::
-                    handle_lsp_navigation_deferred_with_reply_deadline(
-                        &request,
-                        navigation_ctx,
-                        true,
-                        None,
-                    )
-                else {
-                    panic!("cold navigation setup must defer")
+                let pending = match handle_lsp_navigation_deferred_with_reply_deadline(
+                    &request,
+                    navigation_ctx,
+                    true,
+                    None,
+                ) {
+                    DispatchOutcome::Deferred(pending) => pending,
+                    DispatchOutcome::Immediate(response) => {
+                        panic!("cold navigation setup must defer, got Immediate({response:?})")
+                    }
                 };
                 pending_tx.send(pending).expect("send pending navigation");
                 Response::success("navigation-setup", json!({}))
             }),
         );
         let pending = pending_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_NAVIGATION_SETUP_WATCHDOG)
             .expect("navigation setup leaves the executor lane");
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + DEFERRED_NAVIGATION_SETUP_WATCHDOG;
         while !executor.actor_is_idle(root) {
             assert!(
                 Instant::now() < deadline,
@@ -12636,7 +12647,9 @@ pub(crate) mod test_support {
     }
 
     fn wait_for_navigation_terminal(pending: &mut PendingResponse, ctx: &AppContext) -> Response {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        // A hang watchdog like the setup wait above: the fake server's first
+        // answer can take seconds on a slow hosted runner.
+        let deadline = Instant::now() + DEFERRED_NAVIGATION_SETUP_WATCHDOG;
         loop {
             if let Some(response) = (pending.poll)(ctx) {
                 return response;
@@ -12659,7 +12672,7 @@ pub(crate) mod test_support {
         let (mut pending, _cancellation) =
             submit_deferred_inspect_setup(&executor, &root, &ctx, "subc-inspect-storm");
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("deferred inspect body starts");
 
         for request_id in ["subc-bind-other-session", "subc-edit-other-session"] {
@@ -12671,7 +12684,7 @@ pub(crate) mod test_support {
             );
             assert!(
                 response
-                    .recv_timeout(Duration::from_secs(1))
+                    .recv_timeout(DEFERRED_TEST_WATCHDOG)
                     .expect("writer admits while inspect remains deferred")
                     .success
             );
@@ -12778,7 +12791,7 @@ pub(crate) mod test_support {
             move || *now.lock().expect("inspect test clock"),
         );
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("deferred inspect body starts");
 
         assert_eq!(pending.poll_interval(), Some(Duration::from_millis(50)));
@@ -12821,7 +12834,7 @@ pub(crate) mod test_support {
             "subc-navigation-admitted-config",
         );
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("detached navigation reaches its gate");
 
         // A live config reload publishes after admission, before the worker
@@ -12864,7 +12877,7 @@ pub(crate) mod test_support {
             "subc-cold-navigation",
         );
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("detached navigation reaches its cold-start gate");
 
         for (lane, request_id) in [
@@ -12879,7 +12892,7 @@ pub(crate) mod test_support {
             );
             assert!(
                 response
-                    .recv_timeout(Duration::from_secs(1))
+                    .recv_timeout(DEFERRED_TEST_WATCHDOG)
                     .expect("unrelated work admits while navigation remains deferred")
                     .success
             );
@@ -12921,7 +12934,7 @@ pub(crate) mod test_support {
             "subc-cancel-navigation",
         );
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("detached navigation reaches its cancellation gate");
 
         let route = RouteChannel {
@@ -13806,7 +13819,7 @@ pub(crate) mod test_support {
             },
         );
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("detached inspect reaches cancellation gate");
         assert!(ctx.request_force_restrict("subc-inspect-abandoned"));
 
@@ -13885,7 +13898,7 @@ pub(crate) mod test_support {
             }),
         );
         disabled_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("untracked search starts");
         assert_eq!(
             apply_route_work_disposition(
@@ -13902,7 +13915,7 @@ pub(crate) mod test_support {
         // scheduled inside a ten-millisecond observation window.
         disabled_probe_tx.send(()).expect("probe untracked search");
         disabled_progress_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("without route registration the search keeps computing");
         disabled_cancellation.request_cancel();
         let disabled_response = disabled_rx
@@ -13953,7 +13966,7 @@ pub(crate) mod test_support {
             }),
         );
         tracked_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("tracked search starts");
 
         let (terminal_started_tx, terminal_started_rx) = std::sync::mpsc::sync_channel(1);
@@ -13991,7 +14004,7 @@ pub(crate) mod test_support {
             }),
         );
         terminal_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("teardown-terminal call starts");
         assert_eq!(
             apply_route_work_disposition(
@@ -14010,7 +14023,7 @@ pub(crate) mod test_support {
         assert_eq!(terminal_response.data["code"], "request_cancelled");
         tracked_probe_tx.send(()).expect("probe retained search");
         tracked_progress_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("route detach must retain work whose response can replay after rebind");
         assert_eq!(
             apply_route_work_disposition(
@@ -14055,7 +14068,7 @@ pub(crate) mod test_support {
             epoch: 1,
         };
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("detached inspect reaches shutdown gate");
         let mut registry = PendingSubcResponses::default();
         registry.register(PendingSubcResponse {
@@ -14117,13 +14130,14 @@ pub(crate) mod test_support {
     fn module_drain_answers_deferred_inspect_and_navigation_with_terminals() {
         let _inspect_serial = crate::tools_test_support::deferred_inspect_test_lock();
         let _navigation_serial = crate::tools_test_support::deferred_navigation_test_lock();
-        let executor = Arc::new(Executor::new());
         let (inspect_dir, inspect_root) = test_root("drain-deferred-inspect");
         std::fs::write(inspect_dir.path().join("README.md"), "# Fixture\n").expect("fixture");
         let inspect_ctx = inspect_context(inspect_dir.path());
-        executor.register_actor(inspect_root.clone(), Arc::clone(&inspect_ctx));
         let (navigation_dir, navigation_root) = test_root("drain-deferred-navigation");
         let (navigation_ctx, source) = cold_navigation_context(navigation_dir.path());
+        // On unwind, drop the executor and join its workers before removing the fixture files.
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(inspect_root.clone(), Arc::clone(&inspect_ctx));
         executor.register_actor(navigation_root.clone(), Arc::clone(&navigation_ctx));
 
         let (inspect_started_rx, _inspect_release) =
@@ -14135,7 +14149,7 @@ pub(crate) mod test_support {
             "subc-inspect-drain",
         );
         inspect_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_TEST_WATCHDOG)
             .expect("detached inspect reaches its gate");
         let (navigation_started_rx, _navigation_release) =
             crate::tools_test_support::install_deferred_navigation_gate_for_test();
@@ -14147,7 +14161,7 @@ pub(crate) mod test_support {
             "subc-navigation-drain",
         );
         navigation_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(DEFERRED_NAVIGATION_SETUP_WATCHDOG)
             .expect("detached navigation reaches its gate");
 
         let route = RouteChannel {

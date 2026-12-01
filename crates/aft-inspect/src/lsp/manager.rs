@@ -11733,7 +11733,7 @@ mod idle_reap_shutdown_log_tests {
     #[cfg(unix)]
     use std::path::Path;
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn shutdown_response_followed_by_exit_is_clean_and_reaped() {
@@ -11811,6 +11811,7 @@ mod idle_reap_shutdown_log_tests {
             )
             .expect("spawn fake server");
             let pid = client.child_pid();
+            assert!(registry.pids().contains(&pid), "fixture child is tracked");
             let key = ServerKey {
                 kind: ServerKind::Biome,
                 root: temp.path().to_path_buf(),
@@ -11834,9 +11835,26 @@ mod idle_reap_shutdown_log_tests {
                 matching[0].contains(&temp.path().display().to_string()),
                 "logs: {lines:?}"
             );
-            assert_eq!(outcome.unreaped, 0);
-            assert!(!aft_base::process_identity::is_process_alive(pid));
-            assert!(!registry.pids().contains(&pid));
+            if setting == "AFT_FAKE_LSP_EXIT_ON_SHUTDOWN" {
+                assert_eq!(outcome.unreaped, 0, "{outcome:?}");
+            }
+            // Forced termination and reaping can continue after the caller's deadline.
+            // Require cleanup before the client's own handshake timeout can kill the child.
+            let reaped_by = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < reaped_by
+                && (aft_base::process_identity::is_process_alive(pid)
+                    || !registry.pids().is_empty())
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                !aft_base::process_identity::is_process_alive(pid),
+                "{setting}: child {pid} was not reaped: {outcome:?}"
+            );
+            assert!(
+                registry.pids().is_empty(),
+                "{setting}: child registry was not cleared: {outcome:?}"
+            );
         }
     }
 

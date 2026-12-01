@@ -62,13 +62,29 @@ jobs:
       - name: Check published grammar hashes and sizes against the manifest
         run: |
           python3 - <<'PY'
-          import hashlib, json, urllib.request
+          import hashlib, json, time, urllib.error, urllib.request
           from pathlib import Path
+
+          def download(url, limit):
+              # GitHub's release CDN sometimes answers a redirect with a 5xx or
+              # with 618 "jwt:expired" for its own signed URL. Those are
+              # service errors, not a changed asset, so try again twice.
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=60) as response:
+                          return response.read(limit)
+                  except urllib.error.HTTPError as error:
+                      if attempt == 2 or not (error.code >= 500 or error.code == 618):
+                          raise
+                  except urllib.error.URLError:
+                      if attempt == 2:
+                          raise
+                  time.sleep(10)
+
           manifest = json.loads(Path('crates/aft-parse/src/grammar/manifest.json').read_text())
           for entry in manifest['grammars']:
               assert entry['url'].startswith('https://github.com/cortexkit/aft/releases/download/grammars-')
-              with urllib.request.urlopen(entry['url'], timeout=60) as response:
-                  body = response.read(entry['size'] + 1)
+              body = download(entry['url'], entry['size'] + 1)
               assert len(body) == entry['size'], (len(body), entry['size'])
               assert hashlib.sha256(body).hexdigest() == entry['sha256']
               if entry['language'] == 'luau':
@@ -109,6 +125,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends lld
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      # GitHub's Intel macOS runner has 4 cores and 14 GB. Four parallel rustc
+      # processes building these test binaries can exhaust its memory, and the
+      # runner then drops off mid-build ("lost communication with the server").
+      # Two jobs keep the peak under the limit at the cost of build time.
+      - name: Limit parallel compiles on Intel macOS
+        if: matrix.os == 'macos-26-intel'
+        run: echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
 
       - name: Loader state and compile tests
         run: |

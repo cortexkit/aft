@@ -2390,7 +2390,9 @@ fn runner_notices_route_bind_expedites_retry_without_parallel_send() {
     );
     let (entered, release) = capture.block_next();
     route_bound(task.registry.clone(), &task.route);
-    entered.recv_timeout(Duration::from_millis(500)).unwrap();
+    // A positive wait: it ends as soon as the expedited retry starts. A hosted
+    // Windows runner has taken longer than 500 ms to schedule it.
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
     for _ in 0..20 {
         route_bound(task.registry.clone(), &task.route);
     }
@@ -2420,9 +2422,12 @@ fn runner_notices_waiting_retries_do_not_occupy_workers() {
     let task = Completion::new("bash-00000000000b0005", 0);
     let capture = test_endpoint::capture(&task.task, false);
     assert!(enqueue(task.registry.clone(), task.frame()));
+    // Waiting retries are due 50 s or more out (see the test above), so a
+    // worker held by one would not free up inside this wait. 10 s leaves a
+    // slow hosted runner room to send without hiding that regression.
     capture
         .receiver
-        .recv_timeout(Duration::from_millis(500))
+        .recv_timeout(Duration::from_secs(10))
         .unwrap();
     wait_for(scheduler, &task.task, true);
     assert!(task.delivered());

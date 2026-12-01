@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -590,6 +590,7 @@ struct Wire {
     waiters: Mutex<HashMap<(u16, u64), mpsc::UnboundedSender<Frame>>>,
     next_corr: AtomicU64,
     next_channel: AtomicU16,
+    trace_first_describe: AtomicBool,
     last_exchange_outcome: Mutex<Option<String>>,
 }
 impl Wire {
@@ -1108,6 +1109,7 @@ impl Harness for Subject {
             waiters: Mutex::default(),
             next_corr: AtomicU64::new(100),
             next_channel: AtomicU16::new(1),
+            trace_first_describe: AtomicBool::new(self.catalog_powershell),
             last_exchange_outcome: Mutex::default(),
         });
         let reader = spawn_reader(read, wire.clone(), unclaimed_tx, self.stand_in.clone());
@@ -1127,7 +1129,12 @@ impl Harness for Subject {
             Some(BTreeMap::from([("tool-provider".into(), "v1".into())])),
             stamp,
         )
-        .await?;
+        .await
+        .inspect_err(|error| {
+            if handle.wire.trace_first_describe.load(Ordering::Relaxed) {
+                eprintln!("conformance bind before first role.describe failed: {error}");
+            }
+        })?;
         route.scoped_preset = self.preset.or(Some("head"));
         route.legacy_diagnostics = Some(self.legacy_diagnostics.clone());
         wait_for_route_ready(&route, self.quick_call()).await;
@@ -1307,6 +1314,7 @@ async fn premature_trigger_diagnostics_include_response_error_and_eof() {
             waiters: Mutex::default(),
             next_corr: AtomicU64::new(100),
             next_channel: AtomicU16::new(1),
+            trace_first_describe: AtomicBool::new(false),
             last_exchange_outcome: Mutex::default(),
         });
         let reader = spawn_reader(read, wire.clone(), unclaimed_tx, Arc::default());
@@ -3371,7 +3379,23 @@ fn decode_principal(principal: &str) -> Result<Principal, HarnessError> {
 }
 impl Route {
     async fn exchange(&self, body: Value, cancel: bool) -> Result<Exchange, RouteFailure> {
+        // The conformance runner treats a failed discovery exchange as if the
+        // provider declared no capabilities. Log what the route actually saw.
+        let describe_started = (body["name"] == "role.describe"
+            && self
+                .wire
+                .trace_first_describe
+                .swap(false, Ordering::Relaxed))
+        .then(tokio::time::Instant::now);
         let result = self.exchange_inner(body, cancel).await;
+        if let Some(started) = describe_started {
+            eprintln!(
+                "conformance first role.describe (preset={:?}, channel={}, elapsed={:?}): {result:?}",
+                self.scoped_preset,
+                self.channel,
+                started.elapsed(),
+            );
+        }
         *self.wire.last_exchange_outcome.lock().unwrap() = Some(match &result {
             Ok(exchange) => format!(
                 "terminal_frames={:?}",
@@ -4542,12 +4566,12 @@ async fn conformance_inventory(subject: Subject) {
         .collect();
     assert_eq!(declared, expected("capabilities"));
     let dir = tempfile::tempdir().unwrap();
+    let run_dir = dir.path().join("run");
     #[cfg(feature = "test-hooks")]
     let yield_release = yield_fixture::ReleaseGuard(&subject);
-    let report =
-        cortexkit_role_tool_provider_conformance::run_suite(&subject, &dir.path().join("run"))
-            .await
-            .unwrap();
+    let report = cortexkit_role_tool_provider_conformance::run_suite(&subject, &run_dir)
+        .await
+        .unwrap();
     #[cfg(feature = "test-hooks")]
     drop(yield_release);
     subject.assert_catalog_powershell_fixture_policy();
@@ -4578,6 +4602,20 @@ async fn conformance_inventory(subject: Subject) {
                 );
             }
         }
+    }
+    if !failed.is_empty()
+        || enabled != expected_enabled
+        || skipped != expected_skipped
+        || inapplicable != expected_inapplicable
+    {
+        // The runner drops the provider before returning the report, so
+        // Process::drop cannot print stderr for the assertions below.
+        let path = run_dir.join("main").join("daemon.stderr");
+        eprintln!(
+            "conformance daemon stderr for {}:\n{}",
+            path.display(),
+            std::fs::read_to_string(&path).unwrap_or_else(|error| error.to_string())
+        );
     }
     assert_eq!(enabled, expected_enabled);
     assert_eq!(skipped, expected_skipped);
