@@ -92,6 +92,17 @@ pub(crate) fn cut_detail(mut body: Value, limit: usize) -> Option<Value> {
         }
         body["omittedBytes"] = json!(omitted_bytes);
         while size(&body) > limit {
+            if let Some(failure) = body
+                .get_mut("patchFailures")
+                .and_then(Value::as_array_mut)
+                .and_then(Vec::pop)
+            {
+                omitted_items += 1;
+                omitted_bytes += failure["path"].as_str()?.len() + failure["error"].as_str()?.len();
+                body["omittedItems"] = json!(omitted_items);
+                body["omittedBytes"] = json!(omitted_bytes);
+                continue;
+            }
             let file = body["files"].as_array_mut()?.pop()?;
             if let Some(diff) = file.get("diff").and_then(Value::as_str) {
                 omitted_bytes += diff.len();
@@ -219,5 +230,23 @@ mod tests {
         assert_eq!(smaller["omittedItems"], 1);
         assert_eq!(smaller["omittedBytes"], 4);
         assert!(size(&smaller) <= 150);
+    }
+
+    #[test]
+    fn files_cut_keeps_the_total_when_a_patch_failure_reason_is_omitted() {
+        let body = json!({
+            "schema":"aft/files-detail/1", "revision":1, "files":[],
+            "patchFailureCount":2,
+            "patchFailures":[{"path":"one.txt","error":"missing"},{"path":"two.txt","error":"x".repeat(1000)}],
+        });
+        let cut = cut_detail(body, 300).unwrap();
+        assert_eq!(cut["patchFailureCount"], 2);
+        assert_eq!(
+            cut["patchFailures"],
+            json!([{"path":"one.txt","error":"missing"}])
+        );
+        assert_eq!(cut["truncated"], true);
+        assert_eq!(cut["omittedItems"], 1);
+        assert_eq!(cut["omittedBytes"], 1007);
     }
 }
