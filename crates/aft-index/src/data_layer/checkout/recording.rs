@@ -1,8 +1,118 @@
-//! Applying a filesystem scan to the checkout that it observed.
+//! Adopting publications and applying a filesystem scan to the checkout it observed.
 
 use super::*;
 
 impl Checkout {
+    /// Serves the newest publication for this checkout, if any, and records
+    /// files that differ from that publication.
+    pub(super) fn adopt_newest(&self) -> Result<(), DataError> {
+        self.adopt_publication(false).map(|_| ())
+    }
+
+    /// Opens a newer installed generation before another write. The result
+    /// says whether the checkout's state changed, not whether the family
+    /// generation changed: a sibling may publish without changing this checkout.
+    pub(super) fn adopt_newer_publication(&self) -> Result<bool, DataError> {
+        self.adopt_publication(true)
+    }
+
+    fn adopt_publication(&self, only_newer: bool) -> Result<bool, DataError> {
+        // A recording waits, so none lands between the scan and the swap.
+        let _order = self.recording.lock().expect("no panics while holding it");
+        if only_newer {
+            let served = self
+                .live
+                .read()
+                .expect("no panics while holding it")
+                .published
+                .as_ref()
+                .map_or(aft_store::ids::Generation::EMPTY, |published| {
+                    published._snapshot.generation()
+                });
+            if !self
+                .family
+                .has_manifest_above(served)
+                .map_err(DataError::store)?
+            {
+                return Ok(false);
+            }
+        }
+        let snapshot = self.family.snapshot().map_err(DataError::store)?;
+        if only_newer
+            && !self.needs_adoption(
+                &self.live.read().expect("no panics while holding it"),
+                &snapshot,
+            )
+        {
+            return Ok(false);
+        }
+        let Some(published) = self.open_published(snapshot)? else {
+            return Ok(false);
+        };
+        let published = Arc::new(published);
+        let sink = ChangeSink::default();
+        let scanned = scan(
+            &self.root,
+            &self.layer.policy,
+            Some(&published.state),
+            &sink,
+        )
+        .map_err(|error| DataError::Scan(error.to_string()))?;
+        let changed = changed_members(&published.state, &scanned.state);
+        let (generation, replaced_state) = {
+            let mut live = self.write_live();
+            if only_newer && !self.needs_adoption(&live, &published._snapshot) {
+                // A concurrent publication may have finished during the scan.
+                return Ok(false);
+            }
+            let replaced_state = live.published.as_ref().is_none_or(|current| {
+                current._snapshot.manifest().checkout(self.checkout)
+                    != published._snapshot.manifest().checkout(self.checkout)
+            });
+            // The scan compared the files on disk with this publication, so
+            // changes recorded against an earlier one are replaced by what it found.
+            live.unparsed = Arc::new(published.unparsed.clone());
+            live.published = Some(Arc::clone(&published));
+            live.changes.clear();
+            live.early.clear();
+            live.state = None;
+            live.text = Arc::new(TextOverlay::default());
+            live.text_members = Arc::default();
+            live.callgraph_pending = Arc::new(BTreeSet::new());
+            live.graph = None;
+            live.refreshed = None;
+            live.generation += 1;
+            self.touch_memory();
+            (live.generation, replaced_state)
+        };
+        let applied = self.apply_scan(
+            &published.state,
+            generation,
+            scanned.state,
+            &changed,
+            None,
+            sink.finish(),
+        );
+        debug_assert!(
+            only_newer || applied,
+            "the recording lock keeps the publication"
+        );
+        self.notify_readiness_change();
+        Ok(replaced_state)
+    }
+
+    fn needs_adoption(&self, live: &Live, snapshot: &Snapshot) -> bool {
+        live.published.as_ref().is_none_or(|current| {
+            let before = current._snapshot.manifest();
+            let after = snapshot.manifest();
+            // A publication for another checkout can leave this view's
+            // state and segments unchanged. Keep pending resolutions then.
+            before.generation() < after.generation()
+                && (before.checkout(self.checkout) != after.checkout(self.checkout)
+                    || before.segments() != after.segments())
+        })
+    }
+
     /// Makes `state` the checkout's current state, recording each path in
     /// `changed` (compared with `base`) as a change, with the files the scan
     /// read in `read`.

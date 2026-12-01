@@ -118,6 +118,7 @@ pub(in crate::data_layer) struct DiskWrite<'a> {
     retry: Option<u64>,
     recoveries: Option<[u64; 2]>,
     published: Option<PublishSync>,
+    adopted_state: Option<bool>,
 }
 
 impl Drop for DiskWrite<'_> {
@@ -136,6 +137,15 @@ impl Drop for DiskWrite<'_> {
 }
 
 impl DiskWrite<'_> {
+    pub(super) fn adopt_installed(&mut self) -> Result<bool, DataError> {
+        if let Some(adopted) = self.adopted_state {
+            return Ok(adopted);
+        }
+        let adopted = self.checkout.adopt_newer_publication()?;
+        self.adopted_state = Some(adopted);
+        Ok(adopted)
+    }
+
     pub(in crate::data_layer) fn publish(
         &mut self,
         session: &mut WriteSession<'_>,
@@ -264,10 +274,13 @@ impl Checkout {
     }
 
     /// Scans text only so text queries can start before the call graph.
-    /// Returns false if another process published first and we serve its view.
+    /// Returns false when an installed text view makes the scan unnecessary.
     #[doc(hidden)]
     pub fn publish_text_first(&self) -> Result<bool, DataError> {
         let result = self.disk_write_attempt(WriteClass::Large, |write| {
+            if write.adopt_installed()? {
+                return Ok(false);
+            }
             self.publish_text(&mut BuildReport::default(), write)
         });
         if matches!(result, Err(DataError::DiskFull)) {
@@ -391,6 +404,7 @@ impl Checkout {
             retry,
             recoveries: None,
             published: None,
+            adopted_state: None,
         })
     }
 
@@ -414,11 +428,16 @@ impl Checkout {
         run: impl FnOnce(&mut DiskWrite<'_>) -> Result<T, DataError>,
     ) -> Result<T, DataError> {
         let mut write = self.begin_disk_write(class)?;
-        let result = run(&mut write);
-        // A failed sync is a failure even when serving the visible manifest
-        // worked. Errors after a confirmed commit do not undo that commit.
+        let result = (|| {
+            if write.retry.is_some() {
+                write.adopt_installed()?;
+            }
+            run(&mut write)
+        })();
+        // A successful sync lets writes resume, but opening the published
+        // view can still run out of space while writing its lease.
         if write.published == Some(PublishSync::DiskFull)
-            || (write.published.is_none() && matches!(result, Err(DataError::DiskFull)))
+            || matches!(result, Err(DataError::DiskFull))
         {
             write.finish_disk_full();
             return Err(DataError::DiskFull);

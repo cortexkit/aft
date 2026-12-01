@@ -1023,61 +1023,6 @@ impl Checkout {
         Ok(handle)
     }
 
-    /// Serves the newest publication of this checkout, if any. Files may
-    /// have changed while no process watched them (or since another process
-    /// scanned), so before the view is served the checkout is compared with
-    /// what was published: the scan reads only files whose stat no longer
-    /// proves their recorded content, and every difference is recorded as a
-    /// change.
-    fn adopt_newest(&self) -> Result<(), DataError> {
-        // A recording waits, so none lands between the scan and the swap.
-        let _order = self.recording.lock().expect("no panics while holding it");
-        let snapshot = self.family.snapshot().map_err(DataError::store)?;
-        let Some(published) = self.open_published(snapshot)? else {
-            return Ok(());
-        };
-        let published = Arc::new(published);
-        let sink = ChangeSink::default();
-        let scanned = scan(
-            &self.root,
-            &self.layer.policy,
-            Some(&published.state),
-            &sink,
-        )
-        .map_err(|error| DataError::Scan(error.to_string()))?;
-        let changed = changed_members(&published.state, &scanned.state);
-        let generation = {
-            // The scan compared the files on disk with this publication, so
-            // changes recorded against an earlier one are replaced by what it
-            // found.
-            let mut live = self.write_live();
-            live.unparsed = Arc::new(published.unparsed.clone());
-            live.published = Some(Arc::clone(&published));
-            live.changes.clear();
-            live.early.clear();
-            live.state = None;
-            live.text = Arc::new(TextOverlay::default());
-            live.text_members = Arc::default();
-            live.callgraph_pending = Arc::new(BTreeSet::new());
-            live.graph = None;
-            live.refreshed = None;
-            live.generation += 1;
-            self.touch_memory();
-            live.generation
-        };
-        let applied = self.apply_scan(
-            &published.state,
-            generation,
-            scanned.state,
-            &changed,
-            None,
-            sink.finish(),
-        );
-        debug_assert!(applied, "the recording lock keeps the publication");
-        self.notify_readiness_change();
-        Ok(())
-    }
-
     pub fn readiness_generation(&self) -> u64 {
         *self
             .readiness
@@ -1357,8 +1302,11 @@ impl Checkout {
     ///
     /// # Errors
     ///
-    /// When the scan, resolution or store fails. Nothing is published then,
-    /// and the previous view, if any, keeps serving.
+    /// When the scan, resolution or store fails. A phase that fails before
+    /// installing its manifest publishes nothing. A phase already installed
+    /// stays published even if opening its view or a later phase fails; the
+    /// previously served view, if any, stays available until the installed
+    /// one can be opened.
     pub fn build(&self) -> Result<BuildReport, DataError> {
         self.build_as(false)
     }
@@ -1419,6 +1367,12 @@ impl Checkout {
         // A refresh already inside the engine finishes first. The reservation
         // blocks new refreshes, so no decoded engine overlaps the cold scan.
         let result = self.disk_write_attempt(WriteClass::Large, |attempt| {
+            if attempt.adopt_installed()? && !self.needs_build() {
+                return Ok(BuildReport {
+                    superseded: true,
+                    ..BuildReport::default()
+                });
+            }
             self.clear_engine_for_build();
             let _alloc_label =
                 crate::alloc_trace::scope(crate::alloc_trace::Label::INDEX_BUILD, Some(&self.root));
@@ -8572,6 +8526,123 @@ pub fn other() { callee(); }
     fn disk_retry_checkout(store: &Path, root: &Path, id: FamilyId) -> Checkout {
         demo(root);
         Checkout::bind(Arc::new(DataLayer::new(8 << 20, 2)), store, id, root).unwrap()
+    }
+
+    #[test]
+    fn disk_full_lease_retry_reuses_the_installed_text_generation() {
+        for callgraph in [false, true] {
+            let store = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            demo(root.path());
+            let checkout = Checkout::bind_planes(
+                Arc::new(DataLayer::new(8 << 20, 2)),
+                store.path(),
+                family(),
+                root.path(),
+                Planes {
+                    text: true,
+                    callgraph,
+                },
+            )
+            .unwrap();
+            let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+            let first = aft_store::ids::Generation::new(1);
+            let result = aft_store::family::with_lease_error_for_test(
+                first,
+                publication_tests::disk_full_sync_error(),
+                || checkout.build(),
+            );
+            assert!(matches!(result, Err(DataError::DiskFull)), "{result:?}");
+            assert_eq!(checkout.family.newest_generation().unwrap(), first);
+            assert!(checkout.view().is_none());
+
+            space.set(Some(100 + (1 << 30)));
+            let retry = checkout.build().unwrap();
+            if callgraph {
+                assert!(!retry.superseded);
+                assert!(
+                    retry.text_ready_ms.is_none(),
+                    "the installed text was reused"
+                );
+                assert_eq!(checkout.family.newest_generation().unwrap(), first.next());
+            } else {
+                assert!(
+                    retry.superseded,
+                    "the installed text completed the build: {retry:?}"
+                );
+                assert_eq!(checkout.family.newest_generation().unwrap(), first);
+            }
+            assert!(!checkout.needs_build());
+            assert!(!candidates_for(&checkout.view().unwrap(), "callee").is_empty());
+        }
+    }
+
+    #[test]
+    fn a_new_sibling_manifest_does_not_cancel_an_explicit_build() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let sibling_root = tempfile::tempdir().unwrap();
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        let sibling = disk_retry_checkout(store.path(), sibling_root.path(), family());
+        sibling.build().unwrap();
+        let before = checkout.family.newest_generation().unwrap();
+        assert!(checkout.view().unwrap().published._snapshot.generation() < before);
+        assert!(!checkout.build().unwrap().superseded);
+        assert_eq!(checkout.family.newest_generation().unwrap(), before.next());
+    }
+
+    #[test]
+    fn disk_full_lease_after_delta_starts_a_pause_regardless_of_sync_outcome() {
+        for unconfirmed in [true, false] {
+            let store = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let checkout = disk_retry_checkout(store.path(), root.path(), family());
+            checkout.build().unwrap();
+            prepare_disk_retry_delta(&checkout);
+            let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+            let before = checkout.family.newest_generation().unwrap();
+            let installed = before.next();
+            assert!(!checkout.disk_paused(WriteClass::Small));
+
+            let result = aft_store::family::with_lease_error_for_test(
+                installed,
+                publication_tests::disk_full_sync_error(),
+                || {
+                    if unconfirmed {
+                        aft_store::family::with_manifest_sync_error_for_test(
+                            std::io::Error::other("injected non-capacity sync error"),
+                            || checkout.publish_changes(),
+                        )
+                    } else {
+                        checkout.publish_changes()
+                    }
+                },
+            );
+            assert!(matches!(result, Err(DataError::DiskFull)), "{result:?}");
+            assert_eq!(checkout.family.newest_generation().unwrap(), installed);
+            assert_eq!(
+                checkout.view().unwrap().published._snapshot.generation(),
+                before
+            );
+            assert!(
+                checkout.disk_paused(WriteClass::Small),
+                "unconfirmed sync: {unconfirmed}"
+            );
+            assert!(matches!(
+                checkout.publish_changes(),
+                Err(DataError::DiskFullWaiting)
+            ));
+
+            space.set(Some(100 + (1 << 30)));
+            assert!(checkout.publish_changes().unwrap().is_none());
+            assert_eq!(
+                checkout.view().unwrap().published._snapshot.generation(),
+                installed
+            );
+            assert_eq!(checkout.family.newest_generation().unwrap(), installed);
+            assert_eq!(checkout.changed_paths(), 0);
+        }
     }
 
     #[test]
