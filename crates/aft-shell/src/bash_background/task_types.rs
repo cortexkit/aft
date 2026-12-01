@@ -11,6 +11,8 @@ pub struct BgTask {
     pub(crate) task_id: String,
     pub(crate) session_id: String,
     pub(super) launching_identity: Option<super::super::TaskIdentity>,
+    /// Scope key captured from the lifecycle stamp when the task is published.
+    pub(super) scope_key: Option<task_records::ScopeKey>,
     pub(crate) paths: TaskPaths,
     pub(super) artifact_root: PathBuf,
     /// Canonical root identity captured at registration and retained on deletion.
