@@ -12,6 +12,7 @@ use lsp_types::{
     DidSaveTextDocumentParams, FileChangeType, FileEvent, TextDocumentIdentifier, TextDocumentItem,
 };
 
+pub use super::edit_diagnostics::PostEditWaitOutcome;
 use super::event_ingress::{EventIngress, EventReceiver, EVENT_CAP};
 use super::typescript_temp::typescript_server_temp_dir;
 use crate::alert_state::AcceptedDiagnosticSnapshot;
@@ -91,6 +92,8 @@ mod background_document_pulls;
 mod composition;
 #[path = "manager/document_change.rs"]
 mod document_change;
+use document_change::reused_content_matches;
+pub use document_change::PostEditNotification;
 #[path = "manager/document_close.rs"]
 mod document_close;
 #[path = "manager/document_pull_lifetime.rs"]
@@ -455,39 +458,6 @@ impl EnsureServerOutcomes {
     }
 }
 
-/// Outcome of a post-edit diagnostics wait. Reports the per-server status
-/// alongside the fresh diagnostics, so the response layer can build an
-/// honest tri-state payload (`success: true` + `complete: bool` + named
-/// gap fields per `crates/aft/src/protocol.rs`).
-///
-/// `diagnostics` only contains entries from servers that proved freshness.
-/// `accepted_snapshots` preserves that same result per producer and document
-/// version so alert consumers never infer a partition from flattened output.
-/// Pre-edit cached entries and reports without a current-content proof are never included.
-#[derive(Debug, Clone, Default)]
-pub struct PostEditWaitOutcome {
-    /// Complete, per-producer accepted snapshots. This includes a snapshot
-    /// with an empty diagnostics list when a live server authoritatively found
-    /// the edited document clean; pending, exited, warming, and uncertified
-    /// producers do not appear here.
-    pub accepted_snapshots: Vec<AcceptedDiagnosticSnapshot>,
-    /// Authoritative diagnostics flattened only for the legacy response body.
-    /// Consumers that preserve producer partitions must use
-    /// `accepted_snapshots` instead.
-    pub diagnostics: Vec<StoredDiagnostic>,
-    /// Servers we expected to publish but didn't before the deadline.
-    /// Reported to the agent via `pending_lsp_servers` so they understand
-    /// the result is partial.
-    pub pending_servers: Vec<ServerKey>,
-    /// Pending producers proven silent by the client, not merely warming,
-    /// unversioned, or unreachable because the manager was busy.
-    pub unresponsive_servers: Vec<ServerKey>,
-    /// Servers whose process exited between notification and deadline.
-    /// Reported separately so the agent knows the gap is unrecoverable
-    /// without a server restart, not "wait longer."
-    pub exited_servers: Vec<ServerKey>,
-}
-
 /// Pre-edit freshness snapshot for one server/file pair.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PreEditSnapshot {
@@ -516,14 +486,6 @@ pub fn post_edit_entry_is_fresh(
         // Advancing a store epoch while draining a queued publication cannot
         // substitute for a reader-ordered content proof.
         None => false,
-    }
-}
-
-impl PostEditWaitOutcome {
-    /// True if every expected server reported a fresh result. False means
-    /// the agent should treat the diagnostics as a partial picture.
-    pub fn complete(&self) -> bool {
-        self.pending_servers.is_empty() && self.exited_servers.is_empty()
     }
 }
 
@@ -931,6 +893,7 @@ pub(crate) struct PostEditDiagnosticsWait {
     lookup_path: PathBuf,
     expected_versions: Vec<(ServerKey, i32)>,
     pre_snapshot: HashMap<ServerKey, PreEditSnapshot>,
+    pub(super) reused_content: HashMap<ServerKey, [u8; 32]>,
     responses_at_start: HashMap<ServerKey, u64>,
     event_rx: EventReceiver,
     ingress_rx: Receiver<()>,
@@ -2712,10 +2675,11 @@ impl LspManager {
         // One read of the file's disk state serves every server's store:
         // reading and hashing it per server cost one full read each.
         let disk = DiskSnapshot::read(&canonical_path);
+        let initial_capture = Instant::now();
         let initial_content = needs_content
             .then(|| read_file_content(&canonical_path).map_err(LspError::Io))
             .transpose()?;
-        let mut drift_content: Option<String> = None;
+        let mut drift_content = None;
         let mut newly_opened = Vec::new();
 
         for key in &server_keys {
@@ -2770,7 +2734,7 @@ impl LspManager {
                 }
                 self.documents.entry(key.clone()).or_default().open_with(
                     canonical_path.clone(),
-                    &DiskSnapshot::for_content(&canonical_path, content)
+                    &DiskSnapshot::for_content(&canonical_path, content, initial_capture)
                         .with_sync_order(sync_order),
                 );
                 newly_opened.push(key.clone());
@@ -2793,15 +2757,16 @@ impl LspManager {
             if drifted {
                 self.invalidate_diagnostic_content(key, &canonical_path);
                 if drift_content.is_none() {
+                    let captured_at = Instant::now();
                     match read_file_content(&canonical_path) {
-                        Ok(content) => drift_content = Some(content),
+                        Ok(content) => drift_content = Some((content, captured_at)),
                         Err(err) => {
                             let _ = self.close_file_for_servers(&canonical_path, &newly_opened);
                             return Err(LspError::Io(err));
                         }
                     }
                 }
-                let content = drift_content.as_deref().unwrap_or_default();
+                let (content, captured_at) = drift_content.as_ref().expect("drift content loaded");
                 let next_version = self
                     .documents
                     .get(key)
@@ -2834,7 +2799,7 @@ impl LspManager {
                 if let Some(store) = self.documents.get_mut(key) {
                     store.bump_version_with(
                         &canonical_path,
-                        &DiskSnapshot::for_content(&canonical_path, content)
+                        &DiskSnapshot::for_content(&canonical_path, content, *captured_at)
                             .with_sync_order(sync_order),
                     );
                 }
@@ -2872,38 +2837,6 @@ impl LspManager {
             .map(|_| ())
     }
 
-    /// Like `notify_file_changed`, but returns the target document version
-    /// per server so the post-edit waiter can match `publishDiagnostics`
-    /// against the exact version that this notification carried.
-    ///
-    /// Returns `Vec<(ServerKey, target_version)>` for sent notifications or
-    /// versions reserved for startup replay. A fresh server starts at version 1;
-    /// coalesced startup edits can make the first didOpen carry a later version.
-    /// A reserved version is not evidence of analysis: post-edit observation
-    /// still requires diagnostics matching that version. Servers that do not
-    /// echo a document version cannot prove a report describes this edit, so
-    /// observation leaves them pending rather than accepting a report merely
-    /// because it arrived after the edit.
-    pub fn notify_file_changed_versioned(
-        &mut self,
-        file_path: &Path,
-        content: &str,
-        config: &Config,
-    ) -> Result<Vec<(ServerKey, i32)>, LspError> {
-        let canonical_path = canonicalize_for_lsp(file_path)?;
-        let outcomes = self.ensure_server_for_file_detailed(&canonical_path, config);
-        let server_keys = outcomes
-            .attempts
-            .into_iter()
-            .filter_map(|attempt| match attempt.result {
-                ServerAttemptResult::Ok { server_key }
-                | ServerAttemptResult::InProgress { server_key } => Some(server_key),
-                _ => None,
-            })
-            .collect();
-        self.notify_file_changed_for_server_keys(canonical_path, content, server_keys)
-    }
-
     /// Notify only LSP servers that are already running for this file.
     ///
     /// Post-write notifications are best-effort and must not make a mutation
@@ -2917,20 +2850,6 @@ impl LspManager {
     ) -> Result<(), LspError> {
         self.notify_file_changed_if_running_versioned(file_path, content, config)
             .map(|_| ())
-    }
-
-    /// Notify only already-live servers and retain the document versions that
-    /// prove a subsequent diagnostics report belongs to this post-edit wait.
-    /// Unlike `notify_file_changed_versioned`, this path never starts a server.
-    pub fn notify_file_changed_if_running_versioned(
-        &mut self,
-        file_path: &Path,
-        content: &str,
-        config: &Config,
-    ) -> Result<Vec<(ServerKey, i32)>, LspError> {
-        let canonical_path = canonicalize_for_lsp(file_path)?;
-        let server_keys = self.running_server_keys_for_file(&canonical_path, config);
-        self.notify_file_changed_for_server_keys(canonical_path, content, server_keys)
     }
 
     /// Bring a document that is open in `server_keys` up to date with the file
@@ -2972,10 +2891,16 @@ impl LspManager {
         for key in &drifted {
             self.invalidate_diagnostic_content(key, &canonical_path);
         }
+        let captured_at = Instant::now();
         read_file_content(&canonical_path)
             .map_err(LspError::Io)
             .and_then(|content| {
-                self.notify_file_changed_for_server_keys(canonical_path.clone(), &content, drifted)
+                self.notify_captured_file_change_for_keys(
+                    canonical_path,
+                    &content,
+                    drifted,
+                    captured_at,
+                )
             })
             .map(|_| ())
     }
@@ -3003,11 +2928,12 @@ impl LspManager {
             .collect::<Vec<_>>();
         let mut resynced = 0;
         for path in drifted {
+            let captured_at = Instant::now();
             let Ok(content) = read_file_content(&path) else {
                 continue;
             };
-            match self.notify_file_changed_if_running(&path, &content, config) {
-                Ok(()) => resynced += 1,
+            match self.notify_captured_file_change(&path, &content, config, captured_at, false) {
+                Ok(_) => resynced += 1,
                 Err(error) => {
                     crate::slog_warn!("drift resync failed for {}: {error}", path.display())
                 }
@@ -3718,6 +3644,7 @@ impl LspManager {
             return Ok(Vec::new());
         }
         let uri = uri_for_path(&canonical_path)?;
+        let captured_at = Instant::now();
         let content = read_file_content(&canonical_path).map_err(LspError::Io)?;
         let language_id = language_id_for_path(&canonical_path, Some(&content)).to_string();
         let mut opened = Vec::with_capacity(targets.len());
@@ -3750,7 +3677,8 @@ impl LspManager {
             log_did_open_sent(&key, &canonical_path, &language_id, version);
             self.documents.entry(key.clone()).or_default().open_with(
                 canonical_path.clone(),
-                &DiskSnapshot::for_content(&canonical_path, &content).with_sync_order(sync_order),
+                &DiskSnapshot::for_content(&canonical_path, &content, captured_at)
+                    .with_sync_order(sync_order),
             );
             self.reopen_inspect_closed_document(&key, &canonical_path);
             opened.push(key);
@@ -4360,6 +4288,7 @@ impl LspManager {
             lookup_path,
             expected_versions: expected_versions.to_vec(),
             pre_snapshot: pre_snapshot.clone(),
+            reused_content: HashMap::new(),
             responses_at_start: expected_versions
                 .iter()
                 .filter_map(|(key, _)| {
@@ -4416,7 +4345,9 @@ impl LspManager {
                 .find_map(|(stored_key, entry)| (stored_key == key).then_some(entry))
             {
                 let pre = wait.pre_snapshot.get(key).copied().unwrap_or_default();
-                if !self.report_matches_current_content(key, &wait.lookup_path, entry) {
+                if !self.report_matches_current_content(key, &wait.lookup_path, entry)
+                    || !reused_content_matches(&wait.reused_content, key, entry)
+                {
                     continue;
                 }
                 if let Some(diagnostics) =
@@ -4458,6 +4389,7 @@ impl LspManager {
                 .any(|(stored, entry)| {
                     stored == key
                         && self.report_matches_current_content(key, &wait.lookup_path, entry)
+                        && reused_content_matches(&wait.reused_content, key, entry)
                         && entry.diagnostics == *diagnostics
                 })
         });
@@ -4615,8 +4547,8 @@ impl LspManager {
             accepted_snapshots,
             diagnostics,
             pending_servers,
-            unresponsive_servers: Vec::new(),
             exited_servers: exited,
+            ..Default::default()
         }
     }
 
@@ -8169,8 +8101,9 @@ fn replay_startup_notifications(
         let mut write_attempted = false;
         let mut document_written = false;
         let sent = (|| -> Result<(DiskSnapshot, Option<(Instant, u64)>), LspError> {
+            let captured_at = Instant::now();
             let content = read_file_content(&path)?;
-            let disk = DiskSnapshot::for_content(&path, &content);
+            let disk = DiskSnapshot::for_content(&path, &content, captured_at);
             let uri = uri_for_path(&path)?;
             #[cfg(test)]
             if let Some(hook) = signal.replay_hook.lock().clone() {

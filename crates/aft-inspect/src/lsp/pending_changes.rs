@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use lsp_types::FileChangeType;
 
@@ -33,9 +34,14 @@ pub const PENDING_LSP_WATCHED_CAP: usize = 1_024;
 /// exactly while the one helper thread delivering it exists.
 pub type PendingLspChangeSlot = Arc<PendingLspChangeQueue>;
 
+#[cfg(any(test, feature = "test-support"))]
+type AfterDocumentRead = Arc<parking_lot::Mutex<Option<Box<dyn FnOnce(&Path, &str) + Send>>>>;
+
 pub struct PendingLspChangeQueue {
     queue: parking_lot::Mutex<Option<PendingLspChanges>>,
     ingress: EventIngress,
+    #[cfg(any(test, feature = "test-support"))]
+    after_document_read: AfterDocumentRead,
 }
 
 impl PendingLspChangeQueue {
@@ -43,6 +49,8 @@ impl PendingLspChangeQueue {
         Arc::new(Self {
             queue: parking_lot::Mutex::new(None),
             ingress,
+            #[cfg(any(test, feature = "test-support"))]
+            after_document_read: Arc::default(),
         })
     }
 
@@ -67,8 +75,19 @@ impl PendingLspChangeQueue {
     pub(super) fn new_backlog(&self) -> PendingLspChanges {
         PendingLspChanges {
             ingress: Some(self.ingress.clone()),
+            #[cfg(any(test, feature = "test-support"))]
+            after_document_read: Arc::clone(&self.after_document_read),
             ..Default::default()
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn after_next_document_read_for_test(
+        &self,
+        hook: impl FnOnce(&Path, &str) + Send + 'static,
+    ) {
+        *self.after_document_read.lock() = Some(Box::new(hook));
     }
 
     #[cfg(test)]
@@ -104,6 +123,8 @@ pub struct PendingLspChanges {
     overflowed: bool,
     /// The latest configuration seen by a queuing caller.
     config: Option<Arc<Config>>,
+    #[cfg(any(test, feature = "test-support"))]
+    after_document_read: AfterDocumentRead,
 }
 
 impl PendingLspChanges {
@@ -229,16 +250,27 @@ impl PendingLspChanges {
         self.take_watched().apply_watched(lsp);
         let config = self.config.unwrap_or_default();
         for path in &self.documents {
+            // A slow read of older bytes must not outrank a later capture.
+            let captured_at = Instant::now();
             // A file deleted meanwhile has nothing to send; the watcher
             // reports the deletion.
             let Ok(content) = std::fs::read_to_string(path) else {
                 continue;
             };
-            let sent = if self.start_servers.contains(path) {
-                lsp.notify_file_changed(path, &content, &config)
-            } else {
-                lsp.notify_file_changed_if_running(path, &content, &config)
-            };
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let hook = self.after_document_read.lock().take();
+                if let Some(hook) = hook {
+                    hook(path, &content);
+                }
+            }
+            let sent = lsp.notify_captured_file_change(
+                path,
+                &content,
+                &config,
+                captured_at,
+                self.start_servers.contains(path),
+            );
             if let Err(error) = sent {
                 crate::slog_warn!("queued sync error for {}: {error}", path.display());
             }

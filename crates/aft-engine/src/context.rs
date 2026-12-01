@@ -2578,7 +2578,7 @@ pub struct AppContext {
     /// taking `checkpoint`, which a command can hold while it waits on the
     /// cross-process checkpoint file lock.
     checkpoint_namespace_request: crate::checkpoint::CheckpointNamespaceRequest,
-    config: RwLock<Arc<Config>>,
+    config: Arc<RwLock<Arc<Config>>>,
     config_publication: parking_lot::Mutex<()>,
     config_pin_identity: usize,
     /// State for applying config file edits while the root stays bound: the
@@ -2934,13 +2934,7 @@ impl Drop for AppContext {
                 .canonical_cache_root
                 .get_mut()
                 .clone()
-                .or_else(|| {
-                    self.config
-                        .get_mut()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .project_root
-                        .clone()
-                })
+                .or_else(|| self.config_unpinned().project_root.clone())
                 .unwrap_or_else(|| PathBuf::from("<unconfigured>"));
             Self::spawn_watcher_shutdown(Arc::clone(&self.app), root, runtime);
         }
@@ -3038,6 +3032,7 @@ pub fn callgraph_cold_build_spawn_count_for_test() -> usize {
 }
 
 mod lsp_access;
+mod post_edit_diagnostics;
 mod route_lifetime;
 pub use route_lifetime::MeaningOpenerGuard;
 #[path = "context/runtime_handles.rs"]
@@ -3182,7 +3177,7 @@ impl AppContext {
             backup: parking_lot::Mutex::new(backup),
             checkpoint: parking_lot::Mutex::new(checkpoint_store),
             checkpoint_namespace_request,
-            config: RwLock::new(Arc::new(config)),
+            config: Arc::new(RwLock::new(Arc::new(config))),
             config_publication: parking_lot::Mutex::new(()),
             config_pin_identity: next_config_pin_identity(),
             config_live: crate::config_live::ConfigLiveState::default(),
@@ -8594,24 +8589,6 @@ impl AppContext {
         )
     }
 
-    /// Notify LSP servers that a file was written.
-    /// Call this after write_format_validate in command handlers.
-    /// A busy manager queues the change rather than dropping it.
-    pub fn lsp_notify_file_changed(&self, file_path: &Path, content: &str) {
-        let config = self.config();
-        crate::lsp::pending_changes::send_or_queue_lsp_change(
-            &self.lsp_manager,
-            &self.lsp_pending_change_slot,
-            Arc::clone(&config),
-            |lsp| {
-                if let Err(e) = lsp.notify_file_changed_if_running(file_path, content, &config) {
-                    crate::slog_warn!("sync error for {}: {}", file_path.display(), e);
-                }
-            },
-            |pending| pending.queue_document(file_path, false),
-        );
-    }
-
     /// Whether document or configuration-file changes are still queued for
     /// the LSP manager.
     #[doc(hidden)]
@@ -8865,6 +8842,7 @@ impl AppContext {
             return false;
         }
 
+        let captured_at = Instant::now();
         let content = match std::fs::read_to_string(file_path) {
             Ok(content) => content,
             Err(err) => {
@@ -8886,7 +8864,9 @@ impl AppContext {
             &self.lsp_pending_change_slot,
             Arc::clone(&config),
             |lsp| {
-                if let Err(err) = lsp.notify_file_changed(file_path, &content, &config) {
+                if let Err(err) =
+                    lsp.notify_captured_file_change(file_path, &content, &config, captured_at, true)
+                {
                     crate::slog_warn!(
                         "LSP resync failed for {} after external edit: {}",
                         file_path.display(),
@@ -8898,182 +8878,6 @@ impl AppContext {
             |pending| pending.queue_document(file_path, true),
         );
         sent
-    }
-
-    /// Notify LSP and optionally wait for diagnostics.
-    ///
-    /// Call this after `write_format_validate` when the request has `"diagnostics": true`.
-    /// Ensures the matching server is running, sends didOpen/didChange, requests
-    /// pull diagnostics when supported, and otherwise waits briefly for
-    /// publishDiagnostics before returning diagnostics for the file.
-    ///
-    /// Pre-edit cached diagnostics are never returned: only entries proven against
-    /// the post-edit document version are authoritative.
-    pub fn lsp_notify_and_collect_diagnostics(
-        &self,
-        file_path: &Path,
-        content: &str,
-        timeout: std::time::Duration,
-    ) -> crate::lsp::manager::PostEditWaitOutcome {
-        let activity = self.lsp_diagnostics_activity();
-        let config = self.config();
-        let timeout = timeout.min(Duration::from_secs(10));
-        let pending = crate::lsp::manager::PostEditWaitOutcome {
-            pending_servers: crate::lsp::manager::expected_server_keys_for_file(file_path, &config),
-            ..Default::default()
-        };
-        if pending.pending_servers.is_empty() {
-            return pending;
-        }
-        if timeout.is_zero()
-            || self
-                .lsp_post_edit_worker_running
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
-            crate::lsp::pending_changes::queue_lsp_change(
-                &self.lsp_manager,
-                &self.lsp_pending_change_slot,
-                config,
-                |pending| pending.queue_document(file_path, !timeout.is_zero()),
-            );
-            return pending;
-        }
-
-        // The executor's writer slot waits only for this fixed budget. Cold
-        // initialization and manager reacquisition can otherwise extend a
-        // diagnostics wait even when the channel wait itself is lock-free.
-        struct RunningCollector(Arc<AtomicBool>);
-        impl Drop for RunningCollector {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        let running = RunningCollector(Arc::clone(&self.lsp_post_edit_worker_running));
-        let manager = Arc::clone(&self.lsp_manager);
-        let slot = Arc::clone(&self.lsp_pending_change_slot);
-        let file_path = file_path.to_path_buf();
-        let content = content.to_string();
-        let deadline = Instant::now() + timeout;
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        if let Err(err) = std::thread::Builder::new()
-            .name("aft-lsp-post-edit".into())
-            .spawn(move || {
-                let _activity = activity;
-                let outcome = Self::lsp_collect_post_edit_diagnostics(
-                    &manager, &slot, config, &file_path, &content, deadline,
-                );
-                // Release before sending: a sequential caller must not mistake
-                // the completed collector for an overlapping edit.
-                drop(running);
-                let _ = tx.send(outcome);
-            })
-        {
-            crate::slog_warn!("could not start post-edit diagnostics collector: {err}");
-            return pending;
-        }
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or(pending)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn lsp_post_edit_worker_running_for_test(&self) -> bool {
-        self.lsp_post_edit_worker_running.load(Ordering::Acquire)
-    }
-
-    fn lsp_collect_post_edit_diagnostics(
-        manager: &Arc<parking_lot::Mutex<LspManager>>,
-        slot: &crate::lsp::pending_changes::PendingLspChangeSlot,
-        config: Arc<Config>,
-        file_path: &Path,
-        content: &str,
-        deadline: Instant,
-    ) -> crate::lsp::manager::PostEditWaitOutcome {
-        crate::lsp::manager::start_servers_for_file_unlocked(|| manager.lock(), file_path, &config);
-        let locked = manager.try_lock_for(deadline.saturating_duration_since(Instant::now()));
-        if locked.is_none() || Instant::now() >= deadline {
-            drop(locked);
-            // Do not send captured contents after the caller timed out: a
-            // newer edit may already be on disk. The backlog reads it afresh.
-            crate::lsp::pending_changes::queue_lsp_change(
-                manager,
-                slot,
-                Arc::clone(&config),
-                |pending| pending.queue_document(file_path, true),
-            );
-            return crate::lsp::manager::PostEditWaitOutcome {
-                pending_servers: crate::lsp::manager::expected_server_keys_for_file(
-                    file_path, &config,
-                ),
-                ..Default::default()
-            };
-        }
-        let mut lsp = locked.expect("manager lock acquired before deadline");
-
-        // Clear any queued notifications before this write so the wait loop only
-        // observes diagnostics triggered by the current change.
-        lsp.drain_events();
-
-        // Snapshot per-server epochs and document versions BEFORE sending
-        // didChange so the wait loop can prove freshness without accepting
-        // stale pre-edit publishes that arrived late.
-        let pre_snapshot = lsp.snapshot_pre_edit_state(file_path);
-
-        // An explicit diagnostics request still starts matching servers only when
-        // needed. Record the document version sent to each server so completed results
-        // stay tied to the server and version that produced them.
-        let expected_versions = match lsp.notify_file_changed_versioned(file_path, content, &config)
-        {
-            Ok(v) => v,
-            Err(e) => {
-                crate::slog_warn!("sync error for {}: {}", file_path.display(), e);
-                let pending_servers =
-                    crate::lsp::manager::expected_server_keys_for_file(file_path, &config);
-                let unresponsive_servers = pending_servers
-                    .iter()
-                    .filter(|key| lsp.producer_failure(key) == Some("server not responding"))
-                    .cloned()
-                    .collect();
-                return crate::lsp::manager::PostEditWaitOutcome {
-                    pending_servers,
-                    unresponsive_servers,
-                    ..Default::default()
-                };
-            }
-        };
-
-        // No server matched this file — return an empty outcome that's
-        // honestly `complete: true` (nothing to wait for).
-        if expected_versions.is_empty() {
-            return crate::lsp::manager::PostEditWaitOutcome::default();
-        }
-
-        // Some LSP 3.17 servers disable publishDiagnostics as soon as the client
-        // advertises pull support. Pull before parking so edits work for those
-        // servers while push-only servers still use the event-driven wait below.
-        // The manager lock is released while servers work on the pull; the
-        // wait registered below re-checks the store, so a publish another
-        // drain consumed in the meantime is not missed.
-        drop(lsp);
-        if let Err(err) = crate::lsp::manager::pull_file_diagnostics_unlocked(
-            || manager.lock(),
-            file_path,
-            &config,
-            Some(deadline.saturating_duration_since(Instant::now())),
-        ) {
-            crate::slog_warn!(
-                "post-edit LSP diagnostic pull failed for {}: {}",
-                file_path.display(),
-                err
-            );
-        }
-        crate::lsp::fresh_wait::wait_for_post_edit_diagnostics_unlocked(
-            || manager.lock(),
-            file_path,
-            &expected_versions,
-            &pre_snapshot,
-            deadline,
-        )
     }
 
     /// Collect custom server root_markers from user config for use in
@@ -12734,6 +12538,270 @@ mod status_emitter_tests {
             other => panic!("unexpected frame for ctx B: {other:?}"),
         }
         assert!(rx_b.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod post_edit_diagnostics_tests {
+    use super::*;
+
+    thread_local! {
+        static BEFORE_SERVER_SELECTION: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn take_before_server_selection() -> Option<Box<dyn FnOnce() + Send>> {
+        BEFORE_SERVER_SELECTION.with(|hook| hook.borrow_mut().take())
+    }
+
+    fn stall_selection(
+        entered: crossbeam_channel::Sender<()>,
+        release: crossbeam_channel::Receiver<()>,
+    ) {
+        BEFORE_SERVER_SELECTION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                let _ = release.recv();
+            }));
+        });
+    }
+
+    #[test]
+    fn post_edit_diagnostics_budget_includes_server_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.ts");
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        std::fs::write(&file, "// changed\n").unwrap();
+        let ctx = AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config::default(),
+        );
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let (outcome_tx, outcome_rx) = crossbeam_channel::bounded(1);
+        let budget = Duration::from_millis(100);
+        let caller = std::thread::spawn(move || {
+            stall_selection(entered_tx, release_rx);
+            let outcome = ctx.lsp_notify_and_collect_diagnostics(&file, "// changed\n", budget);
+            outcome_tx.send(outcome).unwrap();
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server selection hook did not run");
+        let outcome = outcome_rx.recv_timeout(budget + Duration::from_millis(300));
+        drop(release_tx);
+        caller.join().unwrap();
+        let outcome = outcome.expect("server selection blocked the diagnostics caller");
+        assert!(
+            !outcome.complete()
+                && outcome.server_selection_pending
+                && outcome.pending_servers.is_empty(),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn post_edit_diagnostics_for_an_unsupported_file_does_not_report_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("readme.aft-no-lsp-test");
+        std::fs::write(&file, "edited text").unwrap();
+        let ctx = AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config::default(),
+        );
+
+        for wait_ms in [0, 1000] {
+            let outcome = ctx
+                .lsp_post_write(
+                    &file,
+                    "edited text",
+                    &serde_json::json!({"diagnostics": true, "wait_ms": wait_ms}),
+                )
+                .unwrap();
+            let mut reply = serde_json::json!({});
+            outcome.append_to(&mut reply);
+            assert_eq!(
+                reply,
+                serde_json::json!({"lsp_complete": true, "lsp_diagnostics": []}),
+                "wait_ms={wait_ms}"
+            );
+        }
+    }
+
+    fn wait_for_change(log: &Path, text: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let contents = std::fs::read_to_string(log).unwrap_or_default();
+            if contents.contains(text) {
+                return contents;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server missed {text:?}: {contents}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn open_logged_document(file: &Path, log: &Path) -> Arc<AppContext> {
+        let original = "// original\n";
+        std::fs::write(file.with_file_name("package.json"), "{}").unwrap();
+        std::fs::write(file, original).unwrap();
+        let ctx = Arc::new(AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config::default(),
+        ));
+        {
+            let mut lsp = ctx.lsp();
+            lsp.override_binary(
+                crate::lsp::registry::ServerKind::TypeScript(None),
+                crate::fake_lsp_test_helper::fake_server_binary(),
+            );
+            lsp.set_extra_env("AFT_FAKE_LSP_DID_CHANGE_LOG", log.to_str().unwrap());
+            lsp.notify_file_changed(file, original, &ctx.config())
+                .unwrap();
+        }
+        ctx
+    }
+
+    fn collect_after_newer_backlog_sync(
+        older: &'static str,
+        newer: &'static str,
+        latest_on_disk: Option<&str>,
+    ) -> (crate::lsp::manager::PostEditWaitOutcome, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.ts");
+        let log = dir.path().join("changes.jsonl");
+        let fence = "// later fence edit\n";
+        let ctx = open_logged_document(&file, &log);
+
+        std::fs::write(&file, older).unwrap();
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let old_ctx = Arc::clone(&ctx);
+        let old_file = file.clone();
+        let old = std::thread::spawn(move || {
+            stall_selection(entered_tx, release_rx);
+            old_ctx.lsp_notify_and_collect_diagnostics(&old_file, older, Duration::from_secs(10))
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        std::fs::write(&file, newer).unwrap();
+        let queued = ctx.lsp_notify_and_collect_diagnostics(&file, newer, Duration::from_secs(1));
+        assert!(
+            !queued.complete() && !queued.pending_servers.is_empty(),
+            "{queued:?}"
+        );
+        wait_for_change(&log, newer.trim_end());
+        if let Some(latest) = latest_on_disk {
+            // Do not notify this write. A collector that skips its captured
+            // text must arrange for the backlog to read the newest bytes.
+            std::fs::write(&file, latest).unwrap();
+        }
+        drop(release_tx);
+        let outcome = old.join().unwrap();
+        assert!(
+            !ctx.lsp_post_edit_worker_running_for_test(),
+            "collector did not finish in time: {outcome:?}"
+        );
+        if let Some(latest) = latest_on_disk {
+            wait_for_change(&log, latest.trim_end());
+        }
+
+        // The fake server logs its stdin in order. The fence proves there
+        // cannot be a collector notification still waiting to be logged.
+        std::fs::write(&file, fence).unwrap();
+        ctx.lsp()
+            .notify_file_changed(&file, fence, &ctx.config())
+            .unwrap();
+        let changes = wait_for_change(&log, fence.trim_end());
+        (outcome, changes)
+    }
+
+    #[test]
+    fn timed_post_edit_diagnostics_preserves_newer_backlog_text() {
+        let older = "// older collected edit\n";
+        let newer = "// newer backlogged edit\n";
+        let latest = "// latest text on disk\n";
+        let (outcome, changes) = collect_after_newer_backlog_sync(older, newer, Some(latest));
+        assert!(
+            !changes.contains(older.trim_end()),
+            "collector replayed an older edit: {changes}"
+        );
+        assert!(
+            !outcome.complete() && !outcome.pending_servers.is_empty(),
+            "{outcome:?}"
+        );
+        assert!(outcome.accepted_snapshots.is_empty(), "{outcome:?}");
+    }
+
+    #[test]
+    fn timed_post_edit_diagnostics_reuses_identical_backlog_text() {
+        let content = "// identical edit\n";
+        let (outcome, changes) = collect_after_newer_backlog_sync(content, content, None);
+        assert_eq!(changes.matches(content.trim_end()).count(), 1, "{changes}");
+        assert!(outcome.complete(), "{outcome:?}");
+        assert!(!outcome.accepted_snapshots.is_empty(), "{outcome:?}");
+    }
+
+    #[test]
+    fn timed_post_edit_diagnostics_sends_new_capture_after_late_backlog_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.ts");
+        let log = dir.path().join("changes.jsonl");
+        let older = "// old backlog capture\n";
+        let newer = "// new collector capture\n";
+        let ctx = open_logged_document(&file, &log);
+        // A zero-budget backlog can't start a server. Fence the fixture's
+        // asynchronous startup before queuing the first change.
+        let warm =
+            ctx.lsp_notify_and_collect_diagnostics(&file, "// original\n", Duration::from_secs(10));
+        assert!(
+            warm.complete() && !warm.accepted_snapshots.is_empty(),
+            "{warm:?}"
+        );
+
+        let (read_tx, read_rx) = crossbeam_channel::bounded(1);
+        let (release_old_tx, release_old_rx) = crossbeam_channel::bounded::<()>(1);
+        ctx.lsp_pending_change_slot
+            .after_next_document_read_for_test(move |_, content| {
+                read_tx.send(content.to_owned()).unwrap();
+                let _ = release_old_rx.recv();
+            });
+        std::fs::write(&file, older).unwrap();
+        let queued = ctx.lsp_notify_and_collect_diagnostics(&file, older, Duration::ZERO);
+        assert!(!queued.pending_servers.is_empty(), "{queued:?}");
+        assert_eq!(read_rx.recv_timeout(Duration::from_secs(5)).unwrap(), older);
+        assert!(!std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains(older.trim_end()));
+
+        std::fs::write(&file, newer).unwrap();
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_new_tx, release_new_rx) = crossbeam_channel::bounded(1);
+        let collector_file = file.clone();
+        let new = std::thread::spawn(move || {
+            stall_selection(entered_tx, release_new_rx);
+            ctx.lsp_notify_and_collect_diagnostics(&collector_file, newer, Duration::from_secs(10))
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The newer collector has captured its text, but the backlog still
+        // holds older bytes and is about to send them to the same server.
+        drop(release_old_tx);
+        wait_for_change(&log, older.trim_end());
+        drop(release_new_tx);
+        let outcome = new.join().unwrap();
+        assert!(
+            outcome.complete(),
+            "late backlog send incorrectly superseded the newer capture: {outcome:?}"
+        );
+        let changes = wait_for_change(&log, newer.trim_end());
+        assert!(
+            changes.find(older.trim_end()).unwrap() < changes.find(newer.trim_end()).unwrap(),
+            "{changes}"
+        );
     }
 }
 

@@ -1,11 +1,157 @@
 use super::*;
 
+#[doc(hidden)]
+#[derive(Default)]
+pub struct PostEditNotification {
+    pub versions: Vec<(ServerKey, i32)>,
+    pub reused_content: HashMap<ServerKey, [u8; 32]>,
+    pub superseded: Vec<ServerKey>,
+    pub sync_error: Option<LspError>,
+}
+
+pub(super) fn reused_content_matches(
+    reused: &HashMap<ServerKey, [u8; 32]>,
+    key: &ServerKey,
+    entry: &DiagnosticEntry,
+) -> bool {
+    reused
+        .get(key)
+        .is_none_or(|hash| entry.content_hash.as_ref() == Some(hash))
+}
+
 impl LspManager {
+    /// Like `notify_file_changed`, but returns the target document version
+    /// per server so the post-edit waiter can match `publishDiagnostics`
+    /// against the exact version that this notification carried.
+    ///
+    /// A server still starting may reserve a version for the text it will open.
+    /// That reservation is not evidence of analysis; diagnostics need a version proof.
+    pub fn notify_file_changed_versioned(
+        &mut self,
+        file_path: &Path,
+        content: &str,
+        config: &Config,
+    ) -> Result<Vec<(ServerKey, i32)>, LspError> {
+        self.notify_captured_file_change(file_path, content, config, Instant::now(), true)
+    }
+
+    /// Notify only already-live servers and retain the document versions that
+    /// prove a subsequent diagnostics report belongs to this post-edit wait.
+    pub fn notify_file_changed_if_running_versioned(
+        &mut self,
+        file_path: &Path,
+        content: &str,
+        config: &Config,
+    ) -> Result<Vec<(ServerKey, i32)>, LspError> {
+        self.notify_captured_file_change(file_path, content, config, Instant::now(), false)
+    }
+
+    /// Carry the text capture time through selection and notification, which
+    /// may finish after another caller has captured different text.
+    #[doc(hidden)]
+    pub fn notify_captured_file_change(
+        &mut self,
+        file_path: &Path,
+        content: &str,
+        config: &Config,
+        captured_at: Instant,
+        start_servers: bool,
+    ) -> Result<Vec<(ServerKey, i32)>, LspError> {
+        let canonical_path = canonicalize_for_lsp(file_path)?;
+        let server_keys = if start_servers {
+            self.document_notification_servers(&canonical_path, config)
+        } else {
+            self.running_server_keys_for_file(&canonical_path, config)
+        };
+        self.notify_captured_file_change_for_keys(canonical_path, content, server_keys, captured_at)
+    }
+
+    /// Notify the edit without overwriting newer text already sent to a server.
+    /// An acknowledged sync of identical text can supply the target version.
+    #[doc(hidden)]
+    pub fn notify_post_edit_versioned(
+        &mut self,
+        file_path: &Path,
+        content: &str,
+        config: &Config,
+        captured_at: Instant,
+    ) -> Result<PostEditNotification, LspError> {
+        let canonical_path = canonicalize_for_lsp(file_path)?;
+        let server_keys = self.document_notification_servers(&canonical_path, config);
+        let mut notification = PostEditNotification::default();
+        let mut send_to = Vec::new();
+        let mut captured_hash = None;
+        for key in server_keys {
+            let current = self
+                .documents
+                .get(&key)
+                .and_then(|store| store.entry(&canonical_path));
+            if let Some(newer) = current.filter(|entry| {
+                entry
+                    .last_synced_capture_at
+                    .is_some_and(|other_capture| other_capture > captured_at)
+            }) {
+                let hash = *captured_hash
+                    .get_or_insert_with(|| *blake3::hash(content.as_bytes()).as_bytes());
+                if newer.sync_order.is_some() && newer.content_hash == Some(hash) {
+                    notification.versions.push((key.clone(), newer.version));
+                    notification.reused_content.insert(key, hash);
+                } else {
+                    notification.superseded.push(key);
+                }
+            } else {
+                send_to.push(key);
+            }
+        }
+        match self.notify_captured_file_change_for_keys(
+            canonical_path,
+            content,
+            send_to,
+            captured_at,
+        ) {
+            Ok(versions) => notification.versions.extend(versions),
+            Err(error) => notification.sync_error = Some(error),
+        }
+        Ok(notification)
+    }
+
+    fn document_notification_servers(
+        &mut self,
+        canonical_path: &Path,
+        config: &Config,
+    ) -> Vec<ServerKey> {
+        self.ensure_server_for_file_detailed(canonical_path, config)
+            .attempts
+            .into_iter()
+            .filter_map(|attempt| match attempt.result {
+                ServerAttemptResult::Ok { server_key }
+                | ServerAttemptResult::InProgress { server_key } => Some(server_key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn notify_file_changed_for_server_keys(
         &mut self,
         canonical_path: PathBuf,
         content: &str,
         server_keys: Vec<ServerKey>,
+    ) -> Result<Vec<(ServerKey, i32)>, LspError> {
+        self.notify_captured_file_change_for_keys(
+            canonical_path,
+            content,
+            server_keys,
+            Instant::now(),
+        )
+    }
+
+    pub(super) fn notify_captured_file_change_for_keys(
+        &mut self,
+        canonical_path: PathBuf,
+        content: &str,
+        server_keys: Vec<ServerKey>,
+        captured_at: Instant,
     ) -> Result<Vec<(ServerKey, i32)>, LspError> {
         if server_keys.is_empty() {
             return Ok(Vec::new());
@@ -18,7 +164,7 @@ impl LspManager {
         let mut versions: Vec<(ServerKey, i32)> = Vec::with_capacity(server_keys.len());
         let mut first_error = None;
         // Read once for every server's store (see `ensure_file_open`).
-        let disk = DiskSnapshot::for_content(&canonical_path, content);
+        let disk = DiskSnapshot::for_content(&canonical_path, content, captured_at);
 
         for key in server_keys {
             if self.starting.contains_key(&key) {

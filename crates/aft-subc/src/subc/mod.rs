@@ -19492,22 +19492,20 @@ mod tests {
         let held_ctx = Arc::clone(&ctx);
         let (tx, rx) = crossbeam_channel::bounded(1);
         let worker = std::thread::spawn(move || {
-            let started = Instant::now();
             let result = held_ctx.lsp_notify_and_collect_diagnostics(
                 &file,
                 "// changed\n",
                 Duration::from_millis(100),
             );
-            tx.send((started.elapsed(), result)).unwrap();
+            tx.send(result).unwrap();
         });
         let bounded = rx.recv_timeout(Duration::from_secs(1));
         drop(guard);
         worker.join().unwrap();
-        let (elapsed, outcome) =
-            bounded.expect("LSP manager contention escaped the diagnostics budget");
-        assert!(elapsed < Duration::from_secs(1));
+        let outcome = bounded.expect("LSP manager contention escaped the diagnostics budget");
         assert!(
-            !outcome.complete() && !outcome.pending_servers.is_empty(),
+            !outcome.complete()
+                && (outcome.server_selection_pending || !outcome.pending_servers.is_empty()),
             "{outcome:?}"
         );
     }
