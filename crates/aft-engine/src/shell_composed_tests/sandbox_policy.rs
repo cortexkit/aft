@@ -212,16 +212,22 @@ fn context(project_root: PathBuf) -> AppContext {
 fn pending_provider_grant_does_not_keep_its_context_alive() {
     let project = tempfile::tempdir().unwrap();
     let ctx = context(project.path().to_owned());
+    // The grant outlives the 30 s wait below by far, so the release this test
+    // observes comes from dropping the owner, never from the grant expiring.
     let (_, scratch) = aft_shell::test_bridge::sandbox_spawn::provider_layout_grant_for_test(
         &ctx,
-        Duration::from_secs(30),
+        Duration::from_secs(600),
     );
     assert!(scratch.exists());
     let weak = Arc::downgrade(ctx.escalation_grants());
     drop(ctx);
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while weak.upgrade().is_some() && Instant::now() < deadline {
+    // The last strong reference can drop on the expiry timer's thread, and
+    // the weak count reads empty before that thread finishes the owner's
+    // drop, which removes the scratch folder. Wait for both; a slow runner
+    // only delays them.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while (weak.upgrade().is_some() || scratch.exists()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(

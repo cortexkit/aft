@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use aft::bash_background::BgTaskStatus;
 use aft::bash_rewrite::differential::{parse_corpus, AggregateFailures, CorpusRow};
 use aft::bash_rewrite::dispatch::{DispatchRecord, DispatchRoute};
 use aft::bash_rewrite::observation::{
@@ -42,6 +43,53 @@ fn aggregate_failure_scratch_rows_are_reported_together() {
         .finish()
         .expect_err("scratch failures must be visible");
     assert!(report.contains("scratch-one") && report.contains("scratch-two"));
+}
+
+#[test]
+fn native_spawn_receipt_already_completed_still_needs_status() {
+    let corpus = parse_corpus(CORPUS).expect("bash rewrite corpus validates");
+    let row = corpus
+        .rows
+        .iter()
+        .find(|row| row.id == "grep-decline-basic-regex-dialect-conflict")
+        .expect("basic grep dialect conflict row");
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    row.materialize(project.path()).unwrap();
+    let mut config = aft::config::Config {
+        project_root: Some(project.path().to_path_buf()),
+        storage_dir: Some(storage.path().to_path_buf()),
+        experimental_bash_rewrite: true,
+        ..Default::default()
+    };
+    config.sandbox.profile.head = aft::config::SandboxMode::Off;
+    let ctx = aft_tools::tools_test_support::test_context(
+        Box::new(aft::parser::TreeSitterProvider::new()),
+        config,
+    );
+    let request = serde_json::from_value(json!({
+        "id": row.id,
+        "command": "bash",
+        "params": { "command": row.command, "workdir": project.path(), "compressed": false },
+    }))
+    .unwrap();
+    let receipt = aft_tools::tools_test_support::completed_spawn_for_test(request, &ctx);
+    assert_eq!(receipt.data["status"], "completed", "{receipt:?}");
+    assert!(receipt.data.get("output").is_none(), "{receipt:?}");
+    assert!(receipt.data.get("exit_code").is_none(), "{receipt:?}");
+    let response = complete_aft_response(serde_json::to_value(receipt).unwrap(), |task_id| {
+        let request = serde_json::from_value(json!({
+            "id": "completed-grep-status",
+            "command": "bash_status",
+            "params": { "task_id": task_id },
+        }))
+        .unwrap();
+        serde_json::to_value(aft::commands::bash_status::handle(&request, &ctx)).unwrap()
+    })
+    .expect("retrieve the already-completed native task's result");
+    let output = response["output"].as_str().expect("native grep output");
+    assert_eq!(output.lines().collect::<Vec<_>>(), ["src/notes.txt:1:a+b"]);
+    assert_eq!(response["exit_code"], 0);
 }
 
 #[test]
@@ -241,7 +289,7 @@ fn run_aft(aft: &mut AftProcess, row: &CorpusRow, workdir: &Path) -> Result<Valu
     // deterministic test controls on the child environment instead of the
     // request: request-level env overrides intentionally require shell execution
     // and should not disable the rewrite routes this differential test covers.
-    let mut response = aft.send(
+    let response = aft.send(
         &json!({
             "id": row.id,
             "command": "bash",
@@ -253,33 +301,53 @@ fn run_aft(aft: &mut AftProcess, row: &CorpusRow, workdir: &Path) -> Result<Valu
         })
         .to_string(),
     );
-    if response["status"] == "running" {
-        let task_id = response["task_id"]
-            .as_str()
-            .ok_or_else(|| format!("running response has no task_id: {response}"))?
-            .to_string();
-        let started = Instant::now();
-        loop {
-            if started.elapsed() > Duration::from_secs(30) {
-                return Err(format!("native task timed out: {response}"));
-            }
-            response = aft.send(
-                &json!({
-                    "id": format!("{}-status", row.id),
-                    "command": "bash_status",
-                    "params": { "task_id": task_id },
-                })
-                .to_string(),
-            );
-            if response["status"] == "completed" || response["status"] == "failed" {
-                if let Some(preview) = response.get("output_preview").and_then(Value::as_str) {
-                    response["output"] = Value::String(preview.to_string());
-                }
-                break;
-            }
+    complete_aft_response(response, |task_id| {
+        aft.send(
+            &json!({
+                "id": format!("{}-status", row.id),
+                "command": "bash_status",
+                "params": { "task_id": task_id },
+            })
+            .to_string(),
+        )
+    })
+}
+
+fn complete_aft_response(
+    mut response: Value,
+    mut query_status: impl FnMut(&str) -> Value,
+) -> Result<Value, String> {
+    if response["success"] != true {
+        return Err(format!("bash request failed: {response}"));
+    }
+    // A native spawn receipt contains a task ID and status, not the result.
+    // A fast process can already be terminal by the time the receipt is sent.
+    let Some(task_id) = response.get("task_id") else {
+        return Ok(response);
+    };
+    let task_id = task_id
+        .as_str()
+        .ok_or_else(|| format!("invalid task ID in bash response: {response}"))?
+        .to_string();
+    let started = Instant::now();
+    loop {
+        if started.elapsed() > Duration::from_secs(30) {
+            return Err(format!("native task timed out: {response}"));
+        }
+        response = query_status(&task_id);
+        if response["success"] != true {
+            return Err(format!("bash_status request failed: {response}"));
+        }
+        let status: BgTaskStatus = serde_json::from_value(response["status"].clone())
+            .map_err(|error| format!("invalid bash_status response: {error}: {response}"))?;
+        if status.is_terminal() {
+            let preview = response["output_preview"].as_str().ok_or_else(|| {
+                format!("terminal bash_status response has no preview: {response}")
+            })?;
+            response["output"] = Value::String(preview.to_string());
+            return Ok(response);
         }
     }
-    Ok(response)
 }
 
 fn read_route_record(path: &Path) -> Result<DispatchRecord, String> {
