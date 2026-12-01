@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Test-only: the executor lifecycle recursion test waits up to 30 s for the panic it expects. No ranking input changes."
+}
