@@ -1463,7 +1463,7 @@ pub(crate) fn handler_ready(
                     .saturating_add(began.elapsed().as_millis() as u64);
             }
             if capture.tool != "bash" && capture.file_snapshot.is_none() {
-                let (mut record, detail) = file_bodies(&capture, response.success);
+                let (mut record, mut detail) = file_bodies(&capture, response.success);
                 // When an edit skips files, it sets `complete: false` instead of `partial: true`.
                 if response.success
                     && (response.data["partial"].as_bool() == Some(true)
@@ -1471,6 +1471,9 @@ pub(crate) fn handler_ready(
                             && response.data["complete"].as_bool() == Some(false)))
                 {
                     record["outcome"] = json!("partial");
+                    if matches!(capture.tool.as_str(), "patch" | "apply_patch") {
+                        attach_patch_failures(&capture.root, &mut detail, &response.data);
+                    }
                 }
                 if capture.tool == "edit" && response.data["syntax_valid"].as_bool() == Some(false)
                 {
@@ -1480,4 +1483,25 @@ pub(crate) fn handler_ready(
             }
         }
     }
+}
+
+fn attach_patch_failures(root: &Path, detail: &mut Option<Value>, data: &Value) {
+    let Some(failures) = data["failures"]
+        .as_array()
+        .filter(|items| !items.is_empty())
+    else {
+        return;
+    };
+    let visible: Vec<_> = failures
+        .iter()
+        .filter_map(|failure| {
+            let path = relative(root, &root.join(failure["path"].as_str()?))?;
+            let error = failure["error"].as_str()?;
+            Some(json!({"path":path,"error":error}))
+        })
+        .collect();
+    let detail = detail
+        .get_or_insert_with(|| json!({"schema":"aft/files-detail/1","revision":1,"files":[]}));
+    detail["patchFailureCount"] = json!(failures.len());
+    detail["patchFailures"] = json!(visible);
 }

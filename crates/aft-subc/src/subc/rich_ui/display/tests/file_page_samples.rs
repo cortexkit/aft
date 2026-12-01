@@ -15,6 +15,14 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
     std::fs::create_dir(root.join("src")).unwrap();
     std::fs::write(root.join("src/sample.txt"), "an old example\n").unwrap();
     std::fs::write(root.join("src/second.txt"), "an old example\n").unwrap();
+    std::fs::write(
+        root.join("src/long.txt"),
+        format!(
+            "an old example\n{}a final example\n",
+            "context\n".repeat(10)
+        ),
+    )
+    .unwrap();
     let ctx = crate::subc::test_support::test_ctx();
     ctx.update_config(|config| {
         config.project_root = Some(root.into());
@@ -123,6 +131,8 @@ fn samples() -> Vec<Value> {
     let first = update("src/sample.txt", "an old example");
     let second = update("src/second.txt", "an old example");
     let missing = update("src/second.txt", "an absent example");
+    let separated = update("src/long.txt", "an old example")
+        + "@@\n-a final example\n+a changed final example\n";
     let patch = |changes| json!({"patchText":format!("*** Begin Patch\n{changes}*** End Patch")});
     let applied = Some("Applied · 1 change · +1 −1");
     let failed = Some(("Failed", "danger"));
@@ -153,7 +163,7 @@ fn samples() -> Vec<Value> {
             edit("src/sample.txt", "an old exemplar"),
             None,
             Some(("No match · 1 change", "danger")),
-            Some("ToolText"),
+            Some("Diff"),
         ),
         (
             "write",
@@ -194,6 +204,15 @@ fn samples() -> Vec<Value> {
         (
             "patch",
             "Patch",
+            "patch-separated-hunks",
+            patch(separated),
+            Some("Applied · 1 change · +2 −2"),
+            None,
+            Some("Diff"),
+        ),
+        (
+            "patch",
+            "Patch",
             "patch-failed",
             json!({"patchText":"not a patch"}),
             None,
@@ -214,8 +233,8 @@ fn samples() -> Vec<Value> {
             "Patch",
             "patch-partial",
             patch(format!("{first}{missing}")),
+            Some("Partly applied · 1 of 2 changes"),
             None,
-            Some(("Partly applied", "warning")),
             Some("Diff"),
         ),
     ];
@@ -247,7 +266,43 @@ fn samples() -> Vec<Value> {
                     .collect();
                 assert_eq!(labels, ["sample.txt", "second.txt"]);
             } else if name == "edit-no-match" {
-                assert_eq!(body[0]["props"]["text"], "Change 1 · No match");
+                assert_eq!(body.len(), 1, "{body:?}");
+                assert_eq!(body[0]["props"]["hunks"][0]["title"], "Looked for");
+                assert_eq!(
+                    body[0]["props"]["hunks"][1]["title"],
+                    "Closest text in the file · line 1"
+                );
+            } else if name == "patch-partial" {
+                assert_eq!(body.len(), 3, "{body:?}");
+                assert_eq!(body[1]["props"]["text"], "src/second.txt");
+                assert_eq!(body[2]["props"]["tone"], "danger");
+                assert_eq!(
+                    body[2]["props"]["text"],
+                    sample["detail"]["patchFailures"][0]["error"]
+                );
+            }
+            if tool == "patch" {
+                for block in body.iter().filter(|block| block["component"] == "Diff") {
+                    let hunks = block["props"]["hunks"].as_array().unwrap();
+                    let starts: Vec<_> = hunks
+                        .iter()
+                        .map(|hunk| {
+                            assert!(hunk["lines"].as_array().unwrap().iter().all(|line| {
+                                !line["text"].as_str().unwrap().starts_with("@@ ")
+                            }));
+                            (
+                                hunk["oldStart"].as_u64().unwrap(),
+                                hunk["newStart"].as_u64().unwrap(),
+                            )
+                        })
+                        .collect();
+                    if name == "patch-separated-hunks" {
+                        assert_eq!(starts, [(1, 1), (9, 9)]);
+                        assert_eq!(hunks[0]["lines"][4]["text"], "context");
+                    } else {
+                        assert_eq!(starts, [(1, 1)], "{name}");
+                    }
+                }
             }
             sample
         })
