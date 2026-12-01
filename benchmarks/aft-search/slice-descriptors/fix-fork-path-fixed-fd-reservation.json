@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Shell spawn only: reserve descriptors 3 and 4 so std's spawn-error channel cannot sit on a fixed pre_exec remap target. No ranking input changes."
+}
