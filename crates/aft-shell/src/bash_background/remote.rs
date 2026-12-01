@@ -481,7 +481,7 @@ pub(crate) const PRE_ACCEPTANCE_CANCEL_UNCONFIRMED: &str =
 const RUNNER_ID: &str = "ck-motor";
 
 #[cfg(unix)]
-fn platform_acknowledged(remote: &RemoteTask) -> bool {
+pub(super) fn platform_acknowledged(remote: &RemoteTask) -> bool {
     remote.requested_platform != Some(Platform::Windows)
         || (remote.accepted && remote.accepted_platform == Some(Platform::Windows))
 }
@@ -510,12 +510,12 @@ fn remote_execution_note(remote: &RemoteTask) -> String {
         .as_ref()
         .is_some_and(|terminal| terminal.ran == Some(Ran::None))
     {
-        format!("command never started on {RUNNER_ID}")
+        super::completion_preview::NEVER_STARTED_NOTE
     } else {
-        format!("ran remotely on {RUNNER_ID}")
+        super::completion_preview::RAN_REMOTELY_NOTE
     };
     let mut note = if details.is_empty() {
-        execution
+        execution.to_owned()
     } else {
         format!("{execution} ({})", details.join(", "))
     };
@@ -4695,6 +4695,13 @@ impl BgTaskRegistry {
             if late_proof {
                 state.invalidate_terminal_preview();
                 state.metadata.completion_delivered = was_delivered;
+                if settled_owner_pause {
+                    if let Some(preview) = state.metadata.completion_preview.as_mut() {
+                        super::completion_preview::correct_no_start_heading(
+                            &mut preview.output_preview,
+                        );
+                    }
+                }
             }
             // Remote execution has no local shell wrapper to write markers.
             // Publish from durable runner proof, including after registry restart.
@@ -4732,7 +4739,9 @@ impl BgTaskRegistry {
             job_id.map_or_else(|| "none".to_string(), |job_id| job_id.to_string()),
             status_label,
         );
-        if !late_proof {
+        if late_proof {
+            self.refresh_queued_no_start_completion(task);
+        } else {
             let _ = self.post_terminal_transition(task, true);
         }
         self.inner.terminal_transition.notify_waiters();
@@ -4777,17 +4786,6 @@ impl BgTaskRegistry {
         self.record_remote_cancel_with_saves(task, true, saves)?;
         self.remote_terminal(task, Verdict::Cancelled, None);
         Ok(())
-    }
-
-    /// Stop a draining retry, or a retry after a hinted signer refusal, that
-    /// has a cancellation intent instead of resubmitting it. The runner refused
-    /// the job, so there is no runner job to cancel: for an owner pause,
-    /// withholding the resubmission is the whole cancellation, and it is
-    /// recorded as sent.
-    fn cancel_draining_retry(&self, task: &Arc<BgTask>) {
-        if !self.finish_owner_pause_cancel(task, Ok(())) {
-            self.remote_terminal(task, Verdict::Cancelled, None);
-        }
     }
 
     // A pause ends AFT's local task even if the runner cannot be reached. Store
