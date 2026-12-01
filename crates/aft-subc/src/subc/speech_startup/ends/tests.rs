@@ -69,13 +69,21 @@ async fn next_attempt(attempts: &mut async_mpsc::UnboundedReceiver<Attempt>) -> 
 #[tokio::test]
 async fn registered_startup_retries_the_failed_head_before_attempting_the_next_proof() {
     let (sent, mut attempts) = async_mpsc::unbounded_channel();
+    let (release_second, blocked_second) = mpsc::channel::<()>();
+    let blocked_second = parking_lot::Mutex::new(Some(blocked_second));
+    let seen = std::sync::atomic::AtomicUsize::new(0);
     let fixture = block_after_registration(Arc::new(move |attempt| {
         let _ = sent.send(attempt);
+        if seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            let wait = blocked_second.lock().take().unwrap();
+            let _ = wait.recv();
+        }
     }))
     .await;
     let first_attempt = next_attempt(&mut attempts).await;
     let second_attempt = next_attempt(&mut attempts).await;
     fixture.connection.execute_batch("ROLLBACK").unwrap();
+    drop(release_second);
     assert_eq!(first_attempt, ("first-end".into(), false));
     assert_eq!(
         second_attempt,
@@ -125,7 +133,10 @@ async fn registered_startup_cutoff_warns_at_one_second_and_releases_the_old_leas
     tokio::time::advance(Duration::from_millis(999)).await;
     assert!(futures_util::poll!(wait.as_mut()).is_pending());
     assert!(warnings.try_recv().is_err());
-    tokio::time::advance(Duration::from_millis(1)).await;
+    // The absolute deadline is exactly one second; allow Tokio's timer wheel
+    // one additional tick to deliver the wake.
+    tokio::time::advance(Duration::from_millis(2)).await;
+    tokio::task::yield_now().await;
     assert!(futures_util::poll!(wait.as_mut()).is_ready());
     assert_eq!(
         warnings.try_recv().unwrap(),
