@@ -275,6 +275,8 @@ pub enum Script {
         code: Option<u32>,
         acknowledge: bool,
     },
+    /// Omit the platform on acceptance; publish terminal proof only on attach after cancel.
+    WindowsCancelTerminal(Option<fn() -> TerminalRecord>),
     /// Accepted, then refused with `queue_wait_exceeded` while waiting on its
     /// workspace owner `holder`, with ck-motor's queue report as the detail.
     QueueWaitOwner {
@@ -709,6 +711,17 @@ pub(super) async fn daemon_with_route_restart(
                                  let _ = subc_transport::write_frame(&mut *writer, &terminal).await;
                                  let _ = subc_transport::write_frame(&mut *writer, &end).await;
                              }));
+                         }
+                         "exec.run" | "exec.attach" if matches!(script, Script::WindowsCancelTerminal(_)) => {
+                             if body["method"] == "exec.run" {
+                                 let accepted = StreamRecord::Accepted(Accepted::new(id(), 1));
+                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(accepted).unwrap()));
+                             } else if let (true, Script::WindowsCancelTerminal(Some(record))) = (cancelled, script) {
+                                 assert_eq!(body["params"]["job_id"], id().to_string());
+                                 let terminal = StreamRecord::Terminal(record());
+                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(terminal).unwrap()));
+                                 replies.push(reply(FrameType::StreamEnd, Value::Null));
+                             }
                          }
                          "exec.run" | "exec.attach" if matches!(script, Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput) => {
                             if body["method"] == "exec.run" {
