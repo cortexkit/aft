@@ -3159,13 +3159,24 @@ fn unbound_target_refusal(subject: &str) -> String {
     )
 }
 
-/// Drop the audit line's timestamp so the rest can be compared exactly.
-fn without_timestamp(mut record: Value) -> Value {
-    assert!(record["as_of_unix_secs"].is_u64(), "audit line has a time");
+fn without_audit_origin(mut record: Value, cwd: &Path) -> Value {
+    let fields = record.as_object_mut().expect("audit line is an object");
+    let cwd = cwd.canonicalize().expect("canonicalize the fixture folder");
+    assert_eq!(fields.remove("cwd"), Some(json!(cwd.to_string_lossy())));
+    assert_eq!(fields.remove("parent_pid"), Some(json!(std::process::id())));
+    if let Some(name) = fields.remove("parent_exe") {
+        assert!(name.as_str().is_some_and(|name| !name.is_empty()));
+    }
     record
-        .as_object_mut()
-        .expect("audit line is an object")
-        .remove("as_of_unix_secs");
+}
+
+fn audit_action(record: Value, cwd: &Path) -> Value {
+    let mut record = without_audit_origin(record, cwd);
+    let time = record.as_object_mut().unwrap().remove("as_of_unix_secs");
+    assert!(
+        time.is_some_and(|time| time.is_u64()),
+        "audit line has a time"
+    );
     record
 }
 
@@ -3196,7 +3207,7 @@ fn gh_shim_repo_create_outside_any_repository_is_refused_and_runs_audited_under_
     let records = fixture.audit_records();
     assert_eq!(records.len(), 1);
     assert_eq!(
-        without_timestamp(records[0].clone()),
+        audit_action(records[0].clone(), &fixture.outside),
         json!({ "tuple": "repo create", "repository": "cortexkit/common-auth" })
     );
 }
@@ -3239,7 +3250,7 @@ fn gh_shim_comment_on_an_unbound_external_repository_is_refused_and_runs_audited
     let records = fixture.audit_records();
     assert_eq!(records.len(), 1);
     assert_eq!(
-        without_timestamp(records[0].clone()),
+        audit_action(records[0].clone(), &fixture.bound_project),
         json!({ "tuple": "issue comment", "repository": "earendil-works/pi" })
     );
 }
@@ -3345,7 +3356,7 @@ fn gh_shim_unknown_verbs_on_an_unbound_target_are_refused_and_run_audited_under_
         let records = fixture.audit_records();
         assert_eq!(records.len(), 1);
         assert_eq!(
-            without_timestamp(records[0].clone()),
+            audit_action(records[0].clone(), &fixture.outside),
             json!({ "tuple": format!("{} {}", args[0], args[1]), "repository": repository })
         );
         fs::remove_file(&fixture.recorder).expect("reset the upstream record");
@@ -3516,7 +3527,7 @@ fn gh_shim_auth_token_is_refused_in_bound_and_unbound_places_and_runs_audited_un
     let records = fixture.audit_records();
     assert_eq!(records.len(), 1);
     assert_eq!(
-        without_timestamp(records[0].clone()),
+        audit_action(records[0].clone(), &fixture.bound_project),
         json!({ "tuple": "auth token", "repository": null })
     );
 }
