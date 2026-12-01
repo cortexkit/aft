@@ -169,7 +169,7 @@ impl Startup {
         control: &Arc<readiness::DaemonControl>,
         end_notice: service::EndNotice,
         #[cfg(test)] before_open: Option<Box<dyn FnOnce() + Send>>,
-    ) {
+    ) -> Option<std::thread::JoinHandle<()>> {
         let shared = self.shared.clone();
         let storage_dir = storage_dir.to_path_buf();
         let relay = relay.clone();
@@ -177,16 +177,16 @@ impl Startup {
         let describe_supported = control.advertises(subc_protocol::scope::SCOPE_DESCRIBE_OP);
         let speech_control = Arc::downgrade(control);
         let runtime = Handle::current();
-        if let Err(error) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("aft-speech-startup".into())
             .spawn(move || {
                 let _completion = CompleteOnExit(&shared);
+                if !matches!(*shared.state.lock(), State::Starting) {
+                    return;
+                }
                 #[cfg(test)]
                 if let Some(before_open) = before_open {
                     before_open();
-                }
-                if !matches!(*shared.state.lock(), State::Starting) {
-                    return;
                 }
                 let _entered = runtime.enter();
                 let service = service::start_with_end_notice(
@@ -210,10 +210,13 @@ impl Startup {
                 );
                 let guard = service.runtime_guard();
                 shared.settle_start(State::Ready(service, Some(guard)));
-            })
-        {
-            log::warn!("speech authority initialization unavailable: {error}");
-            self.shared.settle_start(State::Unavailable);
+            }) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                log::warn!("speech authority initialization unavailable: {error}");
+                self.shared.settle_start(State::Unavailable);
+                None
+            }
         }
     }
 }
@@ -261,7 +264,14 @@ mod tests {
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     use tokio::sync::mpsc;
 
-    async fn blocked_start(storage: &Path) -> (Startup, Readiness, std::sync::mpsc::Sender<()>) {
+    async fn blocked_start(
+        storage: &Path,
+    ) -> (
+        Startup,
+        Readiness,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
         let (writer, _frames) = mpsc::channel(8);
         let control = Arc::new(readiness::DaemonControl::new(
             writer,
@@ -276,21 +286,23 @@ mod tests {
         let relay = GhRelay::new(storage.join("unused-connection.json"));
         let (at_open, opening) = tokio::sync::oneshot::channel();
         let (release, stay_blocked) = std::sync::mpsc::channel::<()>();
-        startup.start(
-            storage,
-            &relay,
-            &control,
-            Arc::new(|_| {}),
-            Some(Box::new(move || {
-                at_open.send(()).unwrap();
-                let _ = stay_blocked.recv();
-            })),
-        );
+        let worker = startup
+            .start(
+                storage,
+                &relay,
+                &control,
+                Arc::new(|_| {}),
+                Some(Box::new(move || {
+                    at_open.send(()).unwrap();
+                    let _ = stay_blocked.recv();
+                })),
+            )
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(5), opening)
             .await
             .unwrap()
             .unwrap();
-        (startup, ready, release)
+        (startup, ready, release, worker)
     }
 
     fn launch(
@@ -336,7 +348,7 @@ mod tests {
     #[tokio::test]
     async fn launch_waiting_during_startup_captures_speech_once_ready() {
         let storage = tempfile::tempdir().unwrap();
-        let (_startup, mut ready, release) = blocked_start(storage.path()).await;
+        let (_startup, mut ready, release, _worker) = blocked_start(storage.path()).await;
         let waiting = Arc::new(Notify::new());
         ready.wait_started = Some(waiting.clone());
         let path = storage.path().into();
@@ -355,7 +367,7 @@ mod tests {
     #[tokio::test]
     async fn launch_that_cannot_wait_for_startup_proceeds_without_speech_capture() {
         let storage = tempfile::tempdir().unwrap();
-        let (_startup, ready, release) = blocked_start(storage.path()).await;
+        let (_startup, ready, release, _worker) = blocked_start(storage.path()).await;
         let (finished, completion) = std::sync::mpsc::channel();
         let path = storage.path().into();
         let launch_ready = ready.clone();
@@ -385,6 +397,42 @@ mod tests {
         assert!(
             speech_for_ticket(ticket).is_none(),
             "a late service must not attach authority to a command already launched"
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_startup_does_not_remove_successor_launch_capture() {
+        let storage = tempfile::tempdir().unwrap();
+        let (stale, _, release_stale, stale_worker) = blocked_start(storage.path()).await;
+        stale.retire();
+        let (_successor, ready, release_successor, successor_worker) =
+            blocked_start(storage.path()).await;
+        drop(release_successor);
+        tokio::time::timeout(Duration::from_secs(5), ready.service())
+            .await
+            .unwrap()
+            .unwrap();
+        successor_worker.join().unwrap();
+        let before = launch(
+            storage.path().into(),
+            "before-stale-startup",
+            ready.clone(),
+            Duration::from_secs(1),
+        );
+        assert!(speech_for_ticket(before.value().unwrap()).is_some());
+
+        drop(release_stale);
+        stale_worker.join().unwrap();
+
+        let after = launch(
+            storage.path().into(),
+            "after-stale-startup",
+            ready,
+            Duration::from_secs(1),
+        );
+        assert!(
+            speech_for_ticket(after.value().unwrap()).is_some(),
+            "late startup removed the live connection's launch capture"
         );
     }
 }

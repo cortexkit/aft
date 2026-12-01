@@ -4681,7 +4681,7 @@ where
             run_scopes.clone(),
             speech.clone(),
         );
-    speech_runtime.start(
+    let _ = speech_runtime.start(
         storage_dir,
         &gh_relay,
         &control,
