@@ -2056,7 +2056,7 @@ impl Checkout {
         let started = Instant::now();
         #[cfg(feature = "test-hooks")]
         super::refresh_probe::stage("publication");
-        let delta = self.publish_changes_as(true)?;
+        let delta = self.publish_changes_as(true, || {})?;
         let publish_ms = elapsed_ms(started);
         let segment_bytes = self
             .family
@@ -2736,7 +2736,11 @@ impl Checkout {
     /// [`Self::publish_changes`]; `by_build` when the build running now
     /// publishes them itself, having started from another checkout's state
     /// ([`Self::start_from_sibling`]).
-    fn publish_changes_as(&self, by_build: bool) -> Result<Option<DeltaReport>, DataError> {
+    fn publish_changes_as(
+        &self,
+        by_build: bool,
+        committed: impl FnOnce(),
+    ) -> Result<Option<DeltaReport>, DataError> {
         let started = Instant::now();
         #[cfg(test)]
         let mut phase = publication_tests::phase("prepare");
@@ -2960,21 +2964,16 @@ impl Checkout {
         let retired_checkouts = unneeded.checkouts.len();
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "commit");
-        #[cfg(any(test, feature = "test-support"))]
-        crate::disk_full::inject_for_test(self.family.dir(), "publish")
-            .map_err(DataError::store)?;
-        session
-            .publish(&Publication {
+        self.commit_delta(
+            session,
+            &Publication {
                 add_segments: vec![segment],
                 remove_segments: unneeded.segments,
                 states: vec![written],
                 retire_checkouts: unneeded.checkouts,
-            })
-            .map_err(DataError::store)?;
-        // The state this one replaces, and older manifests, go once no
-        // reader holds them.
-        let _ = session.reclaim();
-        drop(session);
+            },
+            committed,
+        )?;
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "accounting");
         let snapshot = self.family.snapshot().map_err(DataError::store)?;

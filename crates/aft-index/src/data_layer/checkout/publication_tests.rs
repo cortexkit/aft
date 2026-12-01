@@ -2,12 +2,34 @@
 
 use super::*;
 use std::cell::{Cell, RefCell};
+use std::sync::mpsc;
 use std::time::Duration;
 
 thread_local! {
     static REUSE: Cell<bool> = const { Cell::new(true) };
     static HOLDER_PROBES: Cell<usize> = const { Cell::new(0) };
     static TIMINGS: RefCell<Option<Vec<(&'static str, f64, f64)>>> = const { RefCell::new(None) };
+    static DELTA_COMMIT_GATE: Cell<Option<DeltaCommitGate>> = const { Cell::new(None) };
+}
+
+struct DeltaCommitGate {
+    reached: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+pub(in crate::data_layer) fn hold_delta_commit(
+    reached: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+) {
+    DELTA_COMMIT_GATE.set(Some(DeltaCommitGate { reached, resume }));
+}
+
+pub(super) fn after_delta_commit() {
+    if let Some(gate) = DELTA_COMMIT_GATE.take() {
+        if gate.reached.send(()).is_ok() {
+            let _ = gate.resume.recv();
+        }
+    }
 }
 
 pub(super) fn reuse_lookups() -> bool {

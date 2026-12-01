@@ -1,6 +1,9 @@
 use super::{BuildReport, Checkout, DataError, DeltaReport, Failure};
 use crate::disk_full::VolumeSpace;
-use aft_store::{family::Family, ids::FamilyId};
+use aft_store::{
+    family::{Family, Publication, WriteSession},
+    ids::FamilyId,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -203,18 +206,39 @@ impl Checkout {
     ///
     /// # Errors
     ///
-    /// When stored call-graph data is damaged or the store cannot be written;
-    /// nothing is published then.
+    /// When stored call-graph data is damaged or the store cannot be written.
+    /// A failed commit publishes nothing; an error preparing the view or
+    /// report afterwards does not undo a successful commit.
     pub fn publish_changes(&self) -> Result<Option<DeltaReport>, DataError> {
-        let result = self.disk_write_if(
+        let result = self.disk_write_recording_commit(
             WriteClass::Small,
-            || self.publish_changes_as(false),
-            Option::is_some,
+            |commit| self.publish_changes_as(false, commit),
+            |_| false,
         );
         if !matches!(result, Ok(None)) {
             self.note_write_pause("publish", &result);
         }
         result
+    }
+
+    pub(super) fn commit_delta(
+        &self,
+        mut session: WriteSession<'_>,
+        change: &Publication,
+        committed: impl FnOnce(),
+    ) -> Result<(), DataError> {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::disk_full::inject_for_test(self.family.dir(), "publish")
+            .map_err(DataError::store)?;
+        session.publish(change).map_err(DataError::store)?;
+        // A sibling can write as soon as the writer is released. Open the
+        // retry gate now; serving the new publication may take longer.
+        committed();
+        let _ = session.reclaim();
+        drop(session);
+        #[cfg(test)]
+        super::publication_tests::after_delta_commit();
+        Ok(())
     }
 
     pub(super) fn note_write_pause<T>(&self, stage: &'static str, result: &Result<T, DataError>) {
@@ -322,8 +346,25 @@ impl Checkout {
         run: impl FnOnce() -> Result<T, DataError>,
         wrote: impl FnOnce(&T) -> bool,
     ) -> Result<T, DataError> {
+        self.disk_write_recording_commit(class, |_| run(), wrote)
+    }
+
+    fn disk_write_recording_commit<T>(
+        &self,
+        class: WriteClass,
+        run: impl FnOnce(&mut dyn FnMut()) -> Result<T, DataError>,
+        wrote: impl FnOnce(&T) -> bool,
+    ) -> Result<T, DataError> {
         let mut attempt = self.begin_disk_write(class)?;
-        let result = run();
+        let mut committed = false;
+        let result = run(&mut || {
+            self.record_disk_write_success(class);
+            committed = true;
+        });
+        if committed {
+            // Later report or serving errors do not undo a committed write.
+            return result;
+        }
         if matches!(result, Err(DataError::DiskFull)) {
             let recoveries = {
                 let mut state = self.disk_retry.0.lock().unwrap();
@@ -359,22 +400,30 @@ impl Checkout {
                 }
             }
         } else if result.as_ref().is_ok_and(wrote) {
-            {
-                let mut state = self.disk_retry.0.lock().unwrap();
-                let class_state = state.class_mut(class);
-                class_state.pause = None;
-                class_state.failures = 0;
-                class_state.recovery = class_state.recovery.wrapping_add(1);
-            }
-            let mut live = self.write_live();
-            if live.failure.as_ref().and_then(family_pause_class) == Some(class) {
-                live.failure = None;
-                drop(live);
-                self.touch_memory();
-                self.notify_readiness_change();
-            }
+            self.record_disk_write_success(class);
         }
         result
+    }
+
+    fn record_disk_write_success(&self, class: WriteClass) {
+        {
+            let mut state = self.disk_retry.0.lock().unwrap();
+            let class_state = state.class_mut(class);
+            class_state.pause = None;
+            if class == WriteClass::Small {
+                // A later failure must not inherit the committed delta's retry.
+                class_state.retrying = None;
+            }
+            class_state.failures = 0;
+            class_state.recovery = class_state.recovery.wrapping_add(1);
+        }
+        let mut live = self.write_live();
+        if live.failure.as_ref().and_then(family_pause_class) == Some(class) {
+            live.failure = None;
+            drop(live);
+            self.touch_memory();
+            self.notify_readiness_change();
+        }
     }
 }
 

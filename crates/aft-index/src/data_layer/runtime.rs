@@ -3023,6 +3023,127 @@ pub(crate) mod tests {
         assert!(work.checkout.disk_paused(WriteClass::Large));
     }
 
+    #[test]
+    fn disk_full_delta_commit_reopens_sibling_writes_before_serving() {
+        use std::{process::Command, sync::mpsc};
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().join("first");
+        let sibling_root = sandbox.path().join("sibling");
+        let storage = sandbox.path().join("store");
+        std::fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        };
+        git(&["init"]);
+        git(&[
+            "-c",
+            "user.name=AFT Test",
+            "-c",
+            "user.email=aft@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Initial commit",
+        ]);
+        git(&[
+            "worktree",
+            "add",
+            "--detach",
+            sibling_root.to_str().unwrap(),
+        ]);
+
+        let open = |path: &Path| {
+            let path = std::fs::canonicalize(path).unwrap();
+            std::fs::create_dir(path.join("src")).unwrap();
+            std::fs::write(path.join("src/lib.rs"), "pub fn original() {}\n").unwrap();
+            let handle = DataCheckout::open_with_periods(
+                &path,
+                &storage,
+                None,
+                Planes::ALL,
+                Duration::from_secs(60),
+                Duration::from_secs(3),
+            )
+            .unwrap();
+            assert!(matches!(
+                handle.fresh_view(Duration::from_secs(60)),
+                Fresh::Ready(_)
+            ));
+            wait_until(|| !handle.work.running());
+            handle
+                .work
+                .background_refresh
+                .store(false, Ordering::Release);
+            handle.quiet.use_manual_clock_for_test();
+            handle.work.settle.use_manual_clock_for_test();
+            handle
+        };
+        let first = open(&root);
+        let sibling = open(&sibling_root);
+        assert_eq!(
+            first.checkout().family_dir(),
+            sibling.checkout().family_dir()
+        );
+        let edit = |handle: &DataCheckout, name: &str| {
+            let file = handle.root().join(format!("src/{name}.rs"));
+            std::fs::write(&file, format!("pub fn {name}() {{}}\n")).unwrap();
+            handle.note_paths(&[file]);
+        };
+
+        edit(&first, "first_edit");
+        first.checkout().refresh_callgraph().unwrap();
+        let space = crate::disk_full::free_bytes_for_test(&storage, Some(100));
+        let full = crate::disk_full::fail_write_for_test(&storage, "publish");
+        assert!(matches!(
+            first.checkout().publish_changes(),
+            Err(DataError::DiskFull)
+        ));
+        drop(full);
+        assert!(sibling.checkout().disk_paused(WriteClass::Small));
+        space.set(Some(100 + (1 << 30)));
+
+        // The first checkout has committed and released the writer, but has
+        // not yet installed that publication in its live state.
+        let (reached, committed) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        let publisher = std::thread::spawn({
+            let checkout = Arc::clone(&first.work.checkout);
+            move || {
+                super::super::checkout::publication_tests::hold_delta_commit(reached, held);
+                checkout.publish_changes()
+            }
+        });
+        committed.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(first.checkout().changed_paths(), 1);
+
+        edit(&sibling, "refreshed_edit");
+        sibling.work.start_refresh(Publish::Always, true);
+        wait_until(|| !sibling.work.refreshing.load(Ordering::Acquire));
+        let refresh_published = sibling.checkout().changed_paths() == 0;
+
+        edit(&sibling, "direct_edit");
+        sibling.checkout().refresh_callgraph().unwrap();
+        let direct = sibling.checkout().publish_changes();
+        assert_eq!(first.checkout().changed_paths(), 1);
+        let large_paused = sibling.checkout().disk_paused(WriteClass::Large);
+        resume.send(()).unwrap();
+        assert!(publisher.join().unwrap().unwrap().is_some());
+
+        assert!(
+            refresh_published && direct.as_ref().is_ok_and(Option::is_some),
+            "sibling refresh published: {refresh_published}; direct publish: {direct:?}"
+        );
+        assert!(large_paused);
+    }
+
     /// A pool job that panics gives its place back. Before, the worker thread
     /// unwound past the place's release, so as many panics as the pool has
     /// places stopped every later job of that kind for the life of the
