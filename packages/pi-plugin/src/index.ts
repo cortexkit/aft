@@ -210,7 +210,7 @@ const PLUGIN_VERSION: string = (() => {
 const ANNOUNCEMENT_VERSION = "0.68.0";
 const ANNOUNCEMENT_FEATURES: string[] = [
   "Background commands stop once their output passes 1 GiB, and a kill always sends its signal, even on a full disk.",
-  "Index status says when indexing is paused for low disk space or waiting for the ONNX Runtime download.",
+  "Index status says when indexing is paused because the disk is full or waiting for the ONNX Runtime download.",
   "Idle file watchers no longer wake 20 times a second, and renamed files reuse their stored index data.",
 ];
 

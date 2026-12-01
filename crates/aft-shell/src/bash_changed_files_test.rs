@@ -666,6 +666,29 @@ fn bash_changed_files_flush_native_catches_exit_write() {
         .all(|path| !path.exists()));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn bash_changed_files_production_marker_budget_reports_missing_ack() {
+    let root = tempfile::tempdir().unwrap();
+    let (journal, mut capture) = capture(root.path(), BashChangedFiles::List);
+    let capture = Arc::get_mut(&mut capture).unwrap();
+    capture.render_time_for_test = MAX_RENDER_TIME;
+    // Nothing observes the marker, but a change already in the journal should
+    // still appear in the report alongside the incomplete notice.
+    capture.flush = Some(Arc::new(
+        crate::watcher_backend::flush::FlushControl::default(),
+    ));
+    event(
+        &journal,
+        root.path(),
+        "observed.txt",
+        notify::EventKind::Create(CreateKind::File),
+    );
+    let report = capture.finish();
+    assert_eq!(report.incomplete, vec![NOT_CAUGHT_UP]);
+    assert_eq!(report.files[0].path, "observed.txt");
+}
+
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn bash_changed_files_flush_native_git_directory_and_linked_worktree_markers() {

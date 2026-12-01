@@ -689,12 +689,13 @@ fn write_store(store: &Path, data: &Dataset, units: &Units) -> (Family, usize, f
         segments.push(session.finish_segment(pending).unwrap());
     }
     let count = segments.len();
-    session
+    let published = session
         .publish(&Publication {
             add_segments: segments,
             ..Publication::default()
         })
         .unwrap();
+    assert_eq!(published.sync, aft_store::family::PublishSync::Synced);
     drop(session);
     (family, count, started.elapsed().as_secs_f64() * 1000.0)
 }

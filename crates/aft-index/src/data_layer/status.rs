@@ -10,11 +10,11 @@ use serde::Serialize;
 pub const VIEW_LOAD_DEGRADED_REASON: &str = "view_load_failed";
 
 /// Add reporting guidance only when a view-load failure becomes an agent reply.
-/// Busy loads and measured disk-reserve refusals are expected conditions,
+/// Busy loads and disk-full writes are expected conditions,
 /// not internal errors that need a bug report.
 pub(crate) fn view_load_failure_message(error: impl std::fmt::Display) -> String {
     let error = error.to_string();
-    if crate::view_storage_reserve::is_message(&error) {
+    if crate::view_disk_full::is_message(&error) {
         return error;
     }
     format!("{error}\nThis is an AFT bug: tell the user to report it with `npx @cortexkit/aft doctor --issue`; don't run it yourself.")

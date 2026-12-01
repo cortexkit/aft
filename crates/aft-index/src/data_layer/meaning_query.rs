@@ -202,7 +202,7 @@ impl DataSemantic {
             MeaningState::Unpublished => Self::NotServing(match build_failure() {
                 Some(failure)
                     if failure.stage == "build"
-                        && crate::view_storage_reserve::is_message(&failure.error) =>
+                        && crate::view_disk_full::is_message(&failure.error) =>
                 {
                     SemanticIndexStatus::Failed(failure.error)
                 }
@@ -272,6 +272,7 @@ fn blocked(failure: &FillFailure, coverage: Option<&Coverage>) -> SemanticIndexS
             coverage,
         ),
         FillFailure::Failed(message) => SemanticIndexStatus::Failed(message.clone()),
+        FillFailure::DiskFull => SemanticIndexStatus::Failed(crate::view_disk_full::MESSAGE.into()),
     }
 }
 

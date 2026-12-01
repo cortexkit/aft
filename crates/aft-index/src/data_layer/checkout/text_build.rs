@@ -14,6 +14,53 @@ use aft_store::segment::{SegmentMeta, SegmentWriter};
 const BATCH_BYTES: usize = 256 * 1024 * 1024;
 const UNIT_BYTES: usize = 128;
 
+impl Checkout {
+    /// [`Self::publish_text_first`], filling in what it did in `report`.
+    pub(super) fn publish_text(
+        &self,
+        report: &mut BuildReport,
+        attempt: &mut DiskWrite<'_>,
+    ) -> Result<bool, DataError> {
+        let covered = self
+            .live
+            .read()
+            .expect("no panics while holding it")
+            .sequence;
+        // Scratch creation waits for the writer. Use the state before that
+        // wait so a publication made by the other writer supersedes this scan.
+        let started_from = self
+            .family
+            .snapshot()
+            .map_err(DataError::store)?
+            .manifest()
+            .checkout(self.checkout)
+            .cloned();
+        let scratch = self.build_scratch()?;
+        let result = self.publish_text_in(report, &scratch, covered, started_from, attempt);
+        // If a file is still open on Windows, the next writer's sweep can
+        // remove the workspace after this build releases its checkout lock.
+        let _ = scratch.remove();
+        result
+    }
+
+    #[cfg(test)]
+    pub(super) fn text_build(&self) -> Result<TextBuild, DataError> {
+        Ok(TextBuild::new(self.build_scratch()?, self.family.id()))
+    }
+
+    pub(super) fn build_scratch(&self) -> Result<Arc<BuildScratch<DataError>>, DataError> {
+        #[cfg(test)]
+        super::tests::note_before_build_scratch();
+        #[cfg(any(test, feature = "test-support"))]
+        crate::disk_full::inject_for_test(self.family.dir(), "scratch")
+            .map_err(DataError::store)?;
+        self.writer()?
+            .create_scratch(self.checkout, |_| Ok(()))
+            .map(Arc::new)
+            .map_err(DataError::store)
+    }
+}
+
 pub(super) struct TextBuild {
     scratch: Arc<BuildScratch<DataError>>,
     /// The build workspace's `text/` folder, made when the first run is
@@ -92,18 +139,12 @@ impl TextBuild {
         if self.current.is_empty() {
             return Ok(());
         }
-        // A singleton posting can need a lookup row and a block header.
-        // Eight times the batch estimate reserves more than that encoding.
-        self.scratch
-            .check_space((self.held as u64).saturating_mul(8))?;
         let source = self.runs.len();
         let dir = match &self.dir {
             Some(dir) => dir,
-            None => self.dir.insert(
-                self.scratch
-                    .subdir("text")
-                    .map_err(|error| DataError::Store(error.to_string()))?,
-            ),
+            None => self
+                .dir
+                .insert(self.scratch.subdir("text").map_err(DataError::store)?),
         };
         let path = dir.path().join(format!("text-{source}.seg"));
         let mut writer = SegmentWriter::create(
@@ -116,6 +157,8 @@ impl TextBuild {
             },
         )
         .map_err(DataError::store)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::disk_full::inject_for_test(dir.path(), "text spill").map_err(DataError::store)?;
         let mut ordinal = 0;
         self.current.retain(|key| {
             if let Some(copy) = self.units.get_mut(&key) {
@@ -135,8 +178,6 @@ impl TextBuild {
 
     pub(super) fn write(mut self, writer: &mut SegmentWriter) -> Result<(), DataError> {
         self.spill()?;
-        self.scratch
-            .check_space(self.runs.iter().map(|(_, len)| len).sum())?;
         // This cache is independent of the query cache: a sequential merge
         // must not leave every source run's posting blocks resident afterward.
         let cache = Arc::new(BlockCache::new(8 * 1024 * 1024));
@@ -335,39 +376,6 @@ mod tests {
         assert!(
             scratch.join("text").join("text-0.seg").exists(),
             "an error deletes nothing; the workspace's owner or the sweep does"
-        );
-    }
-
-    #[test]
-    fn text_build_disk_floor_reserves_the_next_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let family =
-            Family::open(dir.path(), FamilyId::from_digest(Digest128::of(b"floor"))).unwrap();
-        let path = family.dir().to_path_buf();
-        let scratch = family
-            .try_write()
-            .unwrap()
-            .unwrap()
-            .create_scratch(
-                CheckoutId::from_digest(Digest128::of(b"checkout")),
-                move |bytes| check_disk_floor_at(&path, bytes),
-            )
-            .unwrap();
-        let mut bounded = TextBuild::new(Arc::new(scratch), family.id());
-        bounded.cap = 1;
-        let _free = crate::disk_floor::set_free_space_for_test(
-            family.dir(),
-            crate::disk_floor::MIN_FREE_BYTES + 1,
-            10 * 1024 * 1024 * 1024,
-        );
-        let error = bounded
-            .add_unindexed(ContentKey::of(b"x"), 1, TextStatus::Binary)
-            .unwrap_err();
-        assert!(matches!(error, DataError::DiskFloor(_)));
-        assert_eq!(
-            std::fs::read_dir(bounded.scratch.path()).unwrap().count(),
-            0,
-            "a refused run leaves the workspace empty"
         );
     }
 }

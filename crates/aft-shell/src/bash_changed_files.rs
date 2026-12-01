@@ -18,6 +18,8 @@ pub(crate) const MAX_DIFF_LINES: usize = 200;
 pub(crate) const MAX_REPORT_BYTES: usize = 64 * 1024;
 const MAX_FILE_BYTES: usize = 256 * 1024;
 const MAX_RENDER_TIME: Duration = Duration::from_secs(2);
+#[cfg(all(unix, feature = "test-hooks"))]
+const EXTENDED_MARKER_WAIT_FILE: &str = ".git/aft-test-extended-bash-marker-wait";
 // Shared by both Git queries, including process startup and pipe collection.
 const GIT_CAPTURE_LIMIT: Duration = Duration::from_secs(1);
 
@@ -205,6 +207,8 @@ pub struct Capture {
     read_policy: Option<ReadPolicy>,
     end: OnceLock<(u64, u64, u64)>,
     report: OnceLock<Report>,
+    #[cfg(all(unix, feature = "test-hooks"))]
+    extend_marker_wait_for_test: bool,
     #[cfg(test)]
     diff_delay_for_test: Duration,
     /// Replaces `MAX_RENDER_TIME` so tests that check report content are not
@@ -388,6 +392,8 @@ impl Capture {
             (state.sequence, state.gaps, state.unreported_renames);
         drop(state);
         Arc::new(Self {
+            #[cfg(all(unix, feature = "test-hooks"))]
+            extend_marker_wait_for_test: root.join(EXTENDED_MARKER_WAIT_FILE).is_file(),
             root,
             journal,
             sequence,
@@ -429,21 +435,36 @@ impl Capture {
             let render_time = MAX_RENDER_TIME;
             #[cfg(test)]
             let render_time = self.render_time_for_test;
-            let deadline = self
+            let reply_deadline = *self
                 .call_deadline
                 .0
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .map_or(started + render_time, |call| {
-                    call.min(started + render_time)
-                });
-            let flush_deadline =
-                deadline.min(started + crate::watcher_backend::flush::BASH_FLUSH_LIMIT);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cap_to_reply =
+                |deadline| reply_deadline.map_or(deadline, |call| call.min(deadline));
+            let deadline = cap_to_reply(started + render_time);
+            let flush_limit = crate::watcher_backend::flush::BASH_FLUSH_LIMIT;
+            let flush_deadline = deadline.min(started + flush_limit);
+            #[cfg(all(unix, feature = "test-hooks"))]
+            let flush_deadline = if self.extend_marker_wait_for_test {
+                cap_to_reply(started + Duration::from_secs(30))
+            } else {
+                flush_deadline
+            };
             let caught_up = self.watcher_active
                 && self
                     .flush
                     .as_ref()
                     .is_none_or(|flush| flush.wait(&self.root, flush_deadline));
+            #[cfg(all(unix, feature = "test-hooks"))]
+            let deadline = if self.extend_marker_wait_for_test {
+                // Charge any time beyond the normal marker wait to the fixture,
+                // not to diff rendering. The caller's deadline still applies.
+                let extra_wait = started.elapsed().saturating_sub(flush_limit);
+                cap_to_reply(started + render_time + extra_wait)
+            } else {
+                deadline
+            };
             self.seal();
             self.render(caught_up, deadline)
         })

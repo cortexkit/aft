@@ -323,7 +323,7 @@ mod tests {
         let id = FamilyId::from_digest(Digest128::of(b"disk usage test"));
         let family = Family::open(dir.path(), id).unwrap();
         let mut writer = family.try_write().unwrap().unwrap();
-        let first = writer.publish(&Publication::default()).unwrap();
+        let first = writer.publish(&Publication::default()).unwrap().generation;
         let layout = Layout::new(dir.path());
         let stamps = DirectoryStamps::read(&layout).unwrap();
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(capped.stop, Some(DiskUsageStop::EntryCap));
         assert_eq!(capped.examined, 1);
 
-        let second = writer.publish(&Publication::default()).unwrap();
+        let second = writer.publish(&Publication::default()).unwrap().generation;
         // Replace one manifest with another so the root count also matches.
         fs::remove_file(layout.manifest(first)).unwrap();
         let next = sample(Some(previous), 256).unwrap();

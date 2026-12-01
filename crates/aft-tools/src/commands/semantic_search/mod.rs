@@ -1700,18 +1700,8 @@ impl SearchLaneStatus {
     /// `trigram_ready` is the readiness this request already waited for, so a
     /// load that finished inside the request's wait budget counts as ready.
     fn observe(ctx: &AppContext, trigram_ready: bool) -> Self {
-        let trigram = if trigram_ready {
-            IndexObservation::ready()
-        } else {
-            match observed_index_status(ctx, ctx, IndexPlane::Trigram) {
-                // Usable from its persisted cache but not loaded in time for
-                // this request: its reload is in flight.
-                observation if observation.is_ready() => IndexObservation::building(),
-                observation => observation,
-            }
-        };
         Self {
-            trigram,
+            trigram: trailer::observe_trigram(ctx, trigram_ready),
             semantic: observed_index_status(ctx, ctx, IndexPlane::Semantic),
             semantic_reload_started: false,
         }
@@ -1763,7 +1753,7 @@ impl SearchLaneStatus {
                         .or_else(|| snapshot.try_read().ok().map(|status| status.clone()));
                     match status.as_ref() {
                         Some(SemanticIndexStatus::Ready { refreshing, .. })
-                            if !refreshing.is_empty() && lane.is_ready() =>
+                            if !refreshing.is_empty() && lane.is_ready() && !lane.disk_paused() =>
                         {
                             "refreshing (previous generation serving)".to_string()
                         }

@@ -52,6 +52,9 @@ mod build_report;
 #[doc(hidden)]
 pub mod composed_checks;
 mod conversion;
+mod disk_retry;
+pub(in crate::data_layer) use disk_retry::DiskWrite;
+pub(crate) use disk_retry::WriteClass;
 mod engines;
 #[cfg(feature = "test-hooks")]
 pub mod exactness;
@@ -205,10 +208,10 @@ pub enum DataError {
     /// or AFT is draining): it stopped at a checkpoint, published nothing,
     /// and is not a failure. The work runs again once the root is bound.
     Cancelled,
-    /// Writing would leave less than AFT's free-disk floor on the store's
-    /// disk, so nothing new is written; what is published keeps serving.
-    /// Holds the approved pause sentence.
-    DiskFloor(String),
+    /// An index write ran out of space or exceeded its storage quota.
+    DiskFull,
+    /// The previous full-disk failure is still waiting for more free space.
+    DiskFullWaiting,
     /// Git could not tell which repository the checkout belongs to, so it
     /// is not bound yet; the bind is tried again later.
     Identity(String),
@@ -224,7 +227,7 @@ impl std::fmt::Display for DataError {
             Self::Busy(_) => f.write_str("Another AFT process is writing this repository's index; try again shortly."),
             Self::Damaged(error) => write!(f, "AFT found damaged index data and rebuilds it from the files: {error}"),
             Self::Cancelled => write!(f, "cancelled"),
-            Self::DiskFloor(message) => f.write_str(message),
+            Self::DiskFull | Self::DiskFullWaiting => f.write_str(crate::view_disk_full::MESSAGE),
             Self::Identity(_) => f.write_str("AFT could not tell which repository this folder belongs to; it tries again shortly."),
         }
     }
@@ -238,6 +241,30 @@ impl DataError {
     /// path that reaches the store reports the refusal by name.
     pub(crate) fn store(error: impl std::fmt::Display + 'static) -> Self {
         let error_any: &dyn std::any::Any = &error;
+        for source in [
+            error_any
+                .downcast_ref::<aft_store::family::FamilyError>()
+                .map(|e| e as &dyn std::error::Error),
+            error_any
+                .downcast_ref::<aft_store::segment::SegmentError>()
+                .map(|e| e as &dyn std::error::Error),
+            error_any
+                .downcast_ref::<std::io::Error>()
+                .map(|e| e as &dyn std::error::Error),
+            error_any
+                .downcast_ref::<rusqlite::Error>()
+                .map(|e| e as &dyn std::error::Error),
+            error_any
+                .downcast_ref::<aft_store::spill::Error>()
+                .map(|e| e as &dyn std::error::Error),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if crate::disk_full::is_disk_full(source) {
+                return Self::DiskFull;
+            }
+        }
         let refusal = error_any
             .downcast_ref::<aft_store::family::FamilyError>()
             .and_then(|error| error.newer_format().cloned())
@@ -263,6 +290,25 @@ impl DataError {
         match self {
             Self::NewerFormat(refusal) => Some(refusal),
             _ => None,
+        }
+    }
+
+    pub(crate) fn join(self) -> crate::callgraph_store::join::ManifestJoinError {
+        use crate::callgraph_store::join::ManifestJoinError;
+        match self {
+            Self::DiskFull => ManifestJoinError::DiskFull,
+            _ => ManifestJoinError::Parse(self.to_string()),
+        }
+    }
+
+    fn resolve(error: crate::callgraph_store::join::ManifestJoinError) -> Self {
+        if matches!(
+            error,
+            crate::callgraph_store::join::ManifestJoinError::DiskFull
+        ) {
+            Self::DiskFull
+        } else {
+            Self::Resolve(error.to_string())
         }
     }
 }
@@ -359,6 +405,7 @@ pub struct Checkout {
     planes: Planes,
     root: PathBuf,
     family: Family,
+    disk_retry: Arc<disk_retry::DiskRetry>,
     checkout: CheckoutId,
     /// The last published generation, and the changes made since. Shared
     /// with the data layer's list of bound checkouts, which only reads it.
@@ -961,6 +1008,7 @@ impl Checkout {
             layer,
             planes,
             root: root.to_path_buf(),
+            disk_retry: disk_retry::DiskRetry::for_family(&family),
             family,
             checkout,
             live,
@@ -973,61 +1021,6 @@ impl Checkout {
         };
         handle.adopt_newest()?;
         Ok(handle)
-    }
-
-    /// Serves the newest publication of this checkout, if any. Files may
-    /// have changed while no process watched them (or since another process
-    /// scanned), so before the view is served the checkout is compared with
-    /// what was published: the scan reads only files whose stat no longer
-    /// proves their recorded content, and every difference is recorded as a
-    /// change.
-    fn adopt_newest(&self) -> Result<(), DataError> {
-        // A recording waits, so none lands between the scan and the swap.
-        let _order = self.recording.lock().expect("no panics while holding it");
-        let snapshot = self.family.snapshot().map_err(DataError::store)?;
-        let Some(published) = self.open_published(snapshot)? else {
-            return Ok(());
-        };
-        let published = Arc::new(published);
-        let sink = ChangeSink::default();
-        let scanned = scan(
-            &self.root,
-            &self.layer.policy,
-            Some(&published.state),
-            &sink,
-        )
-        .map_err(|error| DataError::Scan(error.to_string()))?;
-        let changed = changed_members(&published.state, &scanned.state);
-        let generation = {
-            // The scan compared the files on disk with this publication, so
-            // changes recorded against an earlier one are replaced by what it
-            // found.
-            let mut live = self.write_live();
-            live.unparsed = Arc::new(published.unparsed.clone());
-            live.published = Some(Arc::clone(&published));
-            live.changes.clear();
-            live.early.clear();
-            live.state = None;
-            live.text = Arc::new(TextOverlay::default());
-            live.text_members = Arc::default();
-            live.callgraph_pending = Arc::new(BTreeSet::new());
-            live.graph = None;
-            live.refreshed = None;
-            live.generation += 1;
-            self.touch_memory();
-            live.generation
-        };
-        let applied = self.apply_scan(
-            &published.state,
-            generation,
-            scanned.state,
-            &changed,
-            None,
-            sink.finish(),
-        );
-        debug_assert!(applied, "the recording lock keeps the publication");
-        self.notify_readiness_change();
-        Ok(())
     }
 
     pub fn readiness_generation(&self) -> u64 {
@@ -1089,7 +1082,7 @@ impl Checkout {
     pub(crate) fn note_outcome<T>(&self, stage: &'static str, result: &Result<T, DataError>) {
         let mut live = self.write_live();
         match result {
-            Err(DataError::Cancelled) => {}
+            Err(DataError::Cancelled | DataError::DiskFullWaiting) => {}
             Err(error) => {
                 self.touch_memory();
                 live.failure = Some(Failure {
@@ -1309,8 +1302,11 @@ impl Checkout {
     ///
     /// # Errors
     ///
-    /// When the scan, resolution or store fails. Nothing is published then,
-    /// and the previous view, if any, keeps serving.
+    /// When the scan, resolution or store fails. A phase that fails before
+    /// installing its manifest publishes nothing. A phase already installed
+    /// stays published even if opening its view or a later phase fails; the
+    /// previously served view, if any, stays available until the installed
+    /// one can be opened.
     pub fn build(&self) -> Result<BuildReport, DataError> {
         self.build_as(false)
     }
@@ -1370,10 +1366,18 @@ impl Checkout {
     ) -> Result<BuildReport, DataError> {
         // A refresh already inside the engine finishes first. The reservation
         // blocks new refreshes, so no decoded engine overlaps the cold scan.
-        self.clear_engine_for_build();
-        let _alloc_label =
-            crate::alloc_trace::scope(crate::alloc_trace::Label::INDEX_BUILD, Some(&self.root));
-        let result = self.build_inner(measure, cause);
+        let result = self.disk_write_attempt(WriteClass::Large, |attempt| {
+            if attempt.adopt_installed()? && !self.needs_build() {
+                return Ok(BuildReport {
+                    superseded: true,
+                    ..BuildReport::default()
+                });
+            }
+            self.clear_engine_for_build();
+            let _alloc_label =
+                crate::alloc_trace::scope(crate::alloc_trace::Label::INDEX_BUILD, Some(&self.root));
+            self.build_inner(measure, cause, attempt)
+        });
         drop(reservation);
         self.note_outcome("build", &result);
         result
@@ -1395,26 +1399,22 @@ impl Checkout {
         }
     }
 
-    fn build_inner(&self, measure: bool, cause: BuildCause) -> Result<BuildReport, DataError> {
+    fn build_inner(
+        &self,
+        measure: bool,
+        cause: BuildCause,
+        attempt: &mut DiskWrite<'_>,
+    ) -> Result<BuildReport, DataError> {
         let mut report = BuildReport::default();
         let build_started = Instant::now();
         // A newer build wrote a file the build would retire, reclaim or
         // need: the writer refuses then, so refuse before the scan and
-        // resolution rather than after them. So does the writer below the
-        // free-disk floor.
+        // resolution rather than after them.
         self.family.check_formats().map_err(DataError::store)?;
-        // Below the floor, dead build workspaces go first, so the disk they
-        // hold can let this build or a later one run: other checkouts'
-        // first, then, only if that was not enough, this checkout's own,
-        // which this build could otherwise resume from. This build has not
-        // claimed a workspace yet, so none of them is live here.
-        self.reclaim_disk_for(0, true);
-        self.reclaim_disk_for(0, false);
-        self.check_disk_floor()?;
         if !self.planes.callgraph {
             // Without a call graph, a build is the text scan alone.
             checkpoint()?;
-            let published = self.publish_text(&mut report)?;
+            let published = self.publish_text(&mut report, attempt)?;
             report.superseded = !published;
             report.text_ready_ms = Some(elapsed_ms(build_started));
             return Ok(report);
@@ -1434,7 +1434,7 @@ impl Checkout {
         // A checkout another one of the family is close to starts from that
         // one's publication rather than building cold.
         if unpublished && self.planes.text && self.planes.callgraph {
-            if let Some(report) = self.start_from_sibling(build_started)? {
+            if let Some(report) = self.start_from_sibling(build_started, attempt)? {
                 // Published from a sibling, or by another process: there
                 // may be no cold build left to resume.
                 self.discard_build_workspace();
@@ -1443,11 +1443,12 @@ impl Checkout {
         }
         let growth = ColdGrowth::start();
         if unpublished && self.planes.text {
-            if !self.publish_text_first()? {
+            if !self.publish_text(&mut BuildReport::default(), attempt)? {
                 report.superseded = true;
                 return Ok(report);
             }
             report.text_ready_ms = Some(elapsed_ms(build_started));
+            attempt.next_phase()?;
         }
         #[cfg(any(test, feature = "test-support"))]
         while call_graph_holds_for_test()
@@ -1480,17 +1481,16 @@ impl Checkout {
         // graph sections' spill and the resolutions spool each keep their
         // own folder in it. An earlier attempt's is adopted when this build
         // is the same build, with the stages it completed (see `resume`).
-        let paused = DiskPause::default();
-        let claimed = self.claim_build_workspace(Arc::clone(&paused))?;
+        let claimed = self.claim_build_workspace()?;
         let result = self.build_cold(
             measure,
             report,
             covered,
             started_from,
-            &paused,
             &claimed,
             growth,
             ColdBuildLog::new(build_started, cause, graph_built),
+            attempt,
         );
         if let Err(error) = &result {
             claimed.ended(error);
@@ -1507,10 +1507,10 @@ impl Checkout {
         mut report: BuildReport,
         covered: u64,
         started_from: Option<aft_store::family::StateRef>,
-        paused: &DiskPause,
         claimed: &resume::Claimed,
         growth: Option<ColdGrowth>,
         log: ColdBuildLog,
+        attempt: &mut DiskWrite<'_>,
     ) -> Result<BuildReport, DataError> {
         let started = Instant::now();
         let scratch = Arc::clone(&claimed.scratch);
@@ -1536,7 +1536,7 @@ impl Checkout {
         let stage = staged_records::RecordStage::new(
             scratch
                 .subdir_existing(staged_records::FOLDER)
-                .map_err(|error| DataError::Store(error.to_string()))?,
+                .map_err(DataError::store)?,
             self.family.id(),
             claimed.identity.digest,
             adopted,
@@ -1551,9 +1551,7 @@ impl Checkout {
         super::refresh_probe::stage("extraction");
         let scanned = scan(&self.root, &self.layer.policy, None, &sink)
             .map_err(|error| DataError::Scan(error.to_string()))?;
-        let mut collected = sink
-            .finish()
-            .map_err(|error| graph_spill_error(error, &paused))?;
+        let mut collected = sink.finish()?;
         #[cfg(all(
             any(test, feature = "test-support"),
             feature = "wasm-grammars",
@@ -1669,9 +1667,6 @@ impl Checkout {
         // Set only once the stage is adopted, which can still fail.
         let resumed_passes = std::sync::atomic::AtomicBool::new(false);
         // A stage boundary: the scan's staging and text runs are written.
-        scratch
-            .check_space(0)
-            .map_err(|error| graph_spill_error(error, &paused))?;
         if measure {
             report.memory.push((
                 "ms.take_inputs".to_string(),
@@ -1712,27 +1707,8 @@ impl Checkout {
                 staged,
             ),
         };
-        let workspace = Box::new(
-            scratch
-                .subdir("graph")
-                .map_err(|error| DataError::Store(error.to_string()))?,
-        );
-        let estimate = inputs
-            .state
-            .paths()
-            .iter()
-            .map(|record| record.stat.size)
-            .sum::<u64>()
-            .saturating_mul(8);
-        self.reclaim_disk_for(estimate, true);
-        let reserve = Arc::new(std::sync::atomic::AtomicU64::new(estimate));
-        let remaining = reserve.clone();
-        let admission = Arc::clone(&scratch);
-        let guard = aft_store::spill::WriteGuard::new(move || {
-            admission
-                .check_space(remaining.load(std::sync::atomic::Ordering::Relaxed))
-                .map_err(std::io::Error::other)
-        });
+        let workspace = Box::new(scratch.subdir("graph").map_err(DataError::store)?);
+        let guard = aft_store::spill::WriteGuard::new(|| Ok(()));
         let mut config = aft_store::spill::Config::new(256 << 20);
         // A wide merge keeps ordinary large builds at one 25-byte run copy
         // per term while its readers still fit well inside the fixed budget.
@@ -1744,16 +1720,8 @@ impl Checkout {
         {
             config.memory_budget = bytes.max(1 << 20);
         }
-        let mut spill = aft_store::graph::GraphSectionsSpill::new(workspace, config, guard)
-            .map_err(|error| {
-                graph_spill_error(
-                    self.check_disk_floor()
-                        .err()
-                        .unwrap_or_else(|| DataError::Store(error.to_string())),
-                    &paused,
-                )
-            })?;
-        spill.estimate_space(inputs.parses.len(), estimate, reserve);
+        let spill = aft_store::graph::GraphSectionsSpill::new(workspace, config, guard)
+            .map_err(DataError::store)?;
         sections.stream(spill);
         resume::kill_point("stage.resolve");
         let _census = super::callgraph::resolve_checkout_into(
@@ -1771,19 +1739,10 @@ impl Checkout {
             },
             &mut |inputs, files| {
                 resume::kill_point("assembly.batch");
-                sections
-                    .add_batch(inputs, files)
-                    .map_err(crate::callgraph_store::join::ManifestJoinError::Parse)
+                sections.add_batch(inputs, files).map_err(DataError::join)
             },
         )
-        .map_err(|error| {
-            graph_spill_error(
-                self.check_disk_floor()
-                    .err()
-                    .unwrap_or_else(|| DataError::Resolve(error.to_string())),
-                &paused,
-            )
-        })?;
+        .map_err(DataError::resolve)?;
         report.resolve_ms = elapsed_ms(started);
         report.resumed_passes = resumed_passes.into_inner();
         checkpoint()?;
@@ -1815,24 +1774,12 @@ impl Checkout {
         let snapshot = self.family.snapshot().map_err(DataError::store)?;
         report.shared =
             self.leave_out_shared(&snapshot, &mut collected.text, Some(&mut sections))?;
-        sections
-            .prepare_finish()
-            .map_err(|error| graph_spill_error(DataError::Store(error), &paused))?;
         #[cfg(feature = "test-hooks")]
         super::refresh_probe::stage("write");
         resume::kill_point("stage.write");
         let mut pending = session.create_segment().map_err(DataError::store)?;
         collected.text.write(pending.writer())?;
-        let fragments = sections
-            .finish(pending.writer(), measure.then_some(&mut report.memory))
-            .map_err(|error| {
-                graph_spill_error(
-                    self.check_disk_floor()
-                        .err()
-                        .unwrap_or(DataError::Store(error)),
-                    &paused,
-                )
-            })?;
+        let fragments = sections.finish(pending.writer(), measure.then_some(&mut report.memory))?;
         let segment = session.finish_segment(pending).map_err(DataError::store)?;
         report.write_ms = elapsed_ms(started);
 
@@ -1863,15 +1810,18 @@ impl Checkout {
         let unneeded = self.unneeded(&state, false, &bound)?;
         report.retired_segments = unneeded.segments.len();
         report.retired_checkouts = unneeded.checkouts.len();
-        self.check_disk_floor()?;
-        session
-            .publish(&Publication {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::disk_full::inject_for_test(self.family.dir(), "publish")
+            .map_err(DataError::store)?;
+        attempt.publish(
+            &mut session,
+            &Publication {
                 add_segments: vec![segment],
                 remove_segments: unneeded.segments,
                 states: vec![written],
                 retire_checkouts: unneeded.checkouts,
-            })
-            .map_err(DataError::store)?;
+            },
+        )?;
         let graph_published = Instant::now();
         // The publication is in the manifest, so nothing in the workspace is
         // needed any more. The staged records' files close first (see the
@@ -1943,7 +1893,11 @@ impl Checkout {
     /// build then costs about as much), or when that checkout publishes
     /// again first, since its new publication may retire what the state
     /// read here names; the caller then builds cold.
-    fn start_from_sibling(&self, build_started: Instant) -> Result<Option<BuildReport>, DataError> {
+    fn start_from_sibling(
+        &self,
+        build_started: Instant,
+        attempt: &mut DiskWrite<'_>,
+    ) -> Result<Option<BuildReport>, DataError> {
         let snapshot = self.family.snapshot().map_err(DataError::store)?;
         if snapshot.manifest().checkout(self.checkout).is_some() {
             return Ok(None);
@@ -2045,26 +1999,29 @@ impl Checkout {
         let written = session
             .write_checkout_state(self.checkout, &start)
             .map_err(DataError::store)?;
-        session
-            .publish(&Publication {
+        attempt.publish(
+            &mut session,
+            &Publication {
                 states: vec![written],
                 ..Publication::default()
-            })
-            .map_err(DataError::store)?;
+            },
+        )?;
         drop(session);
         // Served as a bind serves a publication: what differs from it on
         // disk is recorded as changes, and text queries read those at once.
         self.adopt_newest()?;
+        attempt.next_phase()?;
         let text_ready_ms = elapsed_ms(build_started);
         checkpoint()?;
         let started = Instant::now();
-        let update = self.refresh_callgraph_as(true)?;
+        let update = self.refresh_callgraph_as(Some(attempt))?;
         log::debug!("sibling callgraph update: {update:?}");
+        attempt.next_phase()?;
         let resolve_ms = elapsed_ms(started);
         let started = Instant::now();
         #[cfg(feature = "test-hooks")]
         super::refresh_probe::stage("publication");
-        let delta = self.publish_changes_as(true)?;
+        let delta = self.publish_changes_as(true, attempt)?;
         let publish_ms = elapsed_ms(started);
         let segment_bytes = self
             .family
@@ -2091,23 +2048,17 @@ impl Checkout {
         }))
     }
 
-    /// Waits up to [`WRITER_WAIT`] for the store's writer, and refuses it
-    /// below the free-disk floor. The store itself refuses it, before
+    /// Waits up to [`WRITER_WAIT`] for the store's writer. The store refuses it before
     /// anything is written, when a newer build wrote a file the newest
     /// generation names ([`DataError::NewerFormat`]).
     fn writer(&self) -> Result<aft_store::family::WriteSession<'_>, DataError> {
         let deadline = Instant::now() + WRITER_WAIT;
         loop {
-            if let Some(mut session) = self.family.try_write().map_err(DataError::store)? {
-                if let Err(error) = self.check_disk_floor() {
-                    // Nothing new is written below the floor, but files no
-                    // generation names any more are still removed, as the
-                    // pause sentence promises.
-                    let _ = session.reclaim();
-                    return Err(error);
-                }
+            if let Some(session) = self.family.try_write().map_err(DataError::store)? {
                 return Ok(session);
             }
+            #[cfg(test)]
+            publication_tests::note_writer_wait(&self.root);
             if Instant::now() >= deadline {
                 return Err(DataError::Busy(format!(
                     "another process held the store's writer for over {} s",
@@ -2117,130 +2068,16 @@ impl Checkout {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
-
-    /// Refuses with the approved pause sentence when the store's disk has
-    /// less free space than AFT's floor: 5% of the disk, at least 4 GiB and
-    /// at most 32 GiB. A disk whose free space cannot be measured is refused
-    /// too, as an error rather than a pause.
-    fn check_disk_floor(&self) -> Result<(), DataError> {
-        check_disk_floor_at(self.family.dir(), 0)
-    }
-}
-
-fn check_disk_floor_at(dir: &Path, additional: u64) -> Result<(), DataError> {
-    let Some((free, capacity)) = crate::disk_floor::free_space(dir) else {
-        return Err(DataError::Store(format!(
-            "the free space on the disk holding {} could not be measured",
-            dir.display()
-        )));
-    };
-    let floor = crate::disk_floor::free_disk_floor(capacity).saturating_add(additional);
-    if free >= floor {
-        return Ok(());
-    }
-    Err(DataError::DiskFloor(crate::view_storage_reserve::message(
-        free, floor,
-    )))
-}
-
-/// Whether the disk holding `dir` has less free space than the floor plus
-/// `additional`. An error when the free space cannot be measured: an
-/// unknown measurement is not low disk, and never justifies deleting
-/// anything to make room.
-fn still_short(dir: &Path, additional: u64) -> Result<bool, DataError> {
-    match check_disk_floor_at(dir, additional) {
-        Ok(()) => Ok(false),
-        Err(DataError::DiskFloor(_)) => Ok(true),
-        Err(error) => Err(error),
-    }
-}
-
-/// Deletes a build's workspace once the build published or stood down. A
-/// workspace that cannot be deleted now (on Windows, a file another process
-/// still has open) is left to the next writer's sweep, which deletes it
-/// once this build has let go of the checkout's build lock.
-fn remove_workspace(scratch: &aft_store::family::BuildScratch<DataError>) {
-    let _ = scratch.remove();
-}
-
-fn log_reclaimed(removed: usize) {
-    if removed > 0 {
-        log::info!("callgraph build: deleted {removed} dead build workspace(s) to make room");
-    }
-}
-
-/// The disk-floor refusal a build workspace's admission last made, if any.
-type DiskPause = Arc<Mutex<Option<String>>>;
-
-fn graph_spill_error(error: DataError, paused: &Mutex<Option<String>>) -> DataError {
-    paused
-        .lock()
-        .expect("disk pause lock")
-        .clone()
-        .map_or(error, DataError::DiskFloor)
 }
 
 impl Checkout {
-    pub(super) fn build_scratch(
-        &self,
-    ) -> Result<Arc<aft_store::family::BuildScratch<DataError>>, DataError> {
-        self.build_scratch_noting(DiskPause::default())
-    }
-
-    /// The one workspace of a build, shared by every builder that spills to
-    /// disk. Its disk admission is the build's free-disk floor, and each
-    /// refusal is also kept in `paused`: a builder that reports a refusal
-    /// in its own words still fails the build with the floor's pause.
-    fn build_scratch_noting(
-        &self,
-        paused: DiskPause,
-    ) -> Result<Arc<aft_store::family::BuildScratch<DataError>>, DataError> {
-        self.writer()?
-            .create_scratch(self.checkout, self.admission(paused))
-            .map(Arc::new)
-            .map_err(DataError::store)
-    }
-
-    /// A build workspace's disk admission: the free-disk floor. Before it
-    /// refuses, other checkouts' dead build workspaces are deleted to make
-    /// room (see [`aft_store::family::reclaim_dead_workspaces`]): free space
-    /// just above the floor, but short of what a stage asks to write, would
-    /// otherwise stop the build before the later reclamation for the graph
-    /// is reached. Each refusal is also kept in `paused`.
-    fn admission(
-        &self,
-        paused: DiskPause,
-    ) -> impl Fn(u64) -> Result<(), DataError> + Send + Sync + 'static {
-        let dir = self.family.dir().to_path_buf();
-        let checkout = self.checkout;
-        move |bytes| {
-            let mut result = check_disk_floor_at(&dir, bytes);
-            if matches!(result, Err(DataError::DiskFloor(_))) {
-                let reclaimed = aft_store::family::reclaim_dead_workspaces(
-                    &dir,
-                    Some(checkout),
-                    || still_short(&dir, bytes),
-                    || still_short(&dir, 0),
-                );
-                log_reclaimed(reclaimed.removed);
-                // Asked again whatever the count: a deletion that failed
-                // partway is not counted, yet may have freed enough.
-                result = match reclaimed.stopped {
-                    Some(error) => Err(error),
-                    None => check_disk_floor_at(&dir, bytes),
-                };
-            }
-            if let Err(DataError::DiskFloor(message)) = &result {
-                *paused.lock().expect("disk pause lock") = Some(message.clone());
-            }
-            result
-        }
-    }
-
     /// The workspace of a cold build: the one an earlier attempt of the same
     /// build left, adopted with the stages it completed, or a new one (see
     /// [`resume::claim`]).
-    fn claim_build_workspace(&self, paused: DiskPause) -> Result<resume::Claimed, DataError> {
+    fn claim_build_workspace(&self) -> Result<resume::Claimed, DataError> {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::disk_full::inject_for_test(self.family.dir(), "scratch")
+            .map_err(DataError::store)?;
         let identity = resume::BuildIdentity::of(
             self.family.id(),
             self.checkout,
@@ -2252,7 +2089,7 @@ impl Checkout {
             .writer()?
             .claim_scratch(self.checkout)
             .map_err(DataError::store)?;
-        resume::claim(claim, identity, self.admission(paused))
+        resume::claim(claim, identity)
     }
 
     /// Deletes what an earlier cold build of this checkout left to resume
@@ -2273,64 +2110,18 @@ impl Checkout {
         }
     }
 
-    /// Below the free-disk floor plus `reserve`, what the next stage of the
-    /// build may write, deletes dead build workspaces, oldest first, until
-    /// there is room; one a paused build left goes only below the floor
-    /// itself. `others_only` keeps this checkout's own, which a build of it
-    /// running here holds. Best effort, and safe against live builds: each
-    /// deletion takes the workspace's checkout lock first, and the build's
-    /// own admission still refuses what does not fit. Free space that
-    /// cannot be measured deletes nothing; the floor check that follows
-    /// reports it.
-    fn reclaim_disk_for(&self, reserve: u64, others_only: bool) {
-        let dir = self.family.dir().to_path_buf();
-        if !matches!(still_short(&dir, reserve), Ok(true)) {
-            return;
-        }
-        let Ok(Some(mut session)) = self.family.try_write() else {
-            return;
-        };
-        let reclaimed = session.reclaim_dead_workspaces(
-            others_only.then_some(self.checkout),
-            || still_short(&dir, reserve),
-            || still_short(&dir, 0),
-        );
-        log_reclaimed(reclaimed.removed);
-    }
-
-    #[cfg(test)]
-    fn text_build(&self) -> Result<TextBuild, DataError> {
-        Ok(TextBuild::new(self.build_scratch()?, self.family.id()))
-    }
-
-    /// Scans the checkout's text only, then publishes and serves a state
-    /// that names no call-graph fragments, so text queries can start while
-    /// the call graph builds. Returns `false` when another process published
-    /// this checkout first; the checkout then serves that publication.
-    #[doc(hidden)]
-    pub fn publish_text_first(&self) -> Result<bool, DataError> {
-        self.publish_text(&mut BuildReport::default())
-    }
-
-    /// [`Self::publish_text_first`], filling in what it did in `report`.
-    fn publish_text(&self, report: &mut BuildReport) -> Result<bool, DataError> {
-        let covered = self
-            .live
-            .read()
-            .expect("no panics while holding it")
-            .sequence;
-        let started_from = self
-            .family
-            .snapshot()
-            .map_err(DataError::store)?
-            .manifest()
-            .checkout(self.checkout)
-            .cloned();
+    fn publish_text_in(
+        &self,
+        report: &mut BuildReport,
+        scratch: &Arc<aft_store::family::BuildScratch<DataError>>,
+        covered: u64,
+        started_from: Option<aft_store::family::StateRef>,
+        attempt: &mut DiskWrite<'_>,
+    ) -> Result<bool, DataError> {
         let started = Instant::now();
-        let scratch = self.build_scratch()?;
         let sink = BuildSink {
             text_only: true,
-            ..BuildSink::new(TextBuild::new(Arc::clone(&scratch), self.family.id()))
+            ..BuildSink::new(TextBuild::new(Arc::clone(scratch), self.family.id()))
         };
         let scanned = scan(&self.root, &self.layer.policy, None, &sink)
             .map_err(|error| DataError::Scan(error.to_string()))?;
@@ -2355,7 +2146,6 @@ impl Checkout {
         let mut session = self.writer()?;
         if session.base().checkout(self.checkout) != started_from.as_ref() {
             drop(session);
-            remove_workspace(&scratch);
             self.adopt_newest()?;
             return Ok(false);
         }
@@ -2373,15 +2163,15 @@ impl Checkout {
         let unneeded = self.unneeded(&scanned.state, false, &bound)?;
         report.retired_segments = unneeded.segments.len();
         report.retired_checkouts = unneeded.checkouts.len();
-        session
-            .publish(&Publication {
+        attempt.publish(
+            &mut session,
+            &Publication {
                 add_segments: vec![segment],
                 remove_segments: unneeded.segments,
                 states: vec![written],
                 retire_checkouts: unneeded.checkouts,
-            })
-            .map_err(DataError::store)?;
-        remove_workspace(&scratch);
+            },
+        )?;
         // As in a full build: the publication stands whether or not
         // reclamation runs, and the next one tries again.
         match session.reclaim() {
@@ -2877,28 +2667,14 @@ impl Checkout {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
-    /// Publishes what changed since the publication in a segment of its
-    /// own: the changed contents' text and records, and the fragments of
-    /// the files whose resolution or stored terms changed, with the
-    /// checkout's new state naming every path's fragment. Queries then
-    /// answer from that publication with nothing laid over it, and a
-    /// restart starts from it. `None` when there is nothing to publish, the
-    /// call graph has not resolved every change yet (refresh first), a
-    /// build is running, or another process published this checkout
-    /// meanwhile; the checkout then serves that publication.
-    ///
-    /// # Errors
-    ///
-    /// When stored call-graph data is damaged or the store cannot be written;
-    /// nothing is published then.
-    pub fn publish_changes(&self) -> Result<Option<DeltaReport>, DataError> {
-        self.publish_changes_as(false)
-    }
-
     /// [`Self::publish_changes`]; `by_build` when the build running now
     /// publishes them itself, having started from another checkout's state
     /// ([`Self::start_from_sibling`]).
-    fn publish_changes_as(&self, by_build: bool) -> Result<Option<DeltaReport>, DataError> {
+    fn publish_changes_as(
+        &self,
+        by_build: bool,
+        attempt: &mut DiskWrite<'_>,
+    ) -> Result<Option<DeltaReport>, DataError> {
         let started = Instant::now();
         #[cfg(test)]
         let mut phase = publication_tests::phase("prepare");
@@ -3062,9 +2838,7 @@ impl Checkout {
             let mut sections =
                 SectionsWriter::new(&inputs.state, &no_records, false, Some(records));
             for (file, resolution) in &resolved {
-                sections
-                    .add(&inputs, file, &resolution.decode(file))
-                    .map_err(DataError::Damaged)?;
+                sections.add(&inputs, file, &resolution.decode(file))?;
             }
             // Input terms can read other files' stored parses. Any failed
             // stored read must reject publication, not commit incomplete facts.
@@ -3080,9 +2854,7 @@ impl Checkout {
                 shared.records = left.records;
                 shared.fragments = left.fragments;
             }
-            sections
-                .finish(pending.writer(), None)
-                .map_err(DataError::Store)?
+            sections.finish(pending.writer(), None)?
         };
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "state");
@@ -3126,18 +2898,15 @@ impl Checkout {
         let retired_checkouts = unneeded.checkouts.len();
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "commit");
-        session
-            .publish(&Publication {
+        attempt.commit_delta(
+            session,
+            &Publication {
                 add_segments: vec![segment],
                 remove_segments: unneeded.segments,
                 states: vec![written],
                 retire_checkouts: unneeded.checkouts,
-            })
-            .map_err(DataError::store)?;
-        // The state this one replaces, and older manifests, go once no
-        // reader holds them.
-        let _ = session.reclaim();
-        drop(session);
+            },
+        )?;
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "accounting");
         let snapshot = self.family.snapshot().map_err(DataError::store)?;
@@ -6051,6 +5820,17 @@ mod tests {
     use super::composed_checks::{callers_of, candidates_for, family, live_segments, write};
     use super::*;
     use aft_store::text::plan_pattern;
+    use std::{cell::Cell, sync::mpsc};
+
+    thread_local! {
+        static BEFORE_BUILD_SCRATCH: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn note_before_build_scratch() {
+        if let Some(reached) = BEFORE_BUILD_SCRATCH.take() {
+            let _ = reached.send(());
+        }
+    }
 
     #[test]
     fn memory_figure_engine_start_and_cold_reset_invalidate_before_work_finishes() {
@@ -6843,13 +6623,14 @@ pub fn other() { callee(); }
         let written = writer
             .write_checkout_state(checkout.checkout, &state)
             .unwrap();
-        writer
+        let outcome = writer
             .publish(&Publication {
                 add_segments: vec![segment],
                 states: vec![written],
                 ..Publication::default()
             })
             .unwrap();
+        assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
     }
 
     #[test]
@@ -6901,7 +6682,12 @@ pub fn other() { callee(); }
         drop(old);
         let other =
             Checkout::bind(Arc::clone(&layer), store.path(), family(), sibling.path()).unwrap();
-        assert!(other.start_from_sibling(Instant::now()).unwrap().is_none());
+        assert!(other
+            .disk_write_attempt(WriteClass::Large, |attempt| {
+                other.start_from_sibling(Instant::now(), attempt)
+            })
+            .unwrap()
+            .is_none());
         other.publish_text_first().unwrap();
         other.build().unwrap();
         // The new records coexist with the old fragments in one family.
@@ -8628,87 +8414,625 @@ pub fn other() { callee(); }
     }
 
     #[test]
-    fn below_the_disk_floor_nothing_is_written_and_the_published_view_answers() {
-        let root = tempfile::tempdir().unwrap();
+    fn disk_full_index_writes_clean_up_preserve_reads_and_recover() {
+        for step in ["scratch", "text spill", "fold", "publish"] {
+            let root = tempfile::tempdir().unwrap();
+            let store = tempfile::tempdir().unwrap();
+            demo(root.path());
+            let layer = Arc::new(DataLayer::new(8 << 20, 2));
+            let checkout = Checkout::bind(layer, store.path(), family(), root.path()).unwrap();
+            checkout.build().unwrap();
+            let dir = checkout.family.dir();
+            let builds = dir.join("builds").join(checkout.checkout.to_string());
+            let segments = checkout
+                .family
+                .snapshot()
+                .unwrap()
+                .manifest()
+                .segments()
+                .iter()
+                .map(|entry| format!("{}.seg", entry.id))
+                .collect::<BTreeSet<_>>();
+            let generation = checkout.family.newest_generation().unwrap();
+            write(
+                root.path(),
+                "src/util.rs",
+                "pub fn callee() {}\npub fn after_retry() {}\n",
+            );
+
+            let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+            let full = crate::disk_full::fail_write_for_test(store.path(), step);
+            let error = if step == "fold" {
+                checkout.fold().unwrap_err()
+            } else {
+                checkout.build().unwrap_err()
+            };
+            assert!(matches!(error, DataError::DiskFull), "{step}: {error}");
+            assert_eq!(checkout.last_failure().unwrap().error, error.to_string());
+            assert_eq!(listing(&builds), ["checkout.lock"], "{step}");
+            assert!(listing(&dir.join("tmp")).is_empty(), "{step}");
+            assert_eq!(
+                listing(&dir.join("segments"))
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+                segments,
+                "{step}"
+            );
+            assert_eq!(
+                checkout.family.newest_generation().unwrap(),
+                generation,
+                "{step}"
+            );
+            let view = checkout.view().unwrap();
+            assert!(
+                callers_of(&view, "src/util.rs", "callee").contains("caller"),
+                "{step}"
+            );
+            assert!(candidates_for(&view, "after_retry").is_empty(), "{step}");
+
+            drop(full);
+            space.set(Some(100 + (1 << 30)));
+            if step == "fold" {
+                assert!(matches!(checkout.fold().unwrap(), Folded::Done(_)));
+                assert!(checkout.last_failure().is_none(), "{step}");
+            }
+            checkout.build().unwrap();
+            assert!(checkout.last_failure().is_none(), "{step}");
+            assert_eq!(
+                candidates_for(&checkout.view().unwrap(), "after_retry"),
+                ["src/util.rs"],
+                "{step}"
+            );
+            assert_eq!(listing(&builds), ["checkout.lock"], "{step}");
+        }
+    }
+
+    #[test]
+    fn disk_full_large_writes_wait_for_qualifying_growth() {
+        {
+            let root = tempfile::tempdir().unwrap();
+            let store = tempfile::tempdir().unwrap();
+            demo(root.path());
+            let checkout = Checkout::bind(
+                Arc::new(DataLayer::new(8 << 20, 2)),
+                store.path(),
+                family(),
+                root.path(),
+            )
+            .unwrap();
+            checkout.build().unwrap();
+            let generation = checkout.family.newest_generation().unwrap();
+            let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+            let full = crate::disk_full::fail_write_for_test(store.path(), "publish");
+            assert!(matches!(checkout.build(), Err(DataError::DiskFull)));
+            drop(full);
+
+            // The failed build's cleanup may return the original free space,
+            // but that does not mean the build would fit on another attempt.
+            space.set(Some(100));
+            for _ in 0..3 {
+                assert!(checkout.build().is_err());
+                assert!(checkout.fold().is_err());
+                assert!(checkout.publish_changes().unwrap().is_none());
+                assert_eq!(checkout.family.newest_generation().unwrap(), generation);
+            }
+            space.set(Some(100 + (1 << 30)));
+            checkout.build().unwrap();
+            assert!(checkout.family.newest_generation().unwrap() > generation);
+            assert!(checkout.last_failure().is_none());
+        }
+    }
+
+    fn disk_retry_checkout(store: &Path, root: &Path, id: FamilyId) -> Checkout {
+        demo(root);
+        Checkout::bind(Arc::new(DataLayer::new(8 << 20, 2)), store, id, root).unwrap()
+    }
+
+    #[test]
+    fn adoption_of_a_changed_state_keeps_uncovered_forced_rereads() {
+        for covered in [false, true] {
+            let store = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let checkout = disk_retry_checkout(store.path(), root.path(), family());
+            checkout.build().unwrap();
+            let path = b"src/util.rs".to_vec();
+            let base = checkout.view().unwrap().state().clone();
+            let install = |state: &CheckoutState| {
+                let mut writer = checkout.family.try_write().unwrap().unwrap();
+                let state = writer
+                    .write_checkout_state(checkout.checkout, state)
+                    .unwrap();
+                let outcome = writer
+                    .publish(&Publication {
+                        states: vec![state],
+                        ..Publication::default()
+                    })
+                    .unwrap();
+                assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
+                outcome.generation
+            };
+            let gapped = base
+                .clone()
+                .with_skipped_parses(BTreeMap::from([(path.clone(), "parse was skipped".into())]))
+                .unwrap();
+            install(&gapped);
+            assert!(checkout.adopt_newer_publication().unwrap());
+            checkout
+                .record_paths_inner(std::slice::from_ref(&path), true)
+                .unwrap();
+            checkout.refresh_callgraph().unwrap();
+            assert_eq!(checkout.changed_paths(), 1);
+
+            let newer = if covered {
+                base
+            } else {
+                base.with_skipped_parses(BTreeMap::from([(
+                    path.clone(),
+                    "parse is still missing".into(),
+                )]))
+                .unwrap()
+            };
+            let installed = install(&newer);
+            assert!(checkout.adopt_newer_publication().unwrap());
+            assert_eq!(checkout.changed_paths(), usize::from(!covered));
+            if !covered {
+                assert!(checkout
+                    .view()
+                    .unwrap()
+                    .state()
+                    .skipped_parses()
+                    .contains_key(&path));
+                checkout.refresh_callgraph().unwrap();
+                assert!(checkout.publish_changes().unwrap().is_some());
+            } else {
+                assert!(checkout.publish_changes().unwrap().is_none());
+            }
+            let expected = if covered { installed } else { installed.next() };
+            assert_eq!(checkout.family.newest_generation().unwrap(), expected);
+            assert!(!checkout
+                .view()
+                .unwrap()
+                .state()
+                .skipped_parses()
+                .contains_key(&path));
+            assert_eq!(checkout.changed_paths(), 0);
+        }
+    }
+
+    #[test]
+    fn disk_full_lease_retry_reuses_the_installed_text_generation() {
+        for callgraph in [false, true] {
+            let store = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            demo(root.path());
+            let checkout = Checkout::bind_planes(
+                Arc::new(DataLayer::new(8 << 20, 2)),
+                store.path(),
+                family(),
+                root.path(),
+                Planes {
+                    text: true,
+                    callgraph,
+                },
+            )
+            .unwrap();
+            let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+            let first = aft_store::ids::Generation::new(1);
+            let result = aft_store::family::with_lease_error_for_test(
+                first,
+                publication_tests::disk_full_sync_error(),
+                || checkout.build(),
+            );
+            assert!(matches!(result, Err(DataError::DiskFull)), "{result:?}");
+            assert_eq!(checkout.family.newest_generation().unwrap(), first);
+            assert!(checkout.view().is_none());
+
+            space.set(Some(100 + (1 << 30)));
+            let retry = checkout.build().unwrap();
+            if callgraph {
+                assert!(!retry.superseded);
+                assert!(
+                    retry.text_ready_ms.is_none(),
+                    "the installed text was reused"
+                );
+                assert_eq!(checkout.family.newest_generation().unwrap(), first.next());
+            } else {
+                assert!(
+                    retry.superseded,
+                    "the installed text completed the build: {retry:?}"
+                );
+                assert_eq!(checkout.family.newest_generation().unwrap(), first);
+            }
+            assert!(!checkout.needs_build());
+            assert!(!candidates_for(&checkout.view().unwrap(), "callee").is_empty());
+        }
+    }
+
+    #[test]
+    fn a_new_sibling_manifest_does_not_cancel_an_explicit_build() {
         let store = tempfile::tempdir().unwrap();
-        demo(root.path());
-        let layer = Arc::new(DataLayer::new(8 << 20, 2));
-        let checkout = Checkout::bind(layer, store.path(), family(), root.path()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let sibling_root = tempfile::tempdir().unwrap();
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
         checkout.build().unwrap();
+        let sibling = disk_retry_checkout(store.path(), sibling_root.path(), family());
+        sibling.build().unwrap();
+        let before = checkout.family.newest_generation().unwrap();
+        assert!(checkout.view().unwrap().published._snapshot.generation() < before);
+        assert!(!checkout.build().unwrap().superseded);
+        assert_eq!(checkout.family.newest_generation().unwrap(), before.next());
+    }
 
-        // 1 GiB free on a 1 TiB disk: below the 32 GiB floor.
-        let low = crate::disk_floor::set_free_space_for_test(store.path(), 1 << 30, 1 << 40);
-        let paused = "Index storage is paused: 1.0 GiB is free on this disk and AFT keeps \
-                      32.0 GiB free. Unused index data is being cleaned up; retry later.";
-        let error = checkout.build().unwrap_err();
-        assert!(matches!(error, DataError::DiskFloor(_)), "{error}");
-        assert_eq!(error.to_string(), paused);
-        // Resolving an edit writes nothing; publishing it is refused too.
-        write(
-            root.path(),
-            "src/util.rs",
-            "pub fn callee() {}\npub fn other() {}\n",
-        );
-        checkout.record_paths(&[b"src/util.rs".to_vec()]).unwrap();
-        checkout.refresh_callgraph().unwrap();
-        assert_eq!(checkout.publish_changes().unwrap_err().to_string(), paused);
-        // What was published keeps answering, with the edit laid over it.
-        let view = checkout.view().unwrap();
-        assert_eq!(
-            candidates_for(&view, "other"),
-            vec!["src/util.rs".to_string()]
-        );
-        assert!(callers_of(&view, "src/util.rs", "callee").contains("caller"));
+    #[test]
+    fn disk_full_lease_after_delta_starts_a_pause_regardless_of_sync_outcome() {
+        for unconfirmed in [true, false] {
+            let store = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let checkout = disk_retry_checkout(store.path(), root.path(), family());
+            checkout.build().unwrap();
+            prepare_disk_retry_delta(&checkout);
+            let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+            let before = checkout.family.newest_generation().unwrap();
+            let installed = before.next();
+            assert!(!checkout.disk_paused(WriteClass::Small));
 
-        drop(low);
+            let result = aft_store::family::with_lease_error_for_test(
+                installed,
+                publication_tests::disk_full_sync_error(),
+                || {
+                    if unconfirmed {
+                        aft_store::family::with_manifest_sync_error_for_test(
+                            std::io::Error::other("injected non-capacity sync error"),
+                            || checkout.publish_changes(),
+                        )
+                    } else {
+                        checkout.publish_changes()
+                    }
+                },
+            );
+            assert!(matches!(result, Err(DataError::DiskFull)), "{result:?}");
+            assert_eq!(checkout.family.newest_generation().unwrap(), installed);
+            assert_eq!(
+                checkout.view().unwrap().published._snapshot.generation(),
+                before
+            );
+            assert!(
+                checkout.disk_paused(WriteClass::Small),
+                "unconfirmed sync: {unconfirmed}"
+            );
+            assert!(matches!(
+                checkout.publish_changes(),
+                Err(DataError::DiskFullWaiting)
+            ));
+
+            space.set(Some(100 + (1 << 30)));
+            assert!(checkout.publish_changes().unwrap().is_none());
+            assert_eq!(
+                checkout.view().unwrap().published._snapshot.generation(),
+                installed
+            );
+            assert_eq!(checkout.family.newest_generation().unwrap(), installed);
+            assert_eq!(checkout.changed_paths(), 0);
+        }
+    }
+
+    #[test]
+    fn disk_full_sync_on_cold_text_commit_serves_text_without_starting_graph() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        let _space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+        let result = aft_store::family::with_manifest_sync_error_for_test(
+            publication_tests::disk_full_sync_error(),
+            || checkout.build(),
+        );
+        assert!(matches!(result, Err(DataError::DiskFull)), "{result:?}");
+        assert_eq!(checkout.family.newest_generation().unwrap().get(), 1);
+        assert_eq!(source_work_for_test(checkout.root()).cold_builds, 0);
+        assert!(!candidates_for(&checkout.view().unwrap(), "callee").is_empty());
+        assert!(checkout.disk_paused(WriteClass::Large));
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+    }
+
+    #[test]
+    fn disk_full_delta_sync_failure_serves_the_generation_without_lifting_the_pause() {
+        for disk_full in [true, false] {
+            let store = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let checkout = disk_retry_checkout(store.path(), root.path(), family());
+            checkout.build().unwrap();
+            prepare_disk_retry_delta(&checkout);
+            let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+            let fault = crate::disk_full::fail_write_for_test(store.path(), "publish");
+            assert!(matches!(
+                checkout.publish_changes(),
+                Err(DataError::DiskFull)
+            ));
+            drop(fault);
+            space.set(Some(100 + (1 << 30)));
+            let before = checkout.family.newest_generation().unwrap();
+            let error = if disk_full {
+                publication_tests::disk_full_sync_error()
+            } else {
+                std::io::Error::other("injected non-capacity sync error")
+            };
+            let result = aft_store::family::with_manifest_sync_error_for_test(error, || {
+                checkout.publish_changes()
+            });
+            if disk_full {
+                assert!(matches!(result, Err(DataError::DiskFull)), "{result:?}");
+                assert!(matches!(
+                    checkout.publish_changes(),
+                    Err(DataError::DiskFullWaiting)
+                ));
+            } else {
+                assert!(result.unwrap().is_some());
+                assert!(checkout.disk_retry_ready(WriteClass::Small));
+            }
+            assert!(checkout.disk_paused(WriteClass::Small));
+            assert_eq!(checkout.family.newest_generation().unwrap(), before.next());
+            assert_eq!(checkout.changed_paths(), 0);
+            assert!(!candidates_for(&checkout.view().unwrap(), "edited").is_empty());
+        }
+    }
+
+    #[test]
+    fn disk_full_retry_uses_the_smaller_post_cleanup_sample() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        let ample = 100 << 30;
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(ample));
+        let result = checkout.disk_write(|| {
+            // A different writer used space during this attempt and kept it.
+            space.set(Some(0));
+            Err::<(), _>(DataError::DiskFull)
+        });
+        assert!(matches!(result, Err(DataError::DiskFull)));
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+        space.set(Some(ample - 1));
         checkout.build().unwrap();
     }
 
     #[test]
-    fn a_build_deletes_its_workspace_after_publishing_but_not_on_a_disk_floor_pause() {
-        let root = tempfile::tempdir().unwrap();
-        let store = tempfile::tempdir().unwrap();
-        demo(root.path());
-        let layer = Arc::new(DataLayer::new(8 << 20, 2));
-        let checkout = Checkout::bind(layer, store.path(), family(), root.path()).unwrap();
-        let builds = checkout
-            .family
-            .dir()
-            .join("builds")
-            .join(checkout.checkout.to_string());
-        checkout.build().unwrap();
-        assert_eq!(listing(&builds), ["checkout.lock"]);
+    fn disk_full_retry_uses_backoff_when_a_sample_cannot_be_measured() {
+        let fixtures = [Some(100), None].map(|start| {
+            let store = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let checkout = disk_retry_checkout(store.path(), root.path(), family());
+            checkout.build().unwrap();
+            let space = crate::disk_full::free_bytes_for_test(store.path(), start);
+            assert!(matches!(
+                checkout.disk_write(|| Err::<(), _>(DataError::DiskFull)),
+                Err(DataError::DiskFull)
+            ));
+            space.set(None);
+            assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+            (store, root, checkout, space)
+        });
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        for (_store, _root, checkout, _space) in fixtures {
+            checkout.build().unwrap();
+        }
+    }
 
-        // A megabyte above the floor: the build starts and writes its
-        // workspace's identity, and the scan's first staging write, which
-        // asks for 64 MiB, is refused.
-        let low = crate::disk_floor::set_free_space_for_test(
-            store.path(),
-            crate::disk_floor::MIN_FREE_BYTES + (1 << 20),
-            10 * 1024 * 1024 * 1024,
+    #[test]
+    fn disk_full_retry_reopens_after_a_panicking_attempt() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+        assert!(matches!(
+            checkout.disk_write(|| Err::<(), _>(DataError::DiskFull)),
+            Err(DataError::DiskFull)
+        ));
+        space.set(Some(100 + (1 << 30)));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            checkout.disk_write(|| -> Result<(), DataError> { panic!("bug in a retry") })
+        }));
+        assert!(panicked.is_err());
+        space.set(Some(100 + (2 << 30)));
+        checkout.build().unwrap();
+    }
+
+    #[test]
+    fn disk_full_family_gate_survives_eviction_and_is_shared_only_by_its_worktrees() {
+        let store = tempfile::tempdir().unwrap();
+        let roots = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let first = disk_retry_checkout(store.path(), roots[0].path(), family());
+        let sibling = disk_retry_checkout(store.path(), roots[1].path(), family());
+        let other = disk_retry_checkout(
+            &store.path().join("another-family"),
+            roots[2].path(),
+            FamilyId::from_digest(Digest128::of(b"other-family")),
         );
-        let error = checkout.build().unwrap_err();
-        assert!(matches!(error, DataError::DiskFloor(_)), "{error}");
-        // The workspace stays, marked paused, beside the checkout's lock and
-        // its attempts record, which says the attempt ended without dying.
-        let listed = listing(&builds);
+        first.build().unwrap();
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+        assert!(matches!(
+            first.disk_write(|| Err::<(), _>(DataError::DiskFull)),
+            Err(DataError::DiskFull)
+        ));
+        assert!(matches!(
+            sibling.fold_other(),
+            Err(DataError::DiskFullWaiting)
+        ));
         assert_eq!(
-            listed.len(),
-            3,
-            "a paused build keeps its workspace: {listed:?}"
+            sibling.last_failure().unwrap().error,
+            crate::view_disk_full::MESSAGE
         );
-        assert!(listed.contains(&"attempts".to_string()), "{listed:?}");
-        let workspace = listed
-            .iter()
-            .find(|name| *name != "attempts" && *name != "checkout.lock")
+        other.build().unwrap();
+        drop(first);
+        drop(sibling);
+        let rebound = disk_retry_checkout(store.path(), roots[0].path(), family());
+        assert!(matches!(rebound.build(), Err(DataError::DiskFullWaiting)));
+        space.set(Some(100 + (1 << 30)));
+        rebound.build().unwrap();
+    }
+
+    #[test]
+    fn disk_full_pause_clears_after_a_write_admitted_before_the_failure() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        let _space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+        checkout
+            .disk_write(|| {
+                let failure = checkout.disk_write(|| Err::<(), _>(DataError::DiskFull));
+                checkout.note_outcome("fold", &failure);
+                assert!(checkout.last_failure().is_some());
+                Ok(())
+            })
             .unwrap();
-        assert!(aft_store::family::workspace::is_paused(
-            &builds.join(workspace)
+        assert!(checkout.last_failure().is_none());
+        checkout.build().unwrap();
+    }
+
+    #[test]
+    fn disk_full_transient_filler_released_before_cleanup_allows_one_retry_after_thirty_minutes() {
+        let (store, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        let start = Instant::now();
+        checkout.set_disk_retry_time_for_test(start);
+        let ample = 100 << 30;
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(ample));
+        let result = checkout.disk_write(|| {
+            // The other program fills the disk, fails too, and discards its
+            // own files before the post-cleanup sample is taken.
+            space.set(Some(0));
+            space.set(Some(ample));
+            Err::<(), _>(DataError::DiskFull)
+        });
+        assert!(matches!(result, Err(DataError::DiskFull)));
+        space.set(Some(ample - 1));
+        checkout.set_disk_retry_time_for_test(start + std::time::Duration::from_secs(30 * 60 - 1));
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+        checkout.set_disk_retry_time_for_test(start + std::time::Duration::from_secs(30 * 60));
+        let full = crate::disk_full::fail_write_for_test(store.path(), "scratch");
+        assert!(
+            matches!(checkout.build(), Err(DataError::DiskFull)),
+            "the timed retry actually starts"
+        );
+        drop(full);
+        assert!(
+            matches!(checkout.build(), Err(DataError::DiskFullWaiting)),
+            "a real second failure starts a new window"
+        );
+        checkout.set_disk_retry_time_for_test(start + std::time::Duration::from_secs(60 * 60));
+        checkout.build().unwrap();
+    }
+
+    fn prepare_disk_retry_delta(checkout: &Checkout) {
+        write(
+            checkout.root(),
+            "src/util.rs",
+            "pub fn callee() {}\npub fn edited() {}\n",
+        );
+        checkout.record_paths(&[b"src/util.rs".to_vec()]).unwrap();
+        checkout.refresh_callgraph().unwrap();
+    }
+
+    #[test]
+    fn disk_full_sibling_build_does_not_block_a_real_edit_publication() {
+        let store = tempfile::tempdir().unwrap();
+        let roots = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let first = disk_retry_checkout(store.path(), roots[0].path(), family());
+        first.build().unwrap();
+        let sibling = disk_retry_checkout(store.path(), roots[1].path(), family());
+        sibling.build().unwrap();
+        prepare_disk_retry_delta(&sibling);
+        let _space = crate::disk_full::free_bytes_for_test(store.path(), Some(100 << 30));
+        let full = crate::disk_full::fail_write_for_test(store.path(), "scratch");
+        assert!(matches!(first.build(), Err(DataError::DiskFull)));
+        drop(full);
+        let before = sibling.family.newest_generation().unwrap();
+        assert!(sibling.publish_changes().unwrap().is_some());
+        assert!(sibling.family.newest_generation().unwrap() > before);
+        assert!(
+            matches!(first.build(), Err(DataError::DiskFullWaiting)),
+            "a small publication does not clear the large pause"
+        );
+    }
+
+    #[test]
+    fn disk_full_one_byte_of_growth_does_not_retry_a_build_early() {
+        let (store, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        let start = Instant::now();
+        checkout.set_disk_retry_time_for_test(start);
+        let baseline = 100 << 30;
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(baseline));
+        let full = crate::disk_full::fail_write_for_test(store.path(), "scratch");
+        assert!(matches!(checkout.build(), Err(DataError::DiskFull)));
+        drop(full);
+        space.set(Some(baseline + 1));
+        checkout.set_disk_retry_time_for_test(start + std::time::Duration::from_secs(5 * 60));
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+        space.set(Some(baseline + (1 << 30)));
+        checkout.build().unwrap();
+    }
+
+    #[test]
+    fn disk_full_small_failure_does_not_starve_due_large_retry() {
+        let (store, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
+        checkout.build().unwrap();
+        prepare_disk_retry_delta(&checkout);
+        let _space = crate::disk_full::free_bytes_for_test(store.path(), Some(100 << 30));
+        let _full = crate::disk_full::fail_write_for_test(store.path(), "publish");
+        let start = Instant::now();
+        checkout.set_disk_retry_time_for_test(start);
+        assert!(matches!(
+            checkout.publish_changes(),
+            Err(DataError::DiskFull)
         ));
 
-        drop(low);
+        let mut observed = Vec::new();
+        for round in 1..=3 {
+            let window = std::time::Duration::from_secs(30 * 60 * round);
+            checkout.set_disk_retry_time_for_test(start + window);
+            let before_small_failure = checkout.disk_retry_ready(WriteClass::Large);
+            assert!(matches!(
+                checkout.publish_changes(),
+                Err(DataError::DiskFull)
+            ));
+            let after_small_failure = checkout.disk_retry_ready(WriteClass::Large);
+            observed.push((before_small_failure, after_small_failure));
+        }
+        assert_eq!(
+            observed,
+            [(true, true); 3],
+            "a pending Large retry must not lose every opportunity to a Small failure"
+        );
+    }
+
+    #[test]
+    fn disk_full_small_failure_pauses_both_but_success_clears_only_small() {
+        let (store, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let checkout = disk_retry_checkout(store.path(), root.path(), family());
         checkout.build().unwrap();
-        assert_eq!(listing(&builds), ["checkout.lock"]);
+        prepare_disk_retry_delta(&checkout);
+        let baseline = 100 << 30;
+        let space = crate::disk_full::free_bytes_for_test(store.path(), Some(baseline));
+        let full = crate::disk_full::fail_write_for_test(store.path(), "publish");
+        assert!(matches!(
+            checkout.publish_changes(),
+            Err(DataError::DiskFull)
+        ));
+        drop(full);
+        assert!(matches!(
+            checkout.publish_changes(),
+            Err(DataError::DiskFullWaiting)
+        ));
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
+        space.set(Some(baseline + (1 << 30)));
+        assert!(checkout.publish_changes().unwrap().is_some());
+        space.set(Some(baseline));
+        assert!(checkout.publish_changes().unwrap().is_none());
+        assert!(matches!(checkout.build(), Err(DataError::DiskFullWaiting)));
     }
 
     /// Rewrites the segment format version of every segment the newest
@@ -9035,12 +9359,13 @@ pub fn other() { callee(); }
         let family_store = Family::open(store.path(), family()).unwrap();
         let mut writer = family_store.try_write().unwrap().unwrap();
         let written = writer.write_checkout_state(id, &older).unwrap();
-        writer
+        let outcome = writer
             .publish(&Publication {
                 states: vec![written],
                 ..Publication::default()
             })
             .unwrap();
+        assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
         drop(writer);
 
         // A fresh bind serves the publication's text, and counts its call
@@ -9063,33 +9388,35 @@ pub fn other() { callee(); }
         let checkout = Arc::new(
             Checkout::bind(Arc::clone(&layer), store.path(), family(), root.path()).unwrap(),
         );
-        // Another process holds the writer while this build scans.
+        // Hold the writer so the build cannot create its scratch workspace.
         let family_store = Family::open(store.path(), family()).unwrap();
         let mut other = family_store.try_write().unwrap().unwrap();
+        let (reached, before_scratch) = mpsc::channel();
         let building = std::thread::spawn({
             let checkout = Arc::clone(&checkout);
-            move || checkout.build()
+            move || {
+                BEFORE_BUILD_SCRATCH.set(Some(reached));
+                checkout.build()
+            }
         });
-        let started = Instant::now();
-        while !checkout.status().building {
-            assert!(started.elapsed().as_secs() < 30, "the build never started");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        // Let the build take its starting snapshot and reach the writer.
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        // The other process publishes this checkout first.
+        before_scratch
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the build did not reach scratch creation");
+        // The build must have captured its starting state before waiting for
+        // this writer, so it must adopt the publication made while it waits.
         let state = scan(root.path(), &layer.policy, None, &ChangeSink::default())
             .unwrap()
             .state;
         let written = other
             .write_checkout_state(checkout.checkout, &state)
             .unwrap();
-        other
+        let outcome = other
             .publish(&Publication {
                 states: vec![written],
                 ..Publication::default()
             })
             .unwrap();
+        assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
         drop(other);
 
         let report = building.join().unwrap().unwrap();

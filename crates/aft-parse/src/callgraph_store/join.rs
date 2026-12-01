@@ -61,6 +61,7 @@ pub enum ManifestJoinError {
     },
     GrammarUnavailable(crate::grammar::GrammarUnavailable),
     Cancelled,
+    DiskFull,
     UnsupportedLanguage(String),
     InvalidSourceEncoding,
     Parse(String),
@@ -82,6 +83,7 @@ impl fmt::Display for ManifestJoinError {
                 write!(formatter, "unsupported callgraph blob language {language}")
             }
             Self::InvalidSourceEncoding => formatter.write_str("not valid UTF-8"),
+            Self::DiskFull => formatter.write_str(aft_base::view_disk_full::MESSAGE),
             Self::Parse(reason) => write!(formatter, "callgraph blob parse failed: {reason}"),
             Self::InvalidBlob(reason) => write!(formatter, "invalid callgraph blob: {reason}"),
         }

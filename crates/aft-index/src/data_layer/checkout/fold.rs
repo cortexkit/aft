@@ -33,8 +33,8 @@ use aft_store::segment::Segment;
 use aft_store::text::{Located, TextCopy, TextLocator, TextSegment};
 
 use super::{
-    checkpoint, elapsed_ms, known_sections, Checkout, DataError, OtherStates, Planes, Published,
-    ReadByOthers, ReadUnit, SharedUnits, COMPACT_AT, READ_AT,
+    checkpoint, elapsed_ms, known_sections, Checkout, DataError, DiskWrite, OtherStates, Planes,
+    Published, ReadByOthers, ReadUnit, SharedUnits, WriteClass, COMPACT_AT, READ_AT,
 };
 
 /// What folding a checkout's segments did.
@@ -179,13 +179,19 @@ impl Checkout {
     /// # Errors
     ///
     /// When the store cannot be written, or a newer build wrote a file it
-    /// names. Nothing is published then, and the publication keeps serving.
+    /// names. If only the final directory sync runs out of space, the new
+    /// generation still serves.
     pub fn fold(&self) -> Result<Folded, DataError> {
+        let result = self.disk_write_attempt(WriteClass::Large, |attempt| self.fold_inner(attempt));
+        self.note_write_pause("fold", &result);
+        result
+    }
+
+    fn fold_inner(&self, attempt: &mut DiskWrite<'_>) -> Result<Folded, DataError> {
         let _alloc_label =
             crate::alloc_trace::scope(crate::alloc_trace::Label::SEGMENT_FOLD, Some(self.root()));
         let started = Instant::now();
         self.family.check_formats().map_err(DataError::store)?;
-        self.check_disk_floor()?;
         checkpoint()?;
         let Some(published) = self
             .live
@@ -214,6 +220,7 @@ impl Checkout {
             return Ok(Folded::Superseded);
         }
         let (_, mut report) = match self.fold_state(
+            attempt,
             &mut session,
             &snapshot,
             self.checkout,
@@ -242,6 +249,7 @@ impl Checkout {
     /// store cannot give what the fold needs; nothing is published then.
     fn fold_state(
         &self,
+        attempt: &mut DiskWrite<'_>,
         session: &mut WriteSession<'_>,
         snapshot: &Snapshot,
         checkout: CheckoutId,
@@ -275,9 +283,11 @@ impl Checkout {
         checkpoint()?;
 
         let mut pending = session.create_segment().map_err(DataError::store)?;
+        #[cfg(any(test, feature = "test-support"))]
+        crate::disk_full::inject_for_test(self.family.dir(), "fold").map_err(DataError::store)?;
         if let Err(error) = write(pending.writer(), &segments, &plan) {
             return match DataError::store(error) {
-                refused @ DataError::NewerFormat(_) => Err(refused),
+                refused @ (DataError::NewerFormat(_) | DataError::DiskFull) => Err(refused),
                 error => Ok(Err(format!("a stored unit could not be copied: {error}"))),
             };
         }
@@ -297,14 +307,15 @@ impl Checkout {
         };
         // The state stays the one published: it names its units by key,
         // and the new segment holds them under the same keys.
-        session
-            .publish(&Publication {
+        attempt.publish(
+            session,
+            &Publication {
                 add_segments: vec![segment],
                 remove_segments: unneeded.segments,
                 states: Vec::new(),
                 retire_checkouts: unneeded.checkouts,
-            })
-            .map_err(DataError::store)?;
+            },
+        )?;
         report.segment_bytes = session.base().segment(segment).map_or(0, |entry| entry.len);
         // As after a build: a view still reading the older generation holds
         // a lease on it, so its files stay until the view drops.
@@ -339,14 +350,21 @@ impl Checkout {
     /// # Errors
     ///
     /// When the store cannot be read or written, or a newer build wrote a
-    /// file it names. Nothing is published then.
+    /// file it names. If only the final directory sync runs out of space,
+    /// the new generation remains published.
     pub fn fold_other(&self) -> Result<OtherFoldReport, DataError> {
+        let result =
+            self.disk_write_attempt(WriteClass::Large, |attempt| self.fold_other_inner(attempt));
+        self.note_write_pause("fold_other", &result);
+        result
+    }
+
+    fn fold_other_inner(&self, attempt: &mut DiskWrite<'_>) -> Result<OtherFoldReport, DataError> {
         let _alloc_label =
             crate::alloc_trace::scope(crate::alloc_trace::Label::SEGMENT_FOLD, Some(self.root()));
         let started = Instant::now();
         let mut report = OtherFoldReport::default();
         self.family.check_formats().map_err(DataError::store)?;
-        self.check_disk_floor()?;
         checkpoint()?;
         // What checkouts bound here read now, published or not, read
         // before the writer is held.
@@ -408,6 +426,7 @@ impl Checkout {
         report.read_segments = read;
         checkpoint()?;
         match self.fold_state(
+            attempt,
             &mut session,
             &snapshot,
             ids[member],
@@ -520,7 +539,11 @@ impl Checkout {
     /// the new segment already). The changes recorded since stay laid over
     /// it; each is pending in the call graph again, since what the last
     /// refresh resolved was laid over the old publication's segments.
-    fn serve_folded(&self, snapshot: Snapshot, started: &Arc<Published>) -> Result<(), DataError> {
+    pub(super) fn serve_folded(
+        &self,
+        snapshot: Snapshot,
+        started: &Arc<Published>,
+    ) -> Result<(), DataError> {
         self.touch_memory();
         let folded = Arc::new(
             self.open_published(snapshot)?

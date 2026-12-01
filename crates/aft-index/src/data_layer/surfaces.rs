@@ -68,7 +68,7 @@ pub mod reason {
     /// The store's disk has less free space than AFT's floor, so nothing
     /// new is written; the error is the approved pause sentence.
     #[doc(hidden)]
-    pub const DISK_RESERVE: &str = "disk_reserve";
+    pub const DISK_FULL: &str = "disk_full";
     /// A newer build wrote a file of the family store in a format version
     /// above what this build reads, so the store is refused; the error is
     /// the refusal message. The same code today's stores use for theirs.
@@ -141,8 +141,8 @@ impl PlaneReport {
     fn failed(failure: &DataFailure) -> Self {
         let reason = if failure.refusal.is_some() {
             reason::REQUIRES_NEWER_READER
-        } else if crate::view_storage_reserve::is_message(&failure.error) {
-            reason::DISK_RESERVE
+        } else if crate::view_disk_full::is_message(&failure.error) {
+            reason::DISK_FULL
         } else if failure.busy {
             reason::STORE_BUSY
         } else if failure.stage == "refresh" {
@@ -755,7 +755,10 @@ impl MeaningReport {
             } => {
                 // After its first fill a plane refreshing edited files stays
                 // ready; its pending files are the refreshing count.
-                let ready = *complete || *refreshing;
+                let disk_full = error
+                    .as_deref()
+                    .is_some_and(crate::view_disk_full::is_message);
+                let ready = *complete || *refreshing || disk_full;
                 let mut value = json!({
                     "status": if ready { READY } else { BUILDING },
                     "files": coverage.files,
@@ -781,6 +784,9 @@ impl MeaningReport {
                 if let Some(error) = error {
                     value["error"] = json!(error);
                 }
+                if disk_full {
+                    value["reason"] = json!(reason::DISK_FULL);
+                }
                 value
             }
             MeaningPlane::Building {
@@ -795,9 +801,8 @@ impl MeaningReport {
                 "entries_done": entries_done,
                 "entries_total": entries_total,
             }),
-            MeaningPlane::Failed(error) if crate::view_storage_reserve::is_message(error) => {
-                PlaneReport::because(UNAVAILABLE, reason::DISK_RESERVE, Some(error.clone()))
-                    .to_json()
+            MeaningPlane::Failed(error) if crate::view_disk_full::is_message(error) => {
+                PlaneReport::because(UNAVAILABLE, reason::DISK_FULL, Some(error.clone())).to_json()
             }
             MeaningPlane::Failed(error) => json!({ "status": "failed", "error": error }),
             MeaningPlane::GitIdentityUnavailable(error) => {
@@ -976,8 +981,15 @@ fn report_from(
         .as_ref()
         .filter(|failure| failure.stage == "refresh");
     // Keep the pause visible while the next build attempt is queued or running.
-    let disk_paused =
-        build_failure.filter(|failure| crate::view_storage_reserve::is_message(&failure.error));
+    let disk_paused = failure
+        .as_ref()
+        .filter(|failure| crate::view_disk_full::is_message(&failure.error));
+    let ready = || {
+        disk_paused.map_or_else(
+            || PlaneReport::of(READY),
+            |failure| PlaneReport::because(READY, reason::DISK_FULL, Some(failure.error.clone())),
+        )
+    };
     let unpublished = || match build_failure {
         Some(failure) if !status.building || disk_paused.is_some() => PlaneReport::failed(failure),
         _ => PlaneReport::of(BUILDING),
@@ -985,7 +997,7 @@ fn report_from(
     let (text, indexed_files) = match (files, status.text) {
         // Switched off in the configuration: not built, and grep walks.
         _ if !status.planes.text => (PlaneReport::of(OFF), None),
-        (Some(_), PlaneStatus::Ready) => (PlaneReport::of(READY), None),
+        (Some(_), PlaneStatus::Ready) => (ready(), None),
         (Some(_), PlaneStatus::Building { done, .. }) if disk_paused.is_none() => {
             (PlaneReport::of(BUILDING), Some(done))
         }
@@ -998,11 +1010,11 @@ fn report_from(
     } else if !status.callgraph_published {
         unpublished()
     } else if let Some(failure) =
-        refresh_failure.filter(|failure| !crate::view_storage_reserve::is_message(&failure.error))
+        refresh_failure.filter(|failure| !crate::view_disk_full::is_message(&failure.error))
     {
         PlaneReport::failed(failure)
     } else {
-        PlaneReport::of(READY)
+        ready()
     };
     DataStoreReport {
         skipped_folders: 0,
@@ -1594,7 +1606,7 @@ fn apply_to_status_inner(payload: &mut Value, report: &DataStoreReport, push: bo
         let backend_is_primary = backend_down
             && !matches!(
                 meaning["reason"].as_str(),
-                Some(reason::DISK_RESERVE | GIT_IDENTITY_UNAVAILABLE)
+                Some(reason::DISK_FULL | GIT_IDENTITY_UNAVAILABLE)
             );
         let mut semantic = if backend_is_primary {
             let mut semantic = payload["semantic_index"].clone();
@@ -1922,6 +1934,7 @@ pub fn fill_root(
                 .map_err(|error| error.to_string())?,
             Round::Done => break,
             Round::Idle => return Err("the checkout has nothing published to fill".to_string()),
+            Round::DiskFullWaiting => return Err(crate::view_disk_full::MESSAGE.into()),
             Round::Failed(failure) => return Err(failure.message().to_string()),
         }
     }

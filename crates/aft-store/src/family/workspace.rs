@@ -9,9 +9,8 @@
 //! compares. A workspace with no readable `IDENTITY` holds nothing a later
 //! build could adopt.
 //!
-//! `ADOPTED` is rewritten each time a build adopts the workspace, and
-//! `PAUSED` is written when a build stops because the disk is short: both
-//! are empty, and only their presence and modification times matter.
+//! `ADOPTED` is rewritten each time a build adopts the workspace; only its
+//! modification time matters.
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -22,9 +21,6 @@ pub const IDENTITY: &str = "IDENTITY";
 /// The file whose modification time is when a build last adopted the
 /// workspace.
 pub const ADOPTED: &str = "ADOPTED";
-/// The file present while the workspace belongs to a build that stopped
-/// for lack of disk space rather than dying.
-pub const PAUSED: &str = "PAUSED";
 
 /// A dead workspace that no build adopted for this long is deleted.
 pub const MAX_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -176,12 +172,6 @@ pub fn last_used(workspace: &Path) -> Option<SystemTime> {
                 .ok()
         })
         .max()
-}
-
-/// Whether `workspace` belongs to a build that stopped for lack of disk.
-#[must_use]
-pub fn is_paused(workspace: &Path) -> bool {
-    workspace.join(PAUSED).exists()
 }
 
 /// Whether a dead `workspace` (no live build holds its checkout's lock) is

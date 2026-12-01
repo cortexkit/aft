@@ -29,6 +29,7 @@ pub mod vector;
 mod fault;
 mod fold;
 mod fs;
+mod io_error;
 mod le;
 mod packed;
 #[cfg(test)]
@@ -39,3 +40,4 @@ pub use family::{Family, FamilyError, Snapshot, WriteSession};
 pub use ids::{
     CheckoutId, ContentKey, Digest128, FamilyId, Generation, SegmentId, WriterIncarnation,
 };
+pub use io_error::is_disk_full_io;

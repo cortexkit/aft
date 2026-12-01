@@ -37,6 +37,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static LEASE_WRITE_ERROR: std::cell::RefCell<Option<(Generation, io::Error)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "test-support")]
+pub fn with_lease_error_for_test<T>(
+    generation: Generation,
+    error: io::Error,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<(Generation, io::Error)>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LEASE_WRITE_ERROR.replace(self.0.take());
+        }
+    }
+    let _reset = Reset(LEASE_WRITE_ERROR.replace(Some((generation, error))));
+    run()
+}
+
 /// This process's presence in one family.
 #[derive(Debug)]
 pub(super) struct Owner {
@@ -101,13 +122,22 @@ impl Owner {
         let path = self
             .leases_dir
             .join(format!("{}.{number}{LEASE_SUFFIX}", self.id));
-        if let Err(error) = record::write(
-            &path,
-            Kind::Lease,
-            family,
-            number,
-            &generation.get().to_le_bytes(),
-        ) {
+        let written = (|| {
+            #[cfg(feature = "test-support")]
+            if let Some((_, error)) = LEASE_WRITE_ERROR
+                .with_borrow_mut(|fault| fault.take_if(|(target, _)| *target == generation))
+            {
+                return Err(error);
+            }
+            record::write(
+                &path,
+                Kind::Lease,
+                family,
+                number,
+                &generation.get().to_le_bytes(),
+            )
+        })();
+        if let Err(error) = written {
             self.remove_or_remember(path.clone());
             return Err(FamilyError::io(&path)(error));
         }

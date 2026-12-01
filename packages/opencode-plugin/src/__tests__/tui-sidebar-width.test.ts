@@ -126,9 +126,9 @@ describe("the sidebar at its real width", () => {
     async () => {
       const paused = {
         status: "unavailable",
-        reason: "disk_reserve",
+        reason: "disk_full",
         error:
-          "Index storage is paused: 3.7 GiB is free on this disk and AFT keeps 4.0 GiB free. Unused index data is being cleaned up; retry later.",
+          "Index storage is paused: the disk is full. AFT keeps serving the last complete index, if one exists, and tries again when more space frees up, or after a wait. The index may not include the newest changes.",
       };
       const frame = await renderFrame(
         coerceAftStatus(
@@ -136,7 +136,7 @@ describe("the sidebar at its real width", () => {
         ),
       );
       const blocked = frame.join(" ").replace(/\s+/g, " ");
-      expect(blocked.match(/paused \(low disk space\)/g)).toHaveLength(2);
+      expect(blocked.match(/paused \(disk full\)/g)).toHaveLength(2);
       const graphOnly = (
         await renderFrame(
           coerceAftStatus(
@@ -150,7 +150,7 @@ describe("the sidebar at its real width", () => {
         expect(text).toContain(`Index store 4.0 KB ⚠ ${paused.error}`);
         expect(text.match(/Index storage is paused:/g)).toHaveLength(1);
       }
-      expect(graphOnly).not.toContain("paused (low disk space)");
+      expect(graphOnly).not.toContain("paused (disk full)");
     },
     TEST_TIMEOUT_MS,
   );

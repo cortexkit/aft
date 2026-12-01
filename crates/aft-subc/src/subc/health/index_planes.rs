@@ -107,6 +107,20 @@ impl IndexPlaneCounts {
     }
 }
 
+pub(super) fn disk_full_detail(root: &RootHealthSnapshot) -> Option<&str> {
+    if let Some(store) = &root.data_store {
+        return store
+            .failure
+            .as_ref()
+            .map(|failure| failure.error.as_str())
+            .filter(|error| crate::view_disk_full::is_message(error));
+    }
+    root.view_disk_full
+        .values()
+        .next()
+        .map(|pause| pause.message.as_str())
+}
+
 fn blocked_reason(
     root: &RootHealthSnapshot,
     plane: &str,
@@ -117,15 +131,15 @@ fn blocked_reason(
     if matches!(status, Some("backend_unavailable" | "paused")) {
         return cause::SEMANTIC_BACKEND_UNAVAILABLE;
     }
-    if root.view_storage_reserve.contains_key(plane)
+    if root.view_disk_full.contains_key(plane)
         || (plane == "semantic"
             && root
                 .semantic_index
                 .as_ref()
                 .and_then(|index| index.reason.as_deref())
-                .is_some_and(crate::view_storage_reserve::is_message))
+                .is_some_and(crate::view_disk_full::is_message))
     {
-        return reason::DISK_RESERVE;
+        return reason::DISK_FULL;
     }
     if let Some(reason) = provisional_identity {
         return if reason.starts_with(crate::root_identity::key::GIT_IDENTITY_UNAVAILABLE_REASON) {
@@ -241,12 +255,12 @@ pub(super) fn data_store_failure_reason(
                 code @ (reason::BUILD_FAILED
                 | reason::REFRESH_FAILED
                 | reason::STORE_BUSY
-                | reason::DISK_RESERVE),
+                | reason::DISK_FULL),
             ),
             Some(_),
         ) => Some(code),
-        (_, Some(failure)) => Some(if crate::view_storage_reserve::is_message(&failure.error) {
-            reason::DISK_RESERVE
+        (_, Some(failure)) => Some(if crate::view_disk_full::is_message(&failure.error) {
+            reason::DISK_FULL
         } else if failure.busy {
             reason::STORE_BUSY
         } else if failure.stage == "refresh" {
@@ -316,7 +330,7 @@ mod tests {
     fn index_plane_outage_reports_the_most_common_reason_per_plane() {
         let tracker = IndexPlaneOutageTracker::default();
         let mut counts = IndexPlaneCounts::default();
-        let disk = crate::data_layer::surfaces::reason::DISK_RESERVE;
+        let disk = crate::data_layer::surfaces::reason::DISK_FULL;
         for reason in [disk, cause::RUNTIME_NOT_OBSERVED, disk] {
             counts
                 .search_index
@@ -351,7 +365,7 @@ mod tests {
         );
         assert_eq!(
             outages[0].summary(),
-            "Text search has not been ready on any open project for over an hour (most common reason: disk_reserve)."
+            "Text search has not been ready on any open project for over an hour (most common reason: disk_full)."
         );
         assert_eq!(
             outages[1].summary(),

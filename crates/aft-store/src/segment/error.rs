@@ -47,7 +47,14 @@ impl fmt::Display for SegmentError {
     }
 }
 
-impl std::error::Error for SegmentError {}
+impl std::error::Error for SegmentError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            ErrorKind::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// What went wrong with a segment.
 #[derive(Debug, thiserror::Error)]

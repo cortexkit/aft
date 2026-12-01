@@ -1,6 +1,11 @@
 use super::*;
 use std::process::Command;
 
+#[cfg(all(unix, feature = "test-hooks"))]
+pub fn extend_marker_wait_for_test(root: &Path) {
+    std::fs::write(root.join(EXTENDED_MARKER_WAIT_FILE), b"").unwrap();
+}
+
 pub fn git(root: &Path, args: &[&str]) {
     assert!(Command::new("git")
         .arg("-C")

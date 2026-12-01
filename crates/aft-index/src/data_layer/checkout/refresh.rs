@@ -66,19 +66,19 @@ impl Checkout {
     /// When a stored record or fragment cannot be read, or resolution
     /// fails. The pending paths stay pending then.
     pub fn refresh_callgraph(&self) -> Result<Option<UpdateStats>, DataError> {
-        self.refresh_callgraph_as(false)
+        self.refresh_callgraph_as(None)
     }
 
     pub(super) fn refresh_callgraph_as(
         &self,
-        by_build: bool,
+        building: Option<&mut DiskWrite<'_>>,
     ) -> Result<Option<UpdateStats>, DataError> {
-        self.refresh_callgraph_with(by_build, &RefreshMemory::start(self.family.dir()))
+        self.refresh_callgraph_with(building, &RefreshMemory::start(self.family.dir()))
     }
 
     pub(super) fn refresh_callgraph_with(
         &self,
-        by_build: bool,
+        building: Option<&mut DiskWrite<'_>>,
         guard: &RefreshMemory,
     ) -> Result<Option<UpdateStats>, DataError> {
         let _alloc_label = crate::alloc_trace::scope(
@@ -86,7 +86,7 @@ impl Checkout {
             Some(&self.root),
         );
         checkpoint()?;
-        let result = self.refresh_inner(by_build, guard, || {
+        let result = self.refresh_inner(building, guard, || {
             self.family_records().unwrap_or_default()
         });
         self.touch_memory();
@@ -96,10 +96,11 @@ impl Checkout {
 
     fn refresh_inner(
         &self,
-        by_build: bool,
+        building: Option<&mut DiskWrite<'_>>,
         guard: &RefreshMemory,
         open_records: impl FnOnce() -> StoredRecords,
     ) -> Result<Option<UpdateStats>, DataError> {
+        let by_build = building.is_some();
         let (published, state, changes, covered, invalidated) = {
             let live = self.live.read().expect("no panics while holding it");
             if live.building && !by_build {
@@ -243,7 +244,11 @@ impl Checkout {
                 } else {
                     // The outer build is reusing another checkout's publication
                     // and already holds the reservation.
-                    self.build_inner(false, BuildCause::RefreshFallback)?
+                    self.build_inner(
+                        false,
+                        BuildCause::RefreshFallback,
+                        building.expect("the refresh is inside its own build"),
+                    )?
                 };
                 return Ok(Some(UpdateStats {
                     cold_build: true,
@@ -372,7 +377,7 @@ impl Checkout {
             Err(UpdateError::Limit(limit)) => Ok(EngineUpdate::Cold(limit)),
             Err(UpdateError::Stop(RefreshStop::Memory(limit))) => Ok(EngineUpdate::Memory(limit)),
             Err(UpdateError::Stop(RefreshStop::Cancelled)) => Err(DataError::Cancelled),
-            Err(UpdateError::Resolve(error)) => Err(DataError::Resolve(error.to_string())),
+            Err(UpdateError::Resolve(error)) => Err(DataError::resolve(error)),
             Err(UpdateError::Data(error)) => Err(error),
         }
     }

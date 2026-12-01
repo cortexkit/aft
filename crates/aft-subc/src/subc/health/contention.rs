@@ -101,22 +101,21 @@ pub(super) fn root_health_rollup_state(
     degraded_busy_roots: usize,
     standing_refusals: usize,
     warming_roots: usize,
-    disk_reserve_detail: Option<String>,
+    disk_full_detail: Option<String>,
 ) -> (HealthStatus, Option<String>) {
-    let status =
-        if degraded_busy_roots > 0 || standing_refusals > 0 || disk_reserve_detail.is_some() {
-            HealthStatus::Degraded
-        } else {
-            HealthStatus::Ok
-        };
+    let status = if degraded_busy_roots > 0 || standing_refusals > 0 || disk_full_detail.is_some() {
+        HealthStatus::Degraded
+    } else {
+        HealthStatus::Ok
+    };
     let detail = if busy_roots > 0 {
         Some(root_contention_detail(busy_roots))
     } else if standing_refusals > 0 {
         Some(format!(
             "{standing_refusals} standing root(s) refused current resolved-path identity"
         ))
-    } else if disk_reserve_detail.is_some() {
-        disk_reserve_detail
+    } else if disk_full_detail.is_some() {
+        disk_full_detail
     } else if warming_roots > 0 {
         Some(format!(
             "{warming_roots} root(s) warming background indexes (serving normally)"

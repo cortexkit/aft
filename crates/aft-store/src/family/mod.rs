@@ -59,11 +59,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use disk::{DiskUsage, DiskUsageStop, measure_disk_usage};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use lease::with_lease_error_for_test;
 pub use manifest::{Manifest, SegmentEntry, StateRef};
 pub use snapshot::Snapshot;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use writer::with_manifest_sync_error_for_test;
 pub use writer::{
-    BuildScratch, PendingSegment, Publication, ReclaimOutcome, ReclaimReport, Reclaimed,
-    ScratchClaim, ScratchDir, WriteSession, reclaim_dead_workspaces,
+    BuildScratch, PendingSegment, Publication, PublishOutcome, PublishSync, ReclaimOutcome,
+    ReclaimReport, ScratchClaim, ScratchDir, WriteSession,
 };
 
 use crate::ids::{CheckoutId, FamilyId, Generation, SegmentId};
