@@ -92,6 +92,7 @@ async fn scope_watch_end_kills_only_after_confirmation_and_live_rebind_kills_not
         "watch-speech-generation".into(),
         true,
     );
+    let speech = crate::subc::speech_startup::Readiness::from_started_service_for_test(speech);
     let (_handle, mut ended, worker) = start_for_speech(control.clone(), executor, runs, speech);
     turns().await;
     let scope = stamp(0);
@@ -484,7 +485,11 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
             executor.clone(),
             poll_interval(),
             move || work_scopes(watched_executor.clone(), watched_runs.clone()),
-            Some(service.clone()),
+            Some(
+                crate::subc::speech_startup::Readiness::from_started_service_for_test(
+                    service.clone(),
+                ),
+            ),
             Some(runs),
             Some(TestGrantSweep { control, start }),
             None,

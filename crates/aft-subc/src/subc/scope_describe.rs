@@ -313,6 +313,10 @@ where
         #[cfg(test)]
         completed: completed.clone(),
     };
+    #[cfg(test)]
+    if let Some(service) = speech.as_ref().and_then(|speech| speech.snapshot().0) {
+        service.set_end_notice(handle.speech_end_notice());
+    }
     let worker = tokio::spawn(async move {
         let (coverage, covered) = tokio::sync::watch::channel(scope_watch::Coverage::default());
         let sweep_control = control.clone();

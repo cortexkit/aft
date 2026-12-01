@@ -7,7 +7,7 @@ use crate::{gh_shim_relay::GhRelay, gh_shim_speech::service};
 
 enum State {
     Starting,
-    Ready(Arc<service::Service>, service::RuntimeGuard),
+    Ready(Arc<service::Service>, Option<service::RuntimeGuard>),
     Unavailable,
 }
 
@@ -21,6 +21,18 @@ pub(super) struct Readiness {
 }
 
 impl Readiness {
+    #[cfg(test)]
+    pub(super) fn from_started_service_for_test(service: Arc<service::Service>) -> Self {
+        let generation = service.generation().into();
+        let (_, state) = watch::channel(State::Ready(service, None));
+        Self {
+            state,
+            runtime: Handle::current(),
+            generation,
+            wait_started: None,
+        }
+    }
+
     pub(super) fn generation(&self) -> &str {
         &self.generation
     }
@@ -79,7 +91,7 @@ impl Startup {
     }
 
     pub(super) fn retire(&self) {
-        if let State::Ready(_, guard) = self.state.send_replace(State::Unavailable) {
+        if let State::Ready(_, Some(guard)) = self.state.send_replace(State::Unavailable) {
             if self.retain {
                 guard.retain_until_process_exit();
             }
@@ -161,7 +173,7 @@ impl Startup {
                 );
                 let guard = service.runtime_guard();
                 // Drop an unclaimed guard on the worker, not while holding the publication lock.
-                let mut ready = Some(State::Ready(service, guard));
+                let mut ready = Some(State::Ready(service, Some(guard)));
                 state.send_if_modified(|current| {
                     if matches!(current, State::Starting) {
                         *current = ready.take().unwrap();
@@ -297,11 +309,7 @@ mod tests {
                 }),
                 &storage,
                 Some(deadline),
-                || {
-                    PendingTicket::issue_with_scope(session, &storage.to_string_lossy(), &|| {
-                        Some(stamp.clone())
-                    })
-                },
+                || PendingTicket::issue(session, &storage.to_string_lossy()),
             )
         })
     }
