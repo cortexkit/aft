@@ -32,7 +32,7 @@ use crate::callgraph_store::{
     MAX_DELTA_BYTES,
 };
 use crate::cold_build_limiter;
-use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal};
+use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal, DeferredReuseWaiter};
 
 mod shared_flight;
 
@@ -83,6 +83,8 @@ struct InFlightRegistration {
     // a replacement registered under the same key.
     identity: Arc<()>,
     waiters: Vec<Waiter>,
+    cancelling: bool,
+    deferred_reuse_waiters: Vec<DeferredReuseWaiter>,
 }
 
 impl InFlightRegistration {
@@ -90,6 +92,8 @@ impl InFlightRegistration {
         Self {
             identity: Arc::new(()),
             waiters,
+            cancelling: false,
+            deferred_reuse_waiters: Vec::new(),
         }
     }
 }
@@ -535,7 +539,7 @@ pub struct InspectManager {
     result_rx: Receiver<InspectResult>,
     #[allow(dead_code)]
     pool: Arc<rayon::ThreadPool>,
-    in_flight: Mutex<HashMap<JobKey, InFlightRegistration>>,
+    in_flight: Arc<Mutex<HashMap<JobKey, InFlightRegistration>>>,
     in_flight_changed: Condvar,
     caches: Arc<Mutex<HashMap<InspectCacheIdentity, Arc<InspectCache>>>>,
     cache_writer_waits: Arc<Mutex<HashMap<InspectCacheIdentity, (Instant, String)>>>,
@@ -727,7 +731,7 @@ impl InspectManager {
             result_rx: dispatcher.result_rx.clone(),
             pool: Arc::clone(&dispatcher.pool),
             dispatcher,
-            in_flight: Mutex::new(HashMap::new()),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             in_flight_changed: Condvar::new(),
             caches,
             cache_writer_waits,
@@ -998,43 +1002,6 @@ impl InspectManager {
 
     fn take_waiters(&self, key: &JobKey, identity: Option<&Arc<()>>) -> Option<Vec<Waiter>> {
         self.take_waiters_after(key, identity, || {})
-    }
-
-    fn take_waiters_after(
-        &self,
-        key: &JobKey,
-        identity: Option<&Arc<()>>,
-        publish: impl FnOnce(),
-    ) -> Option<Vec<Waiter>> {
-        let mut in_flight = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Publication removes the key before the worker exits. Match its retained
-        // token under the removal lock so late cleanup cannot consume a new flight.
-        if let Some(identity) = identity {
-            if !in_flight
-                .get(key)
-                .is_some_and(|registration| Arc::ptr_eq(&registration.identity, identity))
-            {
-                return None;
-            }
-        }
-        if !in_flight.contains_key(key) {
-            return None;
-        }
-        // Idle must imply that the terminal state (including the retry pause)
-        // is visible. Otherwise an automatic refresh can rerun a failed build
-        // between flight removal and publication of its failure.
-        publish();
-        let waiters = in_flight
-            .remove(key)
-            .map(|registration| registration.waiters);
-        drop(in_flight);
-        if waiters.is_some() {
-            self.in_flight_changed.notify_all();
-        }
-        waiters
     }
 
     fn deliver_waiters(waiters: Vec<Waiter>, outcome: JobOutcome) {
@@ -1368,19 +1335,28 @@ impl InspectManager {
         let wait_snapshot = snapshot.clone();
         match self.enqueue_with_waiter(
             snapshot,
-            category,
             caller_scope.clone(),
             key.clone(),
             waiter_tx,
             callgraph_snapshot,
+            deadline,
         ) {
-            Ok(()) => self.wait_for_outcome(
+            Ok(true) => self.wait_for_outcome(
                 key,
                 caller_scope,
                 cache,
                 waiter_rx,
                 wait_snapshot,
                 deadline,
+                wait_started,
+                wait_budget,
+            ),
+            Ok(false) => self.timeout_outcome(
+                &key,
+                &caller_scope,
+                &cache,
+                &wait_snapshot,
+                PendingWaitCause::DeadlineElapsed,
                 wait_started,
                 wait_budget,
             ),
@@ -2188,7 +2164,10 @@ impl InspectManager {
         };
 
         if claimed {
-            let _flight = self.tier2_flight_exit_guard(key.clone());
+            let flight = self.tier2_flight_exit_guard(key.clone());
+            let _cancellation =
+                shared_flight::fresh_cancellation().map(crate::executor::install_job_cancellation);
+            let _callers = shared_flight::enter(self, key.clone(), flight.identity.clone());
             let result = self.tier2_run_with_reuse_job_result_catching(
                 job,
                 Tier2ReuseOptions::default(),
@@ -2299,30 +2278,6 @@ impl InspectManager {
         self.wait_for_tier2_reuse(&key, &caller_scope, cache.as_ref(), waiter_rx, &snapshot)
     }
 
-    fn register_tier2_reuse_waiter(
-        &self,
-        key: &JobKey,
-        waiter_tx: WaiterTx,
-    ) -> Result<bool, String> {
-        let mut in_flight = self
-            .in_flight
-            .lock()
-            .map_err(|_| "inspect in-flight map lock poisoned".to_string())?;
-        if let Some(registration) = in_flight.get_mut(key) {
-            registration.waiters.push(Waiter::new(waiter_tx));
-            self.in_flight_changed.notify_all();
-            return Ok(false);
-        }
-
-        in_flight.insert(
-            key.clone(),
-            InFlightRegistration::new(vec![Waiter::new(waiter_tx)]),
-        );
-        drop(in_flight);
-        self.record_flight_start(key);
-        Ok(true)
-    }
-
     fn spawn_tier2_reuse_job(self: &Arc<Self>, job: InspectJob, options: Tier2ReuseOptions) {
         // Rebinds retain the persisted contribution cache. Let quick reuse prove
         // that cache before joining the cold-build queue, so an unchanged root can
@@ -2333,11 +2288,11 @@ impl InspectManager {
         // The flight serves every caller that joins it, so it runs under its
         // own token (the root's lifecycle, not this caller's request) and
         // stops only when all joined callers are cancelled.
-        let cancellation = crate::executor::current_job_cancellation().map(|token| token.fresh());
+        let cancellation = shared_flight::fresh_cancellation();
         pool.spawn_fifo(move || {
             let _cancellation = cancellation.map(crate::executor::install_job_cancellation);
-            let _callers = shared_flight::enter(&manager, job.key.clone());
-            let _flight = manager.tier2_flight_exit_guard(job.key.clone());
+            let flight = manager.tier2_flight_exit_guard(job.key.clone());
+            let _callers = shared_flight::enter(&manager, job.key.clone(), flight.identity.clone());
             let result = manager.tier2_run_with_reuse_job_result_catching(job, options, None);
             manager.route_tier2_reuse_completion(result);
         });
@@ -3496,50 +3451,6 @@ impl InspectManager {
             },
             aggregate,
         })
-    }
-
-    fn enqueue_with_waiter(
-        &self,
-        snapshot: InspectSnapshot,
-        category: InspectCategory,
-        caller_scope: JobScope,
-        key: JobKey,
-        waiter_tx: WaiterTx,
-        callgraph_snapshot: Option<Arc<CallgraphSnapshot>>,
-    ) -> Result<(), String> {
-        let mut in_flight = self
-            .in_flight
-            .lock()
-            .map_err(|_| "inspect in-flight map lock poisoned".to_string())?;
-        if let Some(registration) = in_flight.get_mut(&key) {
-            registration.waiters.push(Waiter::new(waiter_tx));
-            return Ok(());
-        }
-
-        in_flight.insert(
-            key.clone(),
-            InFlightRegistration::new(vec![Waiter::new(waiter_tx)]),
-        );
-        drop(in_flight);
-        self.record_flight_start(&key);
-
-        if let Err(message) = self.enqueue_new_job(
-            snapshot,
-            category,
-            caller_scope,
-            key.clone(),
-            callgraph_snapshot,
-        ) {
-            let outcome = JobOutcome::Failed {
-                message: message.clone(),
-            };
-            if let Some(waiters) = self.take_waiters(&key, None) {
-                Self::deliver_waiters(waiters, outcome);
-            }
-            self.clear_builder_state(&key);
-            return Ok(());
-        }
-        Ok(())
     }
 
     fn enqueue_without_waiter(
@@ -6463,11 +6374,11 @@ mod guard_tests {
         manager
             .enqueue_with_waiter(
                 snapshot.clone(),
-                InspectCategory::Metrics,
                 scope.clone(),
                 key.clone(),
                 waiter_tx,
                 None,
+                Instant::now() + Duration::from_secs(5),
             )
             .expect("enqueue metrics scan");
 
@@ -10296,21 +10207,57 @@ mod shared_flight_cancellation_tests {
         ColdBuildAdmissionRequest, ColdBuildPermit,
     };
     use crate::config::Config;
+    use crate::executor::{install_job_cancellation, JobCancellation};
     use crate::parser::SymbolCache;
+    use std::cell::{Cell, RefCell};
     use std::sync::RwLock;
+
+    const WAIT: Duration = Duration::from_secs(60);
+
+    thread_local! {
+        static REGISTRATION_ATTEMPT: Cell<Option<Sender<()>>> = const { Cell::new(None) };
+        static REGISTRATION_WAKE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static REGISTRATION_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn notify_registration_attempt() {
+        if let Some(attempt) = REGISTRATION_ATTEMPT.with(Cell::take) {
+            attempt.send(()).unwrap();
+        }
+    }
+
+    pub(super) fn take_registration_wake() -> Option<Box<dyn FnOnce()>> {
+        REGISTRATION_WAKE.with(|wake| wake.borrow_mut().take())
+    }
+
+    pub(super) fn registration_clock() -> Option<Instant> {
+        REGISTRATION_CLOCK.with(Cell::get)
+    }
+
+    fn pause_registration_after_wake(
+        clock_after_wake: Option<Instant>,
+    ) -> (Receiver<()>, Sender<()>) {
+        let (woke_tx, woke_rx) = bounded(1);
+        let (resume_tx, resume_rx) = bounded(1);
+        REGISTRATION_WAKE.with(|wake| {
+            wake.replace(Some(Box::new(move || {
+                woke_tx.send(()).unwrap();
+                resume_rx.recv_timeout(WAIT).unwrap();
+                REGISTRATION_CLOCK.with(|clock| clock.set(clock_after_wake));
+            })));
+        });
+        (woke_rx, resume_tx)
+    }
 
     struct QueuedFlight {
         _dir: tempfile::TempDir,
         manager: Arc<InspectManager>,
-        snapshot: InspectSnapshot,
         held_slot: ColdBuildPermit,
-        starter_cancellation: crate::executor::JobCancellation,
-        starter_rx: std::sync::mpsc::Receiver<JobOutcome>,
+        starter_cancellation: JobCancellation,
+        starter_rx: Receiver<JobOutcome>,
     }
 
-    /// A duplicates flight started by a caller with its own request
-    /// cancellation, waiting at cold-build admission (the only slot is held).
-    fn queued_flight() -> QueuedFlight {
+    fn fixture() -> (tempfile::TempDir, Arc<InspectManager>, InspectSnapshot) {
         let dir = tempfile::tempdir().unwrap();
         let root = crate::path_identity::canonicalize_normalized(dir.path());
         std::fs::write(root.join("lib.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
@@ -10324,6 +10271,13 @@ mod shared_flight_cancellation_tests {
             Arc::new(RwLock::new(SymbolCache::new())),
         );
         let manager = Arc::new(InspectManager::new());
+        (dir, manager, snapshot)
+    }
+
+    /// A duplicates flight started by a caller with its own request
+    /// cancellation, waiting at cold-build admission (the only slot is held).
+    fn queued_flight() -> QueuedFlight {
+        let (dir, manager, snapshot) = fixture();
         let limiter = test_limiter(1);
         manager.set_cold_build_limiter(limiter.clone());
         let held_slot = try_acquire_classified_with_limiter(
@@ -10331,25 +10285,21 @@ mod shared_flight_cancellation_tests {
             &ColdBuildAdmissionRequest::new("held-test-slot", ColdBuildAdmissionClass::Maintenance),
         )
         .unwrap();
-        let starter_cancellation = crate::executor::JobCancellation::new().with_root(&root);
-        let (starter_tx, starter_rx) = std::sync::mpsc::channel();
-        let (starter_manager, starter_snapshot, starter_token) = (
-            Arc::clone(&manager),
-            snapshot.clone(),
-            starter_cancellation.clone(),
-        );
+        let starter_cancellation = JobCancellation::new().with_root(&snapshot.project_root);
+        let (starter_tx, starter_rx) = bounded(1);
+        let (starter_manager, starter_token) = (Arc::clone(&manager), starter_cancellation.clone());
         std::thread::spawn(move || {
-            let _cancellation = crate::executor::install_job_cancellation(starter_token);
-            let scope = JobScope::for_project(starter_snapshot.project_root.clone());
+            let _cancellation = install_job_cancellation(starter_token);
+            let scope = JobScope::for_project(snapshot.project_root.clone());
             let outcome = starter_manager.tier2_run_with_reuse_blocking(
-                starter_snapshot,
+                snapshot,
                 InspectCategory::Duplicates,
                 scope,
             );
             let _ = starter_tx.send(outcome);
         });
         // The bound only stops a broken build from hanging the suite.
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + WAIT;
         while manager.tier2_builder_state(InspectCategory::Duplicates)
             != InspectBuilderState::QueuedBehindColdBuilds
         {
@@ -10362,7 +10312,6 @@ mod shared_flight_cancellation_tests {
         QueuedFlight {
             _dir: dir,
             manager,
-            snapshot,
             held_slot,
             starter_cancellation,
             starter_rx,
@@ -10374,10 +10323,16 @@ mod shared_flight_cancellation_tests {
     #[test]
     fn a_cancelled_caller_does_not_fail_the_shared_tier2_flight() {
         let flight = queued_flight();
-        let key = flight
-            .manager
-            .tier2_reuse_job(flight.snapshot.clone(), InspectCategory::Duplicates, None)
-            .key;
+        let key = JobKey::for_project_category(InspectCategory::Duplicates);
+        let (parked_tx, parked_rx) = bounded(1);
+        let (release_tx, release_rx) = bounded(1);
+        // The worker has copied the starter's token and unlocked the map when
+        // it reaches this probe. Register the live waiter before cancelling.
+        *flight.starter_cancellation.inner.root_probe_barrier.lock() =
+            Some((parked_tx, release_rx));
+        parked_rx
+            .recv_timeout(WAIT)
+            .expect("the worker probes the starter's token");
         let (joined_tx, joined_rx) = bounded(1);
         assert!(
             !flight
@@ -10387,17 +10342,21 @@ mod shared_flight_cancellation_tests {
             "the second caller joins the running flight"
         );
         flight.starter_cancellation.request_cancel();
+        release_tx.send(()).unwrap();
         drop(flight.held_slot);
 
         let joined = joined_rx
-            .recv_timeout(Duration::from_secs(60))
+            .recv_timeout(WAIT)
             .expect("the shared flight completes");
         assert!(matches!(joined, JobOutcome::Fresh { .. }), "{joined:?}");
         let detail = flight
             .manager
             .tier2_builder_state_detail(InspectCategory::Duplicates);
         assert!(!detail.contains("failed"), "{detail}");
-        let _ = flight.starter_rx.recv_timeout(Duration::from_secs(60));
+        flight
+            .starter_rx
+            .recv_timeout(WAIT)
+            .expect("the starter receives the outcome");
     }
 
     /// When every caller of a flight is cancelled the flight stops, and the
@@ -10405,16 +10364,303 @@ mod shared_flight_cancellation_tests {
     #[test]
     fn a_flight_whose_callers_all_cancelled_stops_without_a_builder_failure() {
         let flight = queued_flight();
+        let key = JobKey::for_project_category(InspectCategory::Duplicates);
+        let (joined_tx, joined_rx) = bounded(1);
+        let joined_cancellation = JobCancellation::new();
+        {
+            let _cancellation = install_job_cancellation(joined_cancellation.clone());
+            assert!(!flight
+                .manager
+                .register_tier2_reuse_waiter(&key, joined_tx)
+                .unwrap());
+        }
         flight.starter_cancellation.request_cancel();
-        let outcome = flight
-            .starter_rx
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the cancelled flight ends");
-        assert!(matches!(outcome, JobOutcome::Failed { .. }), "{outcome:?}");
+        joined_cancellation.request_cancel();
+        for outcome in [
+            flight.starter_rx.recv_timeout(WAIT),
+            joined_rx.recv_timeout(WAIT),
+        ] {
+            let outcome = outcome.expect("the cancelled flight ends without a permit");
+            assert!(
+                matches!(outcome, JobOutcome::Failed { ref message } if message == "explicit inspect Tier-2 cold-build admission was cancelled"),
+                "{outcome:?}"
+            );
+        }
         let detail = flight
             .manager
             .tier2_builder_state_detail(InspectCategory::Duplicates);
         assert!(!detail.contains("failed"), "{detail}");
         drop(flight.held_slot);
+    }
+
+    fn cancelled_unpublished_flight<'a>(
+        manager: &'a Arc<InspectManager>,
+        snapshot: &InspectSnapshot,
+    ) -> (
+        Tier2FlightExitGuard<'a>,
+        InspectResult,
+        Receiver<JobOutcome>,
+    ) {
+        let category = InspectCategory::Duplicates;
+        let job = manager.tier2_reuse_job(snapshot.clone(), category, None);
+        let key = job.key.clone();
+        let (starter_tx, starter_rx) = bounded(1);
+        let starter_cancellation = JobCancellation::new();
+        {
+            let _cancellation = install_job_cancellation(starter_cancellation.clone());
+            assert!(manager
+                .register_tier2_reuse_waiter(&key, starter_tx)
+                .unwrap());
+        }
+        // Run the first worker without routing its result yet. This leaves an
+        // interval after the cancellation decision but before publication.
+        let exit = manager.tier2_flight_exit_guard(key.clone());
+        starter_cancellation.request_cancel();
+        let stopped = {
+            let _cancellation = install_job_cancellation(starter_cancellation.fresh());
+            let _callers = shared_flight::enter(manager, key, exit.identity.clone());
+            manager.tier2_run_with_reuse_job_result_catching(
+                job,
+                Tier2ReuseOptions::default(),
+                None,
+            )
+        };
+        assert!(
+            matches!(&stopped.outcome, Err(message) if message == "tier2 pass cancelled before incremental scan")
+        );
+        (exit, stopped, starter_rx)
+    }
+
+    #[test]
+    fn a_caller_arriving_after_the_cancellation_decision_gets_a_new_flight() {
+        let (_dir, manager, snapshot) = fixture();
+        manager.set_cold_build_limiter(test_limiter(1));
+        let (_exit, stopped, starter_rx) = cancelled_unpublished_flight(&manager, &snapshot);
+
+        let (attempt_tx, attempt_rx) = bounded(1);
+        let (joined_tx, joined_rx) = bounded(1);
+        let joined_manager = Arc::clone(&manager);
+        std::thread::spawn(move || {
+            REGISTRATION_ATTEMPT.with(|attempt| attempt.set(Some(attempt_tx)));
+            let scope = JobScope::for_project(snapshot.project_root.clone());
+            let outcome = joined_manager.tier2_run_with_reuse_blocking(
+                snapshot,
+                InspectCategory::Duplicates,
+                scope,
+            );
+            let _ = joined_tx.send(outcome);
+        });
+        attempt_rx
+            .recv_timeout(WAIT)
+            .expect("the new caller reaches registration");
+        manager.route_tier2_reuse_completion(stopped);
+
+        assert!(matches!(
+            starter_rx.recv_timeout(WAIT).unwrap(),
+            JobOutcome::Failed { .. }
+        ));
+        let joined = joined_rx
+            .recv_timeout(WAIT)
+            .expect("the new flight completes");
+        assert!(matches!(joined, JobOutcome::Fresh { .. }), "{joined:?}");
+        assert_eq!(manager.reuse_completion_count(), 2);
+    }
+
+    #[test]
+    fn a_deadline_bounded_caller_does_not_join_a_cancelling_flight() {
+        let (_dir, manager, snapshot) = fixture();
+        let (_exit, stopped, _starter_rx) = cancelled_unpublished_flight(&manager, &snapshot);
+        let scope = JobScope::for_project(snapshot.project_root.clone());
+        let outcome = manager.submit_category_until(
+            snapshot,
+            InspectCategory::Duplicates,
+            scope,
+            Instant::now(),
+        );
+        assert!(
+            matches!(&outcome, JobOutcome::Pending { in_flight: true, wait: Some(wait) }
+            if matches!(wait.cause, PendingWaitCause::DeadlineElapsed)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            manager.in_flight.lock().unwrap()[&stopped.key]
+                .waiters
+                .len(),
+            1
+        );
+        manager.route_tier2_reuse_completion(stopped);
+    }
+
+    fn spawn_registration_paused_after_wake<T: Send + 'static>(
+        clock_after_wake: Option<Instant>,
+        register: impl FnOnce() -> T + Send + 'static,
+    ) -> (Receiver<()>, Sender<()>, Receiver<T>) {
+        let (attempt_tx, attempt_rx) = bounded(1);
+        let (gate_tx, gate_rx) = bounded(1);
+        let (outcome_tx, outcome_rx) = bounded(1);
+        std::thread::spawn(move || {
+            let gate = pause_registration_after_wake(clock_after_wake);
+            gate_tx.send(gate).unwrap();
+            REGISTRATION_ATTEMPT.with(|attempt| attempt.set(Some(attempt_tx)));
+            let _ = outcome_tx.send(register());
+        });
+        let (woke, resume) = gate_rx.recv_timeout(WAIT).unwrap();
+        attempt_rx
+            .recv_timeout(WAIT)
+            .expect("caller reaches the sealed flight");
+        (woke, resume, outcome_rx)
+    }
+
+    #[test]
+    fn a_new_caller_cannot_steal_the_replacement_from_a_waiting_caller() {
+        let (_dir, manager, snapshot) = fixture();
+        manager.set_cold_build_limiter(test_limiter(1));
+        let (_exit, stopped, _starter_rx) = cancelled_unpublished_flight(&manager, &snapshot);
+        let key = stopped.key.clone();
+        let (woke, resume, outcome) = spawn_registration_paused_after_wake(None, {
+            let manager = Arc::clone(&manager);
+            move || {
+                let scope = JobScope::for_project(snapshot.project_root.clone());
+                manager.tier2_run_with_reuse_blocking(snapshot, InspectCategory::Duplicates, scope)
+            }
+        });
+        manager.route_tier2_reuse_completion(stopped);
+        woke.recv_timeout(WAIT)
+            .expect("the waiting caller is notified but cannot register yet");
+
+        // A newcomer reaches the map before the notified caller can act. Its
+        // cancellation must not close the replacement already promised to that caller.
+        let newcomer = JobCancellation::new();
+        let (newcomer_tx, _newcomer_rx) = bounded(1);
+        let claimed = {
+            let _cancellation = install_job_cancellation(newcomer.clone());
+            manager
+                .register_tier2_reuse_waiter(&key, newcomer_tx)
+                .unwrap()
+        };
+        let replacement = manager.tier2_flight_exit_guard(key.clone());
+        newcomer.request_cancel();
+        let sealed = {
+            let _cancellation = install_job_cancellation(newcomer.fresh());
+            let _callers =
+                shared_flight::enter(&manager, key.clone(), replacement.identity.clone());
+            shared_flight::cancelled()
+        };
+        if claimed {
+            manager.finish_tier2_flight(
+                &key,
+                JobOutcome::Failed {
+                    message: "tier2 pass cancelled before incremental scan".into(),
+                },
+            );
+        }
+        resume.send(()).unwrap();
+        let outcome = outcome
+            .recv_timeout(WAIT)
+            .expect("waiting caller gets a result");
+        assert!(matches!(outcome, JobOutcome::Fresh { .. }), "{outcome:?}");
+        assert_eq!(
+            (claimed, sealed),
+            (false, false),
+            "the newcomer claimed and sealed a replacement ahead of the waiting caller"
+        );
+    }
+
+    #[test]
+    fn a_notified_caller_does_not_register_after_its_deadline() {
+        let (_dir, manager, snapshot) = fixture();
+        let (_exit, stopped, _starter_rx) = cancelled_unpublished_flight(&manager, &snapshot);
+        let before = manager.next_job_id.load(Ordering::SeqCst);
+        let deadline = Instant::now() + WAIT;
+        let (woke, resume, outcome) = spawn_registration_paused_after_wake(Some(deadline), {
+            let manager = Arc::clone(&manager);
+            move || {
+                let scope = JobScope::for_project(snapshot.project_root.clone());
+                manager.submit_category_until(
+                    snapshot,
+                    InspectCategory::Duplicates,
+                    scope,
+                    deadline,
+                )
+            }
+        });
+        manager.route_tier2_reuse_completion(stopped);
+        woke.recv_timeout(WAIT)
+            .expect("publication notified the caller before expiry");
+        // Resume with the registration clock at the deadline, rather than
+        // depending on a wall-clock delay to hold the thread past its budget.
+        resume.send(()).unwrap();
+        let outcome = outcome.recv_timeout(WAIT).unwrap();
+        assert!(
+            matches!(&outcome, JobOutcome::Pending { wait: Some(wait), .. }
+            if matches!(wait.cause, PendingWaitCause::DeadlineElapsed)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            manager.next_job_id.load(Ordering::SeqCst),
+            before,
+            "no replacement job was constructed"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_synchronous_starter_does_not_stop_its_replacement_flight() {
+        let (_dir, manager, snapshot) = fixture();
+        manager.set_cold_build_limiter(test_limiter(1));
+        let (_exit, stopped, _starter_rx) = cancelled_unpublished_flight(&manager, &snapshot);
+        let key = stopped.key.clone();
+        let cancelled = JobCancellation::new();
+        let (cancelled_woke, cancelled_resume, cancelled_outcome) =
+            spawn_registration_paused_after_wake(None, {
+                let (manager, snapshot, cancellation) =
+                    (Arc::clone(&manager), snapshot.clone(), cancelled.clone());
+                move || {
+                    let _cancellation = install_job_cancellation(cancellation);
+                    let scope = JobScope::for_project(snapshot.project_root.clone());
+                    manager.tier2_run_with_reuse_blocking(
+                        snapshot,
+                        InspectCategory::Duplicates,
+                        scope,
+                    )
+                }
+            });
+        cancelled.request_cancel();
+
+        let elected = JobCancellation::new();
+        let (elected_woke, elected_resume, elected_outcome) =
+            spawn_registration_paused_after_wake(None, {
+                let (manager, cancellation) = (Arc::clone(&manager), elected.clone());
+                move || {
+                    let _cancellation = install_job_cancellation(cancellation);
+                    let scope = JobScope::for_project(snapshot.project_root.clone());
+                    manager.tier2_run_with_reuse(snapshot, InspectCategory::Duplicates, scope, None)
+                }
+            });
+        let (peer_tx, peer_rx) = bounded(1);
+        let (peer_woke, peer_resume, peer_admission) =
+            spawn_registration_paused_after_wake(None, {
+                let (manager, key) = (Arc::clone(&manager), key.clone());
+                move || manager.register_tier2_reuse_waiter(&key, peer_tx).unwrap()
+            });
+        manager.route_tier2_reuse_completion(stopped);
+        cancelled_woke.recv_timeout(WAIT).unwrap();
+        cancelled_resume.send(()).unwrap();
+        assert!(
+            matches!(cancelled_outcome.recv_timeout(WAIT).unwrap(), JobOutcome::Failed { ref message } if message.contains("cancelled while waiting"))
+        );
+        elected_woke.recv_timeout(WAIT).unwrap();
+        peer_woke.recv_timeout(WAIT).unwrap();
+        assert_eq!(manager.in_flight.lock().unwrap()[&key].waiters.len(), 2);
+        peer_resume.send(()).unwrap();
+        assert!(!peer_admission.recv_timeout(WAIT).unwrap());
+        elected.request_cancel();
+        elected_resume.send(()).unwrap();
+        let peer = peer_rx
+            .recv_timeout(WAIT)
+            .expect("the elected starter runs for its peer");
+        assert!(matches!(peer, JobOutcome::Fresh { .. }), "{peer:?}");
+        let elected = elected_outcome.recv_timeout(WAIT).unwrap();
+        assert!(matches!(elected, JobOutcome::Fresh { .. }), "{elected:?}");
+        assert_eq!(manager.reuse_completion_count(), 2);
     }
 }
