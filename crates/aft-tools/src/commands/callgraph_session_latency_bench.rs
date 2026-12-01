@@ -49,8 +49,9 @@ fn summary(samples: &mut [Duration]) -> String {
 #[ignore = "latency measurement over the whole repository; run explicitly"]
 fn session_callgraph_warm_latency() {
     let root = canonicalize_normalized(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    std::fs::create_dir_all(root.join("target")).unwrap();
-    let storage = tempfile::tempdir_in(root.join("target")).unwrap();
+    // Keep the index store outside the checkout, as a real session does: a
+    // store inside it is a protected folder of the checkout.
+    let storage = tempfile::tempdir().unwrap();
     let config = Config {
         project_root: Some(root.clone()),
         storage_dir: Some(storage.path().to_path_buf()),

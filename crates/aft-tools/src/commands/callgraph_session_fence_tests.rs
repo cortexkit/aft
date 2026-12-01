@@ -258,3 +258,28 @@ fn request(op: &str, params: Value) -> RawRequest {
         params,
     }
 }
+
+/// Says whether this repository's session would answer through the fast
+/// path, under the same configuration as the latency measurement. Run
+/// explicitly next to it: `cargo test -p aft-tools --lib -- --ignored
+/// --nocapture session_callgraph_fast_path_probe`.
+#[test]
+#[ignore = "diagnostic for the latency measurement; run explicitly"]
+fn session_callgraph_fast_path_probe() {
+    let root = crate::path_identity::canonicalize_normalized(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    );
+    let storage = tempfile::tempdir().unwrap();
+    let config = crate::config::Config {
+        project_root: Some(root.clone()),
+        storage_dir: Some(storage.path().to_path_buf()),
+        ..crate::config::Config::default()
+    };
+    let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    ctx.set_canonical_cache_root(root.clone());
+    eprintln!(
+        "FAST PATH PROBE root={} may_refuse={}",
+        root.display(),
+        ctx.read_policy_may_refuse_under("probe", &root)
+    );
+}
