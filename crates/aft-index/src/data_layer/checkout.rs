@@ -8529,6 +8529,77 @@ pub fn other() { callee(); }
     }
 
     #[test]
+    fn adoption_of_a_changed_state_keeps_uncovered_forced_rereads() {
+        for covered in [false, true] {
+            let store = tempfile::tempdir().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let checkout = disk_retry_checkout(store.path(), root.path(), family());
+            checkout.build().unwrap();
+            let path = b"src/util.rs".to_vec();
+            let base = checkout.view().unwrap().state().clone();
+            let install = |state: &CheckoutState| {
+                let mut writer = checkout.family.try_write().unwrap().unwrap();
+                let state = writer
+                    .write_checkout_state(checkout.checkout, state)
+                    .unwrap();
+                let outcome = writer
+                    .publish(&Publication {
+                        states: vec![state],
+                        ..Publication::default()
+                    })
+                    .unwrap();
+                assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
+                outcome.generation
+            };
+            let gapped = base
+                .clone()
+                .with_skipped_parses(BTreeMap::from([(path.clone(), "parse was skipped".into())]))
+                .unwrap();
+            install(&gapped);
+            assert!(checkout.adopt_newer_publication().unwrap());
+            checkout
+                .record_paths_inner(std::slice::from_ref(&path), true)
+                .unwrap();
+            checkout.refresh_callgraph().unwrap();
+            assert_eq!(checkout.changed_paths(), 1);
+
+            let newer = if covered {
+                base
+            } else {
+                base.with_skipped_parses(BTreeMap::from([(
+                    path.clone(),
+                    "parse is still missing".into(),
+                )]))
+                .unwrap()
+            };
+            let installed = install(&newer);
+            assert!(checkout.adopt_newer_publication().unwrap());
+            assert_eq!(checkout.changed_paths(), usize::from(!covered));
+            if !covered {
+                assert!(checkout
+                    .view()
+                    .unwrap()
+                    .state()
+                    .skipped_parses()
+                    .contains_key(&path));
+                checkout.refresh_callgraph().unwrap();
+                assert!(checkout.publish_changes().unwrap().is_some());
+            } else {
+                assert!(checkout.publish_changes().unwrap().is_none());
+            }
+            let expected = if covered { installed } else { installed.next() };
+            assert_eq!(checkout.family.newest_generation().unwrap(), expected);
+            assert!(!checkout
+                .view()
+                .unwrap()
+                .state()
+                .skipped_parses()
+                .contains_key(&path));
+            assert_eq!(checkout.changed_paths(), 0);
+        }
+    }
+
+    #[test]
     fn disk_full_lease_retry_reuses_the_installed_text_generation() {
         for callgraph in [false, true] {
             let store = tempfile::tempdir().unwrap();

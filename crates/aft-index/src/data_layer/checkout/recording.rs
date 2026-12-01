@@ -84,16 +84,40 @@ impl Checkout {
                 current._snapshot.manifest().checkout(self.checkout)
                     != published._snapshot.manifest().checkout(self.checkout)
             });
-            // The scan compared the files on disk with this publication, so
-            // changes recorded against an earlier one are replaced by what it found.
-            live.unparsed = Arc::new(published.unparsed.clone());
+            // The scan finds filesystem edits again, but equal bytes do not
+            // mean a pending parse was published. Keep that work if the new
+            // state still has no recorded parse for those same bytes.
+            live.changes.retain(|path, change| {
+                self.planes.callgraph
+                    && (!published.graph_built
+                        || published.state.skipped_parses().contains_key(path))
+                    && changed.binary_search(path).is_err()
+                    && scanned
+                        .state
+                        .get(path)
+                        .zip(change.record.as_ref())
+                        .is_some_and(|(current, pending)| same_member(current, pending))
+            });
+            let kept = live.changes.keys().cloned().collect::<BTreeSet<_>>();
+            let mut unparsed = published.unparsed.clone();
+            for (path, change) in &live.changes {
+                if change.failed() {
+                    unparsed.insert(path.clone());
+                } else {
+                    unparsed.remove(path);
+                }
+            }
+            live.unparsed = Arc::new(unparsed);
             live.published = Some(Arc::clone(&published));
-            live.changes.clear();
             live.early.clear();
             live.state = None;
-            live.text = Arc::new(TextOverlay::default());
+            if kept.is_empty() {
+                live.text = Arc::default();
+            } else {
+                Arc::make_mut(&mut live.text).retain(|path| kept.contains(path));
+            }
             live.text_members = Arc::default();
-            live.callgraph_pending = Arc::new(BTreeSet::new());
+            live.callgraph_pending = Arc::new(kept);
             live.graph = None;
             live.refreshed = None;
             live.generation += 1;
