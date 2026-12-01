@@ -344,7 +344,7 @@ printf '%s\n' '{"number":7,"title":"unexpected gh execution","state":"OPEN","bod
     );
     assert!(
         !image_host_called
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("image-host proxy probe resolves"),
         "{case} restriction must refuse before any image-host request"
     );

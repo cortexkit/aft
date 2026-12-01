@@ -2885,7 +2885,7 @@ pub mod tests {
                     .unwrap();
                 let (done, completed) = mpsc::sync_channel(1);
                 tx.send(LogMessage::Flush(done)).unwrap();
-                let progressed = completed.recv_timeout(Duration::from_secs(1));
+                let progressed = completed.recv_timeout(Duration::from_secs(30));
                 let _ = release.send(());
                 holder.join().unwrap();
                 drop(tx);

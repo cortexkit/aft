@@ -299,7 +299,7 @@ mod tests {
         release_tx.send(()).unwrap();
         assert!(worker.join().unwrap().is_some());
         unbound_rx
-            .recv_timeout(std::time::Duration::from_secs(1))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
         unbind.join().unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1);

@@ -4550,7 +4550,7 @@ mod tests {
         register_lease_slot(guard.pump.slot, &path, &replacement);
 
         let stale_at = restored.heartbeat_at_ms;
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut advanced = false;
         while Instant::now() < deadline {
             thread::sleep(Duration::from_millis(

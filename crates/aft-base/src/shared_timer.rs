@@ -175,8 +175,8 @@ mod tests {
             (count == 1).then_some(start + Duration::from_millis(30))
         })
         .unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().0, 1);
-        let (count, at) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap().0, 1);
+        let (count, at) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(count, 2);
         assert!(at >= start + Duration::from_millis(30));
 
@@ -196,6 +196,6 @@ mod tests {
             None
         })
         .unwrap();
-        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
     }
 }

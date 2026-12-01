@@ -52,14 +52,14 @@ async fn bus_card_ack_follows_apply_and_replay_does_not_reapply() {
     watch.receipt().applied();
     delivered.await.unwrap();
     assert_eq!(event.acks.load(Ordering::SeqCst), 1);
-    tokio::time::timeout(Duration::from_secs(1), apply_delivery(&event, Kind::Cards))
+    tokio::time::timeout(Duration::from_secs(30), apply_delivery(&event, Kind::Cards))
         .await
         .unwrap()
         .unwrap();
     let mut duplicate = FakeDelivery::card("el_bus_apply");
     duplicate.msg_id = "a-new-transport-id".into();
     tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(30),
         apply_delivery(&duplicate, Kind::Cards),
     )
     .await

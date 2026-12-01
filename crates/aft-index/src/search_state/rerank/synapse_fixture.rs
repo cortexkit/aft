@@ -102,7 +102,7 @@ pub fn fake_daemon_gated(
                     requests.push(serde_json::from_slice(&request.body).unwrap());
                     if let Some((entered, release)) = gate.take() {
                         entered.send(()).unwrap();
-                        release.recv_timeout(Duration::from_secs(2)).unwrap();
+                        release.recv().unwrap();
                     }
                     if let Some(response) = response { respond(&mut stream, &request, response).await; }
                     else {

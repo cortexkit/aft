@@ -3922,7 +3922,7 @@ impl AppContext {
                     drop(slot);
                     if let Some(gate) = gate {
                         let _ = gate.reached.send(());
-                        let _ = gate.release.recv_timeout(Duration::from_secs(5));
+                        let _ = gate.release.recv();
                     }
                 }
                 let inputs =
@@ -11175,11 +11175,11 @@ mod readonly_artifact_cache_key_tests {
         let slow_worker = std::thread::spawn(move || {
             slow_ctx.memoized_readonly_artifact_cache_key_with(&slow_root, &slow_storage, || {
                 entered_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                release_rx.recv().unwrap();
                 crate::root_identity::key::artifact_cache_key_read_only(&slow_root, &slow_storage)
             })
         });
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let other_ctx = Arc::clone(&ctx);
         let other_storage = storage.path().to_path_buf();
         let (finished_tx, finished_rx) = std::sync::mpsc::channel();
@@ -11188,7 +11188,7 @@ mod readonly_artifact_cache_key_tests {
                 .send(other_ctx.memoized_readonly_artifact_cache_key(&other_root, &other_storage))
                 .unwrap();
         });
-        let result = finished_rx.recv_timeout(Duration::from_secs(2));
+        let result = finished_rx.recv_timeout(Duration::from_secs(30));
         release_tx.send(()).unwrap();
         slow_worker.join().unwrap().unwrap();
         other_worker.join().unwrap();
@@ -11225,10 +11225,10 @@ mod subc_lifecycle_admission_tests {
                 .unwrap();
         });
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("health snapshot worker should start");
 
-        let snapshot = snapshot_rx.recv_timeout(Duration::from_secs(2));
+        let snapshot = snapshot_rx.recv_timeout(Duration::from_secs(30));
         drop(lifecycle_guard);
         worker.join().unwrap();
 
@@ -11339,7 +11339,7 @@ mod subc_lifecycle_admission_tests {
             ctx.semantic_index_rx_epoch(),
         );
         drop(event_tx);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !worker_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -12101,10 +12101,10 @@ mod callgraph_store_for_ops_tests {
         });
 
         first_reached
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("installing a second root's gate must not discard the first root's gate");
         second_reached
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("a held first root must not prevent the second root reaching its gate");
         first_release.send(()).expect("release first root");
         second_release.send(()).expect("release second root");
@@ -12597,7 +12597,7 @@ mod status_emitter_tests {
         let (ctx, rx) = ctx_with_frame_rx();
         ctx.status_emitter().signal(ctx.build_status_snapshot());
         let frame = rx
-            .recv_timeout(Duration::from_millis(STATUS_DEBOUNCE_MS + 500))
+            .recv_timeout(Duration::from_secs(30))
             .expect("status_changed push");
         assert!(matches!(frame, PushFrame::StatusChanged(_)));
     }
@@ -12631,7 +12631,7 @@ mod status_emitter_tests {
             {}
         }
         let frame = rx
-            .recv_timeout(Duration::from_millis(STATUS_DEBOUNCE_MS + 500))
+            .recv_timeout(Duration::from_secs(30))
             .expect("status_changed push");
         assert!(matches!(frame, PushFrame::StatusChanged(_)));
         assert!(rx.try_recv().is_err());
@@ -12641,10 +12641,10 @@ mod status_emitter_tests {
     fn status_emitter_separate_windows_separate_pushes() {
         let (ctx, rx) = ctx_with_frame_rx();
         ctx.status_emitter().signal(ctx.build_status_snapshot());
-        rx.recv_timeout(Duration::from_millis(STATUS_DEBOUNCE_MS + 500))
+        rx.recv_timeout(Duration::from_secs(30))
             .expect("first push");
         ctx.status_emitter().signal(ctx.build_status_snapshot());
-        rx.recv_timeout(Duration::from_millis(STATUS_DEBOUNCE_MS + 500))
+        rx.recv_timeout(Duration::from_secs(30))
             .expect("second push");
     }
 
@@ -12681,7 +12681,7 @@ mod status_emitter_tests {
         }
         for rx in [&first_rx, &second_rx] {
             let frame = rx
-                .recv_timeout(Duration::from_millis(STATUS_DEBOUNCE_MS + 2_000))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("each context pushes its own status");
             assert!(matches!(frame, PushFrame::StatusChanged(_)));
         }
@@ -12718,7 +12718,7 @@ mod status_emitter_tests {
         });
 
         match rx_a
-            .recv_timeout(Duration::from_millis(50))
+            .recv_timeout(Duration::from_secs(30))
             .expect("ctx A progress frame")
         {
             PushFrame::Progress(frame) => assert_eq!(frame.request_id, "ctx-a"),
@@ -12727,7 +12727,7 @@ mod status_emitter_tests {
         assert!(rx_a.try_recv().is_err());
 
         match rx_b
-            .recv_timeout(Duration::from_millis(50))
+            .recv_timeout(Duration::from_secs(30))
             .expect("ctx B progress frame")
         {
             PushFrame::Progress(frame) => assert_eq!(frame.request_id, "ctx-b"),

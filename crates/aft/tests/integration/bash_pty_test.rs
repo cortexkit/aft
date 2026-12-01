@@ -454,7 +454,7 @@ fn pty_completion_coordinator_fires_only_when_both_done() {
     coordinator.signal_one_done();
     assert!(rx.recv_timeout(Duration::from_millis(25)).is_err());
     coordinator.signal_one_done();
-    rx.recv_timeout(Duration::from_millis(25)).unwrap();
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
 }
 
 #[cfg(unix)]

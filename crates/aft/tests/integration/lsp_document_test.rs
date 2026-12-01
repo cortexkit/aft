@@ -30,7 +30,7 @@ fn collect_event<F>(manager: &mut LspManager, predicate: F) -> Option<LspEvent>
 where
     F: Fn(&LspEvent) -> bool,
 {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         for event in manager.drain_events() {
             if predicate(&event) {

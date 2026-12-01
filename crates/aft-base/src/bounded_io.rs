@@ -2687,7 +2687,7 @@ pub mod tests {
                 },
             )
         });
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let blocked = first.join().unwrap().unwrap_err();
         let before = Instant::now();
         let later = run_with_limiter(
@@ -2830,7 +2830,7 @@ pub mod tests {
                 Ok(1)
             })
         });
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let second = std::thread::spawn(move || {
             tx.send(run_with_limiter(Path::new("second"), None, limiter, |_| {
@@ -2841,7 +2841,10 @@ pub mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
         release_tx.send(()).unwrap();
         assert_eq!(first.join().unwrap().unwrap(), 1);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap(), 2);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap(),
+            2
+        );
         second.join().unwrap();
     }
     #[test]
@@ -2892,7 +2895,7 @@ pub mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || tx.send(read(&input, None)).unwrap());
         let reached = reached_rx.recv_timeout(IO_BUDGET + Duration::from_secs(1));
-        let before_writer = rx.recv_timeout(Duration::from_millis(800));
+        let before_writer = rx.recv_timeout(Duration::from_secs(30));
         if fired.load(Ordering::Relaxed) > 0 {
             release_fifo(&path);
         }

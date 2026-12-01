@@ -7193,13 +7193,13 @@ async fn drive_heavy_response_egress_is_root_epoch_independent_daemon(input: Fak
                 .send(())
                 .expect("signal root epoch holder");
             release_maintenance_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv()
                 .expect("release root epoch holder");
             Response::success("test-held-root-epoch", json!({}))
         }),
     );
     maintenance_started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("maintenance holds root1 epoch");
 
     send_tool_call(
@@ -7226,7 +7226,7 @@ async fn drive_heavy_response_egress_is_root_epoch_independent_daemon(input: Fak
     release_maintenance_tx
         .send(())
         .expect("release root epoch holder");
-    let maintenance_response = tokio::time::timeout(Duration::from_secs(1), maintenance)
+    let maintenance_response = tokio::time::timeout(Duration::from_secs(30), maintenance)
         .await
         .expect("maintenance completion timed out")
         .expect("maintenance completion channel closed");

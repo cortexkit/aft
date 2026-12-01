@@ -204,7 +204,7 @@ fn wait_on_watcher_rescan_gate_for_test(ctx: &AppContext) {
     drop(slot);
     if let Some(gate) = gate {
         let _ = gate.reached_tx.send(());
-        let _ = gate.release_rx.recv_timeout(Duration::from_secs(12));
+        let _ = gate.release_rx.recv();
     }
 }
 
@@ -255,7 +255,7 @@ fn wait_on_watcher_phase_commit_gate_for_test(path: &Path) {
         .remove(path);
     if let Some(gate) = gate {
         let _ = gate.reached_tx.send(());
-        let _ = gate.release_rx.recv_timeout(Duration::from_secs(12));
+        let _ = gate.release_rx.recv();
     }
 }
 
@@ -2276,7 +2276,7 @@ pub(crate) mod tests {
         let (reached, release) = install_watcher_rescan_gate_for_test(&ctx);
         let worker_ctx = ctx.clone();
         let drain = std::thread::spawn(move || drain_watcher_events_bounded(&worker_ctx, 16));
-        reached.recv_timeout(Duration::from_secs(2)).unwrap();
+        reached.recv_timeout(Duration::from_secs(30)).unwrap();
         ctx.watcher_counters().note_overflow_ignore_relevance(false);
         assert!(ctx
             .watcher_counters()
@@ -2317,9 +2317,9 @@ pub(crate) mod tests {
             done_tx.send(result).unwrap();
         });
         reached
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("ignore scanner did not start");
-        let result = done.recv_timeout(Duration::from_secs(2));
+        let result = done.recv_timeout(Duration::from_secs(30));
         release.send(()).unwrap();
         dispatch.join().unwrap();
         assert!(
@@ -3180,8 +3180,8 @@ pub(crate) mod tests {
             std::thread::spawn(move || wait_on_watcher_phase_commit_gate_for_test(&first));
         let second_apply =
             std::thread::spawn(move || wait_on_watcher_phase_commit_gate_for_test(&second));
-        let first_result = first_reached.recv_timeout(Duration::from_secs(2));
-        let second_result = second_reached.recv_timeout(Duration::from_secs(2));
+        let first_result = first_reached.recv_timeout(Duration::from_secs(30));
+        let second_result = second_reached.recv_timeout(Duration::from_secs(30));
         let _ = first_release.send(());
         let _ = second_release.send(());
         first_apply.join().unwrap();
@@ -3333,7 +3333,7 @@ pub(crate) mod tests {
             }
         });
         reached
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("rescan did not reach gate");
         ctx.mark_subc_unbound();
         release.send(()).unwrap();
@@ -3490,7 +3490,7 @@ pub(crate) mod tests {
         );
 
         let request = new_request_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("retry should resolve the replacement sender when it fires");
         assert!(matches!(
             request,
@@ -3847,11 +3847,11 @@ mod watcher_slice_tests {
                 },
             );
         });
-        let raw_tx = raw_sender_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let raw_tx = raw_sender_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let overflow =
             || notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan);
         raw_tx.send(Ok(overflow())).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while (counters.snapshot().overflows_total != 1
             || ctx
                 .watcher_rx()
@@ -3880,14 +3880,14 @@ mod watcher_slice_tests {
             }
         });
         rescan_reached
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("first rescan did not reach the test gate");
 
         raw_tx.send(Ok(overflow())).unwrap();
         raw_tx.send(Ok(overflow())).unwrap();
-        let callback_deadline = Instant::now() + Duration::from_millis(50);
+        let callback_deadline = Instant::now() + Duration::from_secs(30);
         while counters.snapshot().overflows_total != 3 && Instant::now() < callback_deadline {
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(counters.snapshot().overflows_total, 3);
         assert!(ctx

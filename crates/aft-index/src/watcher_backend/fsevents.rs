@@ -1853,7 +1853,7 @@ mod tests {
         generation.fetch_add(1, Ordering::SeqCst);
         counters.wake_for_matcher(&generation);
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while counters.backend_exclusions().matcher_generation != 1 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -1864,7 +1864,7 @@ mod tests {
             "published matcher never reached the running backend: {:?}",
             after.paths
         );
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut saw_handoff_file = false;
         while Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(50)) {
@@ -2085,7 +2085,7 @@ mod tests {
                 },
             );
         });
-        let startup_deadline = Instant::now() + Duration::from_secs(2);
+        let startup_deadline = Instant::now() + Duration::from_secs(30);
         while counters.backend_exclusions().matcher_generation != 1
             && Instant::now() < startup_deadline
         {

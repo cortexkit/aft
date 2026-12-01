@@ -1,0 +1,11 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft-index/src/search_state/rerank/synapse.rs",
+    "crates/aft-index/src/search_state/rerank/synapse_fixture.rs"
+  ],
+  "note": "Only test event watchdogs and release holders change under the ranking fence. Production ranked rows must remain byte-identical to the reference."
+}

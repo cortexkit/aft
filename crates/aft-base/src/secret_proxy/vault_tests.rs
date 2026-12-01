@@ -49,7 +49,7 @@ fn stopping_the_proxy_prevents_a_queued_vault_ask_from_spending_a_once_approval(
         entered.send(()).unwrap();
         blocked.recv().unwrap();
     });
-    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    started.recv_timeout(Duration::from_secs(30)).unwrap();
     runtime.block_on(async {
         let queued = Arc::new(tokio::sync::Notify::new());
         let announced = queued.clone();

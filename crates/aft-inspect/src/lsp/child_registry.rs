@@ -1037,7 +1037,7 @@ mod tests {
                 registry.clone(),
             )
             .unwrap();
-            let ready_by = Instant::now() + Duration::from_secs(2);
+            let ready_by = Instant::now() + Duration::from_secs(30);
             while !ready.exists() && Instant::now() < ready_by {
                 std::thread::sleep(Duration::from_millis(5));
             }

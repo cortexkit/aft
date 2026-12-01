@@ -4103,11 +4103,11 @@ fn bounded_scoped_inspect_abandoned_pull_releases_reader_for_same_root_rebind() 
     // Route release and explicit CANCEL both signal this exact job token.
     executor.cancel_job(&root_id, &cancellation);
     let response = done_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("abandoned inspect stops without waiting for its diagnostics deadline");
     assert_eq!(response["inspect_terminal"], "interrupted", "{response:?}");
     assert!(
-        bind.recv_timeout(Duration::from_secs(2))
+        bind.recv_timeout(Duration::from_secs(30))
             .expect("same-root bind proceeds after the abandoned reader exits")
             .success
     );

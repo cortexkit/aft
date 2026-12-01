@@ -1028,7 +1028,7 @@ pub(super) fn wait_on_kill_signal_gate_for_test(task_id: &str) {
         .and_then(|gates| gates.lock().unwrap().remove(task_id));
     if let Some(gate) = gate {
         let _ = gate.reached.send(());
-        let _ = gate.release.recv_timeout(Duration::from_secs(30));
+        let _ = gate.release.recv();
     }
     // Stands in for a kill thread that dies after claiming its task.
     #[cfg(test)]

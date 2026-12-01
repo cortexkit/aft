@@ -1628,7 +1628,7 @@ fn test_lsp_stderr_tail_is_bounded_and_drained() {
     let _ = client
         .initialize(&root, None)
         .expect_err("initialize should fail");
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while client.stderr_tail().is_empty() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }

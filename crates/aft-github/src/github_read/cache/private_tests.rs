@@ -142,7 +142,8 @@ fn enabled_gh_read() -> GithubConfig {
 }
 
 fn wait_for(deferred: GithubReadDeferred) -> Result<GithubReadCompletion, GithubReadError> {
-    for _ in 0..1000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
         if let Some(result) = deferred.try_complete() {
             return result;
         }

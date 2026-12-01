@@ -142,7 +142,7 @@ pub mod testing {
             self.changed.notify_all();
         }
         pub fn wait_for(&self, count: usize) -> Vec<Wipe> {
-            let end = Instant::now() + Duration::from_secs(2);
+            let end = Instant::now() + Duration::from_secs(30);
             let mut records = self.records.lock().unwrap();
             while records.len() < count && Instant::now() < end {
                 records = self

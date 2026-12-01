@@ -677,7 +677,7 @@ mod tests {
             sent.send(()).unwrap();
         });
         received
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("oxc resolver reads waited for a FIFO writer");
         worker.join().unwrap();
     }

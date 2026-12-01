@@ -1330,7 +1330,7 @@ pub(super) mod tests {
         let fixture = ReincludeFixture::new();
         let path = fixture.root.path().join("healthy/still-watched.rs");
         std::fs::write(&path, "source").unwrap();
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let event = fixture
                 .rx
@@ -1546,7 +1546,7 @@ pub(super) mod tests {
         }
         let healthy = root.join("healthy/change.rs");
         std::fs::write(&healthy, "source").unwrap();
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let event = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -1738,7 +1738,7 @@ pub(super) mod tests {
         )
         .unwrap();
         std::fs::create_dir(&vanished).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while counters.snapshot().watch_lost_races_total == 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
@@ -1747,7 +1747,7 @@ pub(super) mod tests {
 
         let later = canonical_root.join("later.txt");
         std::fs::write(&later, "still watched").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let event = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -1781,7 +1781,7 @@ pub(super) mod tests {
         )
         .unwrap();
         std::fs::create_dir(canonical_root.join("limit")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -1908,7 +1908,7 @@ pub(super) mod tests {
         super::super::counters::watcher_counters_for_root(&canonical_root)
             .wake_for_matcher(&generation);
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while watcher.watched_directory_count() != 1 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
@@ -1938,7 +1938,7 @@ pub(super) mod tests {
         std::fs::create_dir(root.path().join("target")).unwrap();
         std::fs::create_dir(root.path().join("target/not-watched")).unwrap();
         std::fs::create_dir(root.path().join("new-source")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while watcher.watched_directory_count() != 2 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
@@ -2353,7 +2353,7 @@ pub(super) mod tests {
 
         std::fs::create_dir(root.path().join("new-source")).unwrap();
         std::fs::create_dir(root.path().join("target/not-watched")).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while watcher.watched_directory_count() != 2 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }

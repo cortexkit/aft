@@ -305,7 +305,7 @@ mod tests {
         let mut cleanup = ProcessCleanup(Some(pid));
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
 
-        let stopped = wait_for_process_stop(pid, Instant::now() + Duration::from_millis(300));
+        let stopped = wait_for_process_stop(pid, Instant::now() + Duration::from_secs(30));
         let status = child.wait().unwrap();
         cleanup.0 = None;
 

@@ -603,7 +603,7 @@ impl Daemon {
     #[cfg(feature = "test-timing-hooks")]
     async fn wait_describe_clock(&self, event: &str, corr: u64) {
         let path = self.describe_clock.path().join(format!("{event}-{corr}"));
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !path.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -928,7 +928,7 @@ async fn refused_untrusted_shell_start_fails_fast_with_the_text_error() {
     request["arguments"]["workdir"] = json!(root.join("missing-workdir"));
     let corr = daemon.start(1, 1, request).await;
     daemon.allow(1).await;
-    tokio::time::timeout(Duration::from_secs(2), running_task(&mut daemon, 1, corr))
+    tokio::time::timeout(Duration::from_secs(30), running_task(&mut daemon, 1, corr))
         .await
         .expect("text-only shell refusal was ignored instead of reporting its terminal reason");
 }

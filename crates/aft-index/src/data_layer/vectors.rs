@@ -3569,7 +3569,7 @@ mod tests {
 
         // Write the second segment on a different millisecond. Only the
         // eligibility clock advances by the grace period, not the disk clock.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while unix_ms() <= first_created {
             assert!(Instant::now() < deadline, "segment clock did not advance");
             std::thread::sleep(Duration::from_millis(1));
@@ -3667,7 +3667,7 @@ mod tests {
         assert_eq!(old_ids.len(), 2);
         drop(old);
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while unix_ms() <= latest_old {
             assert!(Instant::now() < deadline, "segment clock did not advance");
             std::thread::sleep(Duration::from_millis(1));

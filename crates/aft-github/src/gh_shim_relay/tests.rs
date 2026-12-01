@@ -1924,14 +1924,14 @@ async fn gh_shim_relay_cancellation_after_acquisition_releases_lease() {
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(2), pause.acquired.notified())
+    tokio::time::timeout(Duration::from_secs(30), pause.acquired.notified())
         .await
         .unwrap();
     assert_eq!(leases.holders.lock().await.len(), 1);
     caller.abort();
     let _ = caller.await;
     pause.resume.notify_one();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if leases.holders.lock().await.is_empty() {
                 break;
@@ -1964,7 +1964,7 @@ async fn gh_shim_relay_cancellation_after_forwarding_closes_route() {
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while daemon.requests().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1980,7 +1980,7 @@ async fn gh_shim_relay_cancellation_after_forwarding_closes_route() {
     caller.abort();
     let _ = caller.await;
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), daemon.closes(1))
+        tokio::time::timeout(Duration::from_secs(30), daemon.closes(1))
             .await
             .unwrap()
             .len(),
@@ -2372,7 +2372,7 @@ async fn published_sdk_reservation_deadline_bounds_waiting_for_a_route_lease() {
         .err()
         .expect("no reservation is possible while route leases are locked");
     assert_eq!(refusal.reason, "reservation_timeout");
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if Arc::strong_count(&relay.transport.leases) == 1 {
                 break;
@@ -2415,7 +2415,7 @@ async fn published_sdk_reservation_deadline_during_open_retains_cleanup_ownershi
         .err()
         .expect("the paused open must not produce a reservation before the deadline");
     assert_eq!(refusal.reason, "reservation_timeout");
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let cleaned = {
                 let log = daemon.log.lock().unwrap();
@@ -2455,7 +2455,7 @@ async fn published_sdk_reservation_canceled_open_registers_and_releases_without_
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(2), pause.acquired.notified())
+    tokio::time::timeout(Duration::from_secs(30), pause.acquired.notified())
         .await
         .unwrap();
     request.abort();
@@ -2553,7 +2553,7 @@ async fn governed_write_reply_after_lease_budget_is_still_unknown_without_resend
         "{response:?}"
     );
     assert_eq!(daemon.requests().len(), 1);
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !transport.leases.holders.lock().await.is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

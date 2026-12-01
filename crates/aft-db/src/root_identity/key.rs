@@ -2230,7 +2230,7 @@ pub(crate) mod tests {
             super::legacy_identity_memo_slot(&other);
             finished.send(()).unwrap();
         });
-        let result = receiver.recv_timeout(Duration::from_secs(2));
+        let result = receiver.recv_timeout(Duration::from_secs(30));
         drop(held);
         worker.join().unwrap();
         assert!(

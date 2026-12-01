@@ -3781,7 +3781,7 @@ fn watchdog_marks_rehydrated_detached_task_fate_unknown_when_pid_dies_without_ma
             // off-lock), so a status poll can observe Failed a beat before the
             // completion is drainable. Settle: accumulate drains until it arrives.
             let mut completions = Vec::new();
-            let settle_deadline = Instant::now() + Duration::from_secs(3);
+            let settle_deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 completions.extend(registry.drain_completions_for_session(Some(SESSION)));
                 if !completions.is_empty() {

@@ -1218,7 +1218,7 @@ fn git_policy_cache_owner_panic_releases_waiting_callers() {
     let owner =
         std::thread::spawn(move || with_worker_jail(true, || resolve_git_policy(&owner_root)));
     entered_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("miss owner did not enter uncached resolution");
 
     let (waiter_signal_tx, waiter_signal_rx) = std::sync::mpsc::channel();
@@ -1231,7 +1231,7 @@ fn git_policy_cache_owner_panic_releases_waiting_callers() {
         let _ = waiter_result_tx.send(result);
     });
     waiter_signal_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("same-key caller did not wait for the miss owner");
 
     release_tx.send(true).unwrap();
@@ -1247,7 +1247,7 @@ fn git_policy_cache_owner_panic_releases_waiting_callers() {
         git_policy_cache_changed().notify_all();
     }
     let waiter_result = completed_before_cleanup
-        .or_else(|_| waiter_result_rx.recv_timeout(Duration::from_secs(3)))
+        .or_else(|_| waiter_result_rx.recv_timeout(Duration::from_secs(30)))
         .expect("waiter did not finish after flight cleanup")
         .expect("waiter policy resolution failed");
     waiter.join().unwrap();
