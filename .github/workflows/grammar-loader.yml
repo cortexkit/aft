@@ -130,9 +130,15 @@ jobs:
       # processes building these test binaries can exhaust its memory, and the
       # runner then drops off mid-build ("lost communication with the server").
       # Two jobs keep the peak under the limit at the cost of build time.
-      - name: Limit parallel compiles on Intel macOS
+      # Linking the full-debuginfo test programs can still exhaust it: Apple's
+      # linker then crashes with a segmentation fault. Line tables keep file
+      # and line numbers in backtraces at a fraction of the linker's memory.
+      - name: Limit parallel compiles and debug info on Intel macOS
         if: matrix.os == 'macos-26-intel'
-        run: echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+        run: |
+          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_TEST_DEBUG=line-tables-only" >> "$GITHUB_ENV"
 
       - name: Loader state and compile tests
         run: |
