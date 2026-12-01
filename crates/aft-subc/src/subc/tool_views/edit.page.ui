@@ -15,6 +15,8 @@ export const applied = outcome == "success" && reason != "no_match" && !invalidS
  : outcome == "error" ? <ToolText text="Failed" tone="danger" />
  : !applied && view.call.phase == "unanswered" ? <ToolText text="Not run" tone="muted" /> : null}
 
+{outcome == "error" && reason == "file_not_found" ? <ToolText text="The file doesn't exist." /> : null}
+
 {view.detail.truncated == true ? <ToolText text="Only part of the diff was kept." tone="warning" /> : null}
 
 {Count(view.detail.hunks ?? []) > 0 ? <Diff hunks={view.detail.hunks} /> : null}

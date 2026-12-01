@@ -139,6 +139,33 @@ pub mod untrust_filter_project;
 pub(crate) mod url_output;
 pub(crate) mod url_resolution;
 pub mod write;
+
+/// Optional display facts that never enter a command's response.
+#[doc(hidden)]
+pub enum FilePageFailure<'a> {
+    WriteDirectory,
+    PatchParse,
+    PatchMiss {
+        path: &'a std::path::Path,
+        failure_index: usize,
+        miss: crate::patch::apply::PatchMiss<'a>,
+    },
+}
+
+type FilePageFailureReporter = fn(FilePageFailure<'_>);
+static FILE_PAGE_FAILURE_REPORTER: std::sync::OnceLock<FilePageFailureReporter> =
+    std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn register_file_page_failure_reporter(report: FilePageFailureReporter) {
+    let _ = FILE_PAGE_FAILURE_REPORTER.set(report);
+}
+
+fn report_file_page_failure(failure: FilePageFailure<'_>) {
+    if let Some(report) = FILE_PAGE_FAILURE_REPORTER.get() {
+        report(failure);
+    }
+}
 pub mod writes_census;
 pub mod zoom;
 

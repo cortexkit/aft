@@ -12,4 +12,6 @@ export const applied = outcome == "success" && !invalidSyntax
  : outcome == "error" ? <ToolText text="Failed" tone="danger" />
  : !applied && view.call.phase == "unanswered" ? <ToolText text="Not run" tone="muted" /> : null}
 
+{outcome == "error" && view.detail.failureKind == "write_directory" ? <ToolText text="That path is a folder." /> : null}
+
 <CodeBlock codeString={input.content} maxLines={40} />

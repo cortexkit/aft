@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::context::AppContext;
 use crate::edit;
-use crate::patch::apply::apply_update_chunks;
+use crate::patch::apply::{apply_update_chunks, apply_update_chunks_reporting};
 use crate::patch::parser::{parse_patch, Hunk};
 use crate::protocol::{RawRequest, Response};
 
@@ -862,10 +862,22 @@ fn apply_update(
     target_created_in_call: bool,
     write_warnings: &mut Vec<String>,
     admission: &PatchAdmission,
+    failure_index: usize,
 ) -> Result<AppliedHunkResult, UpdateFailure> {
     let original = edit::mutation::read_regular_text(&resolved.source.abs)
         .map_err(|error| format!("failed to read file: {error}"))?;
-    let new_content = apply_update_chunks(&original, &path_string(&resolved.source.abs), chunks)?;
+    let new_content = apply_update_chunks_reporting(
+        &original,
+        &path_string(&resolved.source.abs),
+        chunks,
+        |miss| {
+            super::report_file_page_failure(super::FilePageFailure::PatchMiss {
+                path: &resolved.source.abs,
+                failure_index,
+                miss,
+            });
+        },
+    )?;
 
     if let Some(dest) = &resolved.move_dest {
         apply_move_update(
@@ -1370,6 +1382,7 @@ fn apply_patch(req: &RawRequest, ctx: &AppContext, resolved: &[ResolvedHunk]) ->
                     target_created_in_call,
                     &mut write_warnings,
                     &admission,
+                    failures.len(),
                 ) {
                     Ok(mut result) => {
                         result.index = index;
@@ -1864,7 +1877,10 @@ pub fn handle_apply_patch(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let hunks = match parse_patch(patch_text) {
         Ok(hunks) => hunks,
-        Err(error) => return Response::error(&req.id, "invalid_request", error),
+        Err(error) => {
+            super::report_file_page_failure(super::FilePageFailure::PatchParse);
+            return Response::error(&req.id, "invalid_request", error);
+        }
     };
     if hunks.is_empty() {
         return Response::error(

@@ -974,7 +974,7 @@ fn native_edit_write_and_patch_publish_unmasked_diffs_inside_and_outside_the_pro
 }
 
 #[test]
-fn native_partial_patch_publishes_applied_files_and_project_failure_reasons() {
+fn native_partial_patch_keeps_raw_errors_and_publishes_only_project_mismatches() {
     let f = fixture("apply_patch", "display-partial-patch");
     let external = tempfile::tempdir().unwrap();
     let ctx = crate::subc::test_support::test_ctx();
@@ -1017,6 +1017,8 @@ fn native_partial_patch_publishes_applied_files_and_project_failure_reasons() {
     assert_eq!(std::fs::read_to_string(outside).unwrap(), "old\n");
     assert_eq!(response.data["failures"].as_array().unwrap().len(), 2);
     let project_error = response.data["failures"][0]["error"].as_str().unwrap();
+    assert!(project_error.contains("Failed to find expected lines"));
+    assert!(project_error.contains("Tried match tiers:"));
 
     handler_ready(Some(&f.key), &response);
     reply(&f.key, false, false, None);
@@ -1027,9 +1029,12 @@ fn native_partial_patch_publishes_applied_files_and_project_failure_reasons() {
     let detail = &writes[1].body;
     assert_eq!(detail["files"].as_array().unwrap().len(), 2);
     assert_eq!(detail["patchFailureCount"], 2);
+    assert_eq!(detail["patchFileCount"], 4);
     assert_eq!(
         detail["patchFailures"],
-        json!([{"path":"second.txt","error":project_error}])
+        json!([{"path":"second.txt","kind":"expected_lines","hunks":[
+            {"title":"Looked for","lines":[{"kind":"plain","text":"missing"}]}
+        ]}])
     );
 }
 
