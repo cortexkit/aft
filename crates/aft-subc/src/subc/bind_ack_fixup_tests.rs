@@ -130,6 +130,7 @@ async fn retracted_bind(tool: bool, trigger: &str, expected_code: &str) {
     let hooks = stall_watchdog::FrameLoopTestHooks {
         metrics: metrics.clone(),
         config: None,
+        before_speech_open: None,
         before_frame: Arc::new(move || {
             before.fetch_add(1, Ordering::Release);
         }),

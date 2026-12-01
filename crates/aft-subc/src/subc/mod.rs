@@ -317,6 +317,7 @@ pub(crate) mod scope_background_tasks;
 mod scope_describe;
 pub(crate) mod scope_watch;
 mod shells;
+mod speech_startup;
 #[cfg(test)]
 mod stack_budget_tests;
 mod user_commands;
@@ -4671,21 +4672,14 @@ where
         })
     });
     let gh_relay = crate::gh_shim_relay::GhRelay::new(connection_file_path.to_path_buf());
-    let speech_control = Arc::clone(&control);
-    let speech = crate::gh_shim_speech::service::start(
+    let speech = speech_startup::start(
         storage_dir,
         &gh_relay,
-        Arc::new(move |scope| {
-            let control = Arc::clone(&speech_control);
-            Box::pin(async move {
-                control
-                    .describe(&scope)
-                    .await
-                    .map_err(|error| error.to_string())
-            })
-        }),
-        format!("{:p}", Arc::as_ptr(&control)),
-        control.advertises(subc_protocol::scope::SCOPE_DESCRIBE_OP),
+        &control,
+        #[cfg(test)]
+        watchdog_test
+            .as_mut()
+            .and_then(|hooks| hooks.before_speech_open.take()),
     );
     let speech_runtime = speech.runtime_guard();
     let (scope_describes, mut scopes_ended_rx, mut scope_describe_task) =
@@ -22744,6 +22738,7 @@ mod pong_priority_tests {
             before_turn_work: None,
             metrics: metrics.clone(),
             config: None,
+            before_speech_open: None,
             before_frame: Arc::new(|| {}),
             writer_setup: Some(Arc::new(move |writer| {
                 setup_tx.send(writer).unwrap();
