@@ -1,7 +1,7 @@
 {
-  "slice_class": "engine_unwired",
+  "slice_class": "non_ranking",
   "targeted_mechanism": "none",
   "kind": "harness",
-  "fixtures": ["crates/aft-index/src/data_layer/runtime.rs"],
-  "note": "Only a quiet-timer unit test changes under the ranking fence. Production ranked rows must remain byte-identical to the reference."
+  "fixtures": ["harness-goldens"],
+  "note": "Only a quiet-timer unit test changes. No search code or ranking input changes."
 }
