@@ -97,7 +97,10 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
         );
         return Ok(false);
     }
-    let tx = conn.unchecked_transaction()?;
+    // IMMEDIATE takes the write lock now, so the busy timeout applies. A
+    // deferred transaction that reads first fails at once with
+    // SQLITE_BUSY_SNAPSHOT if another connection commits before the INSERT.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     sweep(&tx, now_ms)?;
     let existing: Option<Vec<u8>> = tx
         .query_row(
