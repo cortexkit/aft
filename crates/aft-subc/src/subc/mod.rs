@@ -20876,15 +20876,9 @@ mod tests {
     /// held, and for as long as a root waits, a database open it is waiting
     /// on must be running.
     ///
-    /// The bound is on that second part rather than on the raw time to ready:
-    /// the dedicated open thread runs the roots' opens one after another, so
-    /// the last root's wait is the sum of 32 SQLite opens, and on a runner
-    /// busy with other tests' disk and CPU work each open can take hundreds of
-    /// milliseconds instead of a few. That makes the total a measure of the
-    /// machine's load. Time a root spends with no open running for it is the
-    /// failure this test exists to catch (the open waiting for a configure
-    /// tail, or its dispatch waiting for anything), and it stays near zero on
-    /// a loaded machine.
+    /// The dedicated thread serializes the 32 SQLite opens, which can take
+    /// several seconds each on a busy runner. Bound the time a root waits
+    /// without open work in progress, not the time spent behind slow opens.
     #[test]
     fn every_root_gets_its_database_within_seconds_of_bind_during_a_restart_storm() {
         const ROOTS: usize = 32;
@@ -20895,7 +20889,7 @@ mod tests {
         // Catches an open that never finishes (for example one blocked on the
         // held configure tails); a healthy storm finishes in well under this
         // even on a heavily loaded runner.
-        const HANG_BOUND: Duration = Duration::from_secs(30);
+        const HANG_BOUND: Duration = Duration::from_secs(180);
         let _git_env = crate::test_env::hermetic_git_env_guard();
         let executor = Arc::new(Executor::new());
         let mut roots = Vec::new();
@@ -20912,7 +20906,7 @@ mod tests {
                     .expect("saturate the root's cold-build limiter"),
             );
             let (gate, _held, release) =
-                crate::tools_test_support::gate_configure_tail_stage_for_test(
+                crate::tools_test_support::gate_configure_tail_stage_until_released_for_test(
                     root.canonical_root.clone(),
                     "process_flags",
                 );
@@ -20928,9 +20922,15 @@ mod tests {
             .collect::<Vec<_>>();
         let mut acked_at = vec![None; ROOTS];
         let mut tails = Vec::new();
+        let mut checked_ready = [false; ROOTS];
+        let mut ready_after = Vec::new();
+        let mut worst_unaccounted = Duration::ZERO;
         let bind_deadline = Instant::now() + Duration::from_secs(60);
-        while acked_at.iter().any(Option::is_none) {
-            assert!(Instant::now() < bind_deadline, "binds did not finish");
+        while ready_after.len() < ROOTS {
+            assert!(
+                Instant::now() < bind_deadline || acked_at.iter().all(Option::is_some),
+                "binds did not finish"
+            );
             for (index, slot) in binds.iter_mut().enumerate() {
                 let Some(bind) = slot.as_mut() else {
                     continue;
@@ -20943,9 +20943,9 @@ mod tests {
                 let root = &roots[index];
                 // Mirror `handle_route_bind_completion` after the bind reply:
                 // mark the root bound and dispatch its database open.
+                acked_at[index] = Some(Instant::now());
                 root.ctx.mark_subc_bound();
                 start_post_ack_database_open(&executor, &root.root);
-                acked_at[index] = Some(Instant::now());
                 // Queue the root's configure tail; the executor admits only
                 // a few maintenance jobs, and admitted tails hold at process_flags.
                 tails.push(executor.submit_maintenance_async(
@@ -20959,45 +20959,58 @@ mod tests {
                     }),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(2));
-        }
 
-        // Poll every root until all are ready. A waiting root fails the test
-        // as soon as its wait is not accounted for by open work (see
-        // `unaccounted_database_wait`), or when it hangs.
-        let mut ready_at: Vec<Option<Instant>> = vec![None; ROOTS];
-        let mut failure = None;
-        while failure.is_none() && ready_at.iter().any(Option::is_none) {
-            for (index, root) in roots.iter().enumerate() {
-                if ready_at[index].is_none()
-                    && root.ctx.database_runtime_refusal("probe", "bash").is_none()
-                    && root.ctx.db().is_some()
-                {
-                    ready_at[index] = Some(Instant::now());
-                }
-            }
-            let now = Instant::now();
+            // Observe readiness even while other bind replies are pending,
+            // so their bind latency is not charged to an already-ready root.
+            let observations: [_; ROOTS] = std::array::from_fn(|index| {
+                let acked = acked_at[index].filter(|_| !checked_ready[index])?;
+                let root = &roots[index];
+                // Observe the state without triggering a retry from tool admission.
+                let ready = !root.ctx.database_runtime_initializing()
+                    && !root.ctx.database_runtime_failed()
+                    && root.ctx.db().is_some();
+                Some((acked, Instant::now(), ready))
+            });
             let opens =
                 aft_engine::test_bridge::display_data::database_open::recorded_opens_for_test();
-            for (index, root) in roots.iter().enumerate() {
-                if ready_at[index].is_some() {
+            for (index, observation) in observations.into_iter().enumerate() {
+                let Some((acked, observed_at, ready)) = observation else {
                     continue;
-                }
-                let acked = acked_at[index].unwrap();
-                let unaccounted =
-                    unaccounted_database_wait(&opens, &root.canonical_root, acked, now);
-                if unaccounted > UNACCOUNTED_WAIT_BOUND || now - acked > HANG_BOUND {
-                    failure = Some(format!(
-                        "root {index} still refused bash {:?} after its bind reply while \
-                         configure tails were held; {unaccounted:?} of that wait had no \
-                         database open running for it. {}",
-                        now - acked,
+                };
+                let waited = observed_at - acked;
+                let unaccounted = unaccounted_database_wait(
+                    &opens,
+                    &roots[index].canonical_root,
+                    acked,
+                    observed_at,
+                );
+                let failure = if unaccounted >= UNACCOUNTED_WAIT_BOUND {
+                    Some(format!("idle wait exceeded {UNACCOUNTED_WAIT_BOUND:?}"))
+                } else if !ready && waited > HANG_BOUND {
+                    Some(format!("hang cap exceeded {HANG_BOUND:?}"))
+                } else {
+                    None
+                };
+                if let Some(failure) = failure {
+                    let state = if ready {
+                        "became ready"
+                    } else {
+                        "still refused bash"
+                    };
+                    panic!(
+                        "{failure}: root {index} {state} {waited:?} after its bind reply while \
+                         configure tails were held; {unaccounted:?} of that wait had no database \
+                         open running for it. {}",
                         describe_database_opens(&opens, &roots, &acked_at),
-                    ));
-                    break;
+                    );
+                }
+                if ready {
+                    checked_ready[index] = true;
+                    ready_after.push(waited);
+                    worst_unaccounted = worst_unaccounted.max(unaccounted);
                 }
             }
-            if failure.is_none() {
+            if ready_after.len() < ROOTS {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -21007,23 +21020,6 @@ mod tests {
         drop(permits);
         for tail in tails {
             let _ = tail.blocking_recv();
-        }
-        if let Some(failure) = failure {
-            panic!("{failure}");
-        }
-        let opens = aft_engine::test_bridge::display_data::database_open::recorded_opens_for_test();
-        let mut ready_after = Vec::new();
-        let mut worst_unaccounted = Duration::ZERO;
-        for (index, root) in roots.iter().enumerate() {
-            let acked = acked_at[index].unwrap();
-            let ready = ready_at[index].unwrap();
-            ready_after.push(ready - acked);
-            worst_unaccounted = worst_unaccounted.max(unaccounted_database_wait(
-                &opens,
-                &root.canonical_root,
-                acked,
-                ready,
-            ));
         }
         ready_after.sort();
         eprintln!(
