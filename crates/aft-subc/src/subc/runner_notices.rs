@@ -657,9 +657,12 @@ fn with_bash_restart_policy(
     address: &Address,
     scope_kind: Option<ScopeKind>,
 ) -> SendRequest {
-    // Broca's restart policy belongs to the send that starts the run. Only
-    // head and worker sessions opt in; reader presets cannot run or watch
-    // bash, so they never originate a task that sends completion or reminders.
+    // Broca resumes a run after its own restart only when the send that
+    // started the run asked for it, so a completion notice or reminder that
+    // starts a head or worker turn opts in, as prefrontal's head and worker
+    // sends do. Reader sessions (sidekicks, consult seats) can't run bash, so
+    // they never get these sends. Agent Runner has no such setting and ignores
+    // unknown runner_params keys, so nothing is added there.
     if address.module == "broca" && matches!(scope_kind, Some(ScopeKind::Head | ScopeKind::Worker))
     {
         request
