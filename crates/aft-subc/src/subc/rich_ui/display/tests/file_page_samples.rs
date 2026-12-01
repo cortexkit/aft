@@ -66,7 +66,10 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
                 publication.body["durationMs"] = json!(0);
                 "record"
             }
-            DisplayKind::Detail => "detail",
+            DisplayKind::Detail => {
+                normalize_failure_paths(&mut publication.body, root);
+                "detail"
+            }
             kind => panic!("{name}: unexpected publication kind {kind:?}"),
         };
         assert!(sample.get(field).is_none(), "{name}: duplicate {field}");
@@ -84,6 +87,28 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
     );
     sample["page"] = json!(tree.blocks.iter().map(component).collect::<Vec<_>>());
     sample
+}
+
+fn normalize_failure_paths(detail: &mut Value, root: &Path) {
+    let Some(failures) = detail
+        .get_mut("patchFailures")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for failure in failures {
+        // The native reason includes the resolved path. Normalize just the
+        // temporary fixture path, not the reason or text the handler reports.
+        let relative = failure["path"].as_str().unwrap();
+        let path = root.join(relative);
+        let canonical = path.canonicalize().unwrap();
+        let error = failure["error"]
+            .as_str()
+            .unwrap()
+            .replace(canonical.to_string_lossy().as_ref(), relative)
+            .replace(path.to_string_lossy().as_ref(), relative);
+        failure["error"] = json!(error);
+    }
 }
 
 fn component(node: &TreeNode) -> Value {
