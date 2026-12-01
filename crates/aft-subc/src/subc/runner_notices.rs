@@ -119,6 +119,7 @@ pub(super) fn can_send_held_completion(
             super::tool_provider::ledger_scope(stamp) == super::tool_provider::ledger_scope(scope)
         })
         && CONNECTION.get().is_some()
+        && super::registration::module_consumer_allowed()
         && scheduler().is_some()
         && task_notice_scope(Some(scope))
             .ok()

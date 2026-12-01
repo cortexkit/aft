@@ -13,6 +13,8 @@ pub(super) fn configure(command: &mut Command, root: &Path) -> Result<(), Harnes
     let dir = bash_ready_dir(root);
     std::fs::create_dir_all(&dir).map_err(harness_error)?;
     command.env("AFT_TEST_CONFORMANCE_BASH_WAIT_READY", dir);
+    command.env(subc_protocol::SUBC_MODULE_ID_ENV, "aft");
+    command.env("SUBC_LAUNCH_NONCE", "conformance-launch");
     Ok(())
 }
 

@@ -15,281 +15,290 @@ fn broca() -> Principal {
 
 #[test]
 fn held_release_after_runner_restart_uses_fresh_route() {
-    run_subc_bridge_test_with_dispatch(
-        "held-release-after-restart",
-        Duration::from_secs(90),
-        |mut input| async move {
-            let listener = input.listener.into_std().unwrap();
-            input.listener = TcpListener::from_std(listener.try_clone().unwrap()).unwrap();
-            let key = input.key.clone();
-            let daemon_id = input.daemon_id;
-            let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
-            let (notices, mut received) = mpsc::unbounded_channel();
-            let runner = tokio::spawn(serve_runner_notices(
-                TcpListener::from_std(listener).unwrap(),
-                key,
-                daemon_id,
-                notices,
-            ));
-            let root = daemon.root1.clone();
-            write_config(&root);
-            let stream = &mut daemon.stream;
-            bind_head(stream, &root, 1, SESSION, broca(), &YIELD_CONSUMER).await;
-            let mut inbox = Inbox::default();
-            wait_for_ledger(stream, &mut inbox, 1, 900).await;
-            let pid_path = root.join("held-release.pid");
-            let release = root.join("held-release.release");
-            let key = unique("held-release");
-            call(
+    run_claimed_release_test("held-release-after-restart", |mut input| async move {
+        let listener = input.listener.into_std().unwrap();
+        input.listener = TcpListener::from_std(listener.try_clone().unwrap()).unwrap();
+        let key = input.key.clone();
+        let daemon_id = input.daemon_id;
+        let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
+        let (notices, mut received) = mpsc::unbounded_channel();
+        let runner = tokio::spawn(serve_runner_notices(
+            TcpListener::from_std(listener).unwrap(),
+            key,
+            daemon_id,
+            notices,
+        ));
+        let root = daemon.root1.clone();
+        write_config(&root);
+        let stream = &mut daemon.stream;
+        bind_head(stream, &root, 1, SESSION, broca(), &YIELD_CONSUMER).await;
+        let mut inbox = Inbox::default();
+        wait_for_ledger(stream, &mut inbox, 1, 900).await;
+        let pid_path = root.join("held-release.pid");
+        let release = root.join("held-release.release");
+        let key = unique("held-release");
+        call(
                 stream, 1, 100, "bash", &key,
                 json!({"description":"Wait across a runner restart", "command":held_command(&pid_path, &release), "wait":true, "timeout":60000}),
             ).await;
-            let pid = read_pid(&pid_path).await;
-            yield_reason_until_accepted(stream, &mut inbox, 1, 200, &key, "runner_restart").await;
-            let held = answer(
-                &inbox
-                    .reply(stream, 1, 100, Duration::from_secs(5), "restart hold")
-                    .await,
-            );
-            assert_eq!(held["held"]["yielded"], true, "{held}");
-            let task = held["held"]["detail"]["task_id"]
-                .as_str()
-                .expect("held task ID");
-            bind_head(stream, &root, 2, SESSION, broca(), &RELEASE_CONSUMER).await;
+        let pid = read_pid(&pid_path).await;
+        yield_reason_until_accepted(stream, &mut inbox, 1, 200, &key, "runner_restart").await;
+        let held = answer(
+            &inbox
+                .reply(stream, 1, 100, Duration::from_secs(5), "restart hold")
+                .await,
+        );
+        assert_eq!(held["held"]["yielded"], true, "{held}");
+        let task = held["held"]["detail"]["task_id"]
+            .as_str()
+            .expect("held task ID");
+        bind_head(stream, &root, 2, SESSION, broca(), &RELEASE_CONSUMER).await;
 
-            let sent = Instant::now();
-            send_yield(stream, 2, 300, &key).await;
-            let release_answer = answer(
-                &inbox
-                    .reply(stream, 2, 300, Duration::from_secs(5), "held release")
-                    .await,
-            );
-            // Let the command exit even when the provider under test refused the release.
-            let still_running = alive(pid);
-            if release_answer != json!({"answer":"accepted"}) {
-                std::fs::write(&release, "").unwrap();
-            }
-            assert_eq!(release_answer, json!({"answer":"accepted"}));
-            let result = late_result(stream, &mut inbox, 2, &key).await;
-            assert!(sent.elapsed() < Duration::from_secs(5));
-            assert!(result.get("held").is_none(), "{result}");
-            let text = result["content"][0]["text"].as_str().unwrap();
-            assert!(
-                text.contains("Detached because a user message arrived."),
-                "{text}"
-            );
-            assert_eq!(handed_back_task(text), task);
-            assert!(
-                still_running && alive(pid),
-                "release must not stop the command"
-            );
-
-            // A held watch gives back its current state, not ownership of the
-            // task. Use the urgent reason on a different route from the watch.
-            let watch = unique("release-watch");
-            call(
-                stream,
-                2,
-                400,
-                "bash_watch",
-                &watch,
-                json!({"taskId":task,"timeoutMs":60000}),
-            )
-            .await;
-            yield_reason_until_accepted(stream, &mut inbox, 2, 500, &watch, "runner_restart").await;
-            let held_watch = answer(
-                &inbox
-                    .reply(stream, 2, 400, Duration::from_secs(5), "restart watch hold")
-                    .await,
-            );
-            assert_eq!(held_watch["held"]["yielded"], true, "{held_watch}");
-            bind_head(stream, &root, 3, SESSION, broca(), &RELEASE_CONSUMER).await;
-            send_yield_reason(stream, 3, 600, &watch, URGENT_NOTICE).await;
-            let answer = answer(
-                &inbox
-                    .reply(
-                        stream,
-                        3,
-                        600,
-                        Duration::from_secs(5),
-                        "urgent held watch release",
-                    )
-                    .await,
-            );
-            assert_eq!(answer, json!({"answer":"accepted"}));
-            let watch_result = late_result(stream, &mut inbox, 3, &watch).await;
-            assert!(watch_result.get("held").is_none(), "{watch_result}");
-            let watch_text = watch_result["content"][0]["text"].as_str().unwrap();
-            assert!(
-                watch_text.contains("still running") && watch_text.contains(task),
-                "{watch_text}"
-            );
-            assert!(alive(pid));
-            assert!(
-                received.try_recv().is_err(),
-                "completion before the command exited"
-            );
+        let sent = Instant::now();
+        send_yield(stream, 2, 300, &key).await;
+        let release_answer = answer(
+            &inbox
+                .reply(stream, 2, 300, Duration::from_secs(5), "held release")
+                .await,
+        );
+        // Let the command exit even when the provider under test refused the release.
+        let still_running = alive(pid);
+        if release_answer != json!({"answer":"accepted"}) {
             std::fs::write(&release, "").unwrap();
+        }
+        assert_eq!(release_answer, json!({"answer":"accepted"}));
+        let result = late_result(stream, &mut inbox, 2, &key).await;
+        assert!(sent.elapsed() < Duration::from_secs(5));
+        assert!(result.get("held").is_none(), "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Detached because a user message arrived."),
+            "{text}"
+        );
+        assert_eq!(handed_back_task(text), task);
+        assert!(
+            still_running && alive(pid),
+            "release must not stop the command"
+        );
 
-            let (session, notice) = tokio::time::timeout(Duration::from_secs(15), received.recv())
+        // A held watch gives back its current state, not ownership of the
+        // task. Use the urgent reason on a different route from the watch.
+        let watch = unique("release-watch");
+        call(
+            stream,
+            2,
+            400,
+            "bash_watch",
+            &watch,
+            json!({"taskId":task,"timeoutMs":60000}),
+        )
+        .await;
+        yield_reason_until_accepted(stream, &mut inbox, 2, 500, &watch, "runner_restart").await;
+        let held_watch = answer(
+            &inbox
+                .reply(stream, 2, 400, Duration::from_secs(5), "restart watch hold")
+                .await,
+        );
+        assert_eq!(held_watch["held"]["yielded"], true, "{held_watch}");
+        bind_head(stream, &root, 3, SESSION, broca(), &RELEASE_CONSUMER).await;
+        send_yield_reason(stream, 3, 600, &watch, URGENT_NOTICE).await;
+        let answer = answer(
+            &inbox
+                .reply(
+                    stream,
+                    3,
+                    600,
+                    Duration::from_secs(5),
+                    "urgent held watch release",
+                )
+                .await,
+        );
+        assert_eq!(answer, json!({"answer":"accepted"}));
+        let watch_result = late_result(stream, &mut inbox, 3, &watch).await;
+        assert!(watch_result.get("held").is_none(), "{watch_result}");
+        let watch_text = watch_result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            watch_text.contains("still running") && watch_text.contains(task),
+            "{watch_text}"
+        );
+        assert!(alive(pid));
+        assert!(
+            received.try_recv().is_err(),
+            "completion before the command exited"
+        );
+        std::fs::write(&release, "").unwrap();
+
+        let (session, notice) = tokio::time::timeout(Duration::from_secs(15), received.recv())
+            .await
+            .unwrap_or_else(|_| {
+                let metadata = daemon
+                    .executor
+                    .actor_context(&ProjectRootId::from_path(&root).unwrap())
+                    .and_then(|ctx| ctx.bash_background().notice_metadata(task));
+                panic!("completion notice timed out; task metadata: {metadata:?}");
+            })
+            .expect("runner notice channel closed");
+        assert_eq!(session, SESSION);
+        assert_eq!(notice["params"]["notice"], true, "{notice}");
+        assert!(
+            notice.to_string().contains(task) && notice.to_string().contains("released"),
+            "{notice}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), received.recv())
                 .await
-                .expect("completion notice timed out")
-                .expect("runner notice channel closed");
-            assert_eq!(session, SESSION);
-            assert_eq!(notice["params"]["notice"], true, "{notice}");
-            assert!(
-                notice.to_string().contains(task) && notice.to_string().contains("released"),
-                "{notice}"
-            );
-            assert!(
-                tokio::time::timeout(Duration::from_millis(500), received.recv())
-                    .await
-                    .is_err(),
-                "completion notice was repeated"
-            );
-            assert_eq!(
-                late_entries(stream, &mut inbox, 2, 700, &key).await.len(),
-                1
-            );
-            assert_eq!(
-                late_entries(stream, &mut inbox, 3, 701, &watch).await.len(),
-                1
-            );
-            runner.abort();
-            send_connection_goodbye(stream).await;
-        },
-        |_, _, _| {},
-        yield_dispatch,
-    );
+                .is_err(),
+            "completion notice was repeated"
+        );
+        assert_eq!(
+            late_entries(stream, &mut inbox, 2, 700, &key).await.len(),
+            1
+        );
+        assert_eq!(
+            late_entries(stream, &mut inbox, 3, 701, &watch).await.len(),
+            1
+        );
+        runner.abort();
+        send_connection_goodbye(stream).await;
+    });
 }
 
 #[test]
 fn held_release_requires_a_session_notice_address() {
-    run_subc_bridge_test_with_dispatch(
-        "held-release-no-session-notice",
-        Duration::from_secs(90),
-        |input| async move {
-            let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
-            let root = daemon.root1.clone();
-            write_config(&root);
-            let stream = &mut daemon.stream;
-            bind_head(
-                stream,
-                &root,
-                1,
-                SESSION,
-                Principal::Direct,
-                &YIELD_CONSUMER,
-            )
-            .await;
-            let mut inbox = Inbox::default();
-            wait_for_ledger(stream, &mut inbox, 1, 900).await;
-            let (key, release, pid) = hold_bash(stream, &mut inbox, &root, "no-notice").await;
-            bind_head(
-                stream,
-                &root,
-                2,
-                SESSION,
-                Principal::Direct,
-                &RELEASE_CONSUMER,
-            )
-            .await;
-            send_yield(stream, 2, 300, &key).await;
-            let refusal = answer(
-                &inbox
-                    .reply(
-                        stream,
-                        2,
-                        300,
-                        Duration::from_secs(5),
-                        "unaddressable held release",
-                    )
-                    .await,
-            );
-            assert_eq!(
-                refusal,
-                json!({"answer":"not_yieldable","reason":"no_session_notice"})
-            );
-            assert!(late_entries(stream, &mut inbox, 2, 301, &key)
-                .await
-                .is_empty());
-            assert!(alive(pid));
-            std::fs::write(&release, "").unwrap();
-            let real = late_result(stream, &mut inbox, 2, &key).await;
-            assert!(real["content"].to_string().contains("released"), "{real}");
-            send_connection_goodbye(stream).await;
-        },
-        |_, _, _| {},
-        yield_dispatch,
-    );
+    run_claimed_release_test("held-release-no-session-notice", |input| async move {
+        let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
+        let root = daemon.root1.clone();
+        write_config(&root);
+        let stream = &mut daemon.stream;
+        bind_head(
+            stream,
+            &root,
+            1,
+            SESSION,
+            Principal::Direct,
+            &YIELD_CONSUMER,
+        )
+        .await;
+        let mut inbox = Inbox::default();
+        wait_for_ledger(stream, &mut inbox, 1, 900).await;
+        let (key, release, pid) = hold_bash(stream, &mut inbox, &root, "no-notice").await;
+        bind_head(
+            stream,
+            &root,
+            2,
+            SESSION,
+            Principal::Direct,
+            &RELEASE_CONSUMER,
+        )
+        .await;
+        send_yield(stream, 2, 300, &key).await;
+        let refusal = answer(
+            &inbox
+                .reply(
+                    stream,
+                    2,
+                    300,
+                    Duration::from_secs(5),
+                    "unaddressable held release",
+                )
+                .await,
+        );
+        assert_eq!(
+            refusal,
+            json!({"answer":"not_yieldable","reason":"no_session_notice"})
+        );
+        assert!(late_entries(stream, &mut inbox, 2, 301, &key)
+            .await
+            .is_empty());
+        assert!(alive(pid));
+        std::fs::write(&release, "").unwrap();
+        let real = late_result(stream, &mut inbox, 2, &key).await;
+        assert!(real["content"].to_string().contains("released"), "{real}");
+        send_connection_goodbye(stream).await;
+    });
 }
 
 #[test]
 fn held_release_and_completion_have_one_terminal_result() {
-    run_subc_bridge_test_with_dispatch(
-        "held-release-completion-race",
-        Duration::from_secs(90),
-        |input| async move {
-            let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
-            let root = daemon.root1.clone();
-            write_config(&root);
-            let stream = &mut daemon.stream;
-            bind_head(stream, &root, 1, SESSION, broca(), &YIELD_CONSUMER).await;
-            bind_head(stream, &root, 2, SESSION, broca(), &RELEASE_CONSUMER).await;
-            let mut inbox = Inbox::default();
-            wait_for_ledger(stream, &mut inbox, 1, 900).await;
-            for settled_first in [true, false] {
-                let name = if settled_first {
-                    "settled-first"
-                } else {
-                    "release-race"
-                };
-                let (key, release, _) = hold_bash(stream, &mut inbox, &root, name).await;
-                std::fs::write(&release, "").unwrap();
-                let before = if settled_first {
-                    Some(late_result(stream, &mut inbox, 2, &key).await)
-                } else {
-                    None
-                };
-                send_yield(stream, 2, 300, &key).await;
-                let yielded = answer(
-                    &inbox
-                        .reply(stream, 2, 300, Duration::from_secs(5), name)
-                        .await,
+    run_claimed_release_test("held-release-completion-race", |input| async move {
+        let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
+        let root = daemon.root1.clone();
+        write_config(&root);
+        let stream = &mut daemon.stream;
+        bind_head(stream, &root, 1, SESSION, broca(), &YIELD_CONSUMER).await;
+        bind_head(stream, &root, 2, SESSION, broca(), &RELEASE_CONSUMER).await;
+        let mut inbox = Inbox::default();
+        wait_for_ledger(stream, &mut inbox, 1, 900).await;
+        for settled_first in [true, false] {
+            let name = if settled_first {
+                "settled-first"
+            } else {
+                "release-race"
+            };
+            let (key, release, _) = hold_bash(stream, &mut inbox, &root, name).await;
+            std::fs::write(&release, "").unwrap();
+            let before = if settled_first {
+                Some(late_result(stream, &mut inbox, 2, &key).await)
+            } else {
+                None
+            };
+            send_yield(stream, 2, 300, &key).await;
+            let yielded = answer(
+                &inbox
+                    .reply(stream, 2, 300, Duration::from_secs(5), name)
+                    .await,
+            );
+            let result = late_result(stream, &mut inbox, 2, &key).await;
+            if yielded["answer"] == "accepted" {
+                assert!(!settled_first, "release replaced a committed result");
+                assert!(result["content"]
+                    .to_string()
+                    .contains("Detached because a user message arrived."));
+            } else {
+                assert_eq!(yielded, json!({"answer":"unknown_call"}));
+                assert!(
+                    result["content"].to_string().contains("released"),
+                    "{result}"
                 );
-                let result = late_result(stream, &mut inbox, 2, &key).await;
-                if yielded["answer"] == "accepted" {
-                    assert!(!settled_first, "release replaced a committed result");
-                    assert!(result["content"]
-                        .to_string()
-                        .contains("Detached because a user message arrived."));
-                } else {
-                    assert_eq!(yielded, json!({"answer":"unknown_call"}));
-                    assert!(
-                        result["content"].to_string().contains("released"),
-                        "{result}"
-                    );
-                }
-                if let Some(before) = before {
-                    assert_eq!(result, before);
-                }
-                send_yield(stream, 2, 302, &key).await;
-                assert_eq!(
-                    answer(
-                        &inbox
-                            .reply(stream, 2, 302, Duration::from_secs(5), "repeat release")
-                            .await
-                    ),
-                    json!({"answer":"unknown_call"})
-                );
-                let entries = late_entries(stream, &mut inbox, 2, 303, &key).await;
-                assert_eq!(entries.len(), 1);
-                assert_eq!(entries[0]["result"], result);
             }
-            send_connection_goodbye(stream).await;
-        },
+            if let Some(before) = before {
+                assert_eq!(result, before);
+            }
+            send_yield(stream, 2, 302, &key).await;
+            assert_eq!(
+                answer(
+                    &inbox
+                        .reply(stream, 2, 302, Duration::from_secs(5), "repeat release")
+                        .await
+                ),
+                json!({"answer":"unknown_call"})
+            );
+            let entries = late_entries(stream, &mut inbox, 2, 303, &key).await;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["result"], result);
+        }
+        send_connection_goodbye(stream).await;
+    });
+}
+
+fn run_claimed_release_test<F, Fut>(name: &'static str, driver: F)
+where
+    F: FnOnce(FakeDaemonInput) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    run_subc_bridge_test_inner(
+        name,
+        Duration::from_secs(90),
+        fleet_consumer_env,
+        driver,
         |_, _, _| {},
+        true,
+        None,
         yield_dispatch,
+        bridge_executor_config(),
+        false,
+        None,
+        None,
     );
 }
 
@@ -380,6 +389,10 @@ async fn serve_runner_notices(
                 crate::subc_fake::serve_without_modules(stream, open).await;
                 return;
             }
+            assert_eq!(
+                open_body["consumer_identity"],
+                json!({"module_id":"aft", "launch_nonce":"test-launch-nonce"})
+            );
             let session = open_body["identity"]["session"]
                 .as_str()
                 .unwrap()
