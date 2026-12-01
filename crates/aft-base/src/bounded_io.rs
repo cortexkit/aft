@@ -102,6 +102,8 @@ struct Probe {
 #[derive(Default)]
 struct ProbeActivity {
     path: Option<PathBuf>,
+    #[cfg(unix)]
+    floor_check: Option<PathBuf>,
     progress: Option<Instant>,
     walking: bool,
     cancelled: Option<Arc<AtomicBool>>,
@@ -1228,6 +1230,33 @@ pub(crate) fn reading_path(path: &Path) -> impl Drop {
     }))
 }
 
+#[cfg(unix)]
+pub(crate) fn checking_opened_floor(path: &Path) -> impl Drop {
+    struct FloorCheck(Option<(Arc<Probe>, Option<PathBuf>)>);
+    impl Drop for FloorCheck {
+        fn drop(&mut self) {
+            if let Some((probe, previous)) = self.0.take() {
+                probe
+                    .activity
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .floor_check = previous;
+            }
+        }
+    }
+    FloorCheck(ACTIVE_PROBE.with(|probe| {
+        probe.borrow().as_ref().map(|probe| {
+            let previous = probe
+                .activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .floor_check
+                .replace(path.to_path_buf());
+            (Arc::clone(probe), previous)
+        })
+    }))
+}
+
 pub fn walk_path(path: &Path) -> bool {
     let keep_going = ACTIVE_PROBE.with(|probe| {
         if let Some(probe) = probe.borrow().as_ref() {
@@ -1797,11 +1826,18 @@ fn run_with_timeout<T: Send + 'static>(
                 let blocked_path = activity.path.clone().unwrap_or_else(|| path.to_path_buf());
                 let walk_deadline = activity.walking
                     && request_deadline.is_some_and(|deadline| deadline <= stalled_at);
-                drop(activity);
                 if Instant::now() < at {
                     wait_until = at;
                     continue;
                 }
+                // A helper can miss the time reserved to send its own floor
+                // refusal if it is descheduled or still waiting on the index.
+                // Report that refusal without marking the request's I/O blocked.
+                #[cfg(unix)]
+                if let Some(path) = &activity.floor_check {
+                    return Err(crate::opened_floor::refusal(path, None));
+                }
+                drop(activity);
                 if walk_deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
