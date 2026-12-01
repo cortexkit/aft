@@ -1,5 +1,6 @@
 use super::*;
 
+#[path = "held_release/ordering.rs"]
 mod ordering;
 
 const RELEASE_CONSUMER: [&str; 4] = [

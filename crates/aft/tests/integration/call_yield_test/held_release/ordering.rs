@@ -217,7 +217,10 @@ fn completion_inside_the_release_commit_window_notifies_once() {
             count += 1;
         }
         assert_eq!(count, 1, "the session must get exactly one notice");
-        assert_eq!(late_entries(stream, &mut inbox, 2, 302, &key).await.len(), 1);
+        assert_eq!(
+            late_entries(stream, &mut inbox, 2, 302, &key).await.len(),
+            1
+        );
         runner.abort();
         send_connection_goodbye(stream).await;
     });
@@ -253,7 +256,13 @@ fn held_release_after_a_withdrawal_is_unknown_call() {
         assert_eq!(
             answer(
                 &inbox
-                    .reply(stream, 2, 301, Duration::from_secs(5), "release after withdraw")
+                    .reply(
+                        stream,
+                        2,
+                        301,
+                        Duration::from_secs(5),
+                        "release after withdraw"
+                    )
                     .await
             ),
             json!({"answer":"unknown_call"})
@@ -266,7 +275,10 @@ fn held_release_after_a_withdrawal_is_unknown_call() {
                 .contains("Detached because a user message arrived."),
             "a withdrawn call must not be released: {result}"
         );
-        assert_eq!(late_entries(stream, &mut inbox, 2, 302, &key).await.len(), 1);
+        assert_eq!(
+            late_entries(stream, &mut inbox, 2, 302, &key).await.len(),
+            1
+        );
         send_connection_goodbye(stream).await;
     });
 }
@@ -292,7 +304,13 @@ fn held_release_under_another_carrier_is_unknown_call() {
         assert_eq!(
             answer(
                 &inbox
-                    .reply(stream, 3, 300, Duration::from_secs(5), "cross-carrier release")
+                    .reply(
+                        stream,
+                        3,
+                        300,
+                        Duration::from_secs(5),
+                        "cross-carrier release"
+                    )
                     .await
             ),
             json!({"answer":"unknown_call"})
@@ -307,13 +325,22 @@ fn held_release_under_another_carrier_is_unknown_call() {
         assert_eq!(
             answer(
                 &inbox
-                    .reply(stream, 2, 302, Duration::from_secs(5), "own carrier release")
+                    .reply(
+                        stream,
+                        2,
+                        302,
+                        Duration::from_secs(5),
+                        "own carrier release"
+                    )
                     .await
             ),
             json!({"answer":"accepted"})
         );
         std::fs::write(&release, "").unwrap();
-        assert_eq!(late_entries(stream, &mut inbox, 2, 303, &key).await.len(), 1);
+        assert_eq!(
+            late_entries(stream, &mut inbox, 2, 303, &key).await.len(),
+            1
+        );
         send_connection_goodbye(stream).await;
     });
 }
