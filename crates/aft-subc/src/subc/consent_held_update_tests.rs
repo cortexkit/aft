@@ -334,10 +334,24 @@ async fn classic_runner_consent_completion_is_slim_after_writer_projection() {
 
 #[tokio::test]
 async fn plain_consent_held_reply_closes_keepalive_before_approved_rerun() {
+    struct RerunStep {
+        ready: oneshot::Sender<()>,
+        report: std::sync::mpsc::Receiver<()>,
+    }
+    static RERUN_STEP: StdMutex<Option<RerunStep>> = StdMutex::new(None);
     static REPORTED_RERUNS: AtomicU64 = AtomicU64::new(0);
     fn progressing_read(request: RawRequest, ctx: &AppContext) -> Response {
         let response = read_dispatch(request, ctx);
         if response.success {
+            let step = RERUN_STEP
+                .lock()
+                .unwrap()
+                .take()
+                .expect("approved rerun step");
+            step.ready.send(()).expect("test is waiting for the rerun");
+            step.report
+                .recv_timeout(Duration::from_secs(10))
+                .expect("test releases the progress report");
             crate::tool_progress::report();
             REPORTED_RERUNS.fetch_add(1, Ordering::SeqCst);
         }
@@ -362,8 +376,18 @@ async fn plain_consent_held_reply_closes_keepalive_before_approved_rerun() {
             held(&mut replies).await;
         }
         let request = controlled.request(0).await;
-        clock.now.store(60_000, Ordering::SeqCst);
+        let (ready, rerun_ready) = oneshot::channel();
+        let (report_now, report) = std::sync::mpsc::channel();
+        *RERUN_STEP.lock().unwrap() = Some(RerunStep { ready, report });
         controlled.answer(&request, "allow_once");
+        tokio::time::timeout(Duration::from_secs(10), rerun_ready)
+            .await
+            .expect("approved read reaches the progress step")
+            .expect("approved read signals readiness");
+        // The consent task on this runtime has now published the rerun's active
+        // token. Reporting from the worker before that can miss the keepalive.
+        clock.now.store(60_000, Ordering::SeqCst);
+        report_now.send(()).unwrap();
 
         if held_reply {
             let result = late(&f, &caller, clock.corr).await;
