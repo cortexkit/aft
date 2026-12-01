@@ -409,3 +409,132 @@ fn side_copies_report_unavailable_when_a_confirmed_family_cannot_open() {
     );
     assert!(f.live_side().is_none());
 }
+
+fn read_deny_graph(root: &Path) -> (PathBuf, PathBuf) {
+    let public = root.join("src/public.rs");
+    let private = root.join("src/private.rs");
+    std::fs::write(
+        root.join(SOURCE),
+        "mod private;\nmod public;\nfn main() { public::entry(1); public::visible_caller(2); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &public,
+        "pub fn callee(value: u32) -> u32 { let copied = value; copied }\n\
+         pub fn entry(value: u32) -> u32 { crate::private::denied_hop(value) }\n\
+         pub fn visible_caller(value: u32) -> u32 { callee(value) }\n\
+         pub fn goal(value: u32) -> u32 { value }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &private,
+        "pub fn denied_hop(value: u32) -> u32 {\n\
+         let copied = crate::public::callee(value);\n\
+         crate::public::goal(copied)\n}\n",
+    )
+    .unwrap();
+    (public, private)
+}
+
+fn read_deny_queries(ctx: &AppContext, public: &Path) -> Vec<(&'static str, Response)> {
+    let queries = [
+        (
+            "callers",
+            super::callers::handle_callers as fn(&RawRequest, &AppContext) -> Response,
+            json!({"file":public,"symbol":"callee","depth":4}),
+        ),
+        (
+            "call_tree",
+            super::call_tree::handle_call_tree,
+            json!({"file":public,"symbol":"entry"}),
+        ),
+        (
+            "impact",
+            super::impact::handle_impact,
+            json!({"file":public,"symbol":"callee"}),
+        ),
+        (
+            "trace_to",
+            super::trace_to::handle_trace_to,
+            json!({"file":public,"symbol":"callee"}),
+        ),
+        (
+            "trace_to_symbol",
+            super::trace_to_symbol::handle_trace_to_symbol,
+            json!({"file":public,"symbol":"entry","toSymbol":"goal"}),
+        ),
+        (
+            "trace_data",
+            super::trace_data::handle_trace_data,
+            json!({"file":public,"symbol":"entry","expression":"value"}),
+        ),
+    ];
+    queries
+        .into_iter()
+        .map(|(op, handle, params)| (op, settled(|| handle(&request(op, params.clone()), ctx))))
+        .collect()
+}
+
+fn leaked_private(op: &str, response: &Response) -> bool {
+    assert!(response.success, "{op}: {response:?}");
+    let output = response.data.to_string();
+    output.contains("private.rs") || output.contains("denied_hop")
+}
+
+#[test]
+#[ignore = "session-root callgraph read-deny regression; run explicitly to reproduce"]
+fn session_callgraph_read_deny_excludes_members_and_paths() {
+    let f = Fixture::new();
+    let (public, private) = read_deny_graph(&f.main);
+    let ctx = f.context();
+    ctx.update_config(|config| config.sandbox.read_deny.push(private.clone()));
+    assert_eq!(callers(&ctx, &private).data["code"], "denied_floor");
+
+    let mut leaks = Vec::new();
+    for (op, response) in read_deny_queries(&ctx, &public) {
+        if leaked_private(op, &response) {
+            leaks.push(op);
+        }
+    }
+    if ctx
+        .data_checkout()
+        .unwrap()
+        .view()
+        .unwrap()
+        .callgraph_has_file("src/private.rs")
+    {
+        leaks.push("graph membership");
+    }
+    assert!(
+        leaks.is_empty(),
+        "read_deny did not exclude the fixture's private file from {leaks:?}"
+    );
+}
+
+#[test]
+fn side_copy_callgraph_read_deny_filters_cached_results_and_marks_partial() {
+    let f = Fixture::new();
+    let (public, private) = read_deny_graph(&f.side);
+    let ctx = f.context();
+    assert!(leaked_private(
+        "callers",
+        &settled(|| callers(&ctx, &public))
+    ));
+    ctx.update_config(|config| config.sandbox.read_deny.push(private.clone()));
+    assert_eq!(callers(&ctx, &private).data["code"], "denied_floor");
+
+    let mut leaks = Vec::new();
+    let mut undisclosed = Vec::new();
+    for (op, response) in read_deny_queries(&ctx, &public) {
+        if leaked_private(op, &response) {
+            leaks.push(op);
+        }
+        if response.data["complete"] != false {
+            undisclosed.push(op);
+        }
+    }
+    assert!(
+        leaks.is_empty() && undisclosed.is_empty(),
+        "leaks: {leaks:?}; missing partial disclosure: {undisclosed:?}"
+    );
+}
