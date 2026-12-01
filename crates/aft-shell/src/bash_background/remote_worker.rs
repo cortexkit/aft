@@ -317,6 +317,21 @@ pub(super) fn run(
         // original stream beat. Keep its runtime alive until the RPC finishes.
         task.remote_launch_ready.store(true, Ordering::Release);
         if let (Ok(rt), Some(cancel)) = (&runtime, cancel) {
+            #[cfg(test)]
+            if let Some(root) = task
+                .state
+                .lock()
+                .ok()
+                .and_then(|state| state.metadata.project_root.clone())
+            {
+                rt.block_on(seams::draining_gate(
+                    &root,
+                    seams::DrainingGate::PlatformCancelBeforeDrain,
+                ));
+                if seams::stop_draining_worker(&root) {
+                    return;
+                }
+            }
             let _ = rt.block_on(cancel);
         }
     };

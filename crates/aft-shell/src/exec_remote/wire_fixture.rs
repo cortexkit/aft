@@ -277,6 +277,7 @@ pub enum Script {
     },
     /// Omit the platform on acceptance; publish terminal proof only on attach after cancel.
     WindowsCancelTerminal(Option<fn() -> TerminalRecord>),
+    WindowsCancelRetryAcks,
     WindowsCancelGatedAttach(fn() -> TerminalRecord),
     /// Send the terminal on the run stream but hold the cancel reply open.
     WindowsCancelOriginal {
@@ -436,6 +437,7 @@ pub(super) async fn daemon_with_route_restart(
 
     let server = tokio::spawn(async move {
         let mut runs = 0;
+        let mut retry_cancels = 0;
         let mut attaches = 0;
         let mut submission: Option<Value> = None;
         for _ in 0..clients {
@@ -965,7 +967,7 @@ pub(super) async fn daemon_with_route_restart(
                                     Script::Expired => Outcome::HistoryExpired,
                                     Script::QueueWaitOwner { .. } => Outcome::RefusedBeforeStart { reason: RefusalReason::QueueWaitExceeded },
                                     Script::Windows { code: Some(code), .. } => Outcome::WindowsExit { code },
-                                    Script::Windows { code: None, .. } => Outcome::OutcomeUnknown,
+                                    Script::Windows { code: None, .. } | Script::WindowsCancelRetryAcks => Outcome::OutcomeUnknown,
                                     _ => Outcome::Exit { code: 0 },
                                 }};
                             if matches!(script, Script::Cancel | Script::CancelTerminal { .. } | Script::CancelRefused | Script::Continuous | Script::GappedCancel | Script::Staged { .. } | Script::GatedStages { .. } | Script::DetachSafeStages { .. } | Script::Started | Script::RestartRunning { .. } | Script::GatedAcceptance | Script::GatedAcceptanceThenExit | Script::GatedAcceptanceThenRefused | Script::GatedPreStartRefusal { .. } | Script::GatedAdmission { .. } | Script::DrainingGatedAcceptance) && !attaching && !draining { /* held-open run stream */ }
@@ -1060,7 +1062,21 @@ pub(super) async fn daemon_with_route_restart(
                             }
                             cancelled = true;
                             stop.store(true,std::sync::atomic::Ordering::SeqCst);
-                             if !matches!(script, Script::WindowsCancelOriginal { .. }) {
+                             if matches!(script, Script::WindowsCancelRetryAcks) {
+                                 retry_cancels += 1;
+                                 let job = if retry_cancels < 3 { Uuid::nil() } else { id() };
+                                 let receipt = reply(FrameType::Response, serde_json::to_value(CancelReply::new(job)).unwrap());
+                                 if retry_cancels < 3 {
+                                     replies.push(receipt);
+                                 } else {
+                                     let gate = server_completion_gate.clone();
+                                     let writer = writer.clone();
+                                     producers.push(tokio::spawn(async move {
+                                         gate.notified().await;
+                                         let _ = subc_transport::write_frame(&mut *writer.lock().await, &receipt).await;
+                                     }));
+                                 }
+                             } else if !matches!(script, Script::WindowsCancelOriginal { .. }) {
                                  replies.push(reply(FrameType::Response, serde_json::to_value(CancelReply::new(id())).unwrap()));
                              }
                         },

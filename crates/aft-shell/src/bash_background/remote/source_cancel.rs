@@ -175,11 +175,24 @@ impl BgTaskRegistry {
                 // of which subscription supplies the result.
                 let cancel_client = client.clone();
                 let job_id = point.job_id;
+                #[cfg(test)]
+                let cancel_root = task
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|state| state.metadata.project_root.clone());
                 *platform_cancel = Some(tokio::spawn(async move {
-                    let _ = tokio::time::timeout(
-                        REMOTE_PLACEMENT_CANCEL_ACK_WAIT,
-                        cancel_client.cancel_job(job_id),
-                    )
+                    let _ = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, async {
+                        #[cfg(test)]
+                        if let Some(root) = cancel_root.as_deref() {
+                            seams::draining_gate(
+                                root,
+                                seams::DrainingGate::PlatformCancelBeforeWrite,
+                            )
+                            .await;
+                        }
+                        cancel_client.cancel_job(job_id).await
+                    })
                     .await;
                 }));
                 let cancel_and_attach = async {
