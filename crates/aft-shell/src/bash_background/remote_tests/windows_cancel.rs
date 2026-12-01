@@ -150,6 +150,71 @@ async fn runon_windows_process_outcome_contradicts_no_start() {
 }
 
 #[tokio::test]
+async fn runon_windows_unknown_outcome_does_not_prove_no_start() {
+    assert_unacknowledged_platform_cancel(
+        Some(|| TerminalRecord::new(id(), Outcome::OutcomeUnknown, 0, 0, 0).with_ran(Ran::None)),
+        BgTaskStatus::FateUnknown,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runon_windows_expired_history_does_not_prove_no_start() {
+    assert_unacknowledged_platform_cancel(
+        Some(|| TerminalRecord::new(id(), Outcome::HistoryExpired, 0, 0, 0).with_ran(Ran::None)),
+        BgTaskStatus::FateUnknown,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runon_windows_unrecognized_outcome_does_not_prove_no_start() {
+    assert_unacknowledged_platform_cancel(
+        Some(|| {
+            TerminalRecord::new(
+                id(),
+                Outcome::Unknown {
+                    kind: "future_exit".into(),
+                },
+                0,
+                0,
+                0,
+            )
+            .with_ran(Ran::None)
+        }),
+        BgTaskStatus::FateUnknown,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runon_windows_process_kill_contradicts_no_start() {
+    assert_unacknowledged_platform_cancel(
+        Some(|| cancelled().with_killed(Killed::Cancel)),
+        BgTaskStatus::FateUnknown,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runon_windows_last_sequence_contradicts_no_start() {
+    assert_unacknowledged_platform_cancel(
+        Some(|| {
+            let mut record = cancelled();
+            record.last_seq = Some(3);
+            record
+        }),
+        BgTaskStatus::FateUnknown,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn runon_windows_cancel_without_terminal_stays_unknown() {
     assert_unacknowledged_platform_cancel(None, BgTaskStatus::FateUnknown, false).await;
 }
