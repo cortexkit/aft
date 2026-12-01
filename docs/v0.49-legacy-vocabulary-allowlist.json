@@ -1108,6 +1108,17 @@
     },
     {
       "path": "crates/aft-tools/src/subc_format.rs",
+      "line": 654,
+      "column": 35,
+      "token": "filePath",
+      "text": ".or_else(|| file.get(\"filePath\"))",
+      "location": "line 654, column 35",
+      "ordinal": 2,
+      "class": "internal-compatibility",
+      "reason": "The patch formatter reads its internal file metadata; this is not an agent argument."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_format.rs",
       "line": 757,
       "column": 29,
       "token": "filePath",
@@ -1116,6 +1127,50 @@
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_format.rs",
+      "line": 1736,
+      "column": 19,
+      "token": "filePath",
+      "text": "{\"filePath\": \"/project/b.ts\", \"relativePath\": \"b.ts\", \"type\": \"delete\"},",
+      "location": "line 1736, column 19",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The fixture models internal patch file metadata, not agent-facing vocabulary."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_format.rs",
+      "line": 1737,
+      "column": 19,
+      "token": "filePath",
+      "text": "{\"filePath\": \"/project/a.ts\", \"relativePath\": \"a.ts\", \"type\": \"update\"}",
+      "location": "line 1737, column 19",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The fixture models internal patch file metadata, not agent-facing vocabulary."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_format.rs",
+      "line": 1775,
+      "column": 19,
+      "token": "filePath",
+      "text": "{\"filePath\": \"/project/first.ts\", \"relativePath\": \"first.ts\"},",
+      "location": "line 1775, column 19",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The fixture models internal patch file metadata, not agent-facing vocabulary."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_format.rs",
+      "line": 1776,
+      "column": 19,
+      "token": "filePath",
+      "text": "{\"filePath\": \"/project/second.ts\", \"relativePath\": \"second.ts\"}",
+      "location": "line 1776, column 19",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The fixture models internal patch file metadata, not agent-facing vocabulary."
     },
     {
       "path": "crates/aft-tools/src/subc_format.rs",

@@ -1331,14 +1331,19 @@ fn patch_diagnostics(
             final_writes.insert(hunk.display_path.as_path(), hunk.after.as_str());
         }
     }
+    let final_writes: Vec<_> = final_writes.into_iter().collect();
     let file_count = final_writes.len();
+    let ready = file_count <= 1 || ctx.lsp_prime_patch_diagnostics(&final_writes, deadline);
     let mut combined = None;
     for (path, content) in final_writes {
-        let file = ctx.lsp_notify_and_collect_diagnostics(
-            path,
-            content,
-            deadline.saturating_duration_since(Instant::now()),
-        );
+        // If the initial sync did not finish, keep using the existing
+        // fire-and-forget path without returning diagnostics for half the patch.
+        let remaining = if ready {
+            deadline.saturating_duration_since(Instant::now())
+        } else {
+            Duration::ZERO
+        };
+        let file = ctx.lsp_notify_and_collect_diagnostics(path, content, remaining);
         let all: &mut PostEditWaitOutcome = combined.get_or_insert_with(Default::default);
         all.diagnostics.extend(file.diagnostics);
         all.server_selection_pending |= file.server_selection_pending;
