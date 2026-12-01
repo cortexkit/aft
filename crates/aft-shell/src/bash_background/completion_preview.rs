@@ -2,6 +2,37 @@ use super::*;
 use crate::log_redact::aft_redactor;
 use std::borrow::Cow;
 
+#[cfg(unix)]
+pub(super) const RAN_REMOTELY_NOTE: &str = "ran remotely on ck-motor";
+#[cfg(unix)]
+pub(super) const NEVER_STARTED_NOTE: &str = "command never started on ck-motor";
+
+#[cfg(unix)]
+pub(super) fn windows_pause_never_started(metadata: &PersistedTask) -> bool {
+    metadata.status == BgTaskStatus::Killed
+        && metadata.status_reason.as_deref() == Some(OWNER_PAUSED_REASON)
+        && metadata.remote.as_ref().is_some_and(|job| {
+            job.accepted
+                && !remote::platform_acknowledged(job)
+                && job
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|record| record.ran == Some(crate::exec_remote::types::Ran::None))
+        })
+}
+
+#[cfg(unix)]
+pub(super) fn correct_no_start_heading(preview: &mut String) {
+    // Replace only the generated execution heading, preserving the rest of the
+    // already-rendered and masked preview.
+    if let Some((start, _)) = preview
+        .match_indices(RAN_REMOTELY_NOTE)
+        .find(|(offset, _)| *offset == 0 || preview.as_bytes()[*offset - 1] == b'\n')
+    {
+        preview.replace_range(start..start + RAN_REMOTELY_NOTE.len(), NEVER_STARTED_NOTE);
+    }
+}
+
 pub(super) fn rendered_execution_note(metadata: &PersistedTask) -> Option<String> {
     let warning = metadata
         .remote
@@ -299,6 +330,16 @@ impl BgTaskRegistry {
                 return saved.clone();
             }
         }
+        // An owner pause may have rendered this preview before the build server
+        // confirmed the command never started.
+        #[cfg(unix)]
+        let preview = {
+            let mut preview = preview;
+            if windows_pause_never_started(&state.metadata) {
+                correct_no_start_heading(&mut preview.output_preview);
+            }
+            preview
+        };
         state.metadata.completion_preview = Some(preview.clone());
         if let Err(error) = self.persist_task_locked(&task, &state.metadata, &mut db) {
             crate::slog_warn!("failed to persist masked completion preview for {task_id}: {error}");

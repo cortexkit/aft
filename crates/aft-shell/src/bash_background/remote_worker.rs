@@ -1,5 +1,39 @@
 use super::*;
 
+/// Only an offline remote job is safe to repeat without checking outside effects.
+/// Local fallback has its own warnings and never uses this advice.
+///
+/// The runner has no operation an agent can call to fetch a job AFT stopped
+/// following, so the advice names the job and how to stop it or wait for its
+/// run timeout before rerunning.
+pub(super) fn remote_unknown_outcome(
+    job_id: Option<Uuid>,
+    granted_network: bool,
+    run_timeout_ms: Option<u64>,
+) -> String {
+    let mut text = "remote outcome unknown".to_owned();
+    if let Some(job_id) = job_id {
+        text.push_str(&format!(" (job {job_id})"));
+    }
+    if granted_network {
+        text.push_str("; the job may have had outside effects through outbound network access, so check before rerunning");
+    } else {
+        text.push_str(
+            "; the remote job could not affect this machine or the network, so rerunning is safe",
+        );
+    }
+    if let Some(job_id) = job_id {
+        let limit = run_timeout_ms.map_or_else(
+            || "until it ends".to_owned(),
+            |ms| format!("for up to its run timeout of {}", retry_duration(ms)),
+        );
+        text.push_str(&format!(
+            "; job {job_id} may still be running on {RUNNER_ID} and holding this workspace {limit}, and AFT can no longer fetch its result: a rerun in this workspace waits behind it and can be refused with queue_wait_exceeded, so wait for it to end or cancel it with bash_kill, then rerun"
+        ));
+    }
+    text
+}
+
 pub(super) async fn prepare_worktree_inputs(
     client: &ExecRemoteClient,
     request: &mut RunRequest,
@@ -108,18 +142,75 @@ pub(super) async fn run_diagnosed(
 
 pub(super) enum RemoteFinish {
     Runner(Verdict),
+    NeverStarted(TerminalRecord),
+    PlatformMismatch { job_id: Uuid, cancel_owed: bool },
     AdmissionExpired,
     AdmissionUnconfirmed,
     KillUnconfirmed(source_cancel::KillDeadline),
+}
+
+pub(super) struct RemoteTaskOutcome {
+    pub(super) status: BgTaskStatus,
+    pub(super) code: Option<i64>,
+    pub(super) reason: Option<String>,
+    pub(super) late_proof: bool,
+    pub(super) settled_owner_pause: bool,
 }
 
 impl RemoteFinish {
     pub(super) fn outcome(
         self,
         error: Option<String>,
-    ) -> (BgTaskStatus, Option<i64>, Option<String>) {
-        match self {
+        metadata: &mut PersistedTask,
+    ) -> Option<RemoteTaskOutcome> {
+        // Pausing the task's scope can already have ended the task locally.
+        // Save runner proof and settle the owed cancel without publishing
+        // another completion or replacing the pause reason.
+        let settled_owner_pause = matches!(&self, Self::NeverStarted(_))
+            && metadata.status_reason.as_deref() == Some(super::super::OWNER_PAUSED_REASON);
+        let late_proof = metadata.is_terminal()
+            && (settled_owner_pause
+                || (terminal_proof::awaiting_proof(metadata)
+                    && terminal_proof::saved_proof(metadata).is_some()));
+        if metadata.is_terminal() && !late_proof {
+            return None;
+        }
+        let (mut status, code, reason) = match self {
             Self::Runner(verdict) => terminal_outcome(verdict, error),
+            Self::PlatformMismatch {
+                job_id,
+                cancel_owed,
+            } => {
+                let remote = metadata.remote.as_mut()?;
+                if remote.job_id != Some(job_id) {
+                    return None;
+                }
+                if cancel_owed {
+                    // This debt lives only in the task record. If AFT crashes
+                    // before saving it, or the project is never reopened, the
+                    // build job stops at the runner's own time limit.
+                    remote.cancel_requested = true;
+                    remote.cancel_pending = true;
+                }
+                terminal_outcome(Verdict::OutcomeUnknown, error)
+            }
+            Self::NeverStarted(record) => {
+                let cancelled = matches!(record.outcome, Outcome::Cancelled);
+                if let Some(remote) = metadata.remote.as_mut() {
+                    // Retain the no-start proof, not details about a run on an
+                    // unverified platform (such as pipeline statuses).
+                    remote.terminal = Some(
+                        TerminalRecord::new(record.job_id, record.outcome, 0, 0, 0)
+                            .with_ran(Ran::None),
+                    );
+                    remote.gap_recovery = None;
+                }
+                if cancelled {
+                    terminal_outcome(Verdict::Cancelled, None)
+                } else {
+                    (BgTaskStatus::Failed, None, None)
+                }
+            }
             Self::AdmissionExpired => (BgTaskStatus::Failed, None, None),
             Self::AdmissionUnconfirmed => (
                 BgTaskStatus::FateUnknown,
@@ -131,7 +222,20 @@ impl RemoteFinish {
                 None,
                 Some(deadline.unconfirmed_note().into()),
             ),
+        };
+        if settled_owner_pause {
+            if let Some(remote) = metadata.remote.as_mut() {
+                source_cancel::record_owner_pause_receipt(remote, Ok(()));
+            }
+            status = BgTaskStatus::Killed;
         }
+        Some(RemoteTaskOutcome {
+            status,
+            code,
+            reason,
+            late_proof,
+            settled_owner_pause,
+        })
     }
 }
 
@@ -204,6 +308,7 @@ pub(super) struct ActiveRemote {
     pub(super) client: Option<ExecRemoteClient>,
     pub(super) stream: Option<exec::RemoteStream>,
     pub(super) sink: Option<TaskSink>,
+    pub(super) platform_cancel: Option<tokio::task::JoinHandle<Option<Uuid>>>,
 }
 
 enum WorkerEnd {
@@ -223,13 +328,19 @@ pub(super) fn run(
     // runner to confirm a cancel, and it holds its connection.
     let _live_worker = aft_base::registration::count_live("remote_worker_thread");
     let run = || {
-        tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .map_err(|e| e.to_string())
-            .and_then(|rt| {
+            .build();
+        let mut active = ActiveRemote::default();
+        let replaying_cancel = task
+            .state
+            .lock()
+            .is_ok_and(|state| terminal_proof::record_cancel_job(&state.metadata).is_some());
+        let result = runtime.as_ref().map_err(|e| e.to_string()).and_then(|rt| {
                 rt.block_on(async {
-                    let mut active = ActiveRemote::default();
+                    if replaying_cancel {
+                        return Ok(());
+                    }
                     if task.state.lock().is_ok_and(|state| terminal_proof::awaiting_proof(&state.metadata)) {
                         terminal_proof::follow(&registry, &task, &mut active).await;
                         return Ok(());
@@ -255,56 +366,89 @@ pub(super) fn run(
                     }
                     Ok(())
                 })
-            })
+            });
+        let cancel = active.platform_cancel.take();
+        drop(active);
+        if let Err(error) = result {
+            finish_runner_error(&registry, &task, error);
+        }
+        // Publish the terminal result before waiting for a cancel that the
+        // original stream beat. Keep its runtime alive until the RPC finishes.
+        task.remote_launch_ready.store(true, Ordering::Release);
+        if let (Ok(rt), Some(cancel)) = (&runtime, cancel) {
+            #[cfg(test)]
+            if let Some(root) = task
+                .state
+                .lock()
+                .ok()
+                .and_then(|state| state.metadata.project_root.clone())
+            {
+                rt.block_on(seams::draining_gate(
+                    &root,
+                    seams::DrainingGate::PlatformCancelBeforeDrain,
+                ));
+                if seams::stop_draining_worker(&root) {
+                    return;
+                }
+            }
+            if let Some(job_id) = rt.block_on(cancel).ok().flatten() {
+                terminal_proof::settle_record_cancel(&registry, &task, job_id);
+            }
+        }
+        if let Ok(rt) = &runtime {
+            rt.block_on(terminal_proof::retry_record_cancel(
+                &registry,
+                &task,
+                replaying_cancel,
+            ));
+        }
     };
     #[cfg(any(test, feature = "test-support"))]
-    let result = seams::capture_remote_launch_logs(&task, run);
+    seams::capture_remote_launch_logs(&task, run);
     #[cfg(not(any(test, feature = "test-support")))]
-    let result = run();
-    if let Err(mut error) = result {
-        if task.state.lock().is_ok_and(|state| {
-            state
-                .metadata
-                .remote
-                .as_ref()
-                .is_some_and(|remote| remote.cancel_requested && remote.job_id.is_none())
-        }) {
-            error = format!("{PRE_ACCEPTANCE_CANCEL_UNCONFIRMED}: {error}");
-        }
-        if registry.finish_owner_pause_cancel(&task, Err(error.clone())) {
-            task.remote_launch_ready.store(true, Ordering::Release);
-            release_worker_owed_cancel_claim(&task.task_id);
-            task.remote_worker_running.store(false, Ordering::Release);
-            #[cfg(any(test, feature = "test-support"))]
-            seams::note_remote_worker_exit(&task.task_id);
-            return;
-        }
-        let point = task
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.metadata.remote.as_ref()?.point())
-            .filter(|point| point.gap_recovery.is_some());
-        let verdict = point
-            .map(|point| {
-                // Exhausted attach/connect recovery cannot invalidate a
-                // terminal already received. Preserve buffered output
-                // and mark only its missing sequences as lost.
-                let known = exec::grade(&point.gap_recovery.as_ref().unwrap().terminal);
-                let mut consumer = exec::StreamConsumer::resume(point.clone());
-                match TaskSink::new(&registry, task.clone()) {
-                    Ok(mut sink) => consumer.finish_lost_output(&mut sink).unwrap_or(known),
-                    Err(_) => known,
-                }
-            })
-            .unwrap_or(Verdict::OutcomeUnknown);
-        registry.remote_terminal(&task, verdict, Some(error));
-    }
-    // Refusals must be rendered from their settled terminal state,
-    // not raced against the worker that is still recording them.
-    task.remote_launch_ready.store(true, Ordering::Release);
+    run();
     release_worker_owed_cancel_claim(&task.task_id);
     task.remote_worker_running.store(false, Ordering::Release);
     #[cfg(any(test, feature = "test-support"))]
     seams::note_remote_worker_exit(&task.task_id);
+}
+
+fn finish_runner_error(registry: &BgTaskRegistry, task: &Arc<BgTask>, mut error: String) {
+    if task.state.lock().is_ok_and(|state| {
+        state
+            .metadata
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.cancel_requested && remote.job_id.is_none())
+    }) {
+        error = format!("{PRE_ACCEPTANCE_CANCEL_UNCONFIRMED}: {error}");
+    }
+    if registry.finish_owner_pause_cancel(task, Err(error.clone())) {
+        return;
+    }
+    let point = task
+        .state
+        .lock()
+        .ok()
+        .and_then(|state| {
+            let remote = state.metadata.remote.as_ref()?;
+            platform_acknowledged(remote)
+                .then(|| remote.point())
+                .flatten()
+        })
+        .filter(|point| point.gap_recovery.is_some());
+    let verdict = point
+        .map(|point| {
+            // Exhausted attach/connect recovery cannot invalidate a
+            // terminal already received. Preserve buffered output
+            // and mark only its missing sequences as lost.
+            let known = exec::grade(&point.gap_recovery.as_ref().unwrap().terminal);
+            let mut consumer = exec::StreamConsumer::resume(point.clone());
+            match TaskSink::new(registry, task.clone()) {
+                Ok(mut sink) => consumer.finish_lost_output(&mut sink).unwrap_or(known),
+                Err(_) => known,
+            }
+        })
+        .unwrap_or(Verdict::OutcomeUnknown);
+    registry.remote_terminal(task, verdict, Some(error));
 }

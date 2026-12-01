@@ -3,11 +3,11 @@ use super::seams::*;
 use super::*;
 use crate::bash_background::persistence::{read_task, write_task};
 use crate::exec_remote::wire_fixture::{daemon, id, Script};
-
 #[path = "bookkeeping_probe.rs"]
 mod bookkeeping_probe;
 mod placement_cancel;
-
+#[path = "remote_tests/windows_cancel.rs"]
+mod windows_cancel;
 #[test]
 fn runon_read_only_note_ignores_stdout_and_local_tasks() {
     let dir = tempfile::tempdir().unwrap();

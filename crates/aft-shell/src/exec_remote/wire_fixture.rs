@@ -275,6 +275,17 @@ pub enum Script {
         code: Option<u32>,
         acknowledge: bool,
     },
+    /// Omit the platform on acceptance; publish terminal proof only on attach after cancel.
+    WindowsCancelTerminal(Option<fn() -> TerminalRecord>),
+    WindowsCancelRetryAcks,
+    WindowsCancelGatedAttach(fn() -> TerminalRecord),
+    /// Send the terminal on the run stream but hold the cancel reply open.
+    WindowsCancelOriginal {
+        start_seq: Option<u64>,
+    },
+    WindowsCancelCompeting {
+        start_seq: u64,
+    },
     /// Accepted, then refused with `queue_wait_exceeded` while waiting on its
     /// workspace owner `holder`, with ck-motor's queue report as the detail.
     QueueWaitOwner {
@@ -426,6 +437,7 @@ pub(super) async fn daemon_with_route_restart(
 
     let server = tokio::spawn(async move {
         let mut runs = 0;
+        let mut retry_cancels = 0;
         let mut attaches = 0;
         let mut submission: Option<Value> = None;
         for _ in 0..clients {
@@ -445,6 +457,7 @@ pub(super) async fn daemon_with_route_restart(
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut producers = Vec::new();
             let mut cancelled = false;
+            let mut competing_start = None;
             let placement_cancelled = Arc::new(tokio::sync::Notify::new());
             let mut route_epoch = 0;
             let mut route_closed = false;
@@ -710,6 +723,63 @@ pub(super) async fn daemon_with_route_restart(
                                  let _ = subc_transport::write_frame(&mut *writer, &end).await;
                              }));
                          }
+                         "exec.run" | "exec.attach" if matches!(script, Script::WindowsCancelCompeting { .. }) => {
+                             if body["method"] == "exec.run" {
+                                 let Script::WindowsCancelCompeting { start_seq } = script else { unreachable!() };
+                                 let accepted = StreamRecord::Accepted(Accepted::new(id(), 1));
+                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(accepted).unwrap()));
+                                 let started = StreamRecord::Started(Started::new(start_seq, 123, 1));
+                                 competing_start = Some(reply(FrameType::StreamData, serde_json::to_value(started).unwrap()));
+                             } else {
+                                 assert!(cancelled);
+                                 assert_eq!(body["params"]["job_id"], id().to_string());
+                                 // First queue same-job evidence on the original subscription,
+                                 // then queue its contradictory terminal on the attach.
+                                 replies.push(competing_start.take().unwrap());
+                                 let terminal = StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::Cancelled, 0, 0, 0).with_ran(Ran::None));
+                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(terminal).unwrap()));
+                             }
+                         }
+                         "exec.run" | "exec.attach" if matches!(script, Script::WindowsCancelTerminal(_) | Script::WindowsCancelGatedAttach(_) | Script::WindowsCancelOriginal { .. }) => {
+                             if body["method"] == "exec.run" {
+                                 let accepted = StreamRecord::Accepted(Accepted::new(id(), 1));
+                                 replies.push(reply(FrameType::StreamData, serde_json::to_value(accepted).unwrap()));
+                                 if let Script::WindowsCancelOriginal { start_seq } = script {
+                                     let start = start_seq.map(|seq| reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Started(Started::new(seq, 123, 1))).unwrap()));
+                                     let terminal = StreamRecord::Terminal(TerminalRecord::new(id(), Outcome::Cancelled, 0, 0, 0).with_ran(Ran::None));
+                                     let terminal = reply(FrameType::StreamData, serde_json::to_value(terminal).unwrap());
+                                     let end = reply(FrameType::StreamEnd, Value::Null);
+                                     let writer = writer.clone();
+                                     let gate = placement_cancelled.clone();
+                                     producers.push(tokio::spawn(async move {
+                                         gate.notified().await;
+                                         let mut writer = writer.lock().await;
+                                         if let Some(start) = start {
+                                             let _ = subc_transport::write_frame(&mut *writer, &start).await;
+                                         }
+                                         let _ = subc_transport::write_frame(&mut *writer, &terminal).await;
+                                         let _ = subc_transport::write_frame(&mut *writer, &end).await;
+                                     }));
+                                 }
+                             } else if let (true, Script::WindowsCancelTerminal(Some(record)) | Script::WindowsCancelGatedAttach(record)) = (cancelled, script) {
+                                 assert_eq!(body["params"]["job_id"], id().to_string());
+                                 let terminal = StreamRecord::Terminal(record());
+                                 let terminal = reply(FrameType::StreamData, serde_json::to_value(terminal).unwrap());
+                                 let end = reply(FrameType::StreamEnd, Value::Null);
+                                 if matches!(script, Script::WindowsCancelGatedAttach(_)) {
+                                     let writer = writer.clone();
+                                     let gate = server_completion_gate.clone();
+                                     producers.push(tokio::spawn(async move {
+                                         gate.notified().await;
+                                         let mut writer = writer.lock().await;
+                                         let _ = subc_transport::write_frame(&mut *writer, &terminal).await;
+                                         let _ = subc_transport::write_frame(&mut *writer, &end).await;
+                                     }));
+                                 } else {
+                                     replies.extend([terminal, end]);
+                                 }
+                             }
+                         }
                          "exec.run" | "exec.attach" if matches!(script, Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput) => {
                             if body["method"] == "exec.run" {
                                 let progress = Progress::new(ProgressPhase::PlacementWait, 0, None).unwrap().with_job_id(id());
@@ -897,7 +967,7 @@ pub(super) async fn daemon_with_route_restart(
                                     Script::Expired => Outcome::HistoryExpired,
                                     Script::QueueWaitOwner { .. } => Outcome::RefusedBeforeStart { reason: RefusalReason::QueueWaitExceeded },
                                     Script::Windows { code: Some(code), .. } => Outcome::WindowsExit { code },
-                                    Script::Windows { code: None, .. } => Outcome::OutcomeUnknown,
+                                    Script::Windows { code: None, .. } | Script::WindowsCancelRetryAcks => Outcome::OutcomeUnknown,
                                     _ => Outcome::Exit { code: 0 },
                                 }};
                             if matches!(script, Script::Cancel | Script::CancelTerminal { .. } | Script::CancelRefused | Script::Continuous | Script::GappedCancel | Script::Staged { .. } | Script::GatedStages { .. } | Script::DetachSafeStages { .. } | Script::Started | Script::RestartRunning { .. } | Script::GatedAcceptance | Script::GatedAcceptanceThenExit | Script::GatedAcceptanceThenRefused | Script::GatedPreStartRefusal { .. } | Script::GatedAdmission { .. } | Script::DrainingGatedAcceptance) && !attaching && !draining { /* held-open run stream */ }
@@ -987,12 +1057,28 @@ pub(super) async fn daemon_with_route_restart(
                         },
                         "exec.cancel" if matches!(script, Script::CancelRefused | Script::GatedAdmissionBackstop { cancel: AdmissionCancel::Refuse, .. }) => replies.push(reply(FrameType::Error, json!({"code":"cancel_refused","message":"runner unavailable"}))),
                         "exec.cancel" => {
-                            if matches!(script, Script::GatedAdmissionBackstop { cancel: AdmissionCancel::Confirm, .. }) {
-                                placement_cancelled.notify_one();
+                             if matches!(script, Script::GatedAdmissionBackstop { cancel: AdmissionCancel::Confirm, .. } | Script::WindowsCancelOriginal { .. }) {
+                                 placement_cancelled.notify_one();
                             }
                             cancelled = true;
                             stop.store(true,std::sync::atomic::Ordering::SeqCst);
-                            replies.push(reply(FrameType::Response, serde_json::to_value(CancelReply::new(id())).unwrap()));
+                             if matches!(script, Script::WindowsCancelRetryAcks) {
+                                 retry_cancels += 1;
+                                 let job = if retry_cancels < 3 { Uuid::nil() } else { id() };
+                                 let receipt = reply(FrameType::Response, serde_json::to_value(CancelReply::new(job)).unwrap());
+                                 if retry_cancels < 3 {
+                                     replies.push(receipt);
+                                 } else {
+                                     let gate = server_completion_gate.clone();
+                                     let writer = writer.clone();
+                                     producers.push(tokio::spawn(async move {
+                                         gate.notified().await;
+                                         let _ = subc_transport::write_frame(&mut *writer.lock().await, &receipt).await;
+                                     }));
+                                 }
+                             } else if !matches!(script, Script::WindowsCancelOriginal { .. }) {
+                                 replies.push(reply(FrameType::Response, serde_json::to_value(CancelReply::new(id())).unwrap()));
+                             }
                         },
                         "exec.status" => replies.push(reply(FrameType::Response, serde_json::to_value(StatusReply::new(0, vec![], true, vec![], "rustc test")).unwrap())),
                         _ => panic!("unexpected caller operation {body}"),

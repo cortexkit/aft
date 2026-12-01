@@ -42,6 +42,32 @@ impl BgTask {
 }
 
 impl BgTaskRegistry {
+    #[cfg(unix)]
+    pub(super) fn refresh_queued_no_start_completion(&self, task: &BgTask) {
+        let publisher = match self.notice_target(&task.task_id) {
+            NoticeTarget::Here => self.clone(),
+            NoticeTarget::Elsewhere(registry) => registry,
+            NoticeTarget::Nowhere => return,
+        };
+        let Ok(state) = task.lock_state() else {
+            return;
+        };
+        if state.metadata.completion_delivered
+            || !completion_preview::windows_pause_never_started(&state.metadata)
+        {
+            return;
+        }
+        let Ok(mut queue) = publisher.inner.completions.lock() else {
+            return;
+        };
+        if let Some(completion) = queue
+            .iter_mut()
+            .find(|notice| notice.task_id == task.task_id)
+        {
+            completion_preview::correct_no_start_heading(&mut completion.output_preview);
+        }
+    }
+
     pub(super) fn emit_bash_pattern_match(&self, session_id: &str, pattern_match: PatternMatch) {
         let mut frame = pattern_notice_frame(session_id, pattern_match);
         frame.launching_identity = self.task_launching_identity(session_id, &frame.task_id);
@@ -326,6 +352,18 @@ impl BgTaskRegistry {
         {
             return;
         }
+
+        #[cfg(unix)]
+        let completion = {
+            // An owner pause can finish rendering from an older snapshot. Use
+            // the state held through insertion to avoid queuing stale text.
+            let mut completion = completion;
+            let current = ack_state.as_ref().map_or(metadata, |state| &state.metadata);
+            if completion_preview::windows_pause_never_started(current) {
+                completion_preview::correct_no_start_heading(&mut completion.output_preview);
+            }
+            completion
+        };
 
         // Push-frame queue dedupe stays per-task to prevent duplicate
         // user-visible completion notifications.
