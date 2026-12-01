@@ -624,6 +624,7 @@ fn code_search_nudge_runner_send_is_once_and_leaves_result_bytes_unchanged() {
         json!({"shell":"bash", "redirect":"Use the `search` tool instead (it auto-routes concepts, identifiers, regex, and literals)."})
     );
     assert!(params.get("prompt").is_none());
+    assert!(params.get("on_restart").is_none());
     assert_eq!(logs, ["INFO runner code-search nudge call_key=call-17 send_id=aft:nudge:aft.bash.code_search:call-17 session=code-search-nudge-runner harness=broca probe=confirmed; delivered reason=runner confirmed delivery"]);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3661,6 +3662,129 @@ fn runner_notices_delivery_order_capability_cache_is_incarnation_scoped() {
         described_delivery_order(br#"{"capabilities":["delivery_order"]}"#),
         None
     );
+}
+
+#[test]
+fn runner_notices_restart_policy_preserves_completion_and_reminder_wire_bytes() {
+    use crate::bash_background::registry::with_scope_spawn;
+
+    for (index, (principal, harness, kind, resume)) in [
+        ("reserved:broca", "broca", Some(ScopeKind::Head), true),
+        ("reserved:broca", "broca", Some(ScopeKind::Worker), true),
+        ("reserved:broca", "broca", Some(ScopeKind::Ephemeral), false),
+        ("reserved:broca", "broca", Some(ScopeKind::Federated), false),
+        ("reserved:broca", "broca", None, false),
+        (
+            "reserved:thalamus-harness",
+            "opencode2",
+            Some(ScopeKind::Head),
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("bash-00000000000e003{index}");
+        let scope = kind.map(|kind| {
+            ScopeStamp::new(
+                Principal::Reserved {
+                    module_id: "prefrontal-core".into(),
+                },
+                "notice-target",
+                7,
+                kind,
+            )
+        });
+        let mut task = with_scope_spawn(scope, || {
+            Completion::running_runner(&name, principal, harness)
+        });
+        let capture = test_endpoint::capture(&name, false);
+        capture.delivery_order(Some(true));
+        let scheduler = Scheduler::default();
+        let started_at = task.registry.notice_metadata(&name).unwrap().started_at;
+        let expected = |prompt: String, send_id: String, delivery: Value, expires_at_ms: u64| {
+            let mut params = json!({
+                "prompt": prompt,
+                "send_id": send_id,
+                "delivery": delivery,
+                "notice": true,
+                "dedupe_key": format!("aft:bash-task:{name}"),
+                "expires_at_ms": expires_at_ms
+            });
+            if resume {
+                params["on_restart"] = json!("resume");
+            }
+            serde_json::to_vec(&json!({"method": "session.send", "params": params})).unwrap()
+        };
+
+        let reminder = task.reminder(600_000);
+        let PushFrame::BashLongRunning(frame) = &reminder else {
+            unreachable!()
+        };
+        let prompt =
+            super::super::bash_notice_text::long_running(&serde_json::to_value(frame).unwrap());
+        assert!(offer(
+            &scheduler,
+            task.registry.clone(),
+            reminder,
+            PathBuf::new(),
+            false,
+            move || started_at + 600_000,
+        ));
+        assert!(matches!(step(&scheduler, Instant::now()), Next::Done));
+        assert_eq!(
+            capture.receiver.try_recv().unwrap().bytes,
+            expected(
+                prompt,
+                format!("aft:bash-reminder:{name}:600000"),
+                json!(["tool_result", "steer"]),
+                started_at + 1_200_000,
+            ),
+            "reminder to {principal} {kind:?}"
+        );
+
+        task.kill();
+        let prompt = super::super::bash_notice_text::completion(
+            &serde_json::to_value(task.frame()).unwrap(),
+        );
+        task.offer(&scheduler, Arc::new(AtomicU64::new(task.finished)));
+        assert!(matches!(step(&scheduler, Instant::now()), Next::Done));
+        let sent = capture.receiver.try_recv().unwrap().bytes;
+        let delivery = if kind == Some(ScopeKind::Head) {
+            json!(["tool_result", "steer", "idle_start"])
+        } else {
+            json!(["tool_result", "steer"])
+        };
+        assert_eq!(
+            sent,
+            expected(
+                prompt,
+                format!("aft:bash:{name}"),
+                delivery,
+                task.finished + MAX_AGE_MS
+            ),
+            "completion to {principal} {kind:?}"
+        );
+        assert_eq!(sent, envelope(&task.frozen()));
+    }
+}
+
+#[test]
+fn runner_notices_reader_cannot_launch_or_watch_bash_tasks() {
+    for name in ["bash", "bash_watch"] {
+        let error = super::super::tool_provider::admit_role_name(
+            name,
+            &[],
+            true,
+            "session",
+            true,
+            super::super::tool_provider::CallerRole::Reader,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "unknown_tool");
+        assert_eq!(error.detail.unwrap()["preset"], "reader");
+    }
 }
 
 #[test]
