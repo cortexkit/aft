@@ -386,6 +386,9 @@ impl LspManager {
                 client.record_rust_progress_with_message(&token, kind, title, order, message);
             #[cfg(feature = "test-hooks")]
             if matches!(kind, "begin" | "end") {
+                if matched_end && token.starts_with("rust-analyzer/flycheck/") {
+                    trace::matched_flycheck_end(&key.root);
+                }
                 trace::record(
                     &key.root,
                     format_args!(
