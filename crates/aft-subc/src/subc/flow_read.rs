@@ -19,9 +19,22 @@ pub(super) fn principal_is_flow_read_carrier(principal: &AuthenticatedPrincipal)
     bind_principal_id(principal) == Some(BASAL_PRINCIPAL)
 }
 
-/// A head stamp on Basal's connection delegates an exact read, not the head's route.
+fn basal_head_stamp<'a>(id: Option<&str>, scope: Option<&'a ScopeStamp>) -> Option<&'a ScopeStamp> {
+    scope.filter(|stamp| id == Some(BASAL_PRINCIPAL) && stamp.kind == ScopeKind::Head)
+}
+
+fn is_basal_head_route(identity: &RouteIdentity) -> bool {
+    basal_head_stamp(
+        bind_principal_id(&identity.spawn_principal),
+        identity.scope.as_ref(),
+    )
+    .is_some()
+}
+
+/// A route carried by Basal under a head stamp delegates only an exact read
+/// unless the stamp identifies a flow.
 pub(super) fn is_head_read_carrier(id: Option<&str>, scope: Option<&ScopeStamp>) -> bool {
-    id == Some(BASAL_PRINCIPAL) && scope.is_some_and(|stamp| stamp.kind == ScopeKind::Head)
+    basal_head_stamp(id, scope).is_some_and(|stamp| !diagnostics_findings::is_flow_scope(stamp))
 }
 
 pub(super) fn is_head_read_route(identity: &RouteIdentity) -> bool {
@@ -147,7 +160,9 @@ fn parent_route<'a>(
         })?;
         (&parent.owner, &parent.scope_ref, parent.scope_epoch)
     };
-    let head_routes = || routes.values().filter(|route| !is_head_read_route(route));
+    // Use the head's own route for read policy, not a route carried by Basal
+    // with that head's stamp.
+    let head_routes = || routes.values().filter(|route| !is_basal_head_route(route));
     head_routes()
         .find(|route| {
             route.scope.as_ref().is_some_and(|s| {
@@ -296,9 +311,10 @@ async fn dispatch_with_wait(
     #[cfg(test)] hooks: DispatchHooks,
 ) -> Result<(), SubcError> {
     let limit = Instant::now() + parent_wait;
-    let head_read = is_head_read_route(&identity);
+    // An explicit sweep request still needs an ephemeral flow-read scope.
+    let basal_head = is_basal_head_route(&identity);
     let operation = match envelope.get("op").and_then(Value::as_str) {
-        Some(super::perf_sweep::OPERATION) if !head_read => super::perf_sweep::OPERATION,
+        Some(super::perf_sweep::OPERATION) if !basal_head => super::perf_sweep::OPERATION,
         _ => file_read_exact::OPERATION,
     };
     let admit = || {
@@ -368,7 +384,7 @@ async fn dispatch_with_wait(
             .clone();
         let dispatch = async {
             // The frame loop must remain free to deliver this control RPC's answer.
-            let parent_stamp = if head_read {
+            let parent_stamp = if basal_head {
                 &carrier_stamp
             } else {
                 parent.scope.as_ref().expect("parent route was checked")
