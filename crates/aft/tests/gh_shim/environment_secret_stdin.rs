@@ -74,6 +74,7 @@ fn environment_secret_input_is_not_in_argv_diagnostics_or_audit() {
         "secret\nset\nRELEASE_KEY\n--env\nrelease\n--repo\ngithub.com/test-org/unbound\n"
     );
     let record: Value = serde_json::from_slice(&fs::read(&audit).unwrap()).unwrap();
+    let record = without_audit_origin(record, &project);
     assert_eq!(
         record,
         json!({ "as_of_unix_secs": record["as_of_unix_secs"], "tuple": "secret set", "repository": "test-org/unbound", "environment": "release", "secret_name": "RELEASE_KEY" })
