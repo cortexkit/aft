@@ -535,6 +535,8 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     let mut more_available = false;
     let mut engine_capped = false;
     let mut pattern_incomplete = false;
+    let mut pattern_coverage_complete =
+        pattern.is_some() && !children.is_empty() && outcomes.len() == children.len();
     let mut fully_degraded = true;
     let mut lexical_only_fallback = false;
     let mut bounded_disk_fallback = false;
@@ -545,6 +547,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         if session.planes.trigram {
             let reason = data_child.and_then(|search| search.text.gap_reason("trigram"));
             if let Some(reason) = reason {
+                pattern_coverage_complete = false;
                 gaps.child(child, reason);
             }
         }
@@ -557,10 +560,12 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         let (data, pattern_page) = match outcome {
             Ok(data) => data,
             Err(reason) => {
+                pattern_coverage_complete = false;
                 gaps.child(child, reason);
                 continue;
             }
         };
+        pattern_coverage_complete &= data["pattern_coverage_complete"] == true;
         if data["complete"] == false {
             if query_for_embedding.is_none() {
                 pattern_incomplete = true;
@@ -599,7 +604,11 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         lists.push(rows);
         first.get_or_insert(data);
     }
-    gaps.scope(session, &scope);
+    // Ranked gaps do not invalidate a complete regex pass. Scope gaps leave
+    // part of the requested area unsearched, even if every child replied.
+    let mut scope_gaps = Gaps::default();
+    scope_gaps.scope(session, &scope);
+    let scope_gaps = scope_gaps.into_values();
 
     let total = lists.iter().map(VecDeque::len).sum::<usize>();
     let merged = merge(lists, wanted);
@@ -682,7 +691,13 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     });
     if let Some(object) = body.as_object_mut() {
         crate::list_surfaces::search::attach_projected_search_envelope(object, &envelope);
+        if pattern_coverage_complete && !pattern_incomplete && scope_gaps.is_empty() {
+            object.insert("pattern_coverage_complete".into(), Value::Bool(true));
+        }
     }
-    attach_gaps(&mut body, gaps.into_values());
+    attach_gaps(
+        &mut body,
+        gaps.into_values().into_iter().chain(scope_gaps).collect(),
+    );
     Response::success(&req.id, body)
 }

@@ -143,6 +143,44 @@ fn routed(ctx: &AppContext, req: &RawRequest) -> Response {
         .expect("a parent folder answers this command itself")
 }
 
+fn search(ctx: &AppContext, params: Value) -> Response {
+    let mut req = request(json!({"id":"parent-search", "command":"semantic_search"}));
+    req.params = params;
+    routed(ctx, &req)
+}
+
+fn wait_for_search_text_indexes(ctx: &AppContext, params: Value) -> Response {
+    // Grep can finish from disk before the children publish their text indexes.
+    settled(
+        || search(ctx, params.clone()),
+        |reply| reply.success && child_gaps(&reply.data).is_empty(),
+    )
+}
+
+fn assert_pattern_coverage_footer(reply: &Response, complete: bool) {
+    assert!(reply.success, "{reply:?}");
+    assert_eq!(reply.data["interpreted_as"], "split", "{reply:?}");
+    assert_eq!(reply.data["complete"], false, "{reply:?}");
+    assert_eq!(
+        reply.data.get("pattern_coverage_complete"),
+        complete.then_some(&Value::Bool(true)),
+        "{reply:?}"
+    );
+    let text = crate::subc_format::format_response("search", reply, false);
+    let footer = if complete {
+        "Search status: ranked results partial; pattern coverage complete."
+    } else {
+        "Search status: partial/incomplete."
+    };
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("Search status: "))
+            .collect::<Vec<_>>(),
+        [footer],
+        "{text}"
+    );
+}
+
 fn gaps(reply: &Value) -> Vec<Value> {
     reply["gaps"].as_array().cloned().unwrap_or_default()
 }
@@ -908,11 +946,7 @@ fn search_status_parent_session_accepts_pattern_only_and_split_requests() {
         |reply| reply["complete"] == true && matched_files(reply).len() == 2,
     );
 
-    let search = |params: Value| {
-        let mut req = request(json!({"id":"parent-search", "command":"semantic_search"}));
-        req.params = params;
-        routed(&parent, &req)
-    };
+    let search = |params| search(&parent, params);
     let files = |reply: &Value| {
         reply["results"]
             .as_array()
@@ -923,12 +957,7 @@ fn search_status_parent_session_accepts_pattern_only_and_split_requests() {
     };
     let mention = "alpha/src/mention.rs";
     let definition = "beta/src/definition.rs";
-    // Grep can finish from disk before the children publish their text indexes.
-    // Wait for that separate gap to clear before checking the semantic gap.
-    let pattern = settled(
-        || search(json!({"pattern":"cross_parent"})),
-        |reply| reply.success && child_gaps(&reply.data).is_empty(),
-    );
+    let pattern = wait_for_search_text_indexes(&parent, json!({"pattern":"cross_parent"}));
     assert!(pattern.success, "{pattern:?}");
     assert_eq!(pattern.data["complete"], true, "{pattern:?}");
     let text = crate::subc_format::format_response("search", &pattern, false);
@@ -963,8 +992,7 @@ fn search_status_parent_session_accepts_pattern_only_and_split_requests() {
         .iter()
         .any(|file| file == definition));
     let split = search(json!({"query":prose, "pattern":"cross_parent"}));
-    assert!(split.success, "{split:?}");
-    assert_eq!(split.data["interpreted_as"], "split");
+    assert_pattern_coverage_footer(&split, true);
     assert!(
         split.data["results"]
             .as_array()
@@ -983,6 +1011,81 @@ fn search_status_parent_session_accepts_pattern_only_and_split_requests() {
     let ordinary = crate::commands::semantic_search::handle_semantic_search(&req, &parent);
     assert!(!empty.success);
     assert_eq!(empty.data, ordinary.data);
+}
+
+#[test]
+fn search_status_parent_is_plain_partial_with_a_child_pattern_gap() {
+    with_loading_child(|parent, _, _| {
+        wait_for_search_text_indexes(parent, json!({"pattern": COMMON, "path": "alpha"}));
+        let scoped = search(
+            parent,
+            json!({
+                "query": "scheduler drains the work queue", "pattern": COMMON, "path": "alpha"
+            }),
+        );
+        assert_pattern_coverage_footer(&scoped, true);
+
+        let split = search(
+            parent,
+            json!({
+                "query": "scheduler drains the work queue", "pattern": COMMON
+            }),
+        );
+        let gaps = child_gaps(&split.data);
+        assert_eq!(gaps.len(), 1, "{split:?}");
+        assert_eq!(gaps[0]["path"], "beta", "{split:?}");
+        assert_eq!(
+            gaps[0]["reason"], "trigram index of this repository is still loading",
+            "{split:?}"
+        );
+        assert_pattern_coverage_footer(&split, false);
+    });
+}
+
+#[test]
+fn search_status_parent_is_plain_partial_with_an_unsearched_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(temp.path()).unwrap();
+    let root = base.join("projects");
+    let storage = base.join("storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    // Keep both test requests inside the same group. Only the broader request
+    // includes beta, the repository just beyond the discovery cap.
+    for index in 0..63 {
+        bare_repo(&root.join(format!("bare-{index:02}")), index);
+    }
+    for name in ["alpha", "beta"] {
+        init_repo(&root.join("group").join(name), name);
+    }
+    let parent = {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        configure(&root, &storage, false)
+    };
+    let session = parent_session(&parent);
+    assert_eq!(
+        session.discovery().unwrap().skipped,
+        [root.join("group/beta")]
+    );
+    wait_for_search_text_indexes(&parent, json!({"pattern": COMMON, "path": "group/alpha"}));
+    let split = |path| {
+        search(
+            &parent,
+            json!({
+                "query": "scheduler drains the work queue", "pattern": COMMON, "path": path
+            }),
+        )
+    };
+    assert_pattern_coverage_footer(&split("group/alpha"), true);
+
+    let reply = split("group");
+    assert!(child_gaps(&reply.data).is_empty(), "{reply:?}");
+    assert!(
+        gaps(&reply.data)
+            .iter()
+            .any(|gap| gap["kind"] == "parent_children_over_cap"),
+        "{reply:?}"
+    );
+    assert_pattern_coverage_footer(&reply, false);
 }
 
 /// With the data layer on, a parent folder's `aft_search` reads each
