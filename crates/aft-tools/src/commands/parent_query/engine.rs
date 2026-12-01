@@ -565,7 +565,10 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
                 continue;
             }
         };
-        pattern_coverage_complete &= data["pattern_coverage_complete"] == true;
+        // A child can verify every indexed candidate and still have folders
+        // the index could not read.
+        pattern_coverage_complete &= data["pattern_coverage_complete"] == true
+            && data["skipped_folders"].as_u64().unwrap_or(0) == 0;
         if data["complete"] == false {
             if query_for_embedding.is_none() {
                 pattern_incomplete = true;
