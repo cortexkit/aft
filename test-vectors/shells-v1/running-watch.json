@@ -1,0 +1,62 @@
+{
+  "tag": "shells-v1",
+  "method": "shells.watch",
+  "request": {},
+  "reply": [
+    {
+      "type": "resync",
+      "reason": "initial",
+      "part": 0,
+      "final": true,
+      "rows": [
+        {
+          "task_id": "bash-9123456789abcdef",
+          "revision": 1,
+          "holder": {
+            "kind": "agent",
+            "agent_id": "agent-alf"
+          },
+          "session": "session-alf",
+          "call_id": "call-bash-9123456789abcdef",
+          "title": "Print foreground progress",
+          "command": "exec 3<progress-gate; printf 'Starting… Preparing the foreground build.\\n'; read -r _ <&3 && printf 'Still running: Waiting for foreground results.\\n' && read -r _ <&3",
+          "cwd": "/work/project",
+          "kind": "foreground",
+          "state": "running",
+          "started_at_ms": 1800000000000,
+          "last_output_at_ms": 1800000000250,
+          "output_bytes": {
+            "stdout": 44,
+            "stderr": 0
+          }
+        }
+      ],
+      "cursor": "watch-1"
+    },
+    {
+      "type": "upsert",
+      "row": {
+        "task_id": "bash-9123456789abcdef",
+        "revision": 2,
+        "holder": {
+          "kind": "agent",
+          "agent_id": "agent-alf"
+        },
+        "session": "session-alf",
+        "call_id": "call-bash-9123456789abcdef",
+        "title": "Print foreground progress",
+        "command": "exec 3<progress-gate; printf 'Starting… Preparing the foreground build.\\n'; read -r _ <&3 && printf 'Still running: Waiting for foreground results.\\n' && read -r _ <&3",
+        "cwd": "/work/project",
+        "kind": "foreground",
+        "state": "running",
+        "started_at_ms": 1800000000000,
+        "last_output_at_ms": 1800000000500,
+        "output_bytes": {
+          "stdout": 91,
+          "stderr": 0
+        }
+      },
+      "cursor": "watch-2"
+    }
+  ]
+}
