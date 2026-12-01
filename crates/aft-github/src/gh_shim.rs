@@ -85,6 +85,9 @@ use v22_rows::{
 };
 
 #[cfg(test)]
+mod cache_rows_tests;
+
+#[cfg(test)]
 #[path = "gh_shim/security_audit_tests.rs"]
 mod security_audit_tests;
 
