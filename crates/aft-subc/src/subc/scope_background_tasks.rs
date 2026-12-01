@@ -1037,6 +1037,95 @@ mod tests {
         assert_eq!(advanced, 3);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn scope_background_tasks_ignores_history_in_loaded_registries() {
+        use crate::bash_background::{persistence, BgTaskRegistry, BgTaskStatus};
+        use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
+        use subc_protocol::scope::{ScopeKind, ScopeStamp};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path();
+        let selected = selector();
+        let selected_stamp = ScopeStamp::new(
+            selected.owner.clone(),
+            selected.scope_ref.clone(),
+            selected.epoch,
+            ScopeKind::Worker,
+        );
+        let registries: Vec<_> = (0..16).map(|_| BgTaskRegistry::default()).collect();
+        let insert = |registry: &BgTaskRegistry,
+                      serial: usize,
+                      scope: ScopeStamp,
+                      lifecycle_scope: Option<ScopeStamp>,
+                      finished: bool| {
+            let id = format!("bash-{serial:016x}");
+            let paths = persistence::task_paths(storage, "shared-session", &id).unwrap();
+            let mut metadata = persistence::PersistedTask::starting(
+                id.clone(),
+                "shared-session".into(),
+                format!("task {serial}"),
+                storage.into(),
+                None,
+                None,
+                true,
+                false,
+            );
+            metadata.scope = Some(scope);
+            *metadata.lifecycle_scope_mut() = lifecycle_scope;
+            if finished {
+                metadata.status = BgTaskStatus::Completed;
+                metadata.finished_at = Some(1);
+                metadata.completion_delivered = true;
+            }
+            registry
+                .insert_rehydrated_task(metadata, paths, true)
+                .unwrap();
+            id
+        };
+
+        // A shared daemon keeps terminal records across many open projects.
+        for (root, registry) in registries.iter().enumerate() {
+            let mut other = selected_stamp.clone();
+            other.scope_ref = format!("other-worker-{root}");
+            for index in 0..300 {
+                insert(
+                    registry,
+                    1000 + root * 300 + index,
+                    other.clone(),
+                    None,
+                    true,
+                );
+            }
+        }
+        let mut previous = selected_stamp.clone();
+        previous.scope_epoch -= 1;
+        insert(&registries[1], 0, previous.clone(), None, false);
+        let first = insert(&registries[0], 1, selected_stamp.clone(), None, false);
+        let last = insert(
+            &registries[15],
+            2,
+            previous,
+            Some(selected_stamp.clone()),
+            false,
+        );
+        insert(&registries[15], 3, selected_stamp, None, true);
+
+        let reply = answer(
+            json!({"scope":selected}),
+            Some(&selected.owner),
+            &registries,
+            storage,
+            &[],
+        );
+        assert_eq!(reply.data["complete"], true, "{reply:?}");
+        assert_eq!(reply.data["reason"], Value::Null);
+        let running = reply.data["running"].as_array().unwrap();
+        assert_eq!(running.len(), 2);
+        assert_eq!(running[0]["task_id"], first);
+        assert_eq!(running[1]["task_id"], last);
+    }
+
     #[test]
     fn scope_background_tasks_store_only_running_task_is_not_complete() {
         let dir = tempfile::tempdir().unwrap();

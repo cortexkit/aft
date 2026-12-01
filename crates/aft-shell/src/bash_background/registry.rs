@@ -1,7 +1,9 @@
 use self::remote::RemoteOomKillText;
 #[cfg(windows)]
 use crate::agent_commands::WindowsChild as Child;
-use crate::bash_background::{runner_notice_scheduler, scoped_tasks, TaskIdentityAuth};
+#[cfg(test)]
+use crate::bash_background::scoped_tasks;
+use crate::bash_background::{runner_notice_scheduler, TaskIdentityAuth};
 #[cfg(unix)]
 use crate::posix_spawn::Child;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -89,6 +91,7 @@ use saved_delivery::list_delivery_gaps;
 use terminal_preview::append_bash_output_envelope;
 mod live_delivery;
 mod live_process_count;
+mod task_records;
 use live_delivery::LiveDelivery;
 pub use live_delivery::RouteDeliverySessions;
 
@@ -1199,7 +1202,7 @@ pub(crate) struct RegistryInner {
     #[cfg(test)]
     before_promotion_commit:
         Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
-    pub(crate) tasks: Mutex<HashMap<String, Arc<BgTask>>>,
+    pub(crate) tasks: Mutex<task_records::TaskRecords>,
     drain_reply_slots:
         Mutex<HashMap<(String, String), std::sync::Weak<Mutex<BashDrainReplyState>>>>,
     /// Session owners of output files recovered from task records on disk.
@@ -1787,7 +1790,7 @@ impl BgTaskRegistry {
                 before_watchdog_registration: Mutex::new(None),
                 #[cfg(test)]
                 before_promotion_commit: Mutex::new(None),
-                tasks: Mutex::new(HashMap::new()),
+                tasks: Mutex::default(),
                 drain_reply_slots: Mutex::new(HashMap::new()),
                 persisted_artifact_owners: Mutex::new(HashMap::new()),
                 task_read_records: Mutex::new(VecDeque::new()),
@@ -3093,9 +3096,9 @@ impl BgTaskRegistry {
         Ok(())
     }
 
-    /// Reads, updates and rewrites the task's JSON metadata for a caller
-    /// holding `task.state`; the aft.db write is deferred like
-    /// [`Self::persist_task_locked`]'s.
+    /// Updates task JSON under `task.state`, deferring SQLite as in [`Self::persist_task_locked`].
+    /// The scope index relies on the scope being fixed at spawn or replay.
+    /// A scope rewrite must also reindex the task.
     fn update_task_metadata_locked<F>(
         &self,
         task: &BgTask,
@@ -5181,6 +5184,9 @@ impl BgTaskRegistry {
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             db_harness: metadata.harness.clone(),
             launching_identity: metadata.launching_identity.clone(),
+            scope_key: metadata
+                .lifecycle_scope()
+                .map(task_records::ScopeKey::from_stamp),
             task_id: task_id.clone(),
             session_id,
             paths: paths.clone(),
@@ -5691,6 +5697,9 @@ impl BgTaskRegistry {
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             db_harness: metadata.harness.clone(),
             launching_identity: metadata.launching_identity.clone(),
+            scope_key: metadata
+                .lifecycle_scope()
+                .map(task_records::ScopeKey::from_stamp),
             task_id: task_id.clone(),
             session_id,
             paths: paths.clone(),
@@ -6083,6 +6092,9 @@ impl BgTaskRegistry {
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             db_harness: metadata.harness.clone(),
             launching_identity: metadata.launching_identity.clone(),
+            scope_key: metadata
+                .lifecycle_scope()
+                .map(task_records::ScopeKey::from_stamp),
             task_id: task_id.clone(),
             session_id,
             paths: paths.clone(),
@@ -8323,33 +8335,6 @@ impl BgTaskRegistry {
         Some(rows)
     }
 
-    pub fn try_scope_background_tasks(
-        &self,
-        scope: &scoped_tasks::Selector,
-        remaining: &mut usize,
-    ) -> Result<(HashSet<String>, Vec<scoped_tasks::Running>), String> {
-        let tasks = self.inner.tasks.try_lock().map_err(|_| "registry_busy")?;
-        let mut known = HashSet::new();
-        let mut running = Vec::new();
-        for task in tasks.values() {
-            if *remaining == 0 {
-                return Err("walk_limit_reached".into());
-            }
-            *remaining -= 1;
-            let state = task.state.try_lock().map_err(|_| "task_busy")?;
-            let metadata = &state.metadata;
-            known.insert(metadata.task_id.clone());
-            if metadata
-                .lifecycle_scope()
-                .is_some_and(|stamp| scope.matches(stamp))
-                && !metadata.is_terminal()
-            {
-                running.push(scoped_tasks::running(metadata));
-            }
-        }
-        Ok((known, running))
-    }
-
     pub fn notice_metadata(&self, task_id: &str) -> Option<PersistedTask> {
         let task = self.task(task_id)?;
         let mut metadata = task.lock_state().ok()?.metadata.clone();
@@ -10585,7 +10570,9 @@ impl BgTaskRegistry {
                     }
                     match self.inner.tasks.lock() {
                         Ok(mut tasks) => {
-                            tasks.entry(task_id.clone()).or_insert(task);
+                            if !tasks.contains_key(&task_id) {
+                                tasks.insert(task_id.clone(), task);
+                            }
                             self.inner
                                 .cleanup_queue
                                 .lock()
@@ -12814,6 +12801,9 @@ impl BgTaskRegistry {
             db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
             db_harness: metadata.harness.clone(),
             launching_identity: metadata.launching_identity.clone(),
+            scope_key: metadata
+                .lifecycle_scope()
+                .map(task_records::ScopeKey::from_stamp),
             task_id: task_id.clone(),
             session_id,
             paths: paths.clone(),
