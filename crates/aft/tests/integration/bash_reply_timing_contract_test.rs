@@ -184,16 +184,35 @@ fn foreground_bash_early_exit_wake_survives_pending_reap() {
                 wait_for_probe_file(&probe_dir.join("notified"), Duration::from_secs(10)).await,
                 "the observer did not report synthetic exit readiness"
             );
-            // Hold the child until a status read after the early event has
-            // found it running, or for 200 ms when the observer instead waits
-            // for the child to become reapable. Production stops waiting 1 s
-            // after the event; this test raises that to 30 s so a loaded
-            // runner's slow release and exit still land inside it.
-            let pending =
-                wait_for_probe_file(&probe_dir.join("not-reapable"), Duration::from_millis(200))
-                    .await;
-            eprintln!("early exit wake injected; post-wake status still running: {pending}");
+            // Hold the child until the wake path has looked at it after the
+            // early event: either the observer's reapability check found it
+            // not reapable yet (`reap-pending`), or, with that check missing,
+            // the waiter's status read found it still running
+            // (`not-reapable`). Releasing any earlier lets a slow waiter read
+            // the finished child and pass without the reapability check.
+            // Production stops waiting for reapability 1 s after the event;
+            // this test raises that to 30 s so a loaded runner's slow release
+            // and exit still land inside it.
+            let reap_pending = probe_dir.join("reap-pending");
+            let read_running = probe_dir.join("not-reapable");
+            let held_seen = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if reap_pending.is_file() {
+                        return "reapability check";
+                    }
+                    if read_running.is_file() {
+                        return "post-wake status read";
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
             std::fs::write(&release, b"").unwrap();
+            let held_seen = held_seen.expect(
+                "within 30 s of the early exit event, neither the observer's reapability \
+                 check nor the waiter's status read reported the held child",
+            );
+            eprintln!("early exit wake injected; held child seen by the {held_seen}");
             assert!(
                 wait_for_probe_file(&finished, Duration::from_secs(10)).await,
                 "the command did not reach exit after release"

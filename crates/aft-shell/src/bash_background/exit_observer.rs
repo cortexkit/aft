@@ -164,9 +164,23 @@ impl ReapBackoff {
 #[cfg(unix)]
 fn wait_until_reapable(pid: u32, stopping: &std::sync::atomic::AtomicBool, bound: Duration) {
     let mut backoff = ReapBackoff::new(Instant::now(), bound);
+    #[cfg(feature = "test-hooks")]
+    let mut held_reported = false;
     while !stopping.load(std::sync::atomic::Ordering::Acquire) {
         if child_reapable(pid) {
             return;
+        }
+        // The early-exit test holds the child after a simulated exit signal
+        // and releases it only once the wake path has looked at the held
+        // child. Here that look is this check finding it not reapable yet;
+        // without this check, it is the waiter's status read finding it
+        // still running, which the wait loop reports instead.
+        #[cfg(feature = "test-hooks")]
+        if !held_reported {
+            held_reported = true;
+            if let Some(dir) = std::env::var_os("AFT_TEST_BASH_EARLY_EXIT_DIR") {
+                let _ = std::fs::write(std::path::Path::new(&dir).join("reap-pending"), b"");
+            }
         }
         let Some(delay) = backoff.next_delay(Instant::now()) else {
             log::debug!("exited child {pid} not reapable after {bound:?}; waking anyway");
