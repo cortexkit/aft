@@ -223,14 +223,47 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # All unit-level coverage (Linux, macOS, Windows cargo, Windows bash e2e),
-  # defined as a reusable workflow. Windows bash e2e is continue-on-error;
-  # Linux and macOS block. See `_unit-suite.yml`.
+  # defined as a reusable workflow. The ARM64 call runs only the Windows jobs.
   # ---------------------------------------------------------------------------
   unit:
     name: Unit
     uses: ./.github/workflows/_unit-suite.yml
     with:
       storm_profile_probe: ${{ github.event_name == 'workflow_dispatch' && inputs.storm_profile_probe }}
+
+  unit-windows-arm64:
+    name: Windows arm64
+    if: ${{ github.event_name != 'pull_request' }}
+    uses: ./.github/workflows/_unit-suite.yml
+    permissions:
+      contents: read
+    with:
+      windows_arm64_only: true
+
+  unit-windows-libtest:
+    # Keep the configured check name when joining both reusable calls.
+    name: Unit / Cargo libtest + watcher (Windows)
+    if: ${{ always() && github.event_name != 'pull_request' }}
+    needs: [unit, unit-windows-arm64]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Require both Windows architectures
+        shell: bash
+        env:
+          X64_ARCHIVE: ${{ needs.unit.outputs.windows_archive_result }}
+          X64_LIBTEST: ${{ needs.unit.outputs.windows_libtest_result }}
+          X64_WATCHER: ${{ needs.unit.outputs.windows_watcher_result }}
+          ARM64_SUITE: ${{ needs.unit-windows-arm64.result }}
+        run: |
+          set -euo pipefail
+          for lane in X64_ARCHIVE X64_LIBTEST X64_WATCHER ARM64_SUITE; do
+            result="${!lane}"
+            if [[ "$result" != "success" ]]; then
+              echo "Windows lane $lane concluded ${result:-without a result}" >&2
+              exit 1
+            fi
+          done
 
   unit-linux-task-scopes:
     name: Linux background task scopes (systemd user manager)

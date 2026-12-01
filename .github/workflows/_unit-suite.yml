@@ -2,14 +2,14 @@ name: Unit suite
 
 # Reusable workflow that runs all unit-level coverage (Linux, macOS, Windows
 # cargo, Windows bash e2e). The Tests workflow calls it for regular unit
-# coverage; rust-pr-advisory.yml calls it to reuse only the macOS and Windows
-# Rust shards on Rust-changing pull requests; windows-arm64.yml calls it for
-# native Windows arm64 coverage. The release gate checks the tagged commit's
-# Tests run and each required check on main, including the x64 Bash job.
+# coverage, including a separate call for native Windows arm64 coverage.
+# rust-pr-advisory.yml calls it for macOS and both Windows architectures' Rust
+# shards on Rust-changing pull requests. The release gate checks the tagged
+# commit's Tests run and each required check on main, including the x64 Bash job.
 #
 # The x64 Bash job can fail without failing the full unit suite; its required
-# check still reports separately. Its arm64 counterpart must fail the advisory
-# workflow so a green run reflects every Windows lane.
+# check still reports separately. Its arm64 counterpart must fail the arm64
+# suite so the required Windows aggregate catches failures in every arm64 lane.
 
 on:
   workflow_call:
@@ -29,6 +29,16 @@ on:
         required: false
         type: boolean
         default: false
+    outputs:
+      windows_archive_result:
+        description: Result of the Windows nextest archive build
+        value: ${{ jobs.unit-windows-nextest-archive.result }}
+      windows_libtest_result:
+        description: Result of the Windows libtest shards
+        value: ${{ jobs.unit-windows-libtest-shard.result }}
+      windows_watcher_result:
+        description: Result of the Windows watcher and conformance job
+        value: ${{ jobs.unit-windows-watcher.result }}
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -1809,38 +1819,10 @@ jobs:
       - uses: ./.github/actions/upload-artifact-retry
         if: runner.environment == 'github-hosted'
         with:
-          name: windows-nextest-archive
+          name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-nextest-archive
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
           compression-level: 0
           if-no-files-found: error
-
-  unit-windows-libtest:
-    name: Cargo libtest + watcher (Windows)
-    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
-    needs:
-      - unit-windows-nextest-archive
-      - unit-windows-libtest-shard
-      - unit-windows-watcher
-    runs-on: ubuntu-22.04
-    timeout-minutes: 5
-    steps:
-      - name: Require every Windows libtest lane
-        if: always()
-        shell: bash
-        env:
-          ARCHIVE_RESULT: ${{ needs.unit-windows-nextest-archive.result }}
-          SHARDS_RESULT: ${{ needs.unit-windows-libtest-shard.result }}
-          WATCHER_RESULT: ${{ needs.unit-windows-watcher.result }}
-        run: |
-          set -euo pipefail
-          for lane in ARCHIVE SHARDS WATCHER; do
-            result_var="${lane}_RESULT"
-            result="${!result_var}"
-            if [[ "$result" != "success" ]]; then
-              echo "Windows libtest lane $lane concluded $result" >&2
-              exit 1
-            fi
-          done
 
   unit-windows-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/6 (Windows)
@@ -1908,7 +1890,7 @@ jobs:
       - uses: ./.github/actions/download-artifact-retry
         if: runner.environment == 'github-hosted'
         with:
-          name: windows-nextest-archive
+          name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-nextest-archive
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}
           verify-zstd: windows-nextest.tar.zst
 
@@ -1935,7 +1917,7 @@ jobs:
         if: ${{ runner.environment == 'github-hosted' && (always()) }}
         uses: ./.github/actions/upload-artifact-retry
         with:
-          name: windows-libtest-shard-${{ matrix.shard }}-log
+          name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-libtest-shard-${{ matrix.shard }}-log
           path: ${{ runner.temp }}/windows-libtest-shard-${{ matrix.shard }}.log
           if-no-files-found: warn
 
@@ -2016,7 +1998,7 @@ jobs:
         if: ${{ runner.environment == 'github-hosted' && (always()) }}
         uses: ./.github/actions/upload-artifact-retry
         with:
-          name: windows-watcher-conformance-log
+          name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-watcher-conformance-log
           path: ${{ runner.temp }}/windows-watcher-conformance.log
           if-no-files-found: warn
 

@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "CI and merge gating only: require native Windows arm64 coverage without changing search code or ranking inputs."
+}
