@@ -2837,9 +2837,12 @@ pub mod tests {
             let stderr = io::stderr();
             let _held = stderr.lock();
             held_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            // Hold until the test releases or drops the sender, never on a
+            // timer: a write that wrongly waits on stderr must still be
+            // waiting when the test's own 30 s watchdog expires.
+            let _ = release_rx.recv();
         });
-        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         (release_tx, holder)
     }
 
