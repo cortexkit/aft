@@ -57,6 +57,7 @@ pub(crate) static SHIPPED: LazyLock<BTreeMap<String, Shipped>> = LazyLock::new(|
         if entry.tool.name == "bash" {
             current::append_bash_row(entry);
         }
+        current::append_file_page(entry);
     }
     let bash_tail = shipped
         .values()
@@ -347,6 +348,7 @@ mod tests {
         assert!(current.check_pin(&new_pin).unwrap());
         assert!(legacy.check_pin(&legacy_pin).unwrap());
         assert_eq!(current.template, legacy.template);
+        assert_eq!(current.template_revision, legacy.template_revision);
         assert_eq!(current.record_schema, legacy.record_schema);
         for (slot, source) in [
             ("row", include_str!("tool_views/patch.row.ui")),
@@ -372,7 +374,7 @@ mod tests {
         let pin = hashline.schema_pin().encode().unwrap();
         assert!(VERSIONED_VIEW_PINS.contains(&pin));
         let view = view(&pin).unwrap();
-        assert_eq!(view.template_revision, 6);
+        assert_eq!(view.template_revision, 7);
         assert!(view.check_pin(&pin).unwrap());
         assert_eq!(
             view.tool.as_ref().unwrap().input_schema,
@@ -474,10 +476,9 @@ mod tests {
                     "tail".into(),
                     cortexkit_role_tool_display::FieldKind::TextLines,
                 );
-            } else if matches!(
-                entry.tool.name.as_str(),
-                "bash" | "edit" | "write" | "apply_patch"
-            ) {
+            } else if matches!(entry.tool.name.as_str(), "edit" | "write" | "apply_patch") {
+                assert_eq!(view.template_revision, 7);
+            } else if entry.tool.name == "bash" {
                 assert_eq!(view.template_revision, 6);
             } else {
                 assert_eq!(view.template_revision, 5);
@@ -501,12 +502,10 @@ mod tests {
                     assert_eq!(prior["catalog"]["digest"], current::CATALOG_DIGEST);
                     assert_ne!(prior["source"], template["source"]);
                     prior["source"] = template["source"].clone();
-                } else {
-                    assert_eq!(
-                        prior["catalog"]["digest"],
-                        "sha256:6e3239281ade150b0935a2ca239ead0f7f922ab0fdeeffc470a19fc0fbf3ddb0"
-                    );
-                    prior["catalog"]["digest"] = json!(current::CATALOG_DIGEST);
+                } else if slot == "page" {
+                    assert_eq!(prior["catalog"]["digest"], current::CATALOG_DIGEST);
+                    assert_ne!(prior["source"], template["source"]);
+                    prior["source"] = template["source"].clone();
                 }
                 assert_eq!(*template, prior);
                 assert_eq!(template["schema"], "occipital.template/1");
@@ -533,7 +532,7 @@ mod tests {
                 "apply_patch" => "view.detail.files",
                 _ => "view.output ??",
             }));
-            let (revision4_row, revision5_row, old_page, current_digests) =
+            let (revision4_row, revision5_row, old_page, revision6_digests) =
                 match entry.tool.name.as_str() {
                     "apply_patch" => (
                         "3ec957da89287b0d7abaef752ddd79a862bb83c74f0fc0b7eb11af193e73193d",
@@ -565,11 +564,15 @@ mod tests {
                     "bash" => continue, // Covered by the tail-pin compatibility test.
                     name => panic!("missing template digests for {name}"),
                 };
-            let revision4 = &entry.history[entry.history.len() - 3];
+            let [.., revision4, revision5, revision6, _] = entry.history.as_slice() else {
+                panic!("expected revisions 4 through 7 for {pin}");
+            };
             assert_eq!(revision4.template_revision, 4);
+            assert_eq!(revision5.template_revision, 5);
+            assert_eq!(revision6.template_revision, 6);
             assert_template_digests(&revision4.template, [revision4_row, old_page]);
-            assert_template_digests(&published.template, [revision5_row, old_page]);
-            assert_template_digests(&view.template, current_digests);
+            assert_template_digests(&revision5.template, [revision5_row, old_page]);
+            assert_template_digests(&revision6.template, revision6_digests);
         }
     }
 
