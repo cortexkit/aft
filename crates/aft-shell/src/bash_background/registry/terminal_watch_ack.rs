@@ -59,6 +59,8 @@ impl BgTaskRegistry {
             });
         task.drain_reply
             .publish_metadata(&metadata, task.hard_kill_renewable);
+        // The scope index relies on the scope being fixed at spawn or replay.
+        // A scope rewrite must also reindex the task.
         state.metadata = metadata;
         drop(json_writes);
         drop(state);
