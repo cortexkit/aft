@@ -1,6 +1,9 @@
 use super::*;
 use crate::edit::report_file as file;
 
+#[path = "tests/file_page_samples.rs"]
+mod file_page_samples;
+
 #[test]
 fn display_read_authorizes_only_the_single_attested_display_module() {
     let display = Principal::Reserved {
