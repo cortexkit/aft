@@ -15,7 +15,7 @@ import { once } from "node:events";
 import { createReadStream, existsSync, readFileSync, realpathSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { constants as osConstants, homedir } from "node:os";
+import { homedir, constants as osConstants } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CANONICAL_TOOLS } from "@cortexkit/aft-bridge";
@@ -451,7 +451,9 @@ async function runV1CoreLoaderHost(
     // The plugin catches SIGTERM to clean up and may exit with 128 + SIGTERM instead.
     const stoppedAfterLine =
       stopTimer !== undefined &&
-      (signal === "SIGTERM" || signal === "SIGKILL" || status === 128 + osConstants.signals.SIGTERM);
+      (signal === "SIGTERM" ||
+        signal === "SIGKILL" ||
+        status === 128 + osConstants.signals.SIGTERM);
     if (status !== 0 && !stoppedAfterLine && !allowFailure) {
       throw new Error(
         `${executable} ${args.join(" ")} failed (${status ?? signal}) while waiting for ${untilStderr}\n${stdout}\n${stderr}`,
