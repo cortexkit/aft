@@ -8421,7 +8421,7 @@ impl AppContext {
         let Some(mut data_external) = self.data_external.try_lock() else {
             return false;
         };
-        let Some(mut side_callgraphs) = self.side_callgraphs.try_lock() else {
+        let Some(mut side_callgraphs) = self.try_idle_side_callgraphs() else {
             return false;
         };
         if !self.search_exact_memo.try_clear_idle() {

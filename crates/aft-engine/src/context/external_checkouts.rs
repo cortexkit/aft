@@ -3,13 +3,47 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aft_store::ids::FamilyId;
+use parking_lot::{Mutex, MutexGuard};
 
 use super::AppContext;
 use crate::data_layer::checkout::DataError;
 use crate::data_layer::runtime::{DataCheckout, SideCopyFamily};
 use crate::parent_search::external::ExternalSearch;
 
-pub(super) type SideCallgraphs = HashMap<PathBuf, (FamilyId, Arc<DataCheckout>)>;
+type SideCheckoutSlot<T> = Arc<Mutex<Option<(FamilyId, Arc<T>)>>>;
+type SideCheckouts<T> = HashMap<PathBuf, SideCheckoutSlot<T>>;
+pub(super) type SideCallgraphs = SideCheckouts<DataCheckout>;
+
+fn open_in_slot<T>(
+    checkouts: &Mutex<SideCheckouts<T>>,
+    root: &Path,
+    family: FamilyId,
+    open: impl FnOnce() -> Result<Arc<T>, DataError>,
+) -> Result<(Arc<T>, bool), DataError> {
+    let slot = Arc::clone(checkouts.lock().entry(root.to_path_buf()).or_default());
+    // Keep opens of one checkout serialized without making other roots wait on disk I/O.
+    let mut opened = slot.lock();
+    if let Some((id, checkout)) = &*opened {
+        if *id == family {
+            return Ok((Arc::clone(checkout), true));
+        }
+    }
+    let checkout = open()?;
+    *opened = Some((family, Arc::clone(&checkout)));
+    Ok((checkout, false))
+}
+
+fn try_idle_slots<T>(
+    checkouts: &Mutex<SideCheckouts<T>>,
+) -> Option<MutexGuard<'_, SideCheckouts<T>>> {
+    let slots = checkouts.try_lock()?;
+    // A caller may have obtained a slot without opening it yet. Taking the
+    // map then would let a second caller create a competing slot for its root.
+    slots
+        .values()
+        .all(|slot| Arc::strong_count(slot) == 1)
+        .then_some(slots)
+}
 
 impl AppContext {
     /// The search of the repository at `root`, outside this context's root,
@@ -37,19 +71,68 @@ impl AppContext {
         &self,
         family: &SideCopyFamily,
     ) -> Result<(Arc<DataCheckout>, bool), DataError> {
-        let mut side = self.side_callgraphs.lock();
-        if let Some((id, checkout)) = side.get(family.root()) {
-            if *id == family.id() {
-                return Ok((Arc::clone(checkout), true));
-            }
-        }
-        let executor = self.callgraph_executor.lock().clone();
-        let checkout =
-            DataCheckout::open_callgraph_side_copy(&self.storage_dir(), executor, family)?;
-        side.insert(
-            family.root().to_path_buf(),
-            (family.id(), Arc::clone(&checkout)),
-        );
-        Ok((checkout, false))
+        open_in_slot(&self.side_callgraphs, family.root(), family.id(), || {
+            let executor = self.callgraph_executor.lock().clone();
+            DataCheckout::open_callgraph_side_copy(&self.storage_dir(), executor, family)
+        })
+    }
+
+    pub(super) fn try_idle_side_callgraphs(&self) -> Option<MutexGuard<'_, SideCallgraphs>> {
+        try_idle_slots(&self.side_callgraphs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use aft_store::ids::Digest128;
+
+    use super::*;
+
+    #[test]
+    fn side_copy_open_blocks_only_its_own_root() {
+        let checkouts = Mutex::new(SideCheckouts::<u8>::new());
+        let family = FamilyId::from_digest(Digest128::of(b"family"));
+        let first = Path::new("first");
+        let second = Path::new("second");
+        let timeout = Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let (opening, started) = mpsc::channel();
+            let (release, paused) = mpsc::channel();
+            let cache = &checkouts;
+            let first_open = scope.spawn(move || {
+                open_in_slot(cache, first, family, || {
+                    opening.send(()).unwrap();
+                    paused.recv().unwrap();
+                    Ok(Arc::new(1))
+                })
+                .unwrap()
+            });
+            started.recv_timeout(timeout).expect("first open started");
+            assert!(try_idle_slots(cache).is_none());
+
+            let (opened, ready) = mpsc::channel();
+            let second_open = scope.spawn(move || {
+                let result = open_in_slot(cache, second, family, || Ok(Arc::new(2))).unwrap();
+                let _ = opened.send(result);
+            });
+            let result = ready.recv_timeout(timeout);
+            release.send(()).unwrap();
+            let (second_value, cached) =
+                result.expect("second open finished while first was paused");
+            assert_eq!((*second_value, cached), (2, false));
+            second_open.join().unwrap();
+
+            let (first_value, cached) = first_open.join().unwrap();
+            assert!(!cached);
+            let (again, cached) = open_in_slot(cache, first, family, || {
+                panic!("second open for first root")
+            })
+            .unwrap();
+            assert!(cached && Arc::ptr_eq(&first_value, &again));
+            assert!(try_idle_slots(cache).is_some());
+        });
     }
 }
