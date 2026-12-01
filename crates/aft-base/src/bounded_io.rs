@@ -936,6 +936,19 @@ pub fn with_budget<T>(budget: Option<Budget>, work: impl FnOnce() -> T) -> T {
     let _scope = enter(budget);
     work()
 }
+
+/// Keep the request deadline and caches, but do not disclose the path of a
+/// candidate that the caller may omit rather than return as an I/O failure.
+pub fn with_private_read_diagnostics<T>(work: impl FnOnce() -> T) -> T {
+    let budget = current().map(|mut budget| {
+        budget.failure = Arc::default();
+        budget.failed = Arc::default();
+        budget.permissions = Arc::default();
+        budget.walk_permissions = Arc::default();
+        budget
+    });
+    with_budget(budget, work)
+}
 pub fn enter(budget: Option<Budget>) -> Scope {
     Scope(CURRENT.with(|current| current.replace(budget)))
 }

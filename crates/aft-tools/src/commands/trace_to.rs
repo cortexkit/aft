@@ -49,46 +49,42 @@ fn answer_trace_to(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     let file_path = target.path.as_path();
 
-    let (snapshot, data_view) =
-        match crate::commands::data_callgraph::ops_graph(&req.id, "trace_to", ctx, &target, None) {
+    let graph =
+        match crate::commands::data_callgraph::ops_graph(req, "trace_to", ctx, &target, None) {
             Ok(graph) => graph,
             Err(response) => return response,
         };
-    let outcome = trace_to_result(
-        &snapshot,
-        file_path,
-        symbol,
-        depth,
-        include_tests_param(req),
-    );
-    if let Some(response) =
-        crate::commands::data_callgraph::failed_reads(&req.id, "trace_to", data_view.as_ref())
-    {
-        return response;
-    }
-    match outcome {
-        Ok(result) => {
-            note_callgraph_served(ctx, "trace_to", 0, "ok");
-            let envelope = trace::build_trace_to_envelope(
-                result.paths.len(),
-                result.total_paths,
-                result.max_depth_reached,
-                result.total_paths_is_lower_bound,
-            );
-            match serialized_value(&req.id, "trace_to", &result) {
-                Ok(mut value) => {
-                    trace::attach_trace_to_envelope(&mut value, envelope.as_ref());
-                    crate::commands::callgraph_store_adapter::response_with_view(
-                        Response::success(&req.id, value),
-                        data_view.as_ref(),
-                        &[file_path],
-                    )
-                }
-                Err(response) => response,
-            }
+    graph.answer(|| {
+        let outcome = trace_to_result(
+            graph.reader(),
+            file_path,
+            symbol,
+            depth,
+            include_tests_param(req),
+        );
+        if let Some(response) = graph.failed_reads(&req.id, "trace_to") {
+            return response;
         }
-        Err(error) => store_error_response(&req.id, "trace_to", error),
-    }
+        match outcome {
+            Ok(result) => {
+                note_callgraph_served(ctx, "trace_to", 0, "ok");
+                let envelope = trace::build_trace_to_envelope(
+                    result.paths.len(),
+                    result.total_paths,
+                    result.max_depth_reached,
+                    result.total_paths_is_lower_bound,
+                );
+                match serialized_value(&req.id, "trace_to", &result) {
+                    Ok(mut value) => {
+                        trace::attach_trace_to_envelope(&mut value, envelope.as_ref());
+                        graph.respond(Response::success(&req.id, value), &[file_path])
+                    }
+                    Err(response) => response,
+                }
+            }
+            Err(error) => store_error_response(&req.id, "trace_to", error),
+        }
+    })
 }
 
 fn include_tests_param(req: &RawRequest) -> bool {

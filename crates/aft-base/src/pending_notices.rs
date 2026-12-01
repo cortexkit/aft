@@ -18,6 +18,8 @@ pub struct PendingNotices {
     pub route: Option<Arc<dyn NoticeSink>>,
     pub items: Vec<Notice>,
     pub cancelled_calls: Option<Arc<dyn NoticeAcknowledgment>>,
+    /// The graph describes another checkout, not the session's watched root.
+    pub side_copy_callgraph: bool,
 }
 
 impl PendingNotices {

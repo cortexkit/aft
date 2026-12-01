@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::commands::callgraph_store_adapter::{
-    call_tree_result, note_callgraph_served, serialized_response_with_view, store_error_response,
+    call_tree_result, note_callgraph_served, store_error_response,
 };
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
@@ -47,41 +47,30 @@ fn answer_call_tree(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     let file_path = target.path.as_path();
 
-    let (snapshot, data_view) = match crate::commands::data_callgraph::ops_graph(
-        &req.id,
-        "call_tree",
-        ctx,
-        &target,
-        None,
-    ) {
-        Ok(graph) => graph,
-        Err(response) => return response,
-    };
-    let outcome = call_tree_result(
-        &snapshot,
-        file_path,
-        symbol,
-        depth,
-        include_tests_param(req),
-    );
-    if let Some(response) =
-        crate::commands::data_callgraph::failed_reads(&req.id, "call_tree", data_view.as_ref())
-    {
-        return response;
-    }
-    match outcome {
-        Ok(tree) => {
-            note_callgraph_served(ctx, "call_tree", 0, "ok");
-            serialized_response_with_view(
-                &req.id,
-                "call_tree",
-                &tree,
-                data_view.as_ref(),
-                &[file_path],
-            )
+    let graph =
+        match crate::commands::data_callgraph::ops_graph(req, "call_tree", ctx, &target, None) {
+            Ok(graph) => graph,
+            Err(response) => return response,
+        };
+    graph.answer(|| {
+        let outcome = call_tree_result(
+            graph.reader(),
+            file_path,
+            symbol,
+            depth,
+            include_tests_param(req),
+        );
+        if let Some(response) = graph.failed_reads(&req.id, "call_tree") {
+            return response;
         }
-        Err(error) => store_error_response(&req.id, "call_tree", error),
-    }
+        match outcome {
+            Ok(tree) => {
+                note_callgraph_served(ctx, "call_tree", 0, "ok");
+                graph.serialize(&req.id, "call_tree", &tree, &[file_path])
+            }
+            Err(error) => store_error_response(&req.id, "call_tree", error),
+        }
+    })
 }
 
 fn include_tests_param(req: &RawRequest) -> bool {

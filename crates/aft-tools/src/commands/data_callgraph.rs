@@ -12,14 +12,13 @@ use crate::context::AppContext;
 use crate::data_layer::checkout::{CheckoutView, DataError};
 use crate::data_layer::query::{SliceReader, SliceSource};
 use crate::data_layer::runtime::{DataCheckout, Fresh, SideCopyFamily};
+use crate::protocol::RawRequest;
 
+mod answer;
 pub(super) mod scope;
 
 /// The data layer's call-graph reader.
 pub(crate) type DataGraph = SliceReader<Arc<dyn SliceSource + Send + Sync>>;
-
-/// The reader a call-graph command answers from.
-pub(crate) type OpsGraph = DataGraph;
 
 /// What the data layer offers a call-graph command.
 pub(crate) enum Access {
@@ -31,6 +30,9 @@ pub(crate) enum Access {
     /// The last build or refresh failed and nothing is running to replace
     /// it; the error says why. A build is retried later.
     Failed(CallGraphStoreError),
+    /// A failure reading a checkout other than the session's own. Its
+    /// diagnostic may name a path the caller cannot read.
+    SideUnavailable,
     /// Answer from this reader. Keep the view until the answer is built: it
     /// holds the publication the reader reads from.
     Ready(DataGraph, CheckoutView),
@@ -77,17 +79,30 @@ fn access_side_copy(ctx: &AppContext, side: &SideCopyFamily) -> Access {
     let (checkout, already_open) = match ctx.side_copy_callgraph(side) {
         Ok(opened) => opened,
         Err(error) => {
-            crate::slog_warn!(
+            crate::slog_debug!(
                 "data layer could not bind {}: {error}",
                 side.root().display()
             );
-            return unavailable(error);
+            return Access::SideUnavailable;
         }
     };
     if let Err(reason) = refresh_side_copy(&checkout, already_open) {
-        return unavailable(reason);
+        crate::slog_debug!(
+            "side-copy callgraph refresh failed for {}: {reason}",
+            side.root().display()
+        );
+        return Access::SideUnavailable;
     }
-    fresh_graph(&checkout)
+    match fresh_graph(&checkout) {
+        Access::Failed(reason) => {
+            crate::slog_debug!(
+                "side-copy callgraph build failed for {}: {reason}",
+                side.root().display()
+            );
+            Access::SideUnavailable
+        }
+        ready => ready,
+    }
 }
 
 fn refresh_side_copy(checkout: &DataCheckout, already_open: bool) -> Result<(), DataError> {
@@ -142,18 +157,19 @@ fn relative(root: &Path, file: &Path) -> Option<String> {
 ///
 /// The refusal to send: the call graph is building, off or failed, or a
 /// file is not in it.
-pub(super) fn ops_graph(
-    req_id: &str,
+pub(super) fn ops_graph<'a>(
+    req: &'a RawRequest,
     operation: &str,
-    ctx: &AppContext,
+    ctx: &'a AppContext,
     target: &scope::Target,
     destination: Option<&Path>,
-) -> Result<(OpsGraph, Option<CheckoutView>), crate::protocol::Response> {
+) -> Result<answer::OpsGraph<'a>, crate::protocol::Response> {
     use crate::callgraph_store::access::CallgraphStoreAccess;
     use crate::commands::callgraph_store_adapter::{
         index_refusal_response, not_indexed_response, not_indexed_response_with_ignore,
-        store_error_response,
+        store_error_response, unavailable_without_details,
     };
+    let req_id = &req.id;
     #[cfg(not(feature = "wasm-grammars"))]
     for file in std::iter::once(target.path.as_path()).chain(destination) {
         if let Err(error) = crate::data_layer::grammar::prepare(ctx, file) {
@@ -174,6 +190,7 @@ pub(super) fn ops_graph(
             &CallgraphStoreAccess::Building,
         )),
         Access::Failed(error) => Err(store_error_response(req_id, operation, error)),
+        Access::SideUnavailable => Err(unavailable_without_details(req_id, operation)),
         Access::Ready(reader, view) => {
             for file in std::iter::once(target.path.as_path()).chain(destination) {
                 if let Some(response) = grammar_gap(req_id, &view, file) {
@@ -184,7 +201,12 @@ pub(super) fn ops_graph(
                     // say the read failed rather than that it is not
                     // indexed.
                     if let Some(error) = read_failure(&view) {
-                        return Err(store_error_response(req_id, operation, error));
+                        return Err(graph_read_error(
+                            req_id,
+                            operation,
+                            error,
+                            target.side.is_some(),
+                        ));
                     }
                     let path = if file.is_relative() {
                         view.root().join(file)
@@ -199,7 +221,8 @@ pub(super) fn ops_graph(
                     });
                 }
             }
-            Ok((reader, Some(view)))
+            let policy = target.side.as_ref().map(|_| (req, ctx));
+            Ok(answer::OpsGraph::new(reader, view, policy))
         }
         // No checkout answers: the call graph is switched off, or the root
         // has no checkout of its own (it could not be bound, or is a parent
@@ -237,6 +260,23 @@ pub(crate) fn failed_reads(
 ) -> Option<crate::protocol::Response> {
     let error = read_failure(view?)?;
     Some(crate::commands::callgraph_store_adapter::store_error_response(req_id, operation, error))
+}
+
+fn graph_read_error(
+    req_id: &str,
+    operation: &str,
+    error: CallGraphStoreError,
+    side: bool,
+) -> crate::protocol::Response {
+    use crate::commands::callgraph_store_adapter::{
+        store_error_response, unavailable_without_details,
+    };
+    if side {
+        crate::slog_debug!("{operation}: side-copy callgraph read failed: {error}");
+        unavailable_without_details(req_id, operation)
+    } else {
+        store_error_response(req_id, operation, error)
+    }
 }
 
 #[cfg(test)]

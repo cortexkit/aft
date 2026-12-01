@@ -407,6 +407,13 @@ fn side_copies_report_unavailable_when_a_confirmed_family_cannot_open() {
         response.data["code"], "callgraph_unavailable",
         "{response:?}"
     );
+    assert!(
+        !response.data["message"]
+            .as_str()
+            .unwrap()
+            .contains(storage.to_string_lossy().as_ref()),
+        "{response:?}"
+    );
     assert!(f.live_side().is_none());
 }
 
@@ -420,8 +427,12 @@ fn read_deny_graph(root: &Path) -> (PathBuf, PathBuf) {
     .unwrap();
     std::fs::write(
         &public,
+        // The Rust signature includes the first source line. Keep the call
+        // off that line so the fixture distinguishes permitted source text
+        // from graph facts about the denied file.
         "pub fn callee(value: u32) -> u32 { let copied = value; copied }\n\
-         pub fn entry(value: u32) -> u32 { crate::private::denied_hop(value) }\n\
+         pub fn entry(value: u32) -> u32 {\n\
+         crate::private::denied_hop(value)\n}\n\
          pub fn visible_caller(value: u32) -> u32 { callee(value) }\n\
          pub fn goal(value: u32) -> u32 { value }\n",
     )
@@ -493,6 +504,7 @@ fn session_callgraph_read_deny_excludes_members_and_paths() {
     let mut leaks = Vec::new();
     for (op, response) in read_deny_queries(&ctx, &public) {
         if leaked_private(op, &response) {
+            eprintln!("{op}: {}", response.data);
             leaks.push(op);
         }
     }
@@ -527,14 +539,104 @@ fn side_copy_callgraph_read_deny_filters_cached_results_and_marks_partial() {
     let mut undisclosed = Vec::new();
     for (op, response) in read_deny_queries(&ctx, &public) {
         if leaked_private(op, &response) {
+            eprintln!("{op}: {}", response.data);
             leaks.push(op);
         }
-        if response.data["complete"] != false {
+        if response.data["complete"] != false || response.data["skipped_denied"] != 1 {
             undisclosed.push(op);
+        }
+        if op == "callers" {
+            assert!(
+                response.data.to_string().contains("visible_caller"),
+                "{response:?}"
+            );
+            assert_eq!(response.data["total_callers"], 2, "{response:?}");
         }
     }
     assert!(
         leaks.is_empty() && undisclosed.is_empty(),
         "leaks: {leaks:?}; missing partial disclosure: {undisclosed:?}"
     );
+}
+
+#[test]
+fn side_copy_callgraph_read_deny_omits_named_parse_gaps() {
+    let f = Fixture::new();
+    let broken = f.side.join("src/invalid_source.rs");
+    std::fs::write(
+        &broken,
+        b"// invalid UTF-8: \xff\npub fn invalid_source() {}\n",
+    )
+    .unwrap();
+    let ctx = f.context();
+    let target = f.side.join(TARGET);
+    let before = settled(|| callers(&ctx, &target));
+    assert_caller(&before, "side_caller");
+    assert!(
+        before.data["gaps"]
+            .to_string()
+            .contains("invalid_source.rs"),
+        "{before:?}"
+    );
+
+    ctx.update_config(|config| config.sandbox.read_deny.push(broken));
+    let after = callers(&ctx, &target);
+    assert_caller(&after, "side_caller");
+    assert_eq!(after.data["complete"], false, "{after:?}");
+    assert_eq!(after.data["skipped_denied"], 1, "{after:?}");
+    assert!(
+        !after.data.to_string().contains("invalid_source.rs"),
+        "{after:?}"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn side_copy_callgraph_read_deny_does_not_name_a_stalled_candidate() {
+    use crate::bounded_io::{finish_response, stall_running_helper, with_budget, Budget};
+
+    let f = Fixture::new();
+    let (public, private) = read_deny_graph(&f.side);
+    let ctx = f.context();
+    assert!(leaked_private(
+        "callers",
+        &settled(|| callers(&ctx, &public))
+    ));
+    let stall = stall_running_helper(&private);
+    let budget = Budget::after(Duration::from_secs(10))
+        .with_path_access_budget(&private, Duration::from_secs(1));
+    let after = with_budget(Some(budget), || finish_response(callers(&ctx, &public)));
+    stall
+        .reached
+        .try_recv()
+        .expect("candidate check reached the stalled lane");
+    assert_caller(&after, "visible_caller");
+    assert_eq!(after.data["complete"], false, "{after:?}");
+    assert_eq!(after.data["skipped_denied"], 1, "{after:?}");
+    assert!(!leaked_private("callers", &after));
+}
+
+#[test]
+fn side_copy_callgraph_does_not_name_pending_session_paths() {
+    use crate::context::CallgraphUnappliedChanges;
+    use crate::response_finalize::{attach_callgraph_pending_gaps, attach_watcher_query_gap};
+
+    let f = Fixture::new();
+    let ctx = f.context();
+    let path = "src/session_pending.rs";
+    let pending = CallgraphUnappliedChanges {
+        store_paths: [path.to_string()].into_iter().collect(),
+        ..Default::default()
+    };
+    let mut local = settled(|| callers(&ctx, &f.main.join(TARGET)));
+    attach_watcher_query_gap(&mut local, true);
+    attach_callgraph_pending_gaps(&mut local, Some(&pending));
+    assert!(local.data["gaps"].to_string().contains(path), "{local:?}");
+
+    let mut side = settled(|| callers(&ctx, &f.side.join(TARGET)));
+    assert_caller(&side, "side_caller");
+    let before = side.data.clone();
+    attach_watcher_query_gap(&mut side, true);
+    attach_callgraph_pending_gaps(&mut side, Some(&pending));
+    assert_eq!(side.data, before);
 }

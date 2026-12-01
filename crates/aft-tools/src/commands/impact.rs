@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use crate::commands::callgraph_store_adapter::serialized_response_with_view;
 use crate::commands::callgraph_store_adapter::{
     impact_result, note_callgraph_served, store_error_response,
 };
@@ -48,36 +47,30 @@ fn answer_impact(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     let file_path = target.path.as_path();
 
-    let (snapshot, data_view) =
-        match crate::commands::data_callgraph::ops_graph(&req.id, "impact", ctx, &target, None) {
-            Ok(graph) => graph,
-            Err(response) => return response,
-        };
-    let outcome = impact_result(
-        &snapshot,
-        file_path,
-        symbol,
-        depth,
-        include_tests_param(req),
-    );
-    if let Some(response) =
-        crate::commands::data_callgraph::failed_reads(&req.id, "impact", data_view.as_ref())
+    let graph = match crate::commands::data_callgraph::ops_graph(req, "impact", ctx, &target, None)
     {
-        return response;
-    }
-    match outcome {
-        Ok(result) => {
-            note_callgraph_served(ctx, "impact", 0, "ok");
-            serialized_response_with_view(
-                &req.id,
-                "impact",
-                &result,
-                data_view.as_ref(),
-                &[file_path],
-            )
+        Ok(graph) => graph,
+        Err(response) => return response,
+    };
+    graph.answer(|| {
+        let outcome = impact_result(
+            graph.reader(),
+            file_path,
+            symbol,
+            depth,
+            include_tests_param(req),
+        );
+        if let Some(response) = graph.failed_reads(&req.id, "impact") {
+            return response;
         }
-        Err(error) => store_error_response(&req.id, "impact", error),
-    }
+        match outcome {
+            Ok(result) => {
+                note_callgraph_served(ctx, "impact", 0, "ok");
+                graph.serialize(&req.id, "impact", &result, &[file_path])
+            }
+            Err(error) => store_error_response(&req.id, "impact", error),
+        }
+    })
 }
 
 fn include_tests_param(req: &RawRequest) -> bool {

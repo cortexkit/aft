@@ -78,47 +78,39 @@ fn answer_trace_data(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     let file_path = target.path.as_path();
 
-    let (snapshot, data_view) =
-        match crate::commands::data_callgraph::ops_graph(&req.id, "trace_data", ctx, &target, None)
-        {
+    let graph =
+        match crate::commands::data_callgraph::ops_graph(req, "trace_data", ctx, &target, None) {
             Ok(graph) => graph,
             Err(response) => return response,
         };
-    // With the data layer on, the file's symbols come from its stored
-    // record, when the file still holds that content, instead of a parse.
-    if let Some(view) = data_view.as_ref() {
-        crate::data_layer::outline::warm_file(view, &ctx.symbol_cache(), file_path);
-    }
-    let outcome = trace_data_result(
-        &snapshot,
-        file_path,
-        symbol,
-        expression,
-        depth,
-        ctx.symbol_cache(),
-    );
-    if let Some(response) =
-        crate::commands::data_callgraph::failed_reads(&req.id, "trace_data", data_view.as_ref())
-    {
-        return response;
-    }
-    match outcome {
-        Ok(result) => {
-            note_callgraph_served(ctx, "trace_data", 0, "ok");
-            let envelope =
-                trace::build_trace_data_envelope(result.hops.len(), result.depth_limited);
-            match serialized_value(&req.id, "trace_data", &result) {
-                Ok(mut value) => {
-                    trace::attach_trace_data_envelope(&mut value, envelope.as_ref());
-                    crate::commands::callgraph_store_adapter::response_with_view(
-                        Response::success(&req.id, value),
-                        data_view.as_ref(),
-                        &[file_path],
-                    )
-                }
-                Err(response) => response,
-            }
+    graph.answer(|| {
+        // Use the stored symbols when the source still matches the indexed content.
+        crate::data_layer::outline::warm_file(graph.view(), &ctx.symbol_cache(), file_path);
+        let outcome = trace_data_result(
+            graph.reader(),
+            file_path,
+            symbol,
+            expression,
+            depth,
+            ctx.symbol_cache(),
+        );
+        if let Some(response) = graph.failed_reads(&req.id, "trace_data") {
+            return response;
         }
-        Err(error) => store_error_response(&req.id, "trace_data", error),
-    }
+        match outcome {
+            Ok(result) => {
+                note_callgraph_served(ctx, "trace_data", 0, "ok");
+                let envelope =
+                    trace::build_trace_data_envelope(result.hops.len(), result.depth_limited);
+                match serialized_value(&req.id, "trace_data", &result) {
+                    Ok(mut value) => {
+                        trace::attach_trace_data_envelope(&mut value, envelope.as_ref());
+                        graph.respond(Response::success(&req.id, value), &[file_path])
+                    }
+                    Err(response) => response,
+                }
+            }
+            Err(error) => store_error_response(&req.id, "trace_data", error),
+        }
+    })
 }

@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::time::Instant;
 
-use crate::commands::callgraph_store_adapter::serialized_response_with_view;
 use crate::commands::callgraph_store_adapter::{
     callers_result, disclose_macro_gaps, macro_gap_paths, note_callgraph_served,
     store_error_response,
@@ -51,60 +50,54 @@ fn answer_callers(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     let file_path = target.path.as_path();
 
-    let (snapshot, data_view) =
-        match crate::commands::data_callgraph::ops_graph(&req.id, "callers", ctx, &target, None) {
-            Ok(graph) => graph,
-            Err(response) => return response,
-        };
-    let started = Instant::now();
-    let include_tests = include_tests_param(req);
-    let outcome =
-        callers_result(&snapshot, file_path, symbol, depth, include_tests).and_then(|result| {
-            let gaps = macro_gap_paths(&snapshot, &result.file)?;
-            Ok((result, gaps))
-        });
-    if let Some(response) =
-        crate::commands::data_callgraph::failed_reads(&req.id, "callers", data_view.as_ref())
+    let graph = match crate::commands::data_callgraph::ops_graph(req, "callers", ctx, &target, None)
     {
-        return response;
-    }
-    let elapsed_ms = started.elapsed().as_millis();
+        Ok(graph) => graph,
+        Err(response) => return response,
+    };
+    graph.answer(|| {
+        let started = Instant::now();
+        let include_tests = include_tests_param(req);
+        let outcome = callers_result(graph.reader(), file_path, symbol, depth, include_tests)
+            .and_then(|result| {
+                let gaps = macro_gap_paths(graph.reader(), &result.file)?;
+                Ok((result, gaps))
+            });
+        if let Some(response) = graph.failed_reads(&req.id, "callers") {
+            return response;
+        }
+        let elapsed_ms = started.elapsed().as_millis();
 
-    match outcome {
-        Ok((result, gaps)) => {
-            slog_info!(
-                "callers: '{}' in {} → {} sites in {}ms",
-                result.symbol,
-                file_path.display(),
-                result.total_callers,
-                elapsed_ms
-            );
-            note_callgraph_served(
-                ctx,
-                "callers",
-                elapsed_ms.min(u64::MAX as u128) as u64,
-                "ok",
-            );
-            let mut response = serialized_response_with_view(
-                &req.id,
-                "callers",
-                &result,
-                data_view.as_ref(),
-                &[file_path],
-            );
-            disclose_macro_gaps(&mut response, gaps);
-            response
+        match outcome {
+            Ok((result, gaps)) => {
+                slog_info!(
+                    "callers: '{}' in {} → {} sites in {}ms",
+                    result.symbol,
+                    file_path.display(),
+                    result.total_callers,
+                    elapsed_ms
+                );
+                note_callgraph_served(
+                    ctx,
+                    "callers",
+                    elapsed_ms.min(u64::MAX as u128) as u64,
+                    "ok",
+                );
+                let mut response = graph.serialize(&req.id, "callers", &result, &[file_path]);
+                disclose_macro_gaps(&mut response, gaps);
+                response
+            }
+            Err(error) => {
+                slog_warn!(
+                    "callers: '{}' failed after {}ms: {}",
+                    symbol,
+                    elapsed_ms,
+                    error
+                );
+                store_error_response(&req.id, "callers", error)
+            }
         }
-        Err(error) => {
-            slog_warn!(
-                "callers: '{}' failed after {}ms: {}",
-                symbol,
-                elapsed_ms,
-                error
-            );
-            store_error_response(&req.id, "callers", error)
-        }
-    }
+    })
 }
 
 fn include_tests_param(req: &RawRequest) -> bool {

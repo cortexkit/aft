@@ -110,7 +110,11 @@ fn under_root(path: &Path, root: &Path) -> bool {
     canonicalize(path).starts_with(canonicalize(root))
 }
 
-fn read_for_search(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<PathBuf, Response> {
+pub(super) fn read_for_search(
+    req: &RawRequest,
+    ctx: &AppContext,
+    path: &Path,
+) -> Result<PathBuf, Response> {
     ctx.validate_search_path(&req.id, req.session(), path, WorkerSearchTool::AftSearch)
 }
 

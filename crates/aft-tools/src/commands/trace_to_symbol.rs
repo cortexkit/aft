@@ -1,8 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::commands::callgraph_store_adapter::{
-    ensure_symbol_resolves, note_callgraph_served, response_with_view,
-    serialized_response_with_view, serialized_value, store_error_response,
+    ensure_symbol_resolves, note_callgraph_served, serialized_value, store_error_response,
     trace_to_symbol_candidates, trace_to_symbol_result,
 };
 use crate::commands::data_callgraph::{ops_graph, scope};
@@ -88,8 +87,8 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         None
     };
 
-    let (store, data_view) = match ops_graph(
-        &req.id,
+    let graph = match ops_graph(
+        req,
         "trace_to_symbol",
         ctx,
         &target,
@@ -98,109 +97,107 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         Ok(graph) => graph,
         Err(response) => return response,
     };
-    let queried = std::iter::once(file_path)
-        .chain(to_file_path.as_deref())
-        .collect::<Vec<_>>();
-    let respond = |response| response_with_view(response, data_view.as_ref(), &queried);
-    if let Err(error) = ensure_symbol_resolves(&store, file_path, symbol) {
-        return respond(store_error_response(&req.id, "trace_to_symbol", error));
-    }
-
-    let include_tests = include_tests_param(req);
-    let target_candidates = match trace_to_symbol_candidates(&store, to_symbol) {
-        Ok(candidates) => candidates,
-        Err(error) => return store_error_response(&req.id, "trace_to_symbol", error),
-    };
-    let target_candidates = if include_tests {
-        target_candidates
-    } else {
-        target_candidates
-            .into_iter()
-            .filter(|candidate| !is_test_file(&candidate.file))
-            .collect::<Vec<_>>()
-    };
-
-    if let Some(to_file_path) = to_file_path.as_deref() {
-        if !target_candidates.iter().any(|candidate| {
-            trace_candidate_matches_file(query_root, &candidate.file, to_file_path)
-        }) {
-            let candidates_json =
-                match serialized_value(&req.id, "trace_to_symbol candidates", &target_candidates) {
-                    Ok(value) => value,
-                    Err(response) => return response,
-                };
-            return respond(Response::error_with_data(
-                &req.id,
-                "target_symbol_not_in_file",
-                format!(
-                    "trace_to_symbol: target symbol '{}' is not defined in toPath: {}",
-                    to_symbol,
-                    to_file_arg.unwrap_or("<unknown>")
-                ),
-                serde_json::json!({ "candidates": candidates_json }),
-            ));
+    graph.answer(|| {
+        let store = graph.reader();
+        let queried = std::iter::once(file_path)
+            .chain(to_file_path.as_deref())
+            .collect::<Vec<_>>();
+        let respond = |response| graph.respond(response, &queried);
+        if let Err(error) = ensure_symbol_resolves(store, file_path, symbol) {
+            return respond(store_error_response(&req.id, "trace_to_symbol", error));
         }
-    } else {
-        match target_candidates.len() {
-            0 => {
-                return respond(Response::error(
-                    &req.id,
-                    "target_symbol_not_found",
-                    format!("trace_to_symbol: target symbol '{}' not found", to_symbol),
-                ));
-            }
-            1 => {}
-            _ => {
-                let candidates_json = match serialized_value(
-                    &req.id,
-                    "trace_to_symbol candidates",
-                    &target_candidates,
-                ) {
-                    Ok(value) => value,
-                    Err(response) => return response,
-                };
+
+        let include_tests = include_tests_param(req);
+        let target_candidates = match trace_to_symbol_candidates(store, to_symbol) {
+            Ok(candidates) => candidates,
+            Err(error) => return store_error_response(&req.id, "trace_to_symbol", error),
+        };
+        let target_candidates = if include_tests {
+            target_candidates
+        } else {
+            target_candidates
+                .into_iter()
+                .filter(|candidate| !is_test_file(&candidate.file))
+                .collect::<Vec<_>>()
+        };
+
+        if let Some(to_file_path) = to_file_path.as_deref() {
+            if !target_candidates.iter().any(|candidate| {
+                trace_candidate_matches_file(query_root, &candidate.file, to_file_path)
+            }) {
+                let candidates_json =
+                    match serialized_value(&req.id, "trace_to_symbol candidates", &target_candidates) {
+                        Ok(value) => value,
+                        Err(response) => return response,
+                    };
                 return respond(Response::error_with_data(
                     &req.id,
-                    "ambiguous_target",
+                    "target_symbol_not_in_file",
                     format!(
-                        "trace_to_symbol: target symbol '{}' exists in multiple files; pass 'toPath' to disambiguate",
-                        to_symbol
+                        "trace_to_symbol: target symbol '{}' is not defined in toPath: {}",
+                        to_symbol,
+                        to_file_arg.unwrap_or("<unknown>")
                     ),
                     serde_json::json!({ "candidates": candidates_json }),
                 ));
             }
+        } else {
+            match target_candidates.len() {
+                0 => {
+                    return respond(Response::error(
+                        &req.id,
+                        "target_symbol_not_found",
+                        format!("trace_to_symbol: target symbol '{}' not found", to_symbol),
+                    ));
+                }
+                1 => {}
+                _ => {
+                    let candidates_json = match serialized_value(
+                        &req.id,
+                        "trace_to_symbol candidates",
+                        &target_candidates,
+                    ) {
+                        Ok(value) => value,
+                        Err(response) => return response,
+                    };
+                    return respond(Response::error_with_data(
+                        &req.id,
+                        "ambiguous_target",
+                        format!(
+                            "trace_to_symbol: target symbol '{}' exists in multiple files; pass 'toPath' to disambiguate",
+                            to_symbol
+                        ),
+                        serde_json::json!({ "candidates": candidates_json }),
+                    ));
+                }
+            }
         }
-    }
 
-    let outcome = trace_to_symbol_result(
-        &store,
-        file_path,
-        symbol,
-        to_symbol,
-        to_file_path.as_deref(),
-        depth,
-        include_tests,
-    );
-    if let Some(response) = crate::commands::data_callgraph::failed_reads(
-        &req.id,
-        "trace_to_symbol",
-        data_view.as_ref(),
-    ) {
-        return response;
-    }
-    match outcome {
-        Ok(result) => {
-            note_callgraph_served(ctx, "trace_to_symbol", 0, "ok");
-            serialized_response_with_view(
-                &req.id,
-                "trace_to_symbol",
-                &result,
-                data_view.as_ref(),
-                &queried,
-            )
+        let outcome = trace_to_symbol_result(
+            store,
+            file_path,
+            symbol,
+            to_symbol,
+            to_file_path.as_deref(),
+            depth,
+            include_tests,
+        );
+        if let Some(response) = graph.failed_reads(&req.id, "trace_to_symbol") {
+            return response;
         }
-        Err(error) => store_error_response(&req.id, "trace_to_symbol", error),
-    }
+        match outcome {
+            Ok(result) => {
+                note_callgraph_served(ctx, "trace_to_symbol", 0, "ok");
+                graph.serialize(
+                    &req.id,
+                    "trace_to_symbol",
+                    &result,
+                    &queried,
+                )
+            }
+            Err(error) => store_error_response(&req.id, "trace_to_symbol", error),
+        }
+    })
 }
 
 fn include_tests_param(req: &RawRequest) -> bool {

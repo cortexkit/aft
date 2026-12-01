@@ -1332,7 +1332,7 @@ pub fn attach_callgraph_pending_gaps(
     let Some(pending) = pending else {
         return;
     };
-    if !response.success {
+    if !response.success || response.notices.side_copy_callgraph {
         return;
     }
     let pending = pending.clone();
@@ -1434,7 +1434,7 @@ fn callgraph_pending_notice(response: &Response) -> Option<String> {
 }
 
 pub fn attach_watcher_query_gap(response: &mut Response, pending: bool) {
-    if !pending || !response.success {
+    if !pending || !response.success || response.notices.side_copy_callgraph {
         return;
     }
     if let Some(data) = response.data.as_object_mut() {
