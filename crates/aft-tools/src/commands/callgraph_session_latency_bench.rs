@@ -90,12 +90,16 @@ fn session_callgraph_warm_latency() {
     ];
     let settled = |op: &str, params: &Value| {
         let started = Instant::now();
+        let mut calls = 0;
+        let mut in_calls = Duration::ZERO;
         loop {
             let call = Instant::now();
             let response = ask(op, params.clone());
+            calls += 1;
+            in_calls += call.elapsed();
             if response.data["code"] != "callgraph_building" {
                 assert!(response.success, "{response:?}");
-                return (response, call.elapsed());
+                return (response, call.elapsed(), calls, in_calls);
             }
             assert!(started.elapsed() < Duration::from_secs(1800), "never built");
             std::thread::sleep(Duration::from_millis(5));
@@ -103,9 +107,10 @@ fn session_callgraph_warm_latency() {
     };
 
     let started = Instant::now();
-    let (_, answer) = settled(queries[0].1, &queries[0].2);
+    let (_, answer, calls, in_calls) = settled(queries[0].1, &queries[0].2);
     eprintln!(
-        "cold build and first answer: {:?} (the answering call: {answer:?})",
+        "cold build and first answer: {:?} (the answering call: {answer:?}; {calls} calls \
+         spent {in_calls:?})",
         started.elapsed()
     );
 
