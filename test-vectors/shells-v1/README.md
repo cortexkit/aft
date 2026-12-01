@@ -29,9 +29,15 @@ fields are corpus notation, not an additional wire envelope.
   `last_output_at_ms`. Match the row to the opened call by `session` and `call_id`.
 - `running-output.json`: two reads of that same shell while it is still running.
   The first starts at stdout byte 0; the second starts at the first chunk's
-  `end_offset` and returns only the new line. A running output subscription
-  carries no row: take the row from `watch`. The client cancels each output
-  subscription after reading its chunk, so neither includes an `end` payload.
+  `end_offset` and returns only bytes not yet delivered. A running output
+  subscription carries no row: take the row from `watch`. The client cancels
+  each output subscription after reading its chunk, so neither includes an
+  `end` payload.
+
+The watch's `output_bytes.stdout` counts everything written. The live reads
+hold back the newest 32 raw bytes for secret masking until more output arrives
+or the shell exits. The second read therefore starts with the previously
+withheld tail of the first line and continues into the second line.
 
 The two running samples were recorded from the live handlers. The task ID,
 working directory, timestamps and opaque watch cursors use stable sample

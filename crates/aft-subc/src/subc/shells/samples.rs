@@ -519,11 +519,10 @@ fn shells_v1_replays_running_samples() {
     let output: [Case<Vec<OutputFrame>, String>; 2] =
         serde_json::from_slice(&std::fs::read(dir.join(RUNNING_OUTPUT)).unwrap()).unwrap();
     let mut previous_end = 0;
-    for ((case, row), expected) in output
-        .into_iter()
-        .zip([initial, updated])
-        .zip(["Starting…\n", "Still running\n"])
-    {
+    for ((case, row), expected) in output.into_iter().zip([initial, updated]).zip([
+        "Starting… ",
+        "Preparing the foreground build.\nStill running: ",
+    ]) {
         assert_eq!(
             (case.tag.as_str(), case.method.as_str()),
             ("shells-v1", "shells.output")
@@ -572,7 +571,7 @@ fn shells_v1_replays_running_samples() {
         assert_eq!(
             row.output_bytes,
             Offsets {
-                stdout: previous_end,
+                stdout: previous_end + 32,
                 stderr: 0
             }
         );
