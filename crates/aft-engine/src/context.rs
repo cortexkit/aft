@@ -12569,6 +12569,18 @@ mod post_edit_diagnostics_tests {
         BEFORE_SERVER_SELECTION.with(|hook| hook.borrow_mut().take())
     }
 
+    fn stall_selection(
+        entered: crossbeam_channel::Sender<()>,
+        release: crossbeam_channel::Receiver<()>,
+    ) {
+        BEFORE_SERVER_SELECTION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                let _ = release.recv();
+            }));
+        });
+    }
+
     #[test]
     fn post_edit_diagnostics_budget_includes_server_selection() {
         let dir = tempfile::tempdir().unwrap();
@@ -12584,12 +12596,7 @@ mod post_edit_diagnostics_tests {
         let (outcome_tx, outcome_rx) = crossbeam_channel::bounded(1);
         let budget = Duration::from_millis(100);
         let caller = std::thread::spawn(move || {
-            BEFORE_SERVER_SELECTION.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move || {
-                    entered_tx.send(()).unwrap();
-                    let _ = release_rx.recv();
-                }));
-            });
+            stall_selection(entered_tx, release_rx);
             let outcome = ctx.lsp_notify_and_collect_diagnostics(&file, "// changed\n", budget);
             outcome_tx.send(outcome).unwrap();
         });
@@ -12607,6 +12614,135 @@ mod post_edit_diagnostics_tests {
                 && outcome.pending_servers.is_empty(),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn post_edit_diagnostics_for_an_unsupported_file_does_not_report_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("readme.aft-no-lsp-test");
+        std::fs::write(&file, "edited text").unwrap();
+        let ctx = AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config::default(),
+        );
+
+        for wait_ms in [0, 1000] {
+            let outcome = ctx
+                .lsp_post_write(
+                    &file,
+                    "edited text",
+                    &serde_json::json!({"diagnostics": true, "wait_ms": wait_ms}),
+                )
+                .unwrap();
+            let mut reply = serde_json::json!({});
+            outcome.append_to(&mut reply);
+            assert_eq!(
+                reply,
+                serde_json::json!({"lsp_complete": true, "lsp_diagnostics": []}),
+                "wait_ms={wait_ms}"
+            );
+        }
+    }
+
+    fn wait_for_change(log: &Path, text: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let contents = std::fs::read_to_string(log).unwrap_or_default();
+            if contents.contains(text) {
+                return contents;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server missed {text:?}: {contents}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn collect_after_newer_backlog_sync(
+        older: &'static str,
+        newer: &'static str,
+    ) -> (crate::lsp::manager::PostEditWaitOutcome, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.ts");
+        let log = dir.path().join("changes.jsonl");
+        let original = "// original\n";
+        let fence = "// later fence edit\n";
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        std::fs::write(&file, original).unwrap();
+        let ctx = Arc::new(AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config::default(),
+        ));
+        {
+            let mut lsp = ctx.lsp();
+            lsp.override_binary(
+                crate::lsp::registry::ServerKind::TypeScript(None),
+                crate::fake_lsp_test_helper::fake_server_binary(),
+            );
+            lsp.set_extra_env("AFT_FAKE_LSP_DID_CHANGE_LOG", log.to_str().unwrap());
+            lsp.notify_file_changed(&file, original, &ctx.config())
+                .unwrap();
+        }
+
+        std::fs::write(&file, older).unwrap();
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let old_ctx = Arc::clone(&ctx);
+        let old_file = file.clone();
+        let old = std::thread::spawn(move || {
+            stall_selection(entered_tx, release_rx);
+            old_ctx.lsp_notify_and_collect_diagnostics(&old_file, older, Duration::from_secs(10))
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        std::fs::write(&file, newer).unwrap();
+        let queued = ctx.lsp_notify_and_collect_diagnostics(&file, newer, Duration::from_secs(1));
+        assert!(
+            !queued.complete() && !queued.pending_servers.is_empty(),
+            "{queued:?}"
+        );
+        wait_for_change(&log, newer.trim_end());
+        drop(release_tx);
+        let outcome = old.join().unwrap();
+        assert!(
+            !ctx.lsp_post_edit_worker_running_for_test(),
+            "collector did not finish in time: {outcome:?}"
+        );
+
+        // The fake server logs its stdin in order. The fence proves there
+        // cannot be a collector notification still waiting to be logged.
+        std::fs::write(&file, fence).unwrap();
+        ctx.lsp()
+            .notify_file_changed(&file, fence, &ctx.config())
+            .unwrap();
+        let changes = wait_for_change(&log, fence.trim_end());
+        (outcome, changes)
+    }
+
+    #[test]
+    fn timed_post_edit_diagnostics_preserves_newer_backlog_text() {
+        let older = "// older collected edit\n";
+        let newer = "// newer backlogged edit\n";
+        let (outcome, changes) = collect_after_newer_backlog_sync(older, newer);
+        assert!(
+            !changes.contains(older.trim_end()),
+            "collector replayed an older edit: {changes}"
+        );
+        assert!(
+            !outcome.complete() && !outcome.pending_servers.is_empty(),
+            "{outcome:?}"
+        );
+        assert!(outcome.accepted_snapshots.is_empty(), "{outcome:?}");
+    }
+
+    #[test]
+    fn timed_post_edit_diagnostics_reuses_identical_backlog_text() {
+        let content = "// identical edit\n";
+        let (outcome, changes) = collect_after_newer_backlog_sync(content, content);
+        assert_eq!(changes.matches(content.trim_end()).count(), 1, "{changes}");
+        assert!(outcome.complete(), "{outcome:?}");
+        assert!(!outcome.accepted_snapshots.is_empty(), "{outcome:?}");
     }
 }
 

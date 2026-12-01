@@ -92,6 +92,8 @@ mod background_document_pulls;
 mod composition;
 #[path = "manager/document_change.rs"]
 mod document_change;
+use document_change::reused_content_matches;
+pub use document_change::PostEditNotification;
 #[path = "manager/document_close.rs"]
 mod document_close;
 #[path = "manager/document_pull_lifetime.rs"]
@@ -891,6 +893,7 @@ pub(crate) struct PostEditDiagnosticsWait {
     lookup_path: PathBuf,
     expected_versions: Vec<(ServerKey, i32)>,
     pre_snapshot: HashMap<ServerKey, PreEditSnapshot>,
+    pub(super) reused_content: HashMap<ServerKey, [u8; 32]>,
     responses_at_start: HashMap<ServerKey, u64>,
     event_rx: EventReceiver,
     ingress_rx: Receiver<()>,
@@ -2832,38 +2835,6 @@ impl LspManager {
             .map(|_| ())
     }
 
-    /// Like `notify_file_changed`, but returns the target document version
-    /// per server so the post-edit waiter can match `publishDiagnostics`
-    /// against the exact version that this notification carried.
-    ///
-    /// Returns `Vec<(ServerKey, target_version)>` for sent notifications or
-    /// versions reserved for startup replay. A fresh server starts at version 1;
-    /// coalesced startup edits can make the first didOpen carry a later version.
-    /// A reserved version is not evidence of analysis: post-edit observation
-    /// still requires diagnostics matching that version. Servers that do not
-    /// echo a document version cannot prove a report describes this edit, so
-    /// observation leaves them pending rather than accepting a report merely
-    /// because it arrived after the edit.
-    pub fn notify_file_changed_versioned(
-        &mut self,
-        file_path: &Path,
-        content: &str,
-        config: &Config,
-    ) -> Result<Vec<(ServerKey, i32)>, LspError> {
-        let canonical_path = canonicalize_for_lsp(file_path)?;
-        let outcomes = self.ensure_server_for_file_detailed(&canonical_path, config);
-        let server_keys = outcomes
-            .attempts
-            .into_iter()
-            .filter_map(|attempt| match attempt.result {
-                ServerAttemptResult::Ok { server_key }
-                | ServerAttemptResult::InProgress { server_key } => Some(server_key),
-                _ => None,
-            })
-            .collect();
-        self.notify_file_changed_for_server_keys(canonical_path, content, server_keys)
-    }
-
     /// Notify only LSP servers that are already running for this file.
     ///
     /// Post-write notifications are best-effort and must not make a mutation
@@ -4320,6 +4291,7 @@ impl LspManager {
             lookup_path,
             expected_versions: expected_versions.to_vec(),
             pre_snapshot: pre_snapshot.clone(),
+            reused_content: HashMap::new(),
             responses_at_start: expected_versions
                 .iter()
                 .filter_map(|(key, _)| {
@@ -4376,7 +4348,9 @@ impl LspManager {
                 .find_map(|(stored_key, entry)| (stored_key == key).then_some(entry))
             {
                 let pre = wait.pre_snapshot.get(key).copied().unwrap_or_default();
-                if !self.report_matches_current_content(key, &wait.lookup_path, entry) {
+                if !self.report_matches_current_content(key, &wait.lookup_path, entry)
+                    || !reused_content_matches(&wait.reused_content, key, entry)
+                {
                     continue;
                 }
                 if let Some(diagnostics) =
@@ -4418,6 +4392,7 @@ impl LspManager {
                 .any(|(stored, entry)| {
                     stored == key
                         && self.report_matches_current_content(key, &wait.lookup_path, entry)
+                        && reused_content_matches(&wait.reused_content, key, entry)
                         && entry.diagnostics == *diagnostics
                 })
         });

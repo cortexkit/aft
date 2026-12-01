@@ -59,7 +59,10 @@ impl AppContext {
         content: &str,
         timeout: Duration,
     ) -> PostEditWaitOutcome {
-        let deadline = Instant::now() + timeout.min(Duration::from_secs(10));
+        // Text copying and thread creation consume the same budget as the
+        // wait; neither starts a new timer before the reply is received.
+        let captured_at = Instant::now();
+        let deadline = captured_at + timeout.min(Duration::from_secs(10));
         if timeout.is_zero()
             || self
                 .lsp_post_edit_worker_running
@@ -102,20 +105,27 @@ impl AppContext {
                 if let Some(before_selection) = before_selection {
                     before_selection();
                 }
-                let pending_servers = manager::expected_server_keys_for_file(&file_path, &config);
-                let selected_in_time = Instant::now() < deadline;
-                let outcome = if pending_servers.is_empty() {
-                    PostEditWaitOutcome::default()
+                let pending = PostEditWaitOutcome {
+                    pending_servers: manager::expected_server_keys_for_file(&file_path, &config),
+                    ..Default::default()
+                };
+                if Instant::now() < deadline {
+                    // A completed selection that found no servers is known too.
+                    let _ = pending_tx.try_send(pending.clone());
+                }
+                let outcome = if pending.pending_servers.is_empty() {
+                    pending
                 } else {
-                    let pending = PostEditWaitOutcome {
-                        pending_servers,
-                        ..Default::default()
-                    };
-                    if selected_in_time {
-                        let _ = pending_tx.try_send(pending.clone());
-                    }
-                    collect(&manager, &slot, config, &file_path, &content, deadline)
-                        .unwrap_or(pending)
+                    collect(
+                        &manager,
+                        &slot,
+                        config,
+                        &file_path,
+                        &content,
+                        captured_at,
+                        deadline,
+                    )
+                    .unwrap_or(pending)
                 };
                 // A sequential caller must not mistake the completed collector
                 // for an overlapping edit.
@@ -147,6 +157,7 @@ fn collect(
     config: Arc<Config>,
     file_path: &Path,
     content: &str,
+    captured_at: Instant,
     deadline: Instant,
 ) -> Option<PostEditWaitOutcome> {
     let locked = if Instant::now() < deadline {
@@ -170,25 +181,29 @@ fn collect(
     // late pre-edit diagnostics cannot be mistaken for a fresh result.
     lsp.drain_events();
     let pre_snapshot = lsp.snapshot_pre_edit_state(file_path);
-    let expected_versions = match lsp.notify_file_changed_versioned(file_path, content, &config) {
-        Ok(versions) => versions,
-        Err(err) => {
-            crate::slog_warn!("sync error for {}: {err}", file_path.display());
-            let pending_servers = manager::expected_server_keys_for_file(file_path, &config);
-            let unresponsive_servers = pending_servers
-                .iter()
-                .filter(|key| lsp.producer_failure(key) == Some("server not responding"))
-                .cloned()
-                .collect();
-            return Some(PostEditWaitOutcome {
-                pending_servers,
-                unresponsive_servers,
-                ..Default::default()
-            });
-        }
-    };
-    if expected_versions.is_empty() {
-        return Some(PostEditWaitOutcome::default());
+    let notification =
+        match lsp.notify_post_edit_versioned(file_path, content, &config, captured_at) {
+            Ok(notification) => notification,
+            Err(err) => {
+                crate::slog_warn!("sync error for {}: {err}", file_path.display());
+                let pending_servers = manager::expected_server_keys_for_file(file_path, &config);
+                let unresponsive_servers = pending_servers
+                    .iter()
+                    .filter(|key| lsp.producer_failure(key) == Some("server not responding"))
+                    .cloned()
+                    .collect();
+                return Some(PostEditWaitOutcome {
+                    pending_servers,
+                    unresponsive_servers,
+                    ..Default::default()
+                });
+            }
+        };
+    if notification.versions.is_empty() {
+        return Some(PostEditWaitOutcome {
+            pending_servers: notification.superseded,
+            ..Default::default()
+        });
     }
 
     // A server that pulls diagnostics may not publish at all. Release the
@@ -206,11 +221,11 @@ fn collect(
         );
     }
     Some(
-        crate::lsp::fresh_wait::wait_for_post_edit_diagnostics_unlocked(
+        crate::lsp::fresh_wait::wait_for_post_edit_notification_unlocked(
             || manager.lock(),
             file_path,
-            &expected_versions,
-            &pre_snapshot,
+            notification,
+            pre_snapshot,
             deadline,
         ),
     )

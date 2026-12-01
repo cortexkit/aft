@@ -3,7 +3,7 @@ use std::ops::DerefMut;
 use std::path::Path;
 use std::time::Instant;
 
-use super::manager::{LspManager, PostEditWaitOutcome, PreEditSnapshot};
+use super::manager::{LspManager, PostEditNotification, PostEditWaitOutcome, PreEditSnapshot};
 use super::roots::ServerKey;
 
 /// Wait for authoritative diagnostics for the versions returned by
@@ -24,6 +24,56 @@ pub fn wait_for_post_edit_diagnostics_unlocked<G>(
 where
     G: DerefMut<Target = LspManager>,
 {
+    wait(
+        lock,
+        file_path,
+        expected_versions,
+        pre_snapshot,
+        HashMap::new(),
+        deadline,
+    )
+}
+
+/// Wait for new notifications or a newer acknowledged sync of identical text.
+#[doc(hidden)]
+pub fn wait_for_post_edit_notification_unlocked<G>(
+    lock: impl Fn() -> G,
+    file_path: &Path,
+    notification: PostEditNotification,
+    mut pre_snapshot: HashMap<ServerKey, PreEditSnapshot>,
+    deadline: Instant,
+) -> PostEditWaitOutcome
+where
+    G: DerefMut<Target = LspManager>,
+{
+    for key in notification.reused_content.keys() {
+        // A report may already exist for the reused version. Its version and
+        // content proof must match, but the report need not be newly generated.
+        pre_snapshot.remove(key);
+    }
+    let mut outcome = wait(
+        lock,
+        file_path,
+        &notification.versions,
+        &pre_snapshot,
+        notification.reused_content,
+        deadline,
+    );
+    outcome.pending_servers.extend(notification.superseded);
+    outcome
+}
+
+fn wait<G>(
+    lock: impl Fn() -> G,
+    file_path: &Path,
+    expected_versions: &[(ServerKey, i32)],
+    pre_snapshot: &HashMap<ServerKey, PreEditSnapshot>,
+    reused_content: HashMap<ServerKey, [u8; 32]>,
+    deadline: Instant,
+) -> PostEditWaitOutcome
+where
+    G: DerefMut<Target = LspManager>,
+{
     let mut lsp = lock();
     let remaining = deadline.saturating_duration_since(Instant::now());
 
@@ -31,6 +81,7 @@ where
     // this waiter after that drain updates the diagnostic store.
     let mut wait =
         lsp.start_post_edit_diagnostics_wait(file_path, expected_versions, pre_snapshot, remaining);
+    wait.reused_content = reused_content;
     let mut complete = lsp.poll_post_edit_diagnostics_wait(&mut wait, None);
     drop(lsp);
 

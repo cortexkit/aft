@@ -1760,7 +1760,8 @@ mod edit_diagnostics_tests {
 
     #[test]
     fn pending_lsp_selection_renders_only_the_existing_unknown_status() {
-        let status = "diagnostics unknown (no authoritative response within the diagnostics budget)";
+        let status =
+            "diagnostics unknown (no authoritative response within the diagnostics budget)";
         let data = serde_json::json!({
             "replacements": 1,
             "lsp_complete": false,
