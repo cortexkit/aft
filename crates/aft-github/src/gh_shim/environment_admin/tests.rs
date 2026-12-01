@@ -418,8 +418,8 @@ fn secret_set_resolves_the_repo_and_records_only_its_target_metadata() {
                 let records = records.unwrap();
                 let record = records.last().unwrap();
                 assert_eq!(
-                    record,
-                    &json!({ "as_of_unix_secs": record["as_of_unix_secs"], "tuple": "secret set", "repository": repo, "environment": "release", "secret_name": "SIGNING_KEY" })
+                    crate::gh_shim::tests::audit_action_fields(record),
+                    json!({ "as_of_unix_secs": record["as_of_unix_secs"], "tuple": "secret set", "repository": repo, "environment": "release", "secret_name": "SIGNING_KEY" })
                 );
                 23
             },

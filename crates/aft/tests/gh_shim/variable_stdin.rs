@@ -68,6 +68,7 @@ fn variable_set_passes_real_pipe_to_native_gh() {
         "variable\nset\nREQUIRES_CORE\n--repo\ngithub.com/test-org/unbound\n--env\nalpha\n"
     );
     let record: Value = serde_json::from_slice(&fs::read(&audit).unwrap()).unwrap();
+    let record = without_audit_origin(record, &project);
     assert_eq!(
         record,
         json!({ "as_of_unix_secs": record["as_of_unix_secs"], "tuple": "variable set", "repository": "test-org/unbound", "environment": "alpha", "variable_name": "REQUIRES_CORE" })
