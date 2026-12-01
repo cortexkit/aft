@@ -4029,3 +4029,64 @@ fn nudge_outcome_log_names_real_kind_for_non_code_search_nudges() {
     );
     assert!(!logs[0].contains("standalone-only"), "{logs:?}");
 }
+
+#[test]
+fn nudge_outcome_log_covers_pending_and_template_fallback() {
+    use crate::subc::runner_notices::notice_templates::{self as notices, Notice, Target};
+    install(PathBuf::from("unused-test-notice-connection"));
+    let slots = || json!({"count":3, "span":42, "instruction":crate::response_finalize::repeat_instruction(true, true, false)});
+    // A nudge whose reply stays pending logs the real kind with the
+    // awaiting-delivery outcome.
+    let session = "nudge-kind-pending";
+    let capture = test_endpoint::capture(session, false);
+    capture.delivery_order(Some(true));
+    capture.reply(SendReply::new("pending"));
+    let notice = Notice::template(
+        notices::IDENTICAL,
+        slots(),
+        "standalone-only text".into(),
+        Target::Text,
+    );
+    let (_, logs) = crate::logging::capture_log_lines(|| notice_route(session).send(&notice));
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert!(
+        logs[0].contains("runner nudge kind=aft.repeat_call.identical call_key=notice-call"),
+        "{logs:?}"
+    );
+    assert!(
+        logs[0].contains("send_id=aft:nudge:aft.repeat_call.identical:notice-call session=nudge-kind-pending harness=broca"),
+        "{logs:?}"
+    );
+    assert!(
+        logs[0].contains("sent, ordered, awaiting delivery"),
+        "{logs:?}"
+    );
+    assert_eq!(capture.receiver.try_iter().count(), 1);
+    drop(capture);
+    // A template refusal retried as free text logs the fallback send id as accepted.
+    let session = "nudge-kind-fallback";
+    let capture = test_endpoint::capture(session, false);
+    capture.delivery_order(Some(true));
+    capture.refuse("invalid_params", Some("template"));
+    let notice = Notice::template(
+        notices::IDENTICAL,
+        slots(),
+        "standalone-only text".into(),
+        Target::Text,
+    );
+    let (_, logs) = crate::logging::capture_log_lines(|| notice_route(session).send(&notice));
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert!(
+        logs[0].contains("runner nudge kind=aft.repeat_call.identical call_key=notice-call"),
+        "{logs:?}"
+    );
+    assert!(
+        logs[0].contains("send_id=aft:nudge:aft.repeat_call.identical:notice-call:fallback session=nudge-kind-fallback harness=broca"),
+        "{logs:?}"
+    );
+    assert!(
+        logs[0].contains("delivered reason=runner confirmed delivery"),
+        "{logs:?}"
+    );
+    assert_eq!(capture.receiver.try_iter().count(), 2);
+}
