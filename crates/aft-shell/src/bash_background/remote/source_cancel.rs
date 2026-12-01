@@ -118,17 +118,45 @@ impl BgTaskRegistry {
         });
         if let Some((point, observed)) = resume {
             let observed = Cell::new(observed);
+            #[cfg(test)]
+            let observation_barrier =
+                task.state.lock().is_ok_and(|state| {
+                    state.metadata.project_root.as_ref().is_some_and(|root| {
+                        platform_proof_test_barriers().lock().unwrap().remove(root)
+                    })
+                });
+            #[cfg(test)]
+            let (release_reads, mut original_ready) = tokio::sync::watch::channel(false);
+            #[cfg(test)]
+            let mut attach_ready = original_ready.clone();
             let proof = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, async {
                 let cancel_and_attach = async {
                     let _ = client.cancel_job(point.job_id).await;
-                    attach_cancel_terminal(client, point, Some(&observed)).await
+                    let mut stream = client.attach(point).await?;
+                    #[cfg(test)]
+                    if observation_barrier {
+                        // The fixture sends both streams' records before answering status.
+                        client.status().await?;
+                        // Open both gates together, after this select has yielded.
+                        tokio::spawn(async move { release_reads.send_replace(true) });
+                        let _ = attach_ready.wait_for(|ready| *ready).await;
+                    }
+                    read_cancel_terminal(&mut stream, Some(&observed)).await
+                };
+                let original = async {
+                    let stream = stream?;
+                    #[cfg(test)]
+                    if observation_barrier {
+                        let _ = original_ready.wait_for(|ready| *ready).await;
+                    }
+                    read_cancel_terminal(stream, Some(&observed)).await.ok()
                 };
                 // Poll the cancel request first. Its reply is not proof, and a
                 // terminal on the original stream can arrive before it.
                 tokio::select! {
                     biased;
                     Ok(record) = cancel_and_attach => Some(record),
-                    Some(record) = async { read_cancel_terminal(stream?, Some(&observed)).await.ok() } => Some(record),
+                    Some(record) = original => Some(record),
                     else => None,
                 }
             })
@@ -303,6 +331,13 @@ impl BgTaskRegistry {
         snapshot.kill_state_warning = saves.into_warning();
         Ok(snapshot)
     }
+}
+
+#[cfg(test)]
+pub(super) fn platform_proof_test_barriers() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static ROOTS: std::sync::OnceLock<Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    ROOTS.get_or_init(Default::default)
 }
 
 /// A locally terminal unknown outcome is not proof that the runner stopped.
