@@ -1,5 +1,49 @@
 use super::*;
 
+pub(super) fn wait_for_gated_warm_inspect(ctx: &AppContext, expected_errors: u64) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let pause = Duration::from_millis(50);
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let response = scoped_diagnostics_inspect(ctx, "gated-warm", "src");
+        // The disk writer is still locked; only the inspect reply can establish
+        // that the explicit check has been certified in memory. Leave time for
+        // an entire inspect request before issuing a retry.
+        if !explicit_check_pending(&response)
+            || deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(20) + pause
+        {
+            eprintln!(
+                "gated-warm ({expected_errors} expected errors): {attempts} inspect attempt(s)"
+            );
+            return response;
+        }
+        thread::sleep(pause);
+    }
+}
+
+fn explicit_check_pending(response: &Value) -> bool {
+    let Some(gaps) = response["summary"]["diagnostics"]["gaps"].as_array() else {
+        return false;
+    };
+    let running = |gap: &Value| {
+        gap["kind"] == "checking_producer"
+            && gap["producer"] == "rust"
+            && gap["reason"] == "cargo check running for aft_inspect; retry"
+    };
+    response["complete"] == false
+        && gaps.iter().any(running)
+        && gaps.iter().all(|gap| {
+            // A pending check can also leave the file without a current report.
+            // Any other gap must fail the test without retrying.
+            running(gap)
+                || (gap["kind"] == "uncovered_file"
+                    && gap["cause"]["producer"] == "rust"
+                    && gap["cause"]["reason"]
+                        == "no diagnostics for the current file content arrived in time; retry aft_inspect")
+        })
+}
+
 /// An analyzer that drops its first check must report unknown at the deadline.
 /// The next inspect asks again, and the resulting check counts even if its
 /// BEGIN reaches the reader before the sender records the acknowledged input.
