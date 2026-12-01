@@ -1,7 +1,8 @@
 //! Install the optional daemon services declared by lower layers before serving routes.
 
-/// Install the tool callbacks shared by standalone and attached startup. A
-/// reporter records details only for the current tool call tracked for display.
+/// Install the tool callbacks shared by standalone mode and by AFT running as a
+/// daemon module. A reporter records details only for the current tool call
+/// tracked for display.
 #[doc(hidden)]
 pub fn register_tool_callbacks() {
     crate::commands::edit_match::register_edit_no_match_reporter(
