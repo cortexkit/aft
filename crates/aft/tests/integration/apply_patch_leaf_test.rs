@@ -149,8 +149,15 @@ fn apply_patch_rejects_wide_directory_without_listing_it() {
 
 #[test]
 fn apply_patch_returns_fresh_diagnostics_for_each_final_written_file() {
-    let (dir, first, mut aft) =
-        super::edit_test::inline_lsp_diagnostics_fixture("patch-diag", "cfg-patch-diag");
+    // The fake server logs each didChange so the test can check which text
+    // the server last analyzed for every patched file.
+    let log_dir = tempfile::tempdir().unwrap();
+    let change_log = log_dir.path().join("did-change.jsonl");
+    let (dir, first, mut aft) = super::edit_test::inline_lsp_diagnostics_fixture_with_env(
+        "patch-diag",
+        "cfg-patch-diag",
+        &[("AFT_FAKE_LSP_DID_CHANGE_LOG", change_log.as_os_str())],
+    );
     let second = write_file(dir.path(), "second.rs", "fn main() {}\n");
     let patch = "*** Begin Patch\n*** Update File: main.rs\n@@\n-fn main() { let value = 1; println!(\"{}\", value); }\n+fn main() { let answer = 1; println!(\"{}\", answer); }\n*** Update File: second.rs\n@@\n-fn main() {}\n+fn main() { let _answer = 2; }\n*** End Patch";
     let response = aft.send(
@@ -163,14 +170,39 @@ fn apply_patch_returns_fresh_diagnostics_for_each_final_written_file() {
     let items = response["lsp_diagnostics"]
         .as_array()
         .expect("diagnostics array");
+    let changes: Vec<Value> = fs::read_to_string(&change_log)
+        .expect("read didChange log")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("parse didChange log line"))
+        .collect();
     for path in [first, second] {
         let canonical = crate::helpers::canonicalize_like_product(&path);
         let file = canonical.to_string_lossy();
+        // Patch first opens every file with its final text, then re-sends
+        // each one as a didChange so a push-only server re-analyzes it once
+        // all files are in place. The diagnostics returned are the ones the
+        // fake server publishes for that didChange.
         assert!(
             items.iter().any(|item| item["file"] == file.as_ref()
                 && item["severity"] == "error"
-                && item["message"] == "test diagnostic error"),
+                && item["message"] == "test diagnostic after change"),
             "{response:#}"
+        );
+        let name = format!("/{}", path.file_name().unwrap().to_string_lossy());
+        let last_text = changes
+            .iter()
+            .rev()
+            .find(|change| {
+                change["textDocument"]["uri"]
+                    .as_str()
+                    .is_some_and(|uri| uri.ends_with(&name))
+            })
+            .and_then(|change| change["contentChanges"].as_array()?.last()?["text"].as_str())
+            .unwrap_or_else(|| panic!("no didChange for {name}: {changes:#?}"));
+        assert_eq!(
+            last_text,
+            fs::read_to_string(&path).unwrap(),
+            "server's last text for {name} is not the patched file"
         );
     }
 }
