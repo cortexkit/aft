@@ -328,8 +328,10 @@ mod tests {
             }));
             tx.send(result).unwrap();
         });
+        // The panic arrives as soon as the marker check runs; a slow runner
+        // only delays it. A parked thread never sends, so this still fails.
         let result = rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("recursive acquisition must panic before parking on the lifecycle mutex");
         worker.join().unwrap();
         let panic = result.expect_err("recursive acquisition was accepted");
