@@ -643,6 +643,7 @@ fn bounded_body(mut result: Findings) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::*;
     use super::*;
 
     #[test]
@@ -1068,8 +1069,6 @@ mod tests {
 
     #[test]
     fn flow_management_requests_keep_bind_admission_and_recheck_authority() {
-        use super::super::*;
-
         let mut identity = ManagementIdentity {
             admission: ManagementAdmission::FlowOnly,
             ..Default::default()
@@ -1106,51 +1105,49 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn flow_scoped_route_serves_only_diagnostics_findings() {
-        use super::super::*;
-
-        async fn receive(daemon: &mut tokio::io::DuplexStream, channel: u16, corr: u64) -> Frame {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let frame = read_frame(daemon).await.unwrap().unwrap();
-                    if frame.header.channel == channel && frame.header.corr == corr {
-                        return frame;
-                    }
+    async fn receive(daemon: &mut tokio::io::DuplexStream, channel: u16, corr: u64) -> Frame {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let frame = read_frame(daemon).await.unwrap().unwrap();
+                if frame.header.channel == channel && frame.header.corr == corr {
+                    return frame;
                 }
-            })
-            .await
-            .expect("flow route response timed out")
-        }
+            }
+        })
+        .await
+        .expect("flow route response timed out")
+    }
 
-        async fn request(
-            daemon: &mut tokio::io::DuplexStream,
-            channel: u16,
-            corr: u64,
-            body: Value,
-        ) -> Frame {
-            let frame = Frame::build(
-                FrameType::Request,
-                control_flags(),
-                channel,
-                u32::from(channel != 0),
-                corr,
-                serde_json::to_vec(&body).unwrap(),
-            )
-            .unwrap();
-            write_frame(daemon, &frame).await.unwrap();
-            receive(daemon, channel, corr).await
-        }
+    async fn request(
+        daemon: &mut tokio::io::DuplexStream,
+        channel: u16,
+        corr: u64,
+        body: Value,
+    ) -> Frame {
+        let frame = Frame::build(
+            FrameType::Request,
+            control_flags(),
+            channel,
+            u32::from(channel != 0),
+            corr,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+        write_frame(daemon, &frame).await.unwrap();
+        receive(daemon, channel, corr).await
+    }
 
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("no-project-setup");
+    async fn start_flow_module(
+        dir: &Path,
+        app: Arc<App>,
+        executor: Arc<Executor>,
+    ) -> (
+        tokio::io::DuplexStream,
+        std::thread::JoinHandle<Result<ModuleLoopExit, SubcError>>,
+    ) {
         // Module startup opens shared storage for the GitHub speech service before
         // any route binds. Keep it outside the project whose setup we forbid.
-        let storage = dir.path().join("module-storage");
-        let app = crate::test_app();
-        let executor = Arc::new(Executor::new());
-        let module_app = app.clone();
-        let module_executor = executor.clone();
+        let storage = dir.join("module-storage");
         let (mut daemon, module) = tokio::io::duplex(64 * 1024);
         let module_thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1162,8 +1159,8 @@ mod tests {
                 read,
                 write,
                 &storage.join("absent-connection.json"),
-                module_app,
-                module_executor,
+                app,
+                executor,
                 |_, _| panic!("flow scope must not execute commands"),
                 None,
                 false,
@@ -1194,6 +1191,89 @@ mod tests {
         )
         .await
         .unwrap();
+        (daemon, module_thread)
+    }
+
+    fn flow_bind(
+        root: &Path,
+        channel: u16,
+        principal: Option<Principal>,
+        scope: Option<ScopeStamp>,
+    ) -> Value {
+        let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
+            route_channel: channel,
+            epoch: 1,
+            target: RouteTarget::ManagementSurface {
+                module_id: "aft".into(),
+            },
+            identity: subc_protocol::BindIdentity::new("basal", "flow-diagnostics"),
+            principal,
+            consumer_capabilities: None,
+            admission_facts: Default::default(),
+            scope,
+            role_versions: None,
+            call_mode: Some(subc_protocol::call_mode::CallMode::Flow),
+        })
+        .unwrap();
+        bind["identity"]["project_root"] = json!(root);
+        bind
+    }
+
+    async fn basal_head_flow_request(body: Value) -> Frame {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("no-project-setup");
+        let (mut daemon, module_thread) =
+            start_flow_module(dir.path(), crate::test_app(), Arc::new(Executor::new())).await;
+        let mut stamp = scope(ScopeKind::Head);
+        stamp.scope_ref = "flow:module-self-diagnosis".into();
+        stamp.attributes.agent_id = Some("aft".into());
+        stamp.attributes.flow_id = Some("module-self-diagnosis_a7105886a8bd272e".into());
+        stamp.attributes.flow_version = Some(1);
+        let basal = Some(Principal::Reserved {
+            module_id: "basal".into(),
+        });
+        let ack = request(&mut daemon, 0, 41, flow_bind(&root, 41, basal, Some(stamp))).await;
+        assert_eq!(ack.header.ty, FrameType::Response, "{ack:?}");
+        assert!(matches!(
+            serde_json::from_slice::<ModuleControlResponse>(&ack.body).unwrap(),
+            ModuleControlResponse::RouteBindAck {}
+        ));
+        let answer = request(&mut daemon, 41, 42, body).await;
+        drop(daemon);
+        module_thread.join().unwrap().unwrap();
+        assert!(!root.exists(), "a flow must not initialize project storage");
+        answer
+    }
+
+    #[tokio::test]
+    async fn basal_head_flow_route_serves_diagnostics_findings() {
+        let answer = basal_head_flow_request(json!({"method": OPERATION, "params": {}})).await;
+        assert_eq!(answer.header.ty, FrameType::Response, "{answer:?}");
+        let body: Value = serde_json::from_slice(&answer.body).unwrap();
+        assert!(body["result"]["findings"].is_array(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn basal_head_flow_route_refuses_non_flow_operation() {
+        let answer =
+            basal_head_flow_request(json!({"method": "memory.census", "params": {}})).await;
+        assert_eq!(answer.header.ty, FrameType::Error, "{answer:?}");
+        let error: ErrorBody = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(error.code, "flow_scope_not_supported");
+        assert_eq!(
+            error.message,
+            "a flow may call only diagnostics.findings on an AFT management route"
+        );
+    }
+
+    #[tokio::test]
+    async fn flow_scoped_route_serves_only_diagnostics_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("no-project-setup");
+        let app = crate::test_app();
+        let executor = Arc::new(Executor::new());
+        let (mut daemon, module_thread) =
+            start_flow_module(dir.path(), app.clone(), executor.clone()).await;
         assert!(
             !root.exists(),
             "module startup must not initialize a project"
@@ -1206,26 +1286,7 @@ mod tests {
             module_id: "basal".into(),
         });
         assert_eq!(trust_for_bind("basal", &basal), BindTrust::Untrusted);
-        let bind = |channel, principal, scope| {
-            let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
-                route_channel: channel,
-                epoch: 1,
-                target: RouteTarget::ManagementSurface {
-                    module_id: "aft".into(),
-                },
-                identity: subc_protocol::BindIdentity::new("basal", "flow-diagnostics"),
-                principal,
-                consumer_capabilities: None,
-                admission_facts: Default::default(),
-                scope,
-                role_versions: None,
-                call_mode: Some(subc_protocol::call_mode::CallMode::Flow),
-            })
-            .unwrap();
-            bind["identity"]["project_root"] = serde_json::json!(&root);
-
-            bind
-        };
+        let bind = |channel, principal, scope| flow_bind(&root, channel, principal, scope);
 
         let mut invalid_scopes = vec![None, Some(scope(ScopeKind::Head))];
         for mutation in [
