@@ -131,6 +131,27 @@ async fn registered_startup_reports_a_nonbusy_failure_and_reaches_ready() {
     fixture.second.await.unwrap().unwrap();
     assert!(fixture.ready.service().await.is_some());
     assert!(attempts.try_recv().is_err());
+    fixture
+        .connection
+        .execute_batch("DROP TRIGGER reject_startup_end")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while persisted_count(&fixture.connection, "first-end") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Ready retry must finish before the fixture drops its store");
+}
+
+fn persisted_count(connection: &TrackedConnection, scope_ref: &str) -> i64 {
+    connection
+        .query_row(
+            "SELECT count(*) FROM gh_speech_scope_ends WHERE scope_ref = ?1",
+            [scope_ref],
+            |row| row.get(0),
+        )
+        .unwrap()
 }
 
 #[tokio::test]
@@ -237,4 +258,56 @@ async fn registered_startup_cutoff_warns_at_one_second_and_releases_the_old_leas
     );
     assert!(fixture.first.await.is_err());
     assert!(fixture.second.await.is_err());
+}
+
+#[tokio::test]
+async fn startup_handoff_warns_and_discards_failed_proofs_without_a_ready_retry() {
+    let (sent, mut attempts) = async_mpsc::unbounded_channel();
+    let (release_second, blocked_second) = mpsc::channel::<()>();
+    let blocked_second = parking_lot::Mutex::new(Some(blocked_second));
+    let fixture = start_with_write_conflict(Arc::new(move |attempt: Attempt| {
+        let is_second = attempt.0 == "second-end";
+        let _ = sent.send(attempt);
+        if is_second {
+            if let Some(wait) = blocked_second.lock().take() { let _ = wait.recv(); }
+        }
+    }), "CREATE TRIGGER reject_startup_end BEFORE INSERT ON gh_speech_scope_ends BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;").await;
+    assert_eq!(
+        next_attempt(&mut attempts).await,
+        ("first-end".into(), false)
+    );
+    assert_eq!(
+        next_attempt(&mut attempts).await,
+        ("second-end".into(), false)
+    );
+    assert_eq!(
+        fixture.first.await.unwrap().unwrap_err().reason,
+        "snapshot_invalid"
+    );
+    let (warn, mut warnings) = async_mpsc::unbounded_channel();
+    fixture.ready.shared.end_hooks.lock().warning = Some(Arc::new(move |message| {
+        let _ = warn.send(message);
+    }));
+
+    tokio::time::pause();
+    fixture.startup.handoff_startup();
+    tokio::time::advance(Duration::from_millis(1_001)).await;
+    fixture.startup.wait_for_handoff().await;
+    assert_eq!(
+        warnings.try_recv().unwrap(),
+        "speech startup handoff deadline expired with 2 exact scope end(s) not yet persisted"
+    );
+    tokio::time::resume();
+
+    drop(release_second);
+    finish_worker(fixture.worker).await;
+    assert!(fixture.ready.service().await.is_none());
+    assert!(aft_base::cache_location::acquire_speech_serving_lease(fixture.storage.path()).is_ok());
+    fixture
+        .connection
+        .execute_batch("DROP TRIGGER reject_startup_end")
+        .unwrap();
+    assert_eq!(persisted_count(&fixture.connection, "first-end"), 0);
+    assert_eq!(persisted_count(&fixture.connection, "second-end"), 0);
+    assert!(warnings.try_recv().is_err());
 }

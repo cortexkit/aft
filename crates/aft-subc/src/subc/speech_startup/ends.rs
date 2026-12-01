@@ -36,6 +36,7 @@ struct End {
 #[derive(Default)]
 pub(super) struct Queue {
     pending: VecDeque<End>,
+    after_ready: Vec<(ScopeStamp, ValidatedEnd)>,
     writing: bool,
     deadline: Option<Instant>,
     reported_timeout: bool,
@@ -43,7 +44,7 @@ pub(super) struct Queue {
 
 impl Queue {
     fn unsettled(&self) -> usize {
-        self.pending.len() + usize::from(self.writing)
+        self.pending.len() + self.after_ready.len() + usize::from(self.writing)
     }
 
     fn take_timeout_report(&mut self) -> Option<usize> {
@@ -119,13 +120,14 @@ impl Shared {
         let mut ends = self.ends.lock();
         let count = ends.unsettled();
         let pending = std::mem::take(&mut ends.pending);
+        let after_ready = std::mem::take(&mut ends.after_ready);
         ends.writing = false;
         let reported_timeout = ends.reported_timeout;
         drop(ends);
         if count != 0 && !reported_timeout {
             log::warn!("speech startup stopped with {count} unpersisted exact scope end(s)");
         }
-        drop(pending);
+        drop((pending, after_ready));
         self.updated.notify_waiters();
     }
 
@@ -156,9 +158,28 @@ impl Shared {
                     if matches!(*state, State::Starting) {
                         *state = ready.take().unwrap_or(State::Unavailable);
                     }
+                    // Only a published Ready connection can hand off retries
+                    // to the service, which may keep its lease while retrying.
+                    let after_ready = if matches!(*state, State::Ready(..)) {
+                        std::mem::take(&mut ends.after_ready)
+                    } else {
+                        Vec::new()
+                    };
+                    let cutoff = ends.deadline.filter(|_| !ends.after_ready.is_empty());
                     drop(ends);
                     drop(state);
                     self.notify();
+                    if let Some(service) = &service {
+                        for (stamp, proof) in after_ready {
+                            let _ = service.record_end(&stamp, proof);
+                        }
+                    }
+                    if let Some(cutoff) = cutoff {
+                        // Drain won before Ready. Count the retained proofs in
+                        // the cutoff warning, but don't start service retries.
+                        std::thread::sleep(cutoff.saturating_duration_since(handoff_now()));
+                        self.expire_queued_ends();
+                    }
                     return;
                 };
                 ends.writing = true;
@@ -170,8 +191,16 @@ impl Shared {
                 self.expire_queued_ends();
                 return;
             };
+            {
+                let mut ends = self.ends.lock();
+                if result.is_err() {
+                    ends.after_ready.push((end.stamp, end.proof));
+                }
+                ends.writing = false;
+            }
+            // The scope monitor can kill the ended scope's shells immediately
+            // without waiting for the durable write to be retried after Ready.
             let _ = end.outcome.send(result);
-            self.ends.lock().writing = false;
             self.updated.notify_waiters();
         }
     }
@@ -236,10 +265,11 @@ impl Shared {
         let mut ends = self.ends.lock();
         let report = ends.take_timeout_report();
         let expired = std::mem::take(&mut ends.pending);
+        let after_ready = std::mem::take(&mut ends.after_ready);
         ends.writing = false;
         drop(ends);
         self.report_timeout(report);
-        drop(expired);
+        drop((expired, after_ready));
         self.notify();
     }
 }
