@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Reject legacy merge admission unless the pinned head's workflow runs are green."""
+
+import json
+import sys
+
+
+def workflow_runs(pages: object, head: str) -> list[dict]:
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("expected workflow-run pages")
+    runs = []
+    ids = set()
+    total = None
+    for page in pages:
+        if not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list):
+            raise ValueError("malformed workflow-run page")
+        count = page.get("total_count")
+        if type(count) is not int or count < 0:
+            raise ValueError("missing or invalid workflow-run count")
+        if total is None:
+            total = count
+        elif count != total:
+            raise ValueError("workflow-run count changed during paging")
+        # GitHub caps head_sha searches at 1,000 results.
+        if count >= 1000:
+            raise ValueError("workflow-run listing reached GitHub's search limit")
+        for run in page["workflow_runs"]:
+            if (not isinstance(run, dict) or run.get("head_sha") != head
+                    or type(run.get("id")) is not int or run["id"] <= 0
+                    or not isinstance(run.get("name"), str) or not run["name"]
+                    or not isinstance(run.get("status"), str) or not run["status"]
+                    or "conclusion" not in run
+                    or (run["conclusion"] is not None and not isinstance(run["conclusion"], str))):
+                raise ValueError("malformed workflow run or run from a different head")
+            if run["id"] in ids:
+                raise ValueError("duplicate workflow run across pages")
+            ids.add(run["id"])
+            runs.append(run)
+    if len(runs) != total:
+        raise ValueError(f"partial workflow-run listing ({len(runs)} of {total})")
+    return runs
+
+
+def refusals(runs: list[dict], head: str) -> list[str]:
+    problems = []
+    if not any(run["name"] == "Tests" for run in runs):
+        problems.append(f"no 'Tests' workflow run found for head {head}")
+    succeeded = {run["name"] for run in runs
+                 if run["status"] == "completed" and run["conclusion"] == "success"}
+    for run in runs:
+        name, status, conclusion = run["name"], run["status"], run["conclusion"]
+        if status == "completed" and (conclusion in ("success", "skipped")
+                                      or (conclusion == "cancelled" and name in succeeded)):
+            continue
+        problems.append(f"workflow {name!r} run {run['id']}: status={status!r}, conclusion={conclusion!r}")
+    return problems
+
+
+def main(head: str) -> int:
+    try:
+        problems = refusals(workflow_runs(json.load(sys.stdin), head), head)
+    except ValueError as error:
+        problems = [f"could not verify all workflow runs for head {head}: {error}"]
+    for problem in problems:
+        print(f"merge-pr: REFUSED - {problem}", file=sys.stderr)
+    return int(bool(problems))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))
