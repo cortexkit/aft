@@ -76,6 +76,15 @@ pub(super) fn with_output_limit_reason(
 }
 
 impl BgTaskRegistry {
+    /// Stop a draining retry, or a retry after a hinted signer refusal, instead
+    /// of resubmitting it. Withholding the retry settles an owner's pause:
+    /// the runner refused the job, so there is nothing left to cancel there.
+    pub(super) fn cancel_draining_retry(&self, task: &Arc<BgTask>) {
+        if !self.finish_owner_pause_cancel(task, Ok(())) {
+            self.remote_terminal(task, Verdict::Cancelled, None);
+        }
+    }
+
     /// A retry worker that stops without resubmitting must settle any owner
     /// pause still waiting for its reported cancellation outcome.
     pub(super) fn settle_owner_pause_without_resubmit(&self, task: &Arc<BgTask>) {
@@ -129,9 +138,20 @@ impl BgTaskRegistry {
             let (release_reads, mut original_ready) = tokio::sync::watch::channel(false);
             #[cfg(test)]
             let mut attach_ready = original_ready.clone();
+            // This proof wait does not block the executor or extend the foreground deadline.
             let proof = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, async {
+                let cancel = client.cancel_job(point.job_id);
+                tokio::pin!(cancel);
+                // Start the cancel even if the original stream already has its terminal.
+                let cancel_finished = tokio::select! {
+                    biased;
+                    _ = &mut cancel => true,
+                    _ = std::future::ready(()) => false,
+                };
                 let cancel_and_attach = async {
-                    let _ = client.cancel_job(point.job_id).await;
+                    if !cancel_finished {
+                        let _ = cancel.await;
+                    }
                     let mut stream = client.attach(point).await?;
                     #[cfg(test)]
                     if observation_barrier {
@@ -151,21 +171,26 @@ impl BgTaskRegistry {
                     }
                     read_cancel_terminal(stream, Some(&observed)).await.ok()
                 };
-                // Poll the cancel request first. Its reply is not proof, and a
-                // terminal on the original stream can arrive before it.
+                // Consume ready original records before an attach terminal can
+                // claim no start. The cancel reply itself is not terminal proof.
                 tokio::select! {
                     biased;
-                    Ok(record) = cancel_and_attach => Some(record),
                     Some(record) = original => Some(record),
+                    Ok(record) = cancel_and_attach => Some(record),
                     else => None,
                 }
             })
             .await
             .ok()
             .flatten();
-            if let Some(record) =
-                proof.filter(|record| !observed.get() && record.ran == Some(Ran::None))
-            {
+            if let Some(record) = proof.filter(|record| {
+                !observed.get()
+                    && record.ran == Some(Ran::None)
+                    && !matches!(
+                        record.outcome,
+                        Outcome::Exit { .. } | Outcome::WindowsExit { .. } | Outcome::Signal { .. }
+                    )
+            }) {
                 self.remote_terminal_with_note(
                     task,
                     RemoteFinish::NeverStarted(record),

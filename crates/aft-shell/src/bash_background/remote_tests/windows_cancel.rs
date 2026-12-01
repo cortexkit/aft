@@ -262,6 +262,7 @@ async fn assert_owner_pause_settles_with_proof(
     assert_paused(&original, &task_id);
 
     let saved = read_task(&paths.json).unwrap();
+    let saved_preview = saved.completion_preview.unwrap().output_preview;
     let remote = saved.remote.unwrap();
     assert_eq!(remote.terminal, Some(record()));
     assert_eq!(remote.owner_pause_cancel.as_deref(), Some("sent"));
@@ -285,7 +286,11 @@ async fn assert_owner_pause_settles_with_proof(
     let completions = replayed.drain_completions_for_session(Some("session"));
     assert_eq!(completions.len(), 1, "{completions:?}");
     assert_eq!(completions[0].task_id, task_id);
-    for preview in [&completions[0].output_preview, &queued_preview] {
+    for preview in [
+        &completions[0].output_preview,
+        &queued_preview,
+        &saved_preview,
+    ] {
         assert!(preview.contains(NEVER_STARTED), "{preview}");
         assert!(!preview.contains("ran remotely"), "{preview}");
     }
