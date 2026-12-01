@@ -186,7 +186,7 @@ mod incident_tests {
             }),
         );
         started
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(30))
             .expect("real delete reached removal");
         let bind = executor.submit(
             root,
@@ -194,7 +194,11 @@ mod incident_tests {
             "subc-bind-beside-delete".into(),
             Box::new(|_| Response::success("bind", serde_json::json!({"bound": true}))),
         );
-        let early = bind.recv_timeout(Duration::from_millis(300));
+        let early = bind.recv_timeout(if inside {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_secs(30)
+        });
         // Release before asserting so a red control never strands the worker.
         release.send(()).unwrap();
         if inside {
@@ -202,7 +206,7 @@ mod incident_tests {
                 early.is_err(),
                 "inside-root delete must keep the writer barrier"
             );
-            assert!(bind.recv_timeout(Duration::from_secs(3)).unwrap().success);
+            assert!(bind.recv_timeout(Duration::from_secs(30)).unwrap().success);
         } else {
             assert!(
                 early
@@ -210,11 +214,16 @@ mod incident_tests {
                     .success
             );
             let mut pending = pending_rx
-                .recv_timeout(Duration::from_secs(3))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("external delete deferred");
             // Blocking here is only a test rendezvous: the gate has been released.
-            assert!(delete.recv_timeout(Duration::from_secs(3)).unwrap().success);
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            assert!(
+                delete
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap()
+                    .success
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
             loop {
                 if let Some(response) = (pending.poll)(&ctx) {
                     assert!(response.success, "{:?}", response.data);

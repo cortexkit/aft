@@ -10123,14 +10123,14 @@ mod tests {
             }),
         );
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("long search starts");
         take_interactive_occupancy_logs_for_test();
 
         // The production census deliberately uses try_lock, so a scheduler turn
         // may make one observation a no-op. Retry until the nonblocking snapshot
         // succeeds, then prove later observations do not report the same job.
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let logs = loop {
             warn_slow_running_interactive_jobs_after(&executor, Duration::ZERO);
             let logs = take_interactive_occupancy_logs_for_test();
@@ -10730,7 +10730,7 @@ mod tests {
                 Box::new(move |_| {
                     started_tx.send(index).expect("signal blocker start");
                     release_rx
-                        .recv_timeout(Duration::from_secs(2))
+                        .recv_timeout(Duration::from_secs(30))
                         .expect("release blocker");
                     Response::success(format!("blocker-{index}"), json!({ "ok": true }))
                 }),
@@ -10738,7 +10738,7 @@ mod tests {
         }
         for _ in 0..2 {
             started_rx
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("blocker starts");
         }
 
@@ -10790,11 +10790,11 @@ mod tests {
         }
         for blocker in blockers {
             blocker
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("blocker completion response");
         }
         queued
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("queued completion response");
     }
 

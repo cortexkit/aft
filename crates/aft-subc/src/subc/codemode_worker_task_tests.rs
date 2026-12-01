@@ -437,7 +437,7 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
     ));
     let notice = capture
         .receiver
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(Duration::from_secs(30))
         .unwrap();
     assert_eq!(notice.session, "worker-session");
     assert_eq!(

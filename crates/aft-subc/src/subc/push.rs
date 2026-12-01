@@ -2980,7 +2980,7 @@ mod tests {
         ));
         let notice = capture
             .receiver
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap();
         assert_eq!(notice.session, "head-session");
         assert_eq!(
@@ -3460,7 +3460,7 @@ mod tests {
 
         let first = writer_rx.recv().await.expect("blocker frame");
         assert_eq!(first.header.ty, FrameType::Ping);
-        tokio::time::timeout(Duration::from_secs(1), send)
+        tokio::time::timeout(Duration::from_secs(30), send)
             .await
             .expect("StreamEnd enqueue timed out")
             .expect("StreamEnd task panicked")

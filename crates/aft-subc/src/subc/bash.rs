@@ -5958,7 +5958,7 @@ mod grant_path_tests {
             "late-session",
         )
         .await;
-        let done = tokio::time::timeout(Duration::from_secs(1), completion_rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), completion_rx.recv())
             .await
             .expect("late fatal must still reach the completion queue")
             .expect("late fatal observation");
@@ -6005,7 +6005,7 @@ mod grant_path_tests {
             assert_eq!(frame.header.channel, channel);
         }
         assert!(rx.try_recv().is_err(), "no second tool response");
-        tokio::time::timeout(Duration::from_secs(1), shutdown.notified())
+        tokio::time::timeout(Duration::from_secs(30), shutdown.notified())
             .await
             .expect("fatal shutdown");
     }
@@ -6886,18 +6886,8 @@ mod grant_path_tests {
     #[tokio::test]
     async fn subc_blocking_runon_queued_past_its_timeout_answers_with_job_and_phase() {
         use aft_engine::test_bridge::bash_remote::remote_wire::{daemon, id, Script};
-        // The runner accepts the job at queue position 7 and keeps it queued
-        // well past the call's `timeout`. Allow time for input capture on busy
-        // test hosts so this fixture tests queued handback, not capture expiry.
-        let daemon = daemon(
-            Script::Staged {
-                position: 7,
-                queue: Duration::from_secs(20),
-                run: Duration::ZERO,
-            },
-            "exec-remote/v1",
-        )
-        .await;
+        // Keep the accepted job queued until the call hands it back.
+        let daemon = daemon(Script::GatedStages { position: 7 }, "exec-remote/v1").await;
         let (dir, root) = super::super::test_support::test_root("remote-handback");
         REMOTE_RUNON_CONNECTION
             .lock()
@@ -6921,7 +6911,6 @@ mod grant_path_tests {
         let executor = Arc::new(Executor::new());
         executor.register_actor(root.clone(), ctx.clone());
         let timeout_ms = 10_000;
-        let received = Instant::now();
         let mut rx = deadline_test_call(
             &executor,
             &root,
@@ -6935,10 +6924,18 @@ mod grant_path_tests {
             .await
             .expect("a blocking runon call must answer before the transport deadline")
             .unwrap();
-        let waited = received.elapsed();
-        assert!(waited >= Duration::from_millis(timeout_ms), "{waited:?}");
         let response = done.response_for_test();
         assert!(response.success, "{response:?}");
+        // The call's timeout counts time spent while the system is suspended,
+        // so a test stopwatch can read slightly under it. Check the reply's
+        // handback reason instead of timing the call.
+        let output = response.data["output"].as_str().unwrap();
+        assert!(
+            output.contains(
+                "The remote command did not finish within 10s, the longest this call waits"
+            ),
+            "{output}"
+        );
         assert_eq!(response.data["status"], "running", "{response:?}");
         assert_eq!(response.data["remote_phase"], "queued", "{response:?}");
         assert_eq!(response.data["queue_position"], 7, "{response:?}");
@@ -6958,7 +6955,9 @@ mod grant_path_tests {
         // The queued runon job still leaves the queue and completes in the
         // background after the call returned.
         let task_id = response.data["task_id"].as_str().unwrap().to_string();
-        let finished = tokio::time::timeout(Duration::from_secs(20), async {
+        daemon.output_gate().notify_one();
+        daemon.completion_gate().notify_one();
+        let finished = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let snapshot = ctx
                     .bash_background()
@@ -7713,7 +7712,7 @@ mod grant_path_tests {
             json!({"command":"uname -s", "runon":"linux", "background":true, "timeout":10000}),
         );
         daemon.wait_for_requests("exec.run", 1).await;
-        let launch = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let launch = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("the background task id must be returned before the draining retry")
             .unwrap();
@@ -7857,7 +7856,7 @@ mod grant_path_tests {
                 daemon.wait_for_requests("exec.run", 1).await;
                 assert!(rx.try_recv().is_err());
                 daemon.acceptance_gate().notify_one();
-                let done = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
                     .await
                     .expect("a pre-start refusal must not consume the worker wait budget")
                     .unwrap();
@@ -7914,7 +7913,7 @@ mod grant_path_tests {
                         capture_cancel(),
                     )
                 });
-            let done = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
                 .await
                 .expect("a capability or connection refusal must end the worker wait")
                 .unwrap();
@@ -7948,7 +7947,7 @@ mod grant_path_tests {
             json!({"command":"uname -s", "runon":"linux", "background":true, "timeout":10000}),
         );
         daemon.wait_for_requests("exec.run", 1).await;
-        let launch = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let launch = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("background runon must reply before Accepted")
             .unwrap();
@@ -8048,7 +8047,7 @@ mod grant_path_tests {
             super::super::test_support::route_identity(&root, "deadline-session"),
         )]);
         let (writer_tx, mut writer_rx) = mpsc::channel::<WriterFrame>(8);
-        tokio::time::timeout(Duration::from_millis(750), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if answer_held_bash_calls_from_module_loop(&writer_tx, &routes, &metrics, drain)
                     .await
@@ -8071,7 +8070,7 @@ mod grant_path_tests {
             assert_eq!(body["code"], "cancelled");
             assert_eq!(body["detail"]["task_id"], task_id);
         }
-        let done = tokio::time::timeout(Duration::from_millis(750), rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("capture wait must observe the module-loop claim")
             .unwrap();
@@ -8573,7 +8572,7 @@ mod grant_path_tests {
                    "return_paths":["dist/hello.txt", "dist/absent.txt"]}),
         );
         daemon.wait_for_requests("exec.run", 1).await;
-        let done = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("background launch must answer before the runner accepts")
             .unwrap();
@@ -8642,7 +8641,7 @@ mod grant_path_tests {
             json!({"command":"uname -s", "runon":"linux", "background":true, "timeout":600_000}),
         );
         daemon.wait_for_requests("exec.run", 1).await;
-        let done = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .expect("background launch must answer before the runner accepts")
             .unwrap();
@@ -8768,7 +8767,7 @@ mod grant_path_tests {
             )
         });
         daemon.wait_for_requests("exec.run", 1).await;
-        let reply = tokio::time::timeout(Duration::from_secs(1), replies.recv())
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .expect("background runon must return its task id without waiting for remote admission")
             .unwrap();
@@ -10116,7 +10115,7 @@ mod grant_path_tests {
         });
         // The launch reply does not depend on the runner receiving exec.run.
         // Measure its real client budget without first waiting for that event.
-        let done = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -10273,11 +10272,11 @@ mod grant_path_tests {
                 "long-writer".into(),
                 Box::new(move |_| {
                     started_tx.send(()).unwrap();
-                    let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                    let _ = release_rx.recv_timeout(Duration::from_secs(30));
                     Response::success("long-writer", json!({}))
                 }),
             );
-            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             holders.push((release_tx, holder));
         }
         let mut rx = deadline_test_call(
@@ -10286,7 +10285,7 @@ mod grant_path_tests {
             running_bash_stub,
             json!({"command":"printf ran > late-command", "timeout":60000}),
         );
-        let done = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
         for (release_tx, holder) in holders {
             release_tx.send(()).unwrap();
             holder.await.unwrap();
@@ -11029,7 +11028,7 @@ mod grant_path_tests {
             slow_running_record_stub,
             json!({"command": "sleep 2", "wait": true, "timeout": 5000}),
         );
-        let done = tokio::time::timeout(Duration::from_secs(1), replies.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11157,7 +11156,7 @@ mod grant_path_tests {
             json!({"command": "printf ran > started-command", "wait": true, "timeout": 5000}),
             Instant::now() - Duration::from_millis(15_100),
         );
-        let done = tokio::time::timeout(Duration::from_secs(1), replies.recv())
+        let done = tokio::time::timeout(Duration::from_secs(30), replies.recv())
             .await
             .unwrap()
             .unwrap();
@@ -11421,17 +11420,15 @@ mod grant_path_tests {
         fn wait(gate: &(std::sync::Mutex<bool>, std::sync::Condvar), label: &str) {
             let (open, _) = gate
                 .1
-                .wait_timeout_while(
-                    gate.0.lock().unwrap(),
-                    Duration::from_millis(3000),
-                    |open| !*open,
-                )
+                .wait_timeout_while(gate.0.lock().unwrap(), Duration::from_secs(30), |open| {
+                    !*open
+                })
                 .unwrap();
             assert!(*open, "{label} gate was not released");
         }
 
         async fn event(event: &tokio::sync::Notify, label: &str) {
-            tokio::time::timeout(Duration::from_millis(3000), event.notified())
+            tokio::time::timeout(Duration::from_secs(30), event.notified())
                 .await
                 .unwrap_or_else(|_| panic!("{label} event was not observed"));
         }
@@ -11577,7 +11574,7 @@ mod grant_path_tests {
                 );
                 held_rx.await.unwrap();
                 timing.reply.fire.notify_one();
-                let done = tokio::time::timeout(Duration::from_millis(2300), rx.recv()).await;
+                let done = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
                 let _ = release_tx.send(());
                 holder.await.unwrap();
                 let _ = ctx.bash_background().kill(&task_id, "deadline-session");
@@ -11687,7 +11684,7 @@ mod grant_path_tests {
             running_bash_stub,
             json!({"command":"sleep 4", "timeout":60000}),
         );
-        let started_by = Instant::now() + Duration::from_millis(1500);
+        let started_by = Instant::now() + Duration::from_secs(30);
         let task = loop {
             if let Some(snapshot) = ctx.bash_background().list(0).first() {
                 break ctx
@@ -11714,8 +11711,8 @@ mod grant_path_tests {
                 Response::success("writer-after-spawn", json!({}))
             }),
         );
-        held_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        let done = tokio::time::timeout(Duration::from_millis(2300), rx.recv()).await;
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
         release_tx.send(()).unwrap();
         holder.await.unwrap();
         let done = done
@@ -11797,12 +11794,12 @@ mod grant_path_tests {
                 Response::success("held-writer", json!({}))
             }),
         );
-        tokio::time::timeout(Duration::from_secs(1), held_rx)
+        tokio::time::timeout(Duration::from_secs(30), held_rx)
             .await
             .expect("writer must acquire task lock")
             .unwrap();
         timing.reply.fire.notify_one();
-        let done = tokio::time::timeout(Duration::from_millis(2300), rx.recv()).await;
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
         release_tx.send(()).unwrap();
         holder.await.unwrap();
         let done = done

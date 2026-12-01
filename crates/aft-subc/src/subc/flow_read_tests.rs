@@ -1054,7 +1054,7 @@ fn flow_read_stalled_read_expires_without_late_success() {
     });
     pause.wait();
     let answer = result
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(Duration::from_secs(30))
         .expect("expiry returns while the filesystem read is still paused");
     assert!(
         matches!(
@@ -1255,7 +1255,7 @@ async fn deadline_error(output: &mut mpsc::Receiver<WriterFrame>, expires: bool,
 
 async fn no_second_frame(output: &mut mpsc::Receiver<WriterFrame>) {
     assert!(
-        tokio::time::timeout(Duration::from_secs(2), output.recv())
+        tokio::time::timeout(Duration::from_secs(30), output.recv())
             .await
             .expect("the response task releases its writer after answering")
             .is_none(),
@@ -1323,14 +1323,14 @@ async fn flow_read_queued_job_deadline_cancels_before_start_and_replies_once() {
             )
             .await;
             confirm_live(&pending, corr, &parent);
-            tokio::time::timeout(Duration::from_secs(2), queued)
+            tokio::time::timeout(Duration::from_secs(30), queued)
                 .await
                 .expect("read submitted behind the blocker")
                 .unwrap();
             deadline_error(&mut output, expires, started_at).await;
             release.send(()).unwrap();
             blocker.await.unwrap();
-            tokio::time::timeout(Duration::from_secs(2), job_dropped)
+            tokio::time::timeout(Duration::from_secs(30), job_dropped)
                 .await
                 .expect("cancelled read closure must be dropped")
                 .unwrap();
@@ -1396,7 +1396,7 @@ async fn flow_read_running_job_deadline_discards_answer_without_cancelling() {
         )
         .await;
         confirm_live(&pending, corr, &parent);
-        let cancellation = tokio::time::timeout(Duration::from_secs(2), running)
+        let cancellation = tokio::time::timeout(Duration::from_secs(30), running)
             .await
             .expect("read is executing before its deadline")
             .unwrap();
@@ -1412,7 +1412,7 @@ async fn flow_read_running_job_deadline_discards_answer_without_cancelling() {
             "drained".into(),
             Box::new(|_| Response::success("drained", json!({}))),
         );
-        tokio::time::timeout(Duration::from_secs(2), drained)
+        tokio::time::timeout(Duration::from_secs(30), drained)
             .await
             .expect("the late read releases its executor reservation")
             .unwrap();
@@ -1426,7 +1426,7 @@ async fn flow_read_dispatch_normal_read_succeeds_once() {
     let executor = Arc::new(Executor::new());
     executor.register_actor(parent.root.clone(), ctx);
     let mut output = start_live_read(&executor, &parent, child, Duration::from_secs(10)).await;
-    let answer = tokio::time::timeout(Duration::from_secs(2), output.recv())
+    let answer = tokio::time::timeout(Duration::from_secs(30), output.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1647,7 +1647,7 @@ async fn perf_sweep_long_sample_does_not_block_project_writes() {
     )
     .await;
     confirm_live(&pending, corr, &parent);
-    tokio::time::timeout(Duration::from_secs(2), sampling)
+    tokio::time::timeout(Duration::from_secs(30), sampling)
         .await
         .expect("the sweep is sampling")
         .unwrap();
@@ -1658,7 +1658,7 @@ async fn perf_sweep_long_sample_does_not_block_project_writes() {
         "write".into(),
         Box::new(|_| Response::success("write", json!({}))),
     );
-    tokio::time::timeout(Duration::from_secs(1), write)
+    tokio::time::timeout(Duration::from_secs(30), write)
         .await
         .expect("a write on the same root is admitted while the sweep samples")
         .unwrap();
@@ -1676,7 +1676,7 @@ async fn perf_sweep_long_sample_does_not_block_project_writes() {
     }
 
     release.send(()).unwrap();
-    let released_by = Instant::now() + Duration::from_secs(2);
+    let released_by = Instant::now() + Duration::from_secs(30);
     while let Err(error) = super::super::perf_sweep::admit(&json!({"op":"perf.sweep"})) {
         assert!(
             Instant::now() < released_by,

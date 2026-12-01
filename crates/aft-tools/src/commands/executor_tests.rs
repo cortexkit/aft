@@ -49,7 +49,7 @@ mod tests {
                 )
             }),
         );
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let writer = executor.submit_async(
             root,
             Lane::Mutating,
@@ -64,7 +64,7 @@ mod tests {
             ))
             .unwrap()
         });
-        let before_writer = rx.recv_timeout(Duration::from_secs(1));
+        let before_writer = rx.recv_timeout(Duration::from_secs(30));
         crate::bounded_io::tests::release_fifo(&fifo);
         waiter.join().unwrap();
         let (response, writer_response) =

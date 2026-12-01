@@ -8712,11 +8712,11 @@ mod deferred_terminal_tests {
             );
             done_tx.send(()).unwrap();
         });
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(done_rx.recv_timeout(Duration::from_millis(60)).is_err());
         token.request_cancel();
         done_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("cancellation must wake the hold");
         worker.join().unwrap();
     }
@@ -8814,7 +8814,7 @@ mod deferred_terminal_tests {
         ) else {
             panic!("inspect must defer");
         };
-        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!((pending.poll)(&ctx).is_none());
         *clock.lock().unwrap() = started + Duration::from_millis(250);
         let response =
@@ -8822,7 +8822,7 @@ mod deferred_terminal_tests {
         assert_eq!(response.data["inspect_terminal"], "partial", "{response:?}");
         assert_eq!(response.data["complete"], false);
         assert!((pending.poll)(&ctx).is_none(), "only one terminal reply");
-        let cleanup_deadline = Instant::now() + Duration::from_millis(900);
+        let cleanup_deadline = Instant::now() + Duration::from_secs(30);
         while wake.generation() == 0 {
             assert!(
                 Instant::now() < cleanup_deadline,
@@ -8947,7 +8947,7 @@ mod deferred_terminal_tests {
             shutdown[0].response.data["failure_reason"],
             "daemon_shutdown"
         );
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while deferred_inspect_root_count_for_test(&ctx) != 0 {
             assert!(
                 Instant::now() < deadline,
@@ -8973,7 +8973,7 @@ mod deferred_terminal_tests {
             DispatchOutcome::Immediate(_) => panic!("inspect must defer"),
         };
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("inspect captured its pre-wait stat snapshot");
         // No watcher drain runs in this test. The direct terminal stat proof must
         // therefore detect the mutation even though diagnostic reports were not

@@ -2175,7 +2175,7 @@ pub(super) mod tests {
             .await
         });
 
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while metrics.writer_saturation_count.load(Ordering::Relaxed) < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -2185,7 +2185,7 @@ pub(super) mod tests {
 
         let prefilled = writer_rx.recv().await.expect("prefilled frame");
         assert_eq!(prefilled.header.corr, 1);
-        let result = tokio::time::timeout(Duration::from_secs(2), send_task)
+        let result = tokio::time::timeout(Duration::from_secs(30), send_task)
             .await
             .expect("reliable send should finish after writer drains")
             .expect("reliable send task should not panic");

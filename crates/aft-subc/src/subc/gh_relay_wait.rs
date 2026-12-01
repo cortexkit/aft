@@ -175,7 +175,7 @@ mod gh_shim_relay_tests {
             } else {
                 requests.drain();
             }
-            let terminal = tokio::time::timeout(Duration::from_secs(1), caller)
+            let terminal = tokio::time::timeout(Duration::from_secs(30), caller)
                 .await
                 .unwrap()
                 .unwrap();

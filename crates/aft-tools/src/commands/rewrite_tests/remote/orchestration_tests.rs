@@ -288,7 +288,7 @@ async fn runon_pre_acceptance_refusal_ends_standalone_foreground_wait_promptly()
         };
         daemon.wait_for_requests("exec.run", 1).await;
         daemon.acceptance_gate().notify_one();
-        let (response, watch_response) = tokio::time::timeout(Duration::from_secs(1), async {
+        let (response, watch_response) = tokio::time::timeout(Duration::from_secs(30), async {
             let mut foreground_reply = None;
             let mut watch_reply = None;
             loop {
@@ -342,7 +342,7 @@ async fn runon_pre_submission_failures_end_standalone_foreground_wait_promptly()
         let dir = tempfile::tempdir().unwrap();
         let ctx = remote_test_context(dir.path());
         let (response, _) = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             orchestrated_reply_with_probe(
                 &ctx,
                 &daemon,

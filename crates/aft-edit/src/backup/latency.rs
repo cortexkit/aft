@@ -11,6 +11,47 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
+pub(super) fn set_mirror_busy_timeout(conn: &super::TrackedConnection, timeout: Duration) {
+    let _ = conn.busy_timeout(timeout);
+    #[cfg(test)]
+    MIRROR_BUSY_TIMEOUT.with(|probe| {
+        if matches!(probe.get(), MirrorBusyTimeout::Requested) {
+            // Read the effective handler budget, not the elapsed time taken by
+            // snapshot I/O or by a descheduled thread.
+            let millis = conn
+                .pragma_query_value(None, "busy_timeout", |row| row.get::<_, u32>(0))
+                .unwrap();
+            probe.set(MirrorBusyTimeout::Observed(millis));
+        }
+    });
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum MirrorBusyTimeout {
+    Inactive,
+    Requested,
+    Observed(u32),
+}
+
+#[cfg(test)]
+thread_local! {
+    static MIRROR_BUSY_TIMEOUT: std::cell::Cell<MirrorBusyTimeout> =
+        const { std::cell::Cell::new(MirrorBusyTimeout::Inactive) };
+}
+
+#[cfg(test)]
+pub(super) fn observe_mirror_busy_timeout(run: impl FnOnce()) -> u32 {
+    MIRROR_BUSY_TIMEOUT.with(|probe| {
+        probe.set(MirrorBusyTimeout::Requested);
+        run();
+        match probe.replace(MirrorBusyTimeout::Inactive) {
+            MirrorBusyTimeout::Observed(millis) => millis,
+            _ => panic!("the snapshot did not attempt a SQLite mirror write"),
+        }
+    })
+}
+
 /// One step of the backup or write phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {

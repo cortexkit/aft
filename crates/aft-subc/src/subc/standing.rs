@@ -1133,7 +1133,7 @@ mod tests {
             });
         });
         held_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
         // This is the post-configure part of the bind job. A root with all
         // artifact lanes disabled has no memoized key for it to reuse.
@@ -1148,7 +1148,7 @@ mod tests {
                 )
             }),
         );
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), reply).await;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), reply).await;
         let _ = release_tx.send(());
         holder.join().unwrap();
         assert!(

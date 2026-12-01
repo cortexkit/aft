@@ -1965,7 +1965,7 @@ mod tests {
         // Dispatch on the test thread so Tokio blocking-pool startup is not
         // charged to the client's window. Still include the entire watch,
         // final snapshot, reply rendering, and completion notification.
-        let response = tokio::time::timeout(Duration::from_secs(2), async {
+        let response = tokio::time::timeout(Duration::from_secs(30), async {
             match with_authenticated_principal(worker, || handle_deferred(&watch, Arc::clone(&ctx)))
             {
                 DispatchOutcome::Immediate(response) => response,

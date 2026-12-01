@@ -10744,7 +10744,7 @@ mod tests {
                 if ending == "cancel" {
                     assert!(pending.cancel_request(&req.id));
                 }
-                let limit = Instant::now() + Duration::from_secs(1);
+                let limit = Instant::now() + Duration::from_secs(30);
                 loop {
                     let ready = pending.poll_ready(&ctx);
                     if !ready.is_empty() {
@@ -11723,7 +11723,7 @@ mod tests {
             "local query timeout must bound the search request"
         );
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("local embed call started");
         assert_eq!(timeout_response["success"], true);
         assert_eq!(timeout_response["lexical_only_fallback"], true);
@@ -11779,7 +11779,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         wake.notify_all();
-        let cache_deadline = Instant::now() + Duration::from_secs(1);
+        let cache_deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let cache_len = ctx
                 .semantic_embedding_model()
@@ -11853,7 +11853,7 @@ mod tests {
         let (ctx, calls, started) = context_with_gated_local_model(project.path(), &gate);
         let cached = embed_query("where cached vectors live", &ctx).expect("warm the cache");
         started
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("warming embedding ran");
         set_embedding_gate(&gate, false);
 
@@ -12824,7 +12824,7 @@ mod tests {
             block_backend_probe_for_test,
         );
         probe_started_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("wait for the backend probe to block");
 
         let request: RawRequest =

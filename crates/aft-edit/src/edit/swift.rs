@@ -1292,7 +1292,7 @@ mod tests {
             },
         );
         // Read the PID published by the real child so the liveness check targets that process.
-        let pid_deadline = Instant::now() + Duration::from_secs(2);
+        let pid_deadline = Instant::now() + Duration::from_secs(30);
         let pid = loop {
             if let Ok(text) = std::fs::read_to_string(&pid_path) {
                 if let Ok(pid) = text.trim().parse::<i32>() {

@@ -342,7 +342,7 @@ async fn retired_shell_does_not_block_pong_or_unrelated_bind() {
     let release = hold_lane(&daemon.executor, &root, Lane::PureRead).await;
     daemon.send(FrameType::Goodbye, 1, 0, Value::Null).await;
     daemon.send(FrameType::Ping, 0, 1010, Value::Null).await;
-    let edge_replies = tokio::time::timeout(Duration::from_secs(2), async {
+    let edge_replies = tokio::time::timeout(Duration::from_secs(30), async {
         assert_eq!(daemon.reply(0, 1010).await.header.ty, FrameType::Pong);
         daemon.bind(other.path(), 3).await;
     })

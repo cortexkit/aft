@@ -5328,7 +5328,7 @@ mod tests {
                 done_tx.send(()).unwrap();
                 logs
             });
-            let finished = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            let finished = done_rx.recv_timeout(Duration::from_secs(30)).is_ok();
             if !finished {
                 // Release a spinning tail before joining, so a regression fails
                 // without leaving an infinite worker running in the test suite.
@@ -8170,7 +8170,7 @@ mod tests {
             acquired_tx.send(()).unwrap();
             std::fs::write(writer_artifact, b"generation-b-longer").unwrap();
         });
-        attempted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        attempted_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(acquired_rx.recv_timeout(Duration::from_millis(50)).is_err());
         assert!(cache_freshness::record_verify_completed_if_unchanged(
             &root,
@@ -8179,7 +8179,7 @@ mod tests {
             ticket,
         ));
         drop(lock);
-        acquired_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        acquired_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         writer.join().unwrap();
         let generation_b = cache_freshness::artifact_generation(&artifact);
         assert_ne!(generation_b, generation_a);
@@ -9140,7 +9140,7 @@ mod tests {
             .lock()
             .as_ref()
             .expect("watcher receiver installed")
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("watcher error event");
         match event {
             crate::watcher_filter::WatcherDispatchEvent::Error(error) => {

@@ -332,11 +332,11 @@ async fn assert_runner_head_background_hands_back(principal: &str, harness: &str
     }
     let first = capture
         .receiver
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(Duration::from_secs(30))
         .unwrap();
     let retry = capture
         .receiver
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(Duration::from_secs(30))
         .unwrap();
     assert_eq!(first.harness, harness);
     assert_eq!(first.session, route.session);

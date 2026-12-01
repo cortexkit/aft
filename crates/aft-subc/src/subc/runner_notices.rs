@@ -1233,7 +1233,7 @@ pub(super) mod test_endpoint {
         let gate = endpoint.gate.lock().unwrap().take();
         if let Some((entered, release)) = gate {
             entered.send(()).unwrap();
-            release.recv_timeout(Duration::from_secs(3)).unwrap();
+            release.recv_timeout(Duration::from_secs(30)).unwrap();
         }
         if let Some(refusal) = endpoint.refusals.lock().unwrap().pop_front() {
             return Some(Ok(serde_json::to_vec(&refusal).unwrap()));

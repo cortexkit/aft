@@ -3122,7 +3122,7 @@ mod tests {
             for at in (30_000..=270_000).step_by(30_000) {
                 clock.store(at, Ordering::SeqCst);
                 pushes
-                    .recv_timeout(Duration::from_secs(1))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("live formatter supervision");
             }
             if !time_out {

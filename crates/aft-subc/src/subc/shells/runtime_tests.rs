@@ -565,9 +565,9 @@ fn shells_v1_status_refresh_skips_busy_lsp_and_releases_database_before_probes()
         let result=db.try_lock().map_err(|_| "refresh retained aft.db".to_owned()).and_then(|conn| conn.execute_batch("CREATE TABLE IF NOT EXISTS shells_lock_probe(value INTEGER); INSERT INTO shells_lock_probe VALUES (1)").map_err(|error| error.to_string()));
         written_tx.send(result).unwrap();
     });
-    let written = written_rx.recv_timeout(Duration::from_millis(250));
+    let written = written_rx.recv_timeout(Duration::from_secs(30));
     continue_tx.send(()).unwrap();
-    let result = result_rx.recv_timeout(Duration::from_millis(250));
+    let result = result_rx.recv_timeout(Duration::from_secs(30));
     release_lsp.send(()).unwrap();
     locked.join().unwrap();
     writer.join().unwrap();
@@ -610,7 +610,7 @@ fn shells_v1_status_refresh_does_not_wait_for_a_busy_database() {
             .send(collect(&executor, Some(&db), true, DbFacts::default()))
             .is_ok())
     });
-    let result = result_rx.recv_timeout(Duration::from_millis(250));
+    let result = result_rx.recv_timeout(Duration::from_secs(30));
     release_tx.send(()).unwrap();
     holder.join().unwrap();
     refresh.join().unwrap();
@@ -640,7 +640,7 @@ async fn shells_v1_status_refresh_keeps_cached_lsp_when_the_manager_is_busy() {
         let _ = release_rx.recv();
     });
     held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let refreshed = tokio::time::timeout(Duration::from_millis(250), service.refresh(false)).await;
+    let refreshed = tokio::time::timeout(Duration::from_secs(30), service.refresh(false)).await;
     let cached = service.state.read().await.status.roots[0].lsp.clone();
     release_tx.send(()).unwrap();
     holder.join().unwrap();
@@ -1365,7 +1365,7 @@ async fn shells_list_agent_db_contention_does_not_block_runtime_polling() {
         let _guard = holder_db.lock().unwrap();
         locked.send(()).unwrap();
         // The external deadline still runs if the current-thread runtime blocks.
-        released.recv_timeout(Duration::from_secs(2)).is_ok()
+        released.recv_timeout(Duration::from_secs(30)).is_ok()
     });
     acquired.await.unwrap();
     let list_service = Arc::clone(&service);

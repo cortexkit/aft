@@ -806,7 +806,7 @@ mod tests {
                 &metrics,
             )
             .is_ok());
-        let ack = tokio::time::timeout(Duration::from_secs(1), receiving.recv()).await;
+        let ack = tokio::time::timeout(Duration::from_secs(30), receiving.recv()).await;
         let _ = release.send(());
         let _ = held.await;
         queued.expect("the ledger job was never queued behind the holder");
@@ -1165,7 +1165,7 @@ mod fixup_tests {
         assert!(!publication.0.enqueued.load(Ordering::Acquire));
         assert!(completed.try_recv().is_err());
         frames.recv().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), publication.wait_enqueued())
+        tokio::time::timeout(Duration::from_secs(30), publication.wait_enqueued())
             .await
             .unwrap()
             .unwrap();

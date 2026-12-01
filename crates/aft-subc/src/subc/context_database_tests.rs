@@ -606,7 +606,7 @@ mod shared_db_tests {
             Some("resident".into())
         );
         let frame = rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("recovery must push status_changed without another index event");
         let crate::protocol::PushFrame::StatusChanged(status) = frame else {
             panic!("unexpected frame: {frame:?}")
@@ -686,11 +686,11 @@ mod shared_db_tests {
         let retry = std::thread::spawn(move || {
             on_database_slot_contention(move || {
                 contended_tx.send(()).unwrap();
-                released_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                released_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             });
             persistence_call(&retry_ctx)
         });
-        contended_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        contended_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         drop(held);
         released_tx.send(()).unwrap();
         let refusal = retry

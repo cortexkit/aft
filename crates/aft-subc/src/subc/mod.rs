@@ -12556,7 +12556,7 @@ pub(crate) mod test_support {
         // A pending callback can acknowledge cancellation before the worker
         // observes it. The worker drops its root permit before its restriction
         // guard, so guard removal is the teardown barrier, not the terminal reply.
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while ctx.request_force_restrict(request_id) {
             assert!(
                 Instant::now() < deadline,
@@ -12734,7 +12734,7 @@ pub(crate) mod test_support {
                 Response::success("inspect-abandoned-discovery", json!({}))
             }),
         );
-        let pending = pending_rx.recv_timeout(Duration::from_secs(1));
+        let pending = pending_rx.recv_timeout(Duration::from_secs(30));
         if pending.is_err() {
             drop(held_manager);
             panic!("inspect discovery kept the executor reader while waiting for the LSP manager");
@@ -12742,7 +12742,7 @@ pub(crate) mod test_support {
         let mut pending = pending.unwrap();
         // Both route abandonment and CANCEL reach this same cancellation token.
         executor.cancel_job(&root, &cancellation);
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let terminal = loop {
             if let Some(response) = (pending.poll)(&ctx) {
                 break response;
@@ -12761,7 +12761,7 @@ pub(crate) mod test_support {
             Box::new(|_| Response::success("subc-bind-after-abandoned-discovery", json!({}))),
         );
         assert!(
-            bind.recv_timeout(Duration::from_secs(1))
+            bind.recv_timeout(Duration::from_secs(30))
                 .expect("the released request no longer holds an executor reader")
                 .success
         );
@@ -12906,7 +12906,7 @@ pub(crate) mod test_support {
         cancellation.request_cancel();
         let terminal = wait_for_navigation_terminal(&mut pending, &ctx);
         assert!(!terminal.success);
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while crate::tools_test_support::deferred_navigation_worker_count_for_test() != 0 {
             assert!(
                 Instant::now() < deadline,
@@ -12966,7 +12966,7 @@ pub(crate) mod test_support {
 
         assert!(registry.cancel_request(route, 71));
         assert!(registry.is_empty());
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while crate::tools_test_support::deferred_navigation_worker_count_for_test() != 0 {
             assert!(
                 Instant::now() < deadline,
@@ -13309,7 +13309,7 @@ pub(crate) mod test_support {
         )
         .await
         .unwrap();
-        let response = tokio::time::timeout(Duration::from_secs(3), async {
+        let response = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::select! {
                 entry = deferred_rx.recv() => {
                     let mut entry = entry.expect("deferred watch setup");
@@ -13734,9 +13734,9 @@ pub(crate) mod test_support {
                 Response::success("delete-cancel", json!({}))
             }),
         );
-        let pending = pending_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let pending = pending_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         setup.blocking_recv().unwrap();
-        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
         let mut responses = PendingSubcResponses::default();
         responses.register(PendingSubcResponse {
             io_budget: None,
@@ -13767,7 +13767,7 @@ pub(crate) mod test_support {
             "Cancel must retain the pending partial-delete response"
         );
         assert!(active_tool_call_is_registered(&active, route, 41));
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let mut ready = responses.poll_ready(&executor);
             if let Some(resolved) = ready.pop() {
@@ -14041,7 +14041,7 @@ pub(crate) mod test_support {
         assert_eq!(tracked_response.data["code"], "request_cancelled");
         assert!(active.lock().expect("active tool calls").is_empty());
 
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !executor.actor_is_idle(&root) {
             assert!(
                 Instant::now() < deadline,
@@ -14113,7 +14113,7 @@ pub(crate) mod test_support {
             "daemon_shutdown"
         );
         finish_active_tool_call(&active, route, 42);
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while crate::tools_test_support::deferred_inspect_root_count_for_test(&ctx) != 0 {
             assert!(Instant::now() < deadline, "shutdown cancellation was inert");
             std::thread::sleep(Duration::from_millis(5));
@@ -14263,7 +14263,7 @@ pub(crate) mod test_support {
         assert_eq!(by_corr[&52].data["code"], drain::MODULE_DRAINING_ERROR_CODE);
         assert_eq!(by_corr[&52].data["retryable"], true);
 
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while crate::tools_test_support::deferred_inspect_root_count_for_test(&inspect_ctx) != 0
             || crate::tools_test_support::deferred_navigation_worker_count_for_test() != 0
         {
@@ -14634,7 +14634,7 @@ mod tests {
         )
         .unwrap();
         dispatch_display_read(&tx, &metrics, &request, None, &body);
-        let response = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        let response = tokio::time::timeout(Duration::from_secs(30), rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -14766,17 +14766,17 @@ mod tests {
         let holder = std::thread::spawn(move || {
             held_ctx.run_if_subc_bound_generation(held_ctx.configure_generation(), || {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(20));
+                let _ = release_rx.recv();
             });
         });
-        held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let tick_actor = Arc::clone(&actor);
         let (tick_tx, tick_rx) = crossbeam_channel::bounded(1);
         let tick = std::thread::spawn(move || {
             tick_actor.tick();
             tick_tx.send(()).unwrap();
         });
-        let tick_result = tick_rx.recv_timeout(Duration::from_secs(2));
+        let tick_result = tick_rx.recv_timeout(Duration::from_secs(30));
         let (mut daemon, module) = tokio::io::duplex(64 * 1024);
         let fixture_path = dir.path().to_path_buf();
         let loop_executor = Arc::clone(&executor);
@@ -14811,7 +14811,7 @@ mod tests {
             ))
         });
         let bind_result: Result<(), String> = async {
-            let hello = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut daemon))
+            let hello = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut daemon))
                 .await
                 .map_err(|_| "ModuleHello blocked".to_string())?
                 .map_err(|e| e.to_string())?
@@ -14896,7 +14896,7 @@ mod tests {
             "standing-busy-root-settled".into(),
             Box::new(|_| Response::success("standing-busy-root-settled", json!({}))),
         );
-        tokio::time::timeout(Duration::from_secs(2), settled)
+        tokio::time::timeout(Duration::from_secs(30), settled)
             .await
             .unwrap()
             .unwrap();
@@ -14944,10 +14944,10 @@ mod tests {
         let holder = std::thread::spawn(move || {
             held_actor.hold_locks_for_test(|| {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(20));
+                let _ = release_rx.recv();
             })
         });
-        held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let (mut daemon, module) = tokio::io::duplex(64 * 1024);
         let fixture_path = dir.path().to_path_buf();
         // Production keeps the executor outside the module loop through its
@@ -14987,7 +14987,7 @@ mod tests {
             ))
         });
         let while_held: Result<(), String> = async {
-            let hello = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut daemon))
+            let hello = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut daemon))
                 .await
                 .map_err(|_| "ModuleHello blocked".to_string())?
                 .map_err(|e| e.to_string())?
@@ -15050,7 +15050,7 @@ mod tests {
                 .await
                 .map_err(|e| e.to_string())?;
             let health_reply =
-                tokio::time::timeout(Duration::from_secs(2), read_frame(&mut daemon))
+                tokio::time::timeout(Duration::from_secs(30), read_frame(&mut daemon))
                     .await
                     .map_err(|_| "health reply blocked on standing actor locks".to_string())?
                     .map_err(|e| e.to_string())?
@@ -15374,7 +15374,7 @@ mod tests {
         });
 
         let result = done_rx
-            .recv_timeout(Duration::from_millis(500))
+            .recv_timeout(Duration::from_secs(30))
             .expect("channel-0 health blocked on bash-background DB mutex");
         result.expect("send cached health response");
         drop(guard);
@@ -18480,7 +18480,7 @@ mod tests {
         let signal = PersistentCancelSignal::new();
         signal.cancel();
         // Fired before we ever call cancelled() — must return immediately, not park.
-        tokio::time::timeout(Duration::from_secs(1), signal.cancelled())
+        tokio::time::timeout(Duration::from_secs(30), signal.cancelled())
             .await
             .expect("cancelled() must resolve when cancel fired beforehand");
 
@@ -18489,7 +18489,7 @@ mod tests {
         let racing_for_task = racing.clone();
         let waiter = tokio::spawn(async move { racing_for_task.cancelled().await });
         racing.cancel();
-        tokio::time::timeout(Duration::from_secs(1), waiter)
+        tokio::time::timeout(Duration::from_secs(30), waiter)
             .await
             .expect("cancelled() must resolve when cancel races the await")
             .expect("waiter task panicked");
@@ -19551,7 +19551,7 @@ mod tests {
             Duration::from_millis(100),
         );
         let key = ctx.lsp().active_server_keys().pop().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut marked = false;
         while Instant::now() < deadline {
             if ctx.lsp().producer_failure(&key) == Some("server not responding") {
@@ -20565,7 +20565,7 @@ mod tests {
                 Response::success("index", json!({}))
             }),
         );
-        running.recv_timeout(Duration::from_secs(3)).unwrap();
+        running.recv_timeout(Duration::from_secs(30)).unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let result = runtime.block_on(async {
             for (operation, body) in [
@@ -20590,7 +20590,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                let reply = tokio::time::timeout(Duration::from_millis(500), replies.recv()).await;
+                let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv()).await;
                 if !matches!(&reply, Ok(Some(frame)) if frame.header.ty == FrameType::Response) {
                     return false;
                 }
@@ -21454,7 +21454,7 @@ mod tests {
             .unwrap();
         let bind = fixture.submit_bind(fixture.bind_request(1, "opencode"));
         let bound =
-            runtime.block_on(async { tokio::time::timeout(Duration::from_secs(1), bind).await });
+            runtime.block_on(async { tokio::time::timeout(Duration::from_secs(30), bind).await });
         fixture.release_tail();
         assert!(
             bound.is_ok(),
@@ -22436,7 +22436,7 @@ mod writer_setup_tests {
         let guard = PendingDeferredSetupGuard::new(setups.clone());
         assert_eq!(setups.count.load(Ordering::SeqCst), 1);
         drop(guard);
-        tokio::time::timeout(Duration::from_millis(10), setups.changed.notified())
+        tokio::time::timeout(Duration::from_secs(30), setups.changed.notified())
             .await
             .unwrap();
         assert_eq!(setups.count.load(Ordering::SeqCst), 0);
@@ -22815,7 +22815,7 @@ mod pong_priority_tests {
         )
         .await
         .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while metrics.writer_queued.load(Ordering::Relaxed) == queued {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }

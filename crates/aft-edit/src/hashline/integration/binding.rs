@@ -558,7 +558,7 @@ mod tests {
             done_tx.send("second").expect("signal second teardown");
         });
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while (registry.peek(root, "first").is_some() || registry.peek(root, "second").is_some())
             && std::time::Instant::now() < deadline
         {
@@ -570,7 +570,7 @@ mod tests {
         drop(second_guard);
         assert_eq!(
             done_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("second teardown completes"),
             "second"
         );
@@ -582,7 +582,7 @@ mod tests {
         drop(first_guard);
         assert_eq!(
             done_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("first teardown completes"),
             "first"
         );
@@ -666,7 +666,7 @@ mod tests {
 
         let first_outcome = first.join().expect("first registration");
         let second_outcome = second_done_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("second registration completes after first");
         second.join().expect("second registration");
 

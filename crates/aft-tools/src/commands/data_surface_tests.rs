@@ -1,9 +1,11 @@
 mod tests {
     use crate::context::AppContext;
-    use crate::data_layer::checkout::DataError;
+    use crate::data_layer::checkout::{DataError, Planes};
     #[cfg(target_os = "linux")]
     use crate::data_layer::surfaces::disclose_index_gaps;
-    use crate::data_layer::surfaces::{report, zoom_callgraph_field, DataCheckoutProbe};
+    use crate::data_layer::surfaces::{
+        index_root, report, zoom_callgraph_field, DataCheckoutProbe,
+    };
     use crate::memory::MemoryEstimate;
     use crate::protocol::RawRequest;
     #[cfg(target_os = "linux")]
@@ -463,8 +465,12 @@ mod tests {
             assert_eq!(binding.status, "busy", "a busy part makes the root busy");
         }
 
-        ctx.data_checkout().unwrap();
-        settled(&ctx);
+        // A background build can serve a ready graph before it stops
+        // blocking incremental refreshes. Publish in the foreground instead.
+        index_root(&root, &ctx.storage_dir(), Planes::ALL).unwrap();
+        let checkout = ctx.data_checkout().unwrap();
+        // Only the synchronous refresh below should process the recorded edit.
+        checkout.set_background_refresh(false);
         // A query reads through the block cache.
         let crate::data_layer::host::TextView::Ready(view) = ctx.text_view() else {
             panic!("settled text checkout has no view");
@@ -555,8 +561,15 @@ mod tests {
         // engine, whose bytes are the call graph's.
         let extra = write(&root, "src/extra.rs", "pub fn other() {}\n");
         ctx.data_note_paths(&[extra]);
-        let checkout = ctx.data_checkout().unwrap();
-        checkout.checkout().refresh_callgraph().unwrap();
+        let refresh = checkout
+            .checkout()
+            .refresh_callgraph()
+            .unwrap()
+            .expect("the recorded edit must be refreshed");
+        assert!(
+            !refresh.cold_build,
+            "the census needs an incremental engine"
+        );
         let edited = ctx.memory_root_snapshot();
         let edited_shared = edited.data_layer.clone().unwrap();
         assert_eq!(edited_shared.counts["changed_paths"], 1);
@@ -572,15 +585,7 @@ mod tests {
 
         // Releasing the idle checkout drops its share.
         drop(checkout);
-        settled(&ctx);
-        let started = Instant::now();
-        while !ctx.try_release_idle_checkout_views() {
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "the idle release never ran"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        assert!(ctx.try_release_idle_checkout_views());
         let released = ctx.memory_root_snapshot();
         assert_eq!(
             released.data_layer.as_ref().unwrap().counts["bound_checkouts"],
