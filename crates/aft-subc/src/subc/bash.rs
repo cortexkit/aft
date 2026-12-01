@@ -6886,18 +6886,8 @@ mod grant_path_tests {
     #[tokio::test]
     async fn subc_blocking_runon_queued_past_its_timeout_answers_with_job_and_phase() {
         use aft_engine::test_bridge::bash_remote::remote_wire::{daemon, id, Script};
-        // The runner accepts the job at queue position 7 and keeps it queued
-        // well past the call's `timeout`. Allow time for input capture on busy
-        // test hosts so this fixture tests queued handback, not capture expiry.
-        let daemon = daemon(
-            Script::Staged {
-                position: 7,
-                queue: Duration::from_secs(20),
-                run: Duration::ZERO,
-            },
-            "exec-remote/v1",
-        )
-        .await;
+        // Keep the accepted job queued until the call hands it back.
+        let daemon = daemon(Script::GatedStages { position: 7 }, "exec-remote/v1").await;
         let (dir, root) = super::super::test_support::test_root("remote-handback");
         REMOTE_RUNON_CONNECTION
             .lock()
@@ -6921,7 +6911,6 @@ mod grant_path_tests {
         let executor = Arc::new(Executor::new());
         executor.register_actor(root.clone(), ctx.clone());
         let timeout_ms = 10_000;
-        let received = Instant::now();
         let mut rx = deadline_test_call(
             &executor,
             &root,
@@ -6935,10 +6924,17 @@ mod grant_path_tests {
             .await
             .expect("a blocking runon call must answer before the transport deadline")
             .unwrap();
-        let waited = received.elapsed();
-        assert!(waited >= Duration::from_millis(timeout_ms), "{waited:?}");
         let response = done.response_for_test();
         assert!(response.success, "{response:?}");
+        // The reply clock includes time while the system is suspended. Check
+        // the reply's handback reason rather than comparing a separate clock.
+        let output = response.data["output"].as_str().unwrap();
+        assert!(
+            output.contains(
+                "The remote command did not finish within 10s, the longest this call waits"
+            ),
+            "{output}"
+        );
         assert_eq!(response.data["status"], "running", "{response:?}");
         assert_eq!(response.data["remote_phase"], "queued", "{response:?}");
         assert_eq!(response.data["queue_position"], 7, "{response:?}");
@@ -6958,7 +6954,9 @@ mod grant_path_tests {
         // The queued runon job still leaves the queue and completes in the
         // background after the call returned.
         let task_id = response.data["task_id"].as_str().unwrap().to_string();
-        let finished = tokio::time::timeout(Duration::from_secs(20), async {
+        daemon.output_gate().notify_one();
+        daemon.completion_gate().notify_one();
+        let finished = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let snapshot = ctx
                     .bash_background()
