@@ -4025,12 +4025,16 @@ impl LedgerEdge {
                                             .ok()
                                             .flatten()
                                             .is_some_and(|row| {
-                                                row.tool_result_source.as_deref()
-                                                    == tool_body_for_job.as_deref()
-                                                    && row.frame.is_some_and(|frame| {
-                                                        frame.ty == record_for_job.ty
-                                                            && frame.body == record_for_job.body
-                                                    })
+                                                // The original route already got a held reply.
+                                                // If the ledger has settled, that late result wins
+                                                // and the frame from the old wait is obsolete.
+                                                (detached && row.state == State::Settled)
+                                                    || (row.tool_result_source.as_deref()
+                                                        == tool_body_for_job.as_deref()
+                                                        && row.frame.is_some_and(|frame| {
+                                                            frame.ty == record_for_job.ty
+                                                                && frame.body == record_for_job.body
+                                                        }))
                                             }) => {}
                                     result => return Response::error(
                                         "ledger-settle",
