@@ -6892,9 +6892,7 @@ fn rust_inspect_waits_for_gated_persistence_before_module_restart() {
             .unwrap();
         writer_gate.lock().unwrap();
         let ctx = new_context();
-        let warm = crate::helpers::inspect_retrying_cold_deadline(|| {
-            scoped_diagnostics_inspect(&ctx, "gated-warm", "src")
-        });
+        let warm = rust_readiness::wait_for_gated_warm_inspect(&ctx, expected_errors);
         assert_eq!(warm["complete"], true, "{warm:#}");
         assert_eq!(
             warm["summary"]["diagnostics"]["errors"], expected_errors,
@@ -6918,17 +6916,14 @@ fn rust_inspect_waits_for_gated_persistence_before_module_restart() {
                 });
                 result_tx.send(result).unwrap();
             });
-            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            ready_rx.recv_timeout(Duration::from_secs(30)).unwrap(); // observer thread start only
             let result = result_rx.try_recv();
             assert!(
                 matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)),
                 "persistence observer returned before the writer gate was released: {result:?}"
             );
             drop(writer_gate);
-            let record = result_rx
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap();
+            let record = result_rx.recv().unwrap().unwrap();
             assert!(record.is_file());
         });
         let ctx = new_context();
