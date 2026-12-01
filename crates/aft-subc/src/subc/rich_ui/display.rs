@@ -1513,27 +1513,19 @@ pub(crate) fn handler_ready(
                 let patch = matches!(capture.tool.as_str(), "patch" | "apply_patch");
                 let misses = std::mem::take(&mut capture.patch_misses);
                 // When an edit skips files, it sets `complete: false` instead of `partial: true`.
-                if response.success
+                let partial = response.success
                     && (response.data["partial"].as_bool() == Some(true)
                         || (capture.tool == "edit"
-                            && response.data["complete"].as_bool() == Some(false)))
-                {
+                            && response.data["complete"].as_bool() == Some(false)));
+                if partial {
                     record["outcome"] = json!("partial");
-                    if patch {
-                        attach_patch_failures(&capture, &mut detail, &response.data, misses);
-                    }
                 } else if !response.success {
-                    let match_failure = patch
-                        && !misses.is_empty()
-                        && response.data["failures"]
-                            .as_array()
-                            .is_some_and(|failures| failures.len() == misses.len());
-                    if let Some(kind) = capture
-                        .page_failure
-                        .or(match_failure.then_some("patch_mismatch"))
-                    {
+                    if let Some(kind) = capture.page_failure {
                         file_detail(&mut detail)["failureKind"] = json!(kind);
                     }
+                }
+                if patch && (partial || !response.success) {
+                    attach_patch_failures(&capture, &mut detail, &response.data, misses);
                 }
                 if capture.tool == "edit" && response.data["syntax_valid"].as_bool() == Some(false)
                 {
