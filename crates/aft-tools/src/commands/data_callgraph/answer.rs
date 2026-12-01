@@ -179,18 +179,20 @@ impl ResultPolicy<'_> {
                 &self.req.id,
                 self.req.session(),
                 view_key(&self.view),
-                |identities, known| self.examine(identities, known),
+                |identities, statics| self.examine(identities, statics),
             )
         })
     }
 
     /// Sorts the view's members into static and dynamic ones and settles
-    /// the static ones' verdicts, reusing what is known from earlier views.
+    /// the static ones' verdicts, updating `identities` and `statics` from
+    /// the previous view in place: only members whose record appeared or
+    /// changed are examined again.
     fn examine(
         &self,
-        identities: &MemberIdentities,
-        known: Option<&StaticDecisions>,
-    ) -> (ViewAdmission, MemberIdentities) {
+        identities: &mut MemberIdentities,
+        statics: &mut StaticDecisions,
+    ) -> ViewAdmission {
         let policy = self.ctx.access_policy(&self.req.id).ok();
         let root = aft_base::policy_path::policy_path(&self.root);
         let state = self.view.current_state();
@@ -211,45 +213,63 @@ impl ResultPolicy<'_> {
             .zip(&prints)
             .filter(|(record, print)| {
                 identities
-                    .get(&record.path)
+                    .get(record.path.as_slice())
                     .is_none_or(|(earlier, _)| earlier != *print)
             })
             .map(|(record, _)| record)
             .collect::<Vec<_>>();
         let classified = regular_with_one_name(&self.root, &unclassified);
-        let mut statics = StaticDecisions::with_capacity(records.len());
+        for record in &unclassified {
+            // The verdict of a member whose record changed is settled again.
+            statics.remove(record.path.as_slice());
+        }
         let mut dynamic = Vec::new();
         let mut static_denied = 0;
         let mut uncheckable = 0;
-        let mut seen = MemberIdentities::with_capacity(records.len());
+        let mut members = 0;
         for (record, &print) in records.iter().zip(&prints) {
             let Ok(path) = std::str::from_utf8(&record.path) else {
                 uncheckable += 1;
                 continue;
             };
-            let single = match identities.get(&record.path) {
+            members += 1;
+            let single = match identities.get(record.path.as_slice()) {
                 Some(&(earlier, single)) if earlier == print => single,
-                _ => classified.contains(record.path.as_slice()),
+                _ => {
+                    let single = classified.contains(record.path.as_slice());
+                    identities.insert(record.path.clone(), (print, single));
+                    single
+                }
             };
-            seen.insert(record.path.clone(), (print, single));
+            let known = statics.get(record.path.as_slice()).copied();
             let verdict = policy
                 .as_ref()
                 .filter(|_| single && !under_link(&record.path, &links))
                 .and_then(|policy| {
-                    known
-                        .and_then(|known| known.get(&record.path).copied())
-                        .or_else(|| {
-                            self.ctx
-                                .static_read_decision(&self.req.id, policy, &root.join(path))
-                        })
+                    known.or_else(|| {
+                        self.ctx
+                            .static_read_decision(&self.req.id, policy, &root.join(path))
+                    })
                 });
             match verdict {
                 Some(admitted) => {
-                    statics.insert(record.path.clone(), admitted);
+                    if known.is_none() {
+                        statics.insert(record.path.clone(), admitted);
+                    }
                     static_denied += usize::from(!admitted);
                 }
-                None => dynamic.push(record.path.clone()),
+                None => {
+                    if known.is_some() {
+                        statics.remove(record.path.as_slice());
+                    }
+                    dynamic.push(record.path.clone());
+                }
             }
+        }
+        // Drop members that left the checkout.
+        if identities.len() > members || statics.len() + dynamic.len() > members {
+            identities.retain(|path, _| state.get(path).is_some());
+            statics.retain(|path, _| state.get(path).is_some());
         }
         let static_denied_graph = if static_denied > 0 {
             self.view
@@ -261,14 +281,13 @@ impl ResultPolicy<'_> {
         } else {
             0
         };
-        let admission = ViewAdmission {
-            statics: Arc::new(statics),
+        ViewAdmission {
+            statics: Arc::default(),
             dynamic,
             static_denied,
             static_denied_graph,
             uncheckable,
-        };
-        (admission, seen)
+        }
     }
 
     /// Counts every member the request may not read, over the whole

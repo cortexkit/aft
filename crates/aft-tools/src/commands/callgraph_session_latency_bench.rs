@@ -48,7 +48,12 @@ fn summary(samples: &mut [Duration]) -> String {
 #[test]
 #[ignore = "latency measurement over the whole repository; run explicitly"]
 fn session_callgraph_warm_latency() {
-    let root = canonicalize_normalized(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    // `AFT_BENCH_ROOT` measures another tree with this build, to tell a
+    // change in the code from a change in the files it indexes.
+    let root = canonicalize_normalized(&std::env::var_os("AFT_BENCH_ROOT").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        PathBuf::from,
+    ));
     // Keep the index store outside the checkout, as a real session does: a
     // store inside it is a protected folder of the checkout.
     let storage = tempfile::tempdir().unwrap();

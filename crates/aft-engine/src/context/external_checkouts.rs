@@ -90,25 +90,26 @@ struct PolicyKey {
 
 impl ReadCountCache {
     /// The admission summary of the view named `view` under the request's
-    /// read policy, cached until either changes. `compute` gets the member
-    /// identities and, under the same policy, the static verdicts known so
-    /// far, and returns the summary and this view's member identities.
+    /// read policy, cached until either changes. `compute` updates, in
+    /// place, the member identities and the policy's static verdicts (fresh
+    /// when the policy changed) for this view, and returns the summary; its
+    /// `statics` is filled in here from the verdicts.
     pub fn view_admission(
         &self,
         ctx: &AppContext,
         req_id: &str,
         session: &str,
         view: String,
-        compute: impl FnOnce(
-            &MemberIdentities,
-            Option<&StaticDecisions>,
-        ) -> (ViewAdmission, MemberIdentities),
+        compute: impl FnOnce(&mut MemberIdentities, &mut StaticDecisions) -> ViewAdmission,
     ) -> Arc<ViewAdmission> {
         let (Ok(policy), Ok(unrestored)) = (
             ctx.access_policy(req_id),
             ctx.unrestored_launch_grants(req_id),
         ) else {
-            return Arc::new(compute(&MemberIdentities::new(), None).0);
+            let mut statics = StaticDecisions::new();
+            let mut admission = compute(&mut MemberIdentities::new(), &mut statics);
+            admission.statics = Arc::new(statics);
+            return Arc::new(admission);
         };
         let policy = PolicyKey {
             policy,
@@ -128,15 +129,20 @@ impl ReadCountCache {
                 return Arc::clone(admission);
             }
         }
+        // Release the previous summary's hold on the verdicts, so they are
+        // updated in place rather than copied.
+        views.take();
         let mut identities = self.identities.lock();
         let mut decisions = self.decisions.lock();
-        let known = decisions
+        if decisions
             .as_ref()
-            .filter(|(policy, _)| *policy == key.policy)
-            .map(|(_, known)| known.as_ref());
-        let (admission, new_identities) = compute(&identities, known);
-        *identities = new_identities;
-        *decisions = Some((key.policy.clone(), Arc::clone(&admission.statics)));
+            .is_none_or(|(policy, _)| *policy != key.policy)
+        {
+            *decisions = Some((key.policy.clone(), Arc::default()));
+        }
+        let (_, statics) = decisions.as_mut().expect("set above");
+        let mut admission = compute(&mut identities, Arc::make_mut(statics));
+        admission.statics = Arc::clone(statics);
         let admission = Arc::new(admission);
         *views = Some((key, Arc::clone(&admission)));
         admission
