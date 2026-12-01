@@ -15,6 +15,7 @@ fn broca() -> Principal {
 
 #[test]
 fn held_release_after_runner_restart_uses_fresh_route() {
+    let _ = env_logger::builder().is_test(true).try_init();
     run_claimed_release_test("held-release-after-restart", |mut input| async move {
         let listener = input.listener.into_std().unwrap();
         input.listener = TcpListener::from_std(listener.try_clone().unwrap()).unwrap();
@@ -22,11 +23,13 @@ fn held_release_after_runner_restart_uses_fresh_route() {
         let daemon_id = input.daemon_id;
         let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
         let (notices, mut received) = mpsc::unbounded_channel();
+        let transport = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let runner = tokio::spawn(serve_runner_notices(
             TcpListener::from_std(listener).unwrap(),
             key,
             daemon_id,
             notices,
+            transport.clone(),
         ));
         let root = daemon.root1.clone();
         write_config(&root);
@@ -135,7 +138,7 @@ fn held_release_after_runner_restart_uses_fresh_route() {
                     .executor
                     .actor_context(&ProjectRootId::from_path(&root).unwrap())
                     .and_then(|ctx| ctx.bash_background().notice_metadata(task));
-                panic!("completion notice timed out; task metadata: {metadata:?}");
+                panic!("completion notice timed out; runner transport: {:?}; task metadata: {metadata:?}", transport.lock().unwrap());
             })
             .expect("runner notice channel closed");
         assert_eq!(session, SESSION);
@@ -364,12 +367,14 @@ async fn serve_runner_notices(
     key: Vec<u8>,
     daemon_id: [u8; subc_transport::DAEMON_ID_LEN],
     notices: mpsc::UnboundedSender<(String, Value)>,
+    transport: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) {
     while let Ok((mut stream, _)) = listener.accept().await {
         let notices = notices.clone();
         let key = key.clone();
+        let transport = transport.clone();
         tokio::spawn(async move {
-            if authenticate_server(
+            if let Err(error) = authenticate_server(
                 &mut stream,
                 &key,
                 &daemon_id,
@@ -377,14 +382,28 @@ async fn serve_runner_notices(
                 Duration::from_secs(5),
             )
             .await
-            .is_err()
             {
+                transport
+                    .lock()
+                    .unwrap()
+                    .push(format!("authentication: {error}"));
                 return;
             }
-            let Ok(Some(open)) = read_subc_frame(&mut stream).await else {
-                return;
+            let open = match read_subc_frame(&mut stream).await {
+                Ok(Some(frame)) => frame,
+                result => {
+                    transport
+                        .lock()
+                        .unwrap()
+                        .push(format!("first frame: {result:?}"));
+                    return;
+                }
             };
             let open_body = body(&open);
+            transport
+                .lock()
+                .unwrap()
+                .push(format!("first body: {open_body}"));
             if open_body["op"] != "route.open" || open_body["target"]["module_id"] != "broca" {
                 crate::subc_fake::serve_without_modules(stream, open).await;
                 return;
@@ -408,6 +427,10 @@ async fn serve_runner_notices(
                     continue;
                 }
                 let message = body(&request);
+                transport
+                    .lock()
+                    .unwrap()
+                    .push(format!("route request: {message}"));
                 let response = match message["method"].as_str() {
                     Some("role.describe") => json!({"capabilities":["delivery_order"]}),
                     Some("session.send") => {
