@@ -2,6 +2,8 @@
   "slice_class": "non_ranking",
   "targeted_mechanism": "none",
   "kind": "harness",
-  "fixtures": ["harness-goldens"],
-  "note": "Only a quiet-timer unit test changes. No search code or ranking input changes."
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Two test timing fixes and the GitHub posting service starting off the daemon connection's frame loop. No search code or ranking input changes."
 }
