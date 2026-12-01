@@ -2817,7 +2817,17 @@ pub fn not_indexed_response(
     ctx: &dyn CallgraphQueryHost,
     path: &Path,
 ) -> Response {
-    let ignored = ctx.callgraph_path_is_ignored(path);
+    not_indexed_response_with_ignore(req_id, operation, path, ctx.callgraph_path_is_ignored(path))
+}
+
+/// A coverage refusal when the caller already knows whether the path is ignored.
+#[doc(hidden)]
+pub fn not_indexed_response_with_ignore(
+    req_id: &str,
+    operation: &str,
+    path: &Path,
+    ignored: bool,
+) -> Response {
     let (reason, detail) = if ignored {
         ("ignored", "path is ignored by the project's ignore rules")
     } else {

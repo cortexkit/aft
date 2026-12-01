@@ -203,6 +203,7 @@ mod cache_recovery;
 mod edit_diagnostics;
 #[path = "context_executor.rs"]
 mod executor_adapter;
+mod external_checkouts;
 #[path = "context_index_host.rs"]
 mod index_host;
 
@@ -2676,6 +2677,7 @@ pub struct AppContext {
     data_external: parking_lot::Mutex<
         std::collections::HashMap<PathBuf, Arc<crate::parent_search::external::ExternalSearch>>,
     >,
+    side_callgraphs: parking_lot::Mutex<external_checkouts::SideCallgraphs>,
     callgraph_executor: parking_lot::Mutex<Option<crate::executor::RootMaintenanceExecutor>>,
     /// Checkout view load failures of this project (see [`ViewLoadHealth`]).
     /// Read by the health snapshot; written by every query that loads a view.
@@ -3222,6 +3224,7 @@ impl AppContext {
             data_bind_failure: parking_lot::Mutex::new(None),
             data_children: Default::default(),
             data_external: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            side_callgraphs: parking_lot::Mutex::default(),
             callgraph_executor: parking_lot::Mutex::new(None),
             view_load_health: parking_lot::Mutex::new(ViewLoadHealth::default()),
             search_exact_memo: Arc::new(crate::search_state::memo::ExactMemoStore::new()),
@@ -6456,24 +6459,6 @@ impl AppContext {
         slot.clone()
     }
 
-    /// The search of the repository at `root`, outside this context's root,
-    /// on the data layer: the one this context holds, or `bind()`'s, kept
-    /// until the context's idle handles are released. A `None` from `bind`
-    /// is not kept, so the next query looks again.
-    pub(crate) fn external_data_search(
-        &self,
-        root: &Path,
-        bind: impl FnOnce() -> Option<crate::parent_search::external::ExternalSearch>,
-    ) -> Option<Arc<crate::parent_search::external::ExternalSearch>> {
-        let mut external = self.data_external.lock();
-        if let Some(search) = external.get(root) {
-            return Some(Arc::clone(search));
-        }
-        let search = Arc::new(bind()?);
-        external.insert(root.to_path_buf(), Arc::clone(&search));
-        Some(search)
-    }
-
     /// Makes `checkout` this context's checkout in the data layer, kept
     /// until another is pinned: for the search engine a parent folder's
     /// session runs for one child repository, which answers from the
@@ -8436,6 +8421,9 @@ impl AppContext {
         let Some(mut data_external) = self.data_external.try_lock() else {
             return false;
         };
+        let Some(mut side_callgraphs) = self.side_callgraphs.try_lock() else {
+            return false;
+        };
         if !self.search_exact_memo.try_clear_idle() {
             return false;
         }
@@ -8456,6 +8444,9 @@ impl AppContext {
             refresh_worker.take(),
             data_checkout.take(),
             std::mem::take(&mut *data_external),
+            // The handle and engine release when idle; the on-disk state is
+            // retained until the side-copy folder is gone, like any checkout.
+            std::mem::take(&mut *side_callgraphs),
         );
         self.semantic_refresh_epoch.fetch_add(1, Ordering::SeqCst);
         self.semantic_refresh_build_epoch.store(0, Ordering::SeqCst);
@@ -8467,6 +8458,7 @@ impl AppContext {
             refresh_worker,
             data_checkout,
             data_external,
+            side_callgraphs,
         ));
         // Native session and worker teardown may block; keep both off the frame loop.
         let _ = std::thread::Builder::new()

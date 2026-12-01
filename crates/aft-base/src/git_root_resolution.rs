@@ -191,7 +191,8 @@ fn nearest_existing_parent(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn git_toplevel(base_dir: &Path) -> Result<PathBuf, String> {
+/// Resolve an existing directory to its Git checkout, without a plain-folder fallback.
+pub fn git_toplevel(base_dir: &Path) -> Result<PathBuf, String> {
     let stdout = match crate::git_probe::toplevel_in_directory(base_dir) {
         Ok(stdout) => stdout,
         Err(crate::git_probe::ProbeError::Spawn(error))

@@ -80,8 +80,8 @@ pub fn binding_many_roots_shares_waiting_threads_and_eviction_removes_deadlines(
         let fixture = PublicationFixture::new(QUIET, QUIET);
         // The checkout can publish its first view before the build clears retry state.
         fixture.handle.wait_for_memory_profile_idle_for_test();
-        fixture.handle.quiet.changed();
-        fixture.handle.work.settle.changed();
+        fixture.handle.quiet_for_test().changed();
+        fixture.handle.work.settle_for_test().changed();
         // Keep real retry registrations pending while all roots are bound.
         fixture.handle.work.retry.lock().unwrap().in_a_row = 10;
         fixture.handle.work.fill_retry.lock().unwrap().in_a_row = 10;
@@ -108,7 +108,10 @@ pub fn binding_many_roots_shares_waiting_threads_and_eviction_removes_deadlines(
     });
     let mut registrations = Vec::new();
     for (fixture, manager) in fixtures.iter().zip(&managers) {
-        for timer in [&fixture.handle.quiet, &fixture.handle.work.settle] {
+        for timer in [
+            fixture.handle.quiet_for_test(),
+            fixture.handle.work.settle_for_test(),
+        ] {
             registrations.push(
                 timer
                     .timer
@@ -159,7 +162,7 @@ pub fn binding_many_roots_shares_waiting_threads_and_eviction_removes_deadlines(
     assert_eq!(count("aft-data-fill-r"), 0);
     assert_eq!(count("aft-data-build-"), 0);
 
-    let quiet = Arc::downgrade(&fixtures[0].handle.quiet);
+    let quiet = Arc::downgrade(fixtures[0].handle.quiet_for_test());
     let manager = Arc::downgrade(&managers[0]);
     drop(fixtures);
     drop(managers);
@@ -184,24 +187,32 @@ pub fn a_head_joining_worker_only_routes_arms_pending_changes_and_leaving_cancel
 ) {
     let quiet = Duration::from_millis(100);
     let fixture = PublicationFixture::new(quiet, quiet);
-    fixture.handle.quiet.use_manual_clock_for_test();
+    fixture.handle.quiet_for_test().use_manual_clock_for_test();
     let ctx = make_context(&fixture);
     ctx.set_worker_only_routes(true);
     fixture.add("worker_pending", 1);
     ctx.set_worker_only_routes(false);
-    fixture.handle.quiet.advance_for_test(quiet);
+    fixture.handle.quiet_for_test().advance_for_test(quiet);
     wait_until(|| fixture.handle.checkout().changed_paths() == 0);
     wait_until(|| !fixture.handle.work.running());
     let before = fixture.refreshes();
 
     fixture.add("mixed_pending", 1);
-    assert!(fixture.handle.quiet.armed.load(Ordering::Acquire));
+    assert!(fixture
+        .handle
+        .quiet_for_test()
+        .armed
+        .load(Ordering::Acquire));
     ctx.set_worker_only_routes(true);
-    fixture.handle.quiet.advance_for_test(quiet);
+    fixture.handle.quiet_for_test().advance_for_test(quiet);
     wait_until(|| !fixture.handle.work.running());
     assert_eq!(fixture.refreshes(), before);
     assert!(pending(fixture.handle.checkout()));
-    assert!(!fixture.handle.quiet.armed.load(Ordering::Acquire));
+    assert!(!fixture
+        .handle
+        .quiet_for_test()
+        .armed
+        .load(Ordering::Acquire));
 }
 
 pub fn an_admitted_refresh_finishes_after_routes_become_worker_only_without_rearming_quiet(
@@ -229,7 +240,11 @@ pub fn an_admitted_refresh_finishes_after_routes_become_worker_only_without_rear
     std::thread::sleep(quiet * 3);
     assert_eq!(fixture.refreshes(), before + 1);
     assert!(pending(fixture.handle.checkout()));
-    assert!(!fixture.handle.quiet.armed.load(Ordering::Acquire));
+    assert!(!fixture
+        .handle
+        .quiet_for_test()
+        .armed
+        .load(Ordering::Acquire));
 }
 
 pub fn standing_roots_keep_quiet_refresh_with_worker_only_routes(
@@ -263,7 +278,12 @@ pub fn worker_only_publication_thresholds_do_not_schedule_follow_up_refreshes(
     fixture.refresh();
     assert!(fixture.handle.checkout().changed_paths() >= PUBLISH_AT);
     assert!(fixture.handle.checkout().refreshed_files() >= PUBLISH_AT_REFRESHED);
-    assert!(!fixture.handle.work.settle.armed.load(Ordering::Acquire));
+    assert!(!fixture
+        .handle
+        .work
+        .settle_for_test()
+        .armed
+        .load(Ordering::Acquire));
     let before = fixture.refreshes();
     fixture.add("after_threshold", 1);
     std::thread::sleep(quiet * 3);

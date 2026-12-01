@@ -5,6 +5,7 @@ use crate::commands::callgraph_store_adapter::{
     serialized_response_with_view, serialized_value, store_error_response,
     trace_to_symbol_candidates, trace_to_symbol_result,
 };
+use crate::commands::data_callgraph::{ops_graph, scope};
 use crate::context::AppContext;
 use crate::file_kind::is_test_file;
 use crate::protocol::{RawRequest, Response};
@@ -57,14 +58,17 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let project_root = ctx.config().project_root.clone();
 
-    let file_path = match validate_callgraph_path(req, ctx, file) {
-        Ok(path) => path,
+    let target = match scope::resolve(req, ctx, Path::new(file)) {
+        Ok(target) => target,
         Err(resp) => return resp,
     };
+    let file_path = target.path.as_path();
+    let side = target.side.as_ref().map(|side| &side.family);
+    let query_root = side.map(|family| family.root()).or(project_root.as_deref());
 
     let to_file_arg = req.params.get("toFile").and_then(|v| v.as_str());
-    if let Some(to_file) = to_file_arg {
-        let requested_path = resolve_request_path(project_root.as_deref(), to_file);
+    let to_file_path = if let Some(to_file) = to_file_arg {
+        let requested_path = resolve_request_path(query_root, to_file);
         if !requested_path.exists() {
             return Response::error(
                 &req.id,
@@ -72,32 +76,33 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
                 format!("trace_to_symbol: toPath not found: {}", to_file),
             );
         }
-    }
-
-    let to_file_path = match to_file_arg {
-        Some(to_file) => match validate_callgraph_path(req, ctx, to_file) {
+        let validated = match side {
+            Some(family) => scope::validate_side_destination(req, ctx, &requested_path, family),
+            None => scope::validate_local(req, ctx, Path::new(to_file)),
+        };
+        match validated {
             Ok(path) => Some(path),
             Err(resp) => return resp,
-        },
-        None => None,
+        }
+    } else {
+        None
     };
 
-    let (store, data_view) = match crate::commands::data_callgraph::ops_graph(
+    let (store, data_view) = match ops_graph(
         &req.id,
         "trace_to_symbol",
         ctx,
-        &std::iter::once(file_path.as_path())
-            .chain(to_file_path.as_deref())
-            .collect::<Vec<_>>(),
+        &target,
+        to_file_path.as_deref(),
     ) {
         Ok(graph) => graph,
         Err(response) => return response,
     };
-    let queried = std::iter::once(file_path.as_path())
+    let queried = std::iter::once(file_path)
         .chain(to_file_path.as_deref())
         .collect::<Vec<_>>();
     let respond = |response| response_with_view(response, data_view.as_ref(), &queried);
-    if let Err(error) = ensure_symbol_resolves(&store, &file_path, symbol) {
+    if let Err(error) = ensure_symbol_resolves(&store, file_path, symbol) {
         return respond(store_error_response(&req.id, "trace_to_symbol", error));
     }
 
@@ -117,7 +122,7 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
 
     if let Some(to_file_path) = to_file_path.as_deref() {
         if !target_candidates.iter().any(|candidate| {
-            trace_candidate_matches_file(project_root.as_deref(), &candidate.file, to_file_path)
+            trace_candidate_matches_file(query_root, &candidate.file, to_file_path)
         }) {
             let candidates_json =
                 match serialized_value(&req.id, "trace_to_symbol candidates", &target_candidates) {
@@ -169,7 +174,7 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let outcome = trace_to_symbol_result(
         &store,
-        &file_path,
+        file_path,
         symbol,
         to_symbol,
         to_file_path.as_deref(),
@@ -228,37 +233,4 @@ fn trace_candidate_matches_file(
 
 fn canonicalize_for_compare(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn validate_callgraph_path(
-    req: &RawRequest,
-    ctx: &AppContext,
-    file: &str,
-) -> Result<PathBuf, Response> {
-    let file_path = ctx.validate_read_path(&req.id, req.session(), Path::new(file))?;
-
-    let project_root = ctx.config().project_root.clone();
-    if let Some(project_root) = project_root {
-        let canonical_root = std::fs::canonicalize(&project_root).unwrap_or(project_root.clone());
-        let input_for_resolution = if file_path.is_relative() {
-            project_root.join(&file_path)
-        } else {
-            file_path.clone()
-        };
-        let canonical_input =
-            std::fs::canonicalize(&input_for_resolution).unwrap_or(input_for_resolution);
-        if !canonical_input.starts_with(&canonical_root) {
-            return Err(Response::error(
-                &req.id,
-                "path_outside_project_root",
-                format!(
-                    "Callgraph target is not indexed: path is outside project_root. Got: {} (project_root: {}); use grep or aft_search with pattern to find references",
-                    file_path.display(),
-                    project_root.display(),
-                ),
-            ));
-        }
-    }
-
-    Ok(file_path)
 }

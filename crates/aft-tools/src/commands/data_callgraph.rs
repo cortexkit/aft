@@ -11,7 +11,10 @@ use crate::callgraph_store::CallGraphStoreError;
 use crate::context::AppContext;
 use crate::data_layer::checkout::CheckoutView;
 use crate::data_layer::query::{SliceReader, SliceSource};
-use crate::data_layer::runtime::Fresh;
+use crate::data_layer::runtime::{DataCheckout, Fresh};
+use crate::protocol::Response;
+
+pub(super) mod scope;
 
 /// The data layer's call-graph reader.
 pub(crate) type DataGraph = SliceReader<Arc<dyn SliceSource + Send + Sync>>;
@@ -48,6 +51,10 @@ pub(crate) fn access(ctx: &AppContext) -> Access {
     else {
         return Access::Off;
     };
+    fresh_graph(&checkout)
+}
+
+fn fresh_graph(checkout: &DataCheckout) -> Access {
     match checkout.fresh_view(READ_WAIT) {
         Fresh::Ready(view) => Access::Ready(view.callgraph(), view),
         Fresh::Building => Access::Building,
@@ -55,6 +62,36 @@ pub(crate) fn access(ctx: &AppContext) -> Access {
             "the call graph is unavailable: {reason}"
         ))),
     }
+}
+
+fn access_side_copy(
+    req_id: &str,
+    ctx: &AppContext,
+    side: &scope::SideTarget,
+) -> Result<Access, Response> {
+    let config = ctx.config();
+    if !config.indexes.callgraph {
+        return Ok(Access::Off);
+    }
+    #[cfg(feature = "wasm-grammars")]
+    crate::grammar::configure(&config);
+    let root = side.family.root();
+    let (checkout, already_open) = ctx.side_copy_callgraph(&side.family).map_err(|error| {
+        crate::slog_warn!("data layer could not bind {}: {error}", root.display());
+        scope::outside(
+            req_id,
+            &side.requested,
+            config.project_root.as_deref().unwrap_or(root),
+        )
+    })?;
+    if already_open {
+        if let Err(reason) = checkout.checkout().rescan() {
+            return Ok(Access::Failed(CallGraphStoreError::Unavailable(format!(
+                "the call graph is unavailable: {reason}"
+            ))));
+        }
+    }
+    Ok(fresh_graph(&checkout))
 }
 
 /// Whether the call graph in `view` covers `file`, a path inside the
@@ -102,21 +139,27 @@ pub(crate) fn ops_graph(
     req_id: &str,
     operation: &str,
     ctx: &AppContext,
-    files: &[&Path],
+    target: &scope::Target,
+    destination: Option<&Path>,
 ) -> Result<(OpsGraph, Option<CheckoutView>), crate::protocol::Response> {
     use crate::callgraph_store::access::CallgraphStoreAccess;
     use crate::commands::callgraph_store_adapter::{
-        index_refusal_response, not_indexed_response, store_error_response,
+        index_refusal_response, not_indexed_response, not_indexed_response_with_ignore,
+        store_error_response,
     };
     #[cfg(not(feature = "wasm-grammars"))]
-    for file in files {
+    for file in std::iter::once(target.path.as_path()).chain(destination) {
         if let Err(error) = crate::data_layer::grammar::prepare(ctx, file) {
             return Err(crate::data_layer::grammar::error_response_for_path(
                 req_id, &error, file,
             ));
         }
     }
-    match access(ctx) {
+    let graph = match &target.side {
+        Some(side) => access_side_copy(req_id, ctx, side)?,
+        None => access(ctx),
+    };
+    match graph {
         Access::Building => Err(index_refusal_response(
             req_id,
             operation,
@@ -125,7 +168,7 @@ pub(crate) fn ops_graph(
         )),
         Access::Failed(error) => Err(store_error_response(req_id, operation, error)),
         Access::Ready(reader, view) => {
-            for file in files {
+            for file in std::iter::once(target.path.as_path()).chain(destination) {
                 if let Some(response) = grammar_gap(req_id, &view, file) {
                     return Err(response);
                 }
@@ -141,7 +184,12 @@ pub(crate) fn ops_graph(
                     } else {
                         file.to_path_buf()
                     };
-                    return Err(not_indexed_response(req_id, operation, ctx, &path));
+                    return Err(if target.side.is_some() {
+                        // The session's ignore matcher cannot classify another checkout.
+                        not_indexed_response_with_ignore(req_id, operation, &path, false)
+                    } else {
+                        not_indexed_response(req_id, operation, ctx, &path)
+                    });
                 }
             }
             Ok((reader, Some(view)))

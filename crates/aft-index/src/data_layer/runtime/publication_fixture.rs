@@ -77,7 +77,11 @@ impl PublicationFixture {
     }
 
     pub fn record_change(&self, intent: &WriteIntent, phase: WritePhase) {
-        self.handle._listener.record_change(intent, phase);
+        self.handle
+            ._listener
+            .as_ref()
+            .expect("fixture has an edit listener")
+            .record_change(intent, phase);
     }
 
     pub fn pending(&self) -> bool {
@@ -85,7 +89,7 @@ impl PublicationFixture {
     }
 
     pub fn quiet_armed(&self) -> bool {
-        self.handle.quiet.armed.load(Ordering::Acquire)
+        self.handle.quiet_for_test().armed.load(Ordering::Acquire)
     }
 
     pub fn wait_for_work(&self) {

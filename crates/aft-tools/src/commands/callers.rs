@@ -45,47 +45,21 @@ fn answer_callers(req: &RawRequest, ctx: &AppContext) -> Response {
         .unwrap_or(1)
         .min(100) as usize;
 
-    let file_path = match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
-        Ok(path) => path,
+    let target = match crate::commands::data_callgraph::scope::resolve(req, ctx, Path::new(file)) {
+        Ok(target) => target,
         Err(resp) => return resp,
     };
+    let file_path = target.path.as_path();
 
-    let project_root = ctx.config().project_root.clone();
-    if let Some(project_root) = project_root {
-        let canonical_root = std::fs::canonicalize(&project_root).unwrap_or(project_root.clone());
-        let input_for_resolution = if file_path.is_relative() {
-            project_root.join(&file_path)
-        } else {
-            file_path.clone()
+    let (snapshot, data_view) =
+        match crate::commands::data_callgraph::ops_graph(&req.id, "callers", ctx, &target, None) {
+            Ok(graph) => graph,
+            Err(response) => return response,
         };
-        let canonical_input =
-            std::fs::canonicalize(&input_for_resolution).unwrap_or(input_for_resolution);
-        if !canonical_input.starts_with(&canonical_root) {
-            return Response::error(
-                &req.id,
-                "path_outside_project_root",
-                format!(
-                    "Callgraph target is not indexed: path is outside project_root. Got: {} (project_root: {}); use grep or aft_search with pattern to find references",
-                    file_path.display(),
-                    project_root.display(),
-                ),
-            );
-        }
-    }
-
-    let (snapshot, data_view) = match crate::commands::data_callgraph::ops_graph(
-        &req.id,
-        "callers",
-        ctx,
-        &[file_path.as_path()],
-    ) {
-        Ok(graph) => graph,
-        Err(response) => return response,
-    };
     let started = Instant::now();
     let include_tests = include_tests_param(req);
     let outcome =
-        callers_result(&snapshot, &file_path, symbol, depth, include_tests).and_then(|result| {
+        callers_result(&snapshot, file_path, symbol, depth, include_tests).and_then(|result| {
             let gaps = macro_gap_paths(&snapshot, &result.file)?;
             Ok((result, gaps))
         });
@@ -116,7 +90,7 @@ fn answer_callers(req: &RawRequest, ctx: &AppContext) -> Response {
                 "callers",
                 &result,
                 data_view.as_ref(),
-                &[&file_path],
+                &[file_path],
             );
             disclose_macro_gaps(&mut response, gaps);
             response

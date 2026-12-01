@@ -1270,6 +1270,7 @@ struct Limiter {
     available: Condvar,
     max: usize,
     max_live: usize,
+    wait_when_full: bool,
     create: std::sync::mpsc::SyncSender<()>,
     #[cfg(any(test, feature = "test-support"))]
     test_scope: Option<fn() -> Box<dyn Any>>,
@@ -1282,6 +1283,7 @@ impl Limiter {
         Self::with_options(
             max,
             max_live,
+            true,
             #[cfg(any(test, feature = "test-support"))]
             None,
         )
@@ -1289,6 +1291,7 @@ impl Limiter {
     fn with_options(
         max: usize,
         max_live: usize,
+        wait_when_full: bool,
         #[cfg(any(test, feature = "test-support"))] test_scope: Option<fn() -> Box<dyn Any>>,
     ) -> Arc<Self> {
         assert!(max > 0 && max <= max_live);
@@ -1312,6 +1315,7 @@ impl Limiter {
                 available: Condvar::new(),
                 max,
                 max_live,
+                wait_when_full,
                 create,
                 #[cfg(any(test, feature = "test-support"))]
                 test_scope,
@@ -1393,6 +1397,9 @@ impl Limiter {
             if state.live >= self.max_live && !counted_cap {
                 state.cap_hits += 1;
                 counted_cap = true;
+            }
+            if !self.wait_when_full && state.live >= self.max_live {
+                return None;
             }
             state = self
                 .available
@@ -1576,10 +1583,41 @@ pub struct IsolatedPool(Arc<Limiter>);
 impl IsolatedPool {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_test_scope(thread_cap: usize, scope: fn() -> Box<dyn Any>) -> Self {
-        Self(Limiter::with_options(thread_cap, thread_cap, Some(scope)))
+        Self(Limiter::with_options(
+            thread_cap,
+            thread_cap,
+            true,
+            Some(scope),
+        ))
     }
     pub fn new(thread_cap: usize) -> Self {
         Self(Limiter::with_limits(thread_cap, thread_cap))
+    }
+
+    /// Bounds optional probes without waiting behind a full pool.
+    pub fn without_queue() -> Self {
+        Self(Limiter::with_options(
+            IO_POOL_SIZE,
+            IO_POOL_SIZE,
+            false,
+            #[cfg(any(test, feature = "test-support"))]
+            None,
+        ))
+    }
+
+    /// An optional probe keeps the request deadline but leaves its failure for
+    /// the caller to handle, rather than overriding the final tool response.
+    pub fn run_probe<T: Send + 'static>(
+        &self,
+        path: &Path,
+        work: impl FnOnce(PathBuf) -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let budget = current().map(|mut budget| {
+            budget.failure = Arc::default();
+            budget.failed = Arc::default();
+            budget
+        });
+        with_budget(budget, || self.run(path, None, work))
     }
 
     pub fn run<T: Send + 'static>(

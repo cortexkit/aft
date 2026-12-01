@@ -67,6 +67,32 @@ fn family_of(root: &Path) -> Result<FamilyId, DataError> {
     Ok(FamilyId::from_digest(Digest128::of(identity.as_bytes())))
 }
 
+/// A family verified for one side-copy root, using the same identity as a normal bind.
+#[doc(hidden)]
+pub struct SideCopyFamily {
+    root: PathBuf,
+    id: FamilyId,
+}
+
+impl SideCopyFamily {
+    /// Both roots have already been resolved. Run on a bounded lane: Git may stall.
+    pub fn probe(session: &Path, side: &Path) -> Result<Option<Self>, DataError> {
+        let family = family_of(side)?;
+        Ok((family_of(session)? == family).then(|| Self {
+            root: side.to_path_buf(),
+            id: family,
+        }))
+    }
+
+    pub fn id(&self) -> FamilyId {
+        self.id
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
 /// How long a checkout goes without a recorded change before its call
 /// graph is refreshed unasked. Edits a few seconds apart, as an agent makes
 /// them, never refresh in between.
@@ -566,7 +592,7 @@ struct Work {
     refresh_hold: Arc<AtomicBool>,
     /// Timer requests survive a refresh already running when they arrive.
     publish_requested: parking_lot::Mutex<Publish>,
-    settle: Arc<QuietTimer>,
+    settle: Option<Arc<QuietTimer>>,
     many_since: parking_lot::Mutex<Option<Instant>>,
     #[cfg(test)]
     publication_delay: parking_lot::Mutex<Duration>,
@@ -627,6 +653,11 @@ impl Drop for BuildHold {
 }
 
 impl Work {
+    #[cfg(any(test, feature = "test-support"))]
+    fn settle_for_test(&self) -> &Arc<QuietTimer> {
+        self.settle.as_ref().expect("fixture has a settle timer")
+    }
+
     /// Starts a build unless one is queued or running, or a failed one is
     /// waiting to be tried again. A build that fails is tried again after a
     /// wait that doubles each time, until one succeeds or the checkout is
@@ -734,6 +765,10 @@ impl Work {
             self.checkout.root().display(),
             wait.as_secs()
         );
+        if self.settle.is_none() {
+            // A side copy retries only when another call asks for its graph.
+            return;
+        }
         let weak = Arc::downgrade(self);
         let timer = crate::shared_timer::Timer::at(at, move || {
             if let Some(work) = weak.upgrade() {
@@ -906,14 +941,16 @@ impl Work {
         if changed == 0 || (publish != Publish::Always && !many) {
             return true;
         }
-        if publish != Publish::Always
-            && !capped
-            && (publish == Publish::WhenMany || !self.settle.due())
-        {
-            if self.background_refresh.load(Ordering::Acquire) {
-                self.settle.arm();
+        if let Some(settle) = &self.settle {
+            if publish != Publish::Always
+                && !capped
+                && (publish == Publish::WhenMany || !settle.due())
+            {
+                if self.background_refresh.load(Ordering::Acquire) {
+                    settle.arm();
+                }
+                return true;
             }
-            return true;
         }
         // A change can arrive after the worker's final refresh, including
         // while a timer request is being handled. Never start with it pending.
@@ -972,7 +1009,9 @@ impl Work {
                 // Keep publication mandatory, but yield to the settle timer
                 // instead of spinning on low free disk space or a transient I/O failure.
                 *self.publish_requested.lock() = Publish::Always;
-                self.settle.changed();
+                if let Some(settle) = &self.settle {
+                    settle.changed();
+                }
                 return false;
             }
         }
@@ -995,7 +1034,7 @@ impl Work {
         }
         if report.wants_fold() {
             self.start_fold();
-        } else {
+        } else if self.settle.is_some() {
             self.start_fold_other();
         }
     }
@@ -1142,7 +1181,8 @@ impl Work {
     fn ensure_grammar_driver(self: &Arc<Self>) {
         #[cfg(feature = "wasm-grammars")]
         {
-            if self.stopped.load(Ordering::Acquire)
+            if self.settle.is_none()
+                || self.stopped.load(Ordering::Acquire)
                 || !self.checkout.planes().callgraph
                 || self.checkout.grammar_gap_languages().is_empty()
                 || self.grammar_driving.swap(true, Ordering::AcqRel)
@@ -1263,7 +1303,9 @@ impl Work {
                 }
             }
             drop(ended);
-            work.settle.note_change();
+            if let Some(settle) = &work.settle {
+                settle.note_change();
+            }
             work.catch_up(Publish::WhenMany, requested);
         });
     }
@@ -1517,7 +1559,7 @@ struct CachedMemoryFigure {
 
 pub struct DataCheckout {
     work: Arc<Work>,
-    quiet: Arc<QuietTimer>,
+    quiet: Option<Arc<QuietTimer>>,
     /// Set once a bind has used the scan that opening the checkout made;
     /// every later bind compares the files again (see [`root_bound`]).
     bound_once: AtomicBool,
@@ -1529,7 +1571,15 @@ pub struct DataCheckout {
     memory_figure: std::sync::Mutex<Option<CachedMemoryFigure>>,
     disk_measurement: Arc<super::surfaces::DiskMeasurement>,
     /// Kept so the edit-intent listener lives as long as the checkout.
-    _listener: Arc<dyn WriteIntentListener>,
+    _listener: Option<Arc<dyn WriteIntentListener>>,
+}
+
+enum OpenMode {
+    Normal {
+        quiet_period: Duration,
+        settle_period: Duration,
+    },
+    SideCopy(FamilyId),
 }
 
 impl Drop for DataCheckout {
@@ -1537,8 +1587,12 @@ impl Drop for DataCheckout {
     // pool job still holds Work alive.
     fn drop(&mut self) {
         self.work.stopped.store(true, Ordering::Release);
-        self.quiet.stop();
-        self.work.settle.stop();
+        if let Some(quiet) = &self.quiet {
+            quiet.stop();
+        }
+        if let Some(settle) = &self.work.settle {
+            settle.stop();
+        }
         self.work
             .retry
             .lock()
@@ -1555,6 +1609,11 @@ impl Drop for DataCheckout {
 }
 
 impl DataCheckout {
+    #[cfg(any(test, feature = "test-support"))]
+    fn quiet_for_test(&self) -> &Arc<QuietTimer> {
+        self.quiet.as_ref().expect("fixture has a quiet timer")
+    }
+
     /// [`Self::open_planes`] with every plane.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
@@ -1593,6 +1652,27 @@ impl DataCheckout {
         )
     }
 
+    /// Only for call-graph side copies: bind under the family already verified
+    /// by the caller, without a second Git probe or unasked indexing.
+    #[doc(hidden)]
+    pub fn open_callgraph_side_copy(
+        storage: &Path,
+        executor: Option<RootMaintenanceExecutor>,
+        family: &SideCopyFamily,
+    ) -> Result<Arc<Self>, DataError> {
+        Self::open_on_layer(
+            family.root(),
+            storage,
+            executor,
+            Planes {
+                text: true,
+                callgraph: true,
+            },
+            OpenMode::SideCopy(family.id()),
+            layer(),
+        )
+    }
+
     fn open_with_periods(
         root: &Path,
         storage: &Path,
@@ -1606,8 +1686,10 @@ impl DataCheckout {
             storage,
             executor,
             planes,
-            quiet_period,
-            settle_period,
+            OpenMode::Normal {
+                quiet_period,
+                settle_period,
+            },
             layer(),
         )
     }
@@ -1617,8 +1699,7 @@ impl DataCheckout {
         storage: &Path,
         executor: Option<RootMaintenanceExecutor>,
         planes: Planes,
-        quiet_period: Duration,
-        settle_period: Duration,
+        mode: OpenMode,
         shared: Arc<DataLayer>,
     ) -> Result<Arc<Self>, DataError> {
         {
@@ -1631,7 +1712,14 @@ impl DataCheckout {
                 }
             }
         }
-        let bound = family_of(root).and_then(|family| {
+        let (family, timers) = match mode {
+            OpenMode::Normal {
+                quiet_period,
+                settle_period,
+            } => (family_of(root), Some((quiet_period, settle_period))),
+            OpenMode::SideCopy(family) => (Ok(family), None),
+        };
+        let bound = family.and_then(|family| {
             let family_dir = storage.join("data").join(family.digest().to_string());
             Checkout::bind_planes(shared, &family_dir, family, root, planes)
                 .map(|checkout| (checkout, family))
@@ -1662,7 +1750,7 @@ impl DataCheckout {
         };
         let work = Arc::new_cyclic(|weak: &Weak<Work>| Work {
             stopped: AtomicBool::new(false),
-            background_refresh: AtomicBool::new(true),
+            background_refresh: AtomicBool::new(timers.is_some()),
             refresh_requested: AtomicBool::new(false),
             runner: Runner {
                 root: checkout.root().to_path_buf(),
@@ -1681,14 +1769,16 @@ impl DataCheckout {
             #[cfg(any(test, feature = "test-support"))]
             refresh_hold: Arc::new(AtomicBool::new(false)),
             publish_requested: parking_lot::Mutex::new(Publish::WhenMany),
-            settle: Arc::new(QuietTimer::new(settle_period, {
-                let work = weak.clone();
-                move || {
-                    if let Some(work) = work.upgrade() {
-                        work.start_refresh(Publish::Settled, false);
+            settle: timers.map(|(_, settle_period)| {
+                Arc::new(QuietTimer::new(settle_period, {
+                    let work = weak.clone();
+                    move || {
+                        if let Some(work) = work.upgrade() {
+                            work.start_refresh(Publish::Settled, false);
+                        }
                     }
-                }
-            })),
+                }))
+            }),
             many_since: parking_lot::Mutex::new(None),
             #[cfg(test)]
             publication_delay: parking_lot::Mutex::new(Duration::ZERO),
@@ -1706,7 +1796,7 @@ impl DataCheckout {
             grammar_driving: Arc::new(AtomicBool::new(false)),
             fill_retry: std::sync::Mutex::default(),
         });
-        let quiet = {
+        let quiet = timers.map(|(quiet_period, _)| {
             let work = Arc::downgrade(&work);
             let timer = QuietTimer::new(quiet_period, move || {
                 if let Some(work) = work.upgrade() {
@@ -1718,16 +1808,22 @@ impl DataCheckout {
             #[cfg(feature = "test-timing-hooks")]
             let timer = timer.with_test_gate();
             Arc::new(timer)
-        };
-        let listener: Arc<dyn WriteIntentListener> = Arc::new(EditListener {
-            checkout: Arc::downgrade(&work.checkout),
-            root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
-            quiet: Arc::clone(&quiet),
-            settle: Arc::clone(&work.settle),
         });
-        crate::write_intent::register_listener(&listener);
-        // A bind may have recorded what changed while nothing watched.
-        work.catch_up(Publish::WhenMany, true);
+        let listener = quiet
+            .as_ref()
+            .zip(work.settle.as_ref())
+            .map(|(quiet, settle)| {
+                let listener: Arc<dyn WriteIntentListener> = Arc::new(EditListener {
+                    checkout: Arc::downgrade(&work.checkout),
+                    root: std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+                    quiet: Arc::clone(quiet),
+                    settle: Arc::clone(settle),
+                });
+                crate::write_intent::register_listener(&listener);
+                // A bind may have recorded what changed while nothing watched.
+                work.catch_up(Publish::WhenMany, true);
+                listener
+            });
         let checkout = Arc::new(Self {
             disk_measurement: super::surfaces::DiskMeasurement::for_family(
                 work.checkout.family_dir(),
@@ -1831,7 +1927,9 @@ impl DataCheckout {
             .run("data-watcher-gap-rescan", Pool::Refresh, move || {
                 let scanned = work.checkout.rescan();
                 if scanned.is_ok() {
-                    work.settle.note_change();
+                    if let Some(settle) = &work.settle {
+                        settle.note_change();
+                    }
                     work.catch_up(Publish::WhenMany, false);
                 } else if let Err(error) = &scanned {
                     crate::slog_warn!(
@@ -1847,15 +1945,18 @@ impl DataCheckout {
     /// route starts a quiet window for edits left pending by worker-only routes.
     #[doc(hidden)]
     pub fn set_background_refresh(&self, allowed: bool) {
+        let Some((quiet, settle)) = self.quiet.as_ref().zip(self.work.settle.as_ref()) else {
+            return;
+        };
         if self.work.background_refresh.swap(allowed, Ordering::AcqRel) == allowed {
             return;
         }
-        self.quiet.set_enabled(allowed);
-        self.work.settle.set_enabled(allowed);
+        quiet.set_enabled(allowed);
+        settle.set_enabled(allowed);
         if allowed {
             self.work.ensure_grammar_driver();
             if self.checkout().changed_paths() > 0 || pending(self.checkout()) {
-                self.quiet.changed();
+                quiet.changed();
             }
         }
     }
@@ -1865,8 +1966,12 @@ impl DataCheckout {
     pub fn note_paths(&self, paths: &[PathBuf]) {
         let root = std::fs::canonicalize(self.root()).unwrap_or_else(|_| self.root().to_path_buf());
         record(&self.work.checkout, &root, paths);
-        self.work.settle.note_change();
-        self.quiet.changed();
+        if let Some(settle) = &self.work.settle {
+            settle.note_change();
+        }
+        if let Some(quiet) = &self.quiet {
+            quiet.changed();
+        }
     }
 
     /// Builds the checkout if it needs it, and otherwise makes sure a
@@ -2810,29 +2915,30 @@ pub(crate) mod tests {
         let settle = Duration::from_millis(400);
         let fixture = PublicationFixture::new(settle, QUIET);
         let work = &fixture.handle.work;
-        work.settle.use_manual_clock_for_test();
+        work.settle_for_test().use_manual_clock_for_test();
         // Only the settle timer should publish in this test, not the quiet timer.
-        fixture.handle.quiet.use_manual_clock_for_test();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
         fixture.add("threshold", PUBLISH_AT);
         fixture.refresh();
         assert_eq!(fixture.publications(), 0);
         // Keep moving the deadline past its original due time, without
         // asking for another refresh. The timer must refresh this edit too.
         for i in 0..3 {
-            work.settle.advance_for_test(Duration::from_millis(150));
+            work.settle_for_test()
+                .advance_for_test(Duration::from_millis(150));
             wait_until(|| !work.running());
             fixture.add(&format!("later{i}"), 1);
             assert_eq!(fixture.publications(), 0);
         }
         let tick = Duration::from_millis(1);
-        work.settle.advance_for_test(settle - tick);
+        work.settle_for_test().advance_for_test(settle - tick);
         wait_until(|| !work.running());
         assert_eq!(
             fixture.publications(),
             0,
             "published before the last change settled"
         );
-        work.settle.advance_for_test(tick);
+        work.settle_for_test().advance_for_test(tick);
         wait_until(|| fixture.handle.checkout().changed_paths() == 0);
         assert_eq!(fixture.publications(), 1);
         assert!(!pending(fixture.handle.checkout()));
@@ -2878,10 +2984,10 @@ pub(crate) mod tests {
     fn quiet_changes_still_refresh_and_publish_below_the_threshold() {
         let quiet = Duration::from_millis(200);
         let fixture = PublicationFixture::new(Duration::from_secs(60), quiet);
-        fixture.handle.quiet.use_manual_clock_for_test();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
         fixture.add("quiet_edit", 1);
         assert_eq!(fixture.publications(), 0);
-        fixture.handle.quiet.advance_for_test(quiet);
+        fixture.handle.quiet_for_test().advance_for_test(quiet);
         wait_until(|| fixture.handle.checkout().changed_paths() == 0);
         assert_eq!(fixture.publications(), 1);
         assert!(matches!(
@@ -2901,26 +3007,31 @@ pub(crate) mod tests {
             .unwrap()
             .join("edited.rs");
         std::fs::write(&outside, "pub fn elsewhere() {}\n").unwrap();
-        assert!(!fixture.handle.quiet.armed.load(Ordering::Acquire));
+        assert!(!fixture
+            .handle
+            .quiet_for_test()
+            .armed
+            .load(Ordering::Acquire));
         // A sentinel no clock reading produces.
         let sentinel = u64::MAX;
         fixture
             .handle
             .work
-            .settle
+            .settle_for_test()
             .last_change_ms
             .store(sentinel, Ordering::Release);
 
-        fixture
+        fixture.record_change(&WriteIntent::Paths(vec![outside]), WritePhase::After);
+        assert!(!fixture
             .handle
-            ._listener
-            .record_change(&WriteIntent::Paths(vec![outside]), WritePhase::After);
-        assert!(!fixture.handle.quiet.armed.load(Ordering::Acquire));
+            .quiet_for_test()
+            .armed
+            .load(Ordering::Acquire));
         assert_eq!(
             fixture
                 .handle
                 .work
-                .settle
+                .settle_for_test()
                 .last_change_ms
                 .load(Ordering::Acquire),
             sentinel
@@ -2929,16 +3040,17 @@ pub(crate) mod tests {
         // The same listener still arms both for an edit under its own root.
         let inside = fixture.handle.root().join("src/lib.rs");
         std::fs::write(&inside, "pub fn edited() {}\n").unwrap();
-        fixture
+        fixture.record_change(&WriteIntent::Paths(vec![inside]), WritePhase::After);
+        assert!(fixture
             .handle
-            ._listener
-            .record_change(&WriteIntent::Paths(vec![inside]), WritePhase::After);
-        assert!(fixture.handle.quiet.armed.load(Ordering::Acquire));
+            .quiet_for_test()
+            .armed
+            .load(Ordering::Acquire));
         assert_ne!(
             fixture
                 .handle
                 .work
-                .settle
+                .settle_for_test()
                 .last_change_ms
                 .load(Ordering::Acquire),
             sentinel
@@ -2999,8 +3111,10 @@ pub(crate) mod tests {
             storage.path(),
             None,
             Planes::ALL,
-            Duration::from_millis(100),
-            Duration::from_secs(60),
+            OpenMode::Normal {
+                quiet_period: Duration::from_millis(100),
+                settle_period: Duration::from_secs(60),
+            },
             Arc::new(DataLayer::new(64 << 10, 2)),
         )
         .unwrap();
@@ -3053,7 +3167,7 @@ pub(crate) mod tests {
             .work
             .refreshing
             .store(true, Ordering::Release);
-        fixture.handle.work.settle.arm();
+        fixture.handle.work.settle_for_test().arm();
         wait_until(|| *fixture.handle.work.publish_requested.lock() == Publish::Settled);
         fixture
             .handle
@@ -3070,12 +3184,12 @@ pub(crate) mod tests {
         let settle = Duration::from_millis(400);
         let fixture = PublicationFixture::new(settle, QUIET);
         let work = &fixture.handle.work;
-        work.settle.use_manual_clock_for_test();
-        fixture.handle.quiet.use_manual_clock_for_test();
+        work.settle_for_test().use_manual_clock_for_test();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
         fixture.add("threshold", PUBLISH_AT);
         work.refreshing.store(true, Ordering::Release);
-        work.settle.arm();
-        work.settle.advance_for_test(settle);
+        work.settle_for_test().arm();
+        work.settle_for_test().advance_for_test(settle);
         assert!(*work.publish_requested.lock() == Publish::Settled);
         fixture.add("after_timer", 1);
         work.refreshing.store(false, Ordering::Release);
@@ -3085,7 +3199,7 @@ pub(crate) mod tests {
             0,
             "a stale settle request published a new edit"
         );
-        work.settle.advance_for_test(settle);
+        work.settle_for_test().advance_for_test(settle);
         wait_until(|| fixture.handle.checkout().changed_paths() == 0);
         assert_eq!(fixture.publications(), 1);
     }
