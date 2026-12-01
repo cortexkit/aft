@@ -1,6 +1,6 @@
 #![doc(hidden)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,15 +16,33 @@ type SideCheckoutSlot<T> = Arc<Mutex<Option<(FamilyId, Arc<T>)>>>;
 type SideCheckouts<T> = HashMap<PathBuf, SideCheckoutSlot<T>>;
 pub(super) type SideCallgraphs = SideCheckouts<SideCallgraph>;
 
-#[derive(Clone, Copy, Default)]
 pub struct SideReadCounts {
-    pub denied_members: usize,
+    /// Remember these members only to tell whether a later refusal is new.
+    denied_members: HashSet<Vec<u8>>,
     pub admitted_graph_members: usize,
+}
+
+impl SideReadCounts {
+    pub fn new(denied_members: HashSet<Vec<u8>>, admitted_graph_members: usize) -> Self {
+        Self {
+            denied_members,
+            admitted_graph_members,
+        }
+    }
+
+    pub fn denied_members(&self) -> usize {
+        self.denied_members.len()
+    }
+
+    /// Used only to detect stale totals after a live read check.
+    pub fn counted_as_denied(&self, relative: &[u8]) -> bool {
+        self.denied_members.contains(relative)
+    }
 }
 
 pub struct SideCallgraph {
     pub checkout: Arc<DataCheckout>,
-    read_counts: Mutex<Option<(ReadCountKey, SideReadCounts)>>,
+    read_counts: Mutex<Option<(ReadCountKey, Arc<SideReadCounts>)>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -49,12 +67,12 @@ impl SideCallgraph {
         session: &str,
         view: String,
         compute: impl FnOnce() -> (SideReadCounts, bool),
-    ) -> SideReadCounts {
+    ) -> Arc<SideReadCounts> {
         let (Ok(policy), Ok(unrestored)) = (
             ctx.access_policy(req_id),
             ctx.unrestored_launch_grants(req_id),
         ) else {
-            return compute().0;
+            return Arc::new(compute().0);
         };
         let key = ReadCountKey {
             view,
@@ -69,11 +87,36 @@ impl SideCallgraph {
         let mut cached = self.read_counts.lock();
         if let Some((cached_key, counts)) = &*cached {
             if *cached_key == key {
-                return *counts;
+                return Arc::clone(counts);
             }
         }
         let (counts, stable) = compute();
-        *cached = stable.then_some((key, counts));
+        let counts = Arc::new(counts);
+        *cached = stable.then(|| (key, Arc::clone(&counts)));
+        counts
+    }
+
+    /// Refresh the reply from its live observations, without replacing an
+    /// entry another request already installed for a different snapshot.
+    pub fn recount(
+        &self,
+        previous: &Arc<SideReadCounts>,
+        compute: impl FnOnce() -> (SideReadCounts, bool),
+    ) -> Arc<SideReadCounts> {
+        let mut cached = self.read_counts.lock();
+        let key = if cached
+            .as_ref()
+            .is_some_and(|(_, counts)| Arc::ptr_eq(counts, previous))
+        {
+            cached.take().map(|(key, _)| key)
+        } else {
+            None
+        };
+        let (counts, stable) = compute();
+        let counts = Arc::new(counts);
+        if let Some(key) = key.filter(|_| stable) {
+            *cached = Some((key, Arc::clone(&counts)));
+        }
         counts
     }
 }

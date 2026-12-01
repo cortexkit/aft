@@ -36,6 +36,14 @@ impl<S, F> SliceReader<AdmittedSlices<S, F>> {
     }
 }
 
+impl<S: SliceSource, F: Fn(&str) -> bool> SliceReader<AdmittedSlices<S, F>> {
+    /// Count files against the current read policy, not the cached total.
+    #[doc(hidden)]
+    pub fn count_admitted_files(&self) -> usize {
+        self.source.files().len()
+    }
+}
+
 impl<S: SliceSource, F> aft_store::heap::HeapBytes for AdmittedSlices<S, F> {
     fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
         self.inner.heap_bytes(seen)

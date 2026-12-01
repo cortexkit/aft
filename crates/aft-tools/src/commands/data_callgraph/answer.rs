@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -136,7 +136,7 @@ impl<'a> OpsGraph<'a> {
                 self.view.text_generation(),
                 self.view.parse_gaps_identity()
             );
-            let counts = policy.handle.read_counts(
+            let mut counts = policy.handle.read_counts(
                 policy.ctx,
                 &policy.req.id,
                 policy.req.session(),
@@ -145,50 +145,70 @@ impl<'a> OpsGraph<'a> {
             );
             self.reader
                 .set_admitted_file_count(counts.admitted_graph_members);
-            (build(), counts)
+            let mut response = build();
+            if self.has_new_refusal(policy, &counts) {
+                counts = policy
+                    .handle
+                    .recount(&counts, || self.count_members(policy));
+                if let Some(scanned) = response.data.get_mut("scanned_files") {
+                    *scanned = counts.admitted_graph_members.into();
+                }
+            }
+            (response, counts)
         });
         response.notices.side_copy_callgraph = true;
-        if counts.denied_members > 0 {
+        let denied_members = counts.denied_members();
+        if denied_members > 0 {
             if !self.preserve_trace_depth || !response.success {
                 response.data["complete"] = false.into();
             }
-            response.data["skipped_denied"] = counts.denied_members.into();
+            response.data["skipped_denied"] = denied_members.into();
         }
         response
     }
 
+    fn has_new_refusal(&self, policy: &ResultPolicy<'_>, counts: &SideReadCounts) -> bool {
+        let state = self.view.current_state();
+        policy.checked.borrow().iter().any(|(path, decision)| {
+            if decision.admitted {
+                return false;
+            }
+            let Some(relative) = path
+                .strip_prefix(&policy.root)
+                .ok()
+                .and_then(crate::callgraph_store::facts::utf8_path_key)
+            else {
+                return false;
+            };
+            state.get(relative.as_bytes()).is_some()
+                && !counts.counted_as_denied(relative.as_bytes())
+        })
+    }
+
     fn count_members(&self, policy: &ResultPolicy<'_>) -> (SideReadCounts, bool) {
         let _budget = crate::bounded_io::enter_if_absent(crate::bounded_io::IO_BUDGET);
-        let mut denied_members = 0;
+        let mut denied_members = HashSet::new();
         let mut stable = true;
         for record in self.view.current_state().paths() {
             let Ok(path) = std::str::from_utf8(&record.path) else {
-                denied_members += 1;
+                denied_members.insert(record.path.clone());
                 stable = false;
                 continue;
             };
             let decision = policy.check(Path::new(path));
-            denied_members += usize::from(!decision.admitted);
+            if !decision.admitted {
+                denied_members.insert(record.path.clone());
+            }
             stable &= decision.stable;
         }
-        let graph_count = self.reader.indexed_file_count();
+        let admitted_graph_members = self.reader.count_admitted_files();
         stable &= policy
             .checked
             .borrow()
             .values()
             .all(|decision| decision.stable);
-        let admitted_graph_members = match graph_count {
-            Ok(count) => count,
-            Err(_) => {
-                stable = false;
-                0
-            }
-        };
         (
-            SideReadCounts {
-                denied_members,
-                admitted_graph_members,
-            },
+            SideReadCounts::new(denied_members, admitted_graph_members),
             stable,
         )
     }
@@ -198,19 +218,11 @@ impl<'a> OpsGraph<'a> {
         response: Response,
         queried_paths: &[&Path],
     ) -> Response {
-        let trace_complete = (self.preserve_trace_depth && response.success)
-            .then(|| response.data["complete"].as_bool())
-            .flatten();
-        let mut response =
-            response_with_admitted_view(response, Some(&self.view), queried_paths, |path| {
-                self.policy
-                    .as_ref()
-                    .is_none_or(|policy| policy.admits(path))
-            });
-        if let Some(complete) = trace_complete {
-            response.data["complete"] = complete.into();
-        }
-        response
+        response_with_admitted_view(response, Some(&self.view), queried_paths, |path| {
+            self.policy
+                .as_ref()
+                .is_none_or(|policy| policy.admits(path))
+        })
     }
 
     pub(in crate::commands) fn serialize(
