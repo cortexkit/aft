@@ -76,9 +76,24 @@ pub(super) fn with_output_limit_reason(
 }
 
 impl BgTaskRegistry {
-    /// Stop a draining retry, or a retry after a hinted signer refusal, instead
-    /// of resubmitting it. Withholding the retry settles an owner's pause:
-    /// the runner refused the job, so there is nothing left to cancel there.
+    pub(in crate::bash_background::registry) fn record_owner_pause_remote(
+        &self,
+        task: &Arc<BgTask>,
+        saves: &mut KillStateSave,
+    ) -> Result<(), String> {
+        // Mark the task finished locally without losing the cancel that may
+        // still be owed to the runner.
+        self.record_remote_cancel_with_saves(task, true, saves)?;
+        self.remote_terminal(task, Verdict::Cancelled, None);
+        Ok(())
+    }
+
+    /// Stop a pending resubmission instead of sending it. AFT resubmits a
+    /// job the build server refused before starting it, either because the
+    /// server was draining (shutting down) or because its job-signing check
+    /// refused with a hint to retry. Withholding that resubmission settles an
+    /// owner's pause: the server refused the job, so nothing is left to cancel
+    /// there.
     pub(super) fn cancel_draining_retry(&self, task: &Arc<BgTask>) {
         if !self.finish_owner_pause_cancel(task, Ok(())) {
             self.remote_terminal(task, Verdict::Cancelled, None);
@@ -104,6 +119,7 @@ impl BgTaskRegistry {
         &self,
         task: &Arc<BgTask>,
         client: &ExecRemoteClient,
+        platform_cancel: &mut Option<tokio::task::JoinHandle<()>>,
         stream: Option<&mut exec::RemoteStream>,
     ) -> Result<(), String> {
         let resume = task.state.lock().ok().and_then(|state| {
@@ -154,18 +170,23 @@ impl BgTaskRegistry {
                     // The fixture sends the run terminal before replying to status.
                     client.status().await.ok()?;
                 }
-                let cancel = client.cancel_job(point.job_id);
-                tokio::pin!(cancel);
-                // Start the cancel even if the original stream already has its terminal.
-                let cancel_finished = tokio::select! {
-                    biased;
-                    _ = &mut cancel => true,
-                    _ = std::future::ready(()) => false,
-                };
+                // Dropping an RPC future can remove a request the SDK has
+                // queued but not written. Keep the cancel alive independently
+                // of which subscription supplies the result.
+                let cancel_client = client.clone();
+                let job_id = point.job_id;
+                *platform_cancel = Some(tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        REMOTE_PLACEMENT_CANCEL_ACK_WAIT,
+                        cancel_client.cancel_job(job_id),
+                    )
+                    .await;
+                }));
                 let cancel_and_attach = async {
-                    if !cancel_finished {
+                    if let Some(cancel) = platform_cancel.as_mut() {
                         let _ = cancel.await;
                     }
+                    *platform_cancel = None;
                     let mut stream = client.attach(point).await?;
                     #[cfg(test)]
                     if observation_barrier {

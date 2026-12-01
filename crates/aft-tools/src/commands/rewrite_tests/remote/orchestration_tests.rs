@@ -1531,12 +1531,7 @@ async fn runon_windows_unacknowledged_platform_cancels_and_distrusts_exit() {
             .contains("Windows platform was not acknowledged"),
         "{reply:?}"
     );
-    assert!(daemon
-        .log()
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(_, body)| body["method"] == "exec.cancel"));
+    daemon.wait_for_requests("exec.cancel", 1).await;
     assert_eq!(exec_runs(&daemon).len(), 1);
 }
 

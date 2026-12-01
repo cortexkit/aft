@@ -241,7 +241,7 @@ async fn runon_windows_original_terminal_does_not_drop_unsent_cancel() {
         1,
         "the early terminal must not drop exec.cancel"
     );
-    assert_eq!(cancels[0]["params"]["job_id"], id().to_string());
+    assert_eq!(cancels[0]["job_id"], id().to_string());
 }
 
 #[tokio::test]
