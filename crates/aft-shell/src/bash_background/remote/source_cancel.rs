@@ -183,12 +183,20 @@ impl BgTaskRegistry {
             .await
             .ok()
             .flatten();
+            // Only a refusal or a pre-dispatch cancellation supports no start.
+            // Unknown or expired history says nothing about whether a process
+            // ran. A kill describes a process that existed, and a sequence
+            // cursor means the runner emitted records. See
+            // cortexkit-exec-remote-types 0.2.24, src/types.rs:589–590, 615–617,
+            // 1173–1174, 1225–1232.
             if let Some(record) = proof.filter(|record| {
                 !observed.get()
                     && record.ran == Some(Ran::None)
-                    && !matches!(
+                    && record.killed.is_none()
+                    && record.last_seq.is_none()
+                    && matches!(
                         record.outcome,
-                        Outcome::Exit { .. } | Outcome::WindowsExit { .. } | Outcome::Signal { .. }
+                        Outcome::Cancelled | Outcome::RefusedBeforeStart { .. }
                     )
             }) {
                 self.remote_terminal_with_note(
