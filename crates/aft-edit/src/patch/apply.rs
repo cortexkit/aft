@@ -142,7 +142,10 @@ pub fn apply_update_chunks(
     apply_update_chunks_reporting(original_content, file_path, chunks, |_| {})
 }
 
-/// Report the structured miss to the caller without changing the tool's error text.
+/// Like `apply_update_chunks`, but when a chunk can't be placed, `report_miss`
+/// receives what was missing (a context line, or the expected lines and the
+/// nearest candidate when one exists), so the app's change page can show them.
+/// The returned error text is unchanged.
 #[doc(hidden)]
 pub fn apply_update_chunks_reporting(
     original_content: &str,
