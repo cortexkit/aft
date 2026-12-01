@@ -172,7 +172,7 @@ Absolute deployed or development AFT binary used by the managed gh entry. Defaul
 
 ## git.co_author
 
-Git co-author attribution for AFT-spawned agent children: 'off', 'auto', or an explicit `'Name <email>'` identity. User and project tiers are accepted with project precedence.
+Git co-author attribution for AFT-spawned agent children: `off`, `auto`, or an explicit `Name <email>` identity. User and project tiers are accepted with project precedence.
 
 ## pi.tool_presentation
 
