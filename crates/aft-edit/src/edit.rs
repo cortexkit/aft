@@ -2613,6 +2613,12 @@ fn write_format_validate_impl(
     let mut was_syntax_valid = pre_write_content
         .as_deref()
         .and_then(|source| validate_captured_syntax(path, source));
+    #[cfg(all(test, unix))]
+    swift::rollback_diagnostics::record(
+        path,
+        "original tree-sitter (existed, read, valid)",
+        (existed, pre_write_content.is_some(), was_syntax_valid),
+    );
 
     let _view_intent = crate::write_intent::record_paths([path]);
     // Step 1: Write
@@ -2656,6 +2662,8 @@ fn write_format_validate_impl(
                 return check.valid;
             }
             let syntax_valid = validate_captured_syntax(path, source);
+            #[cfg(all(test, unix))]
+            swift::rollback_diagnostics::record(path, "edited tree-sitter validity", syntax_valid);
             if bash::applies(path) {
                 bash::confirm_if_needed(
                     tool_policy,
@@ -2675,6 +2683,12 @@ fn write_format_validate_impl(
                 )
             }
         });
+    #[cfg(all(test, unix))]
+    swift::rollback_diagnostics::record(
+        path,
+        "original validity after confirmation",
+        was_syntax_valid,
+    );
     let mut rollback_skipped_reason = None;
     let rolled_back = if was_syntax_valid == Some(true) && syntax_valid == Some(false) {
         if let Some(original) = pre_write_content.as_ref() {

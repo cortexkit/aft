@@ -76,7 +76,15 @@ pub(super) fn confirm_if_needed(
     // broken file into valid Swift tree-sitter misreads is reported valid.
     if *was_valid == Some(false)
         && original.is_some_and(|source| {
-            matches!(parse(tool_policy, source), ParseOutcome::Exited(Some(0)))
+            matches!(
+                parse(
+                    tool_policy,
+                    source,
+                    #[cfg(all(test, unix))]
+                    Some((path, "original Swift compiler")),
+                ),
+                ParseOutcome::Exited(Some(0))
+            )
         })
     {
         *was_valid = Some(true);
@@ -121,7 +129,12 @@ fn compiler_verdict(
     path: &Path,
     source: &str,
 ) -> Result<Option<bool>, &'static str> {
-    let outcome = parse(tool_policy, source);
+    let outcome = parse(
+        tool_policy,
+        source,
+        #[cfg(all(test, unix))]
+        Some((path, "edited Swift compiler")),
+    );
     log::debug!(
         "Swift syntax confirmation for {}: {outcome:?}",
         path.display()
@@ -225,7 +238,7 @@ pub(super) fn available() -> bool {
             return false;
         }
         // Warm up the compiler under the same generous guard as the native tests.
-        let outcome = parse(&crate::edit::test_launcher::Unconfined, "");
+        let outcome = parse(&crate::edit::test_launcher::Unconfined, "", None);
         assert!(
             matches!(outcome, ParseOutcome::Exited(Some(0))),
             "discovered swiftc failed to parse empty input: {outcome:?}"
@@ -245,16 +258,29 @@ pub(super) fn with_native_swiftc<T>(f: impl FnOnce() -> T) -> Option<T> {
     })
 }
 
-fn parse(tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher, source: &str) -> ParseOutcome {
+fn parse(
+    tool_policy: &dyn crate::edit::tool_launcher::ToolLauncher,
+    source: &str,
+    #[cfg(all(test, unix))] check: Option<(&Path, &'static str)>,
+) -> ParseOutcome {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(outcome) =
         RUNNER.with(|runner| runner.borrow_mut().as_mut().map(|runner| runner(source)))
     {
+        #[cfg(all(test, unix))]
+        if let Some((path, label)) = check {
+            rollback_diagnostics::record(path, label, ("thread-local override", &outcome));
+        }
         return outcome;
     }
-    parse_with_lookup(source, find_swiftc, |path, source| {
+    let outcome = parse_with_lookup(source, find_swiftc, |path, source| {
         run_swiftc(tool_policy, path, source)
-    })
+    });
+    #[cfg(all(test, unix))]
+    if let Some((path, label)) = check {
+        rollback_diagnostics::record(path, label, ("real compiler path", &outcome));
+    }
+    outcome
 }
 
 pub fn parse_with_lookup(
@@ -390,6 +416,56 @@ pub fn with_runner<T>(runner: Runner, f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(RUNNER.with(|slot| slot.replace(Some(runner))));
     f()
+}
+
+#[cfg(all(test, unix))]
+pub(super) mod rollback_diagnostics {
+    use parking_lot::Mutex;
+    use std::path::{Path, PathBuf};
+
+    struct Active {
+        path: PathBuf,
+        events: Vec<String>,
+    }
+
+    // Key the trace by the temporary file, not by thread, so it can also show
+    // checks that ran where the thread-local parser override was not installed.
+    static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+
+    pub(super) struct Capture;
+
+    impl Capture {
+        pub(super) fn start(path: &Path) -> Self {
+            let mut active = ACTIVE.lock();
+            assert!(active.is_none());
+            *active = Some(Active {
+                path: path.into(),
+                events: Vec::new(),
+            });
+            Self
+        }
+
+        pub(super) fn events(&self) -> String {
+            ACTIVE.lock().as_ref().unwrap().events.join("\n")
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            *ACTIVE.lock() = None;
+        }
+    }
+
+    pub(in crate::edit) fn record(path: &Path, check: &str, verdict: impl std::fmt::Debug) {
+        if let Some(active) = ACTIVE.lock().as_mut().filter(|active| active.path == path) {
+            let thread = std::thread::current();
+            active.events.push(format!(
+                "{check}: {verdict:?} on {:?} ({:?})",
+                thread.id(),
+                thread.name()
+            ));
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1085,7 +1161,8 @@ mod tests {
             assert!(matches!(
                 parse(
                     &crate::edit::test_launcher::Unconfined,
-                    "import AFTModuleThatDoesNotExist\n_ = undefinedName\n"
+                    "import AFTModuleThatDoesNotExist\n_ = undefinedName\n",
+                    None,
                 ),
                 ParseOutcome::Exited(Some(0))
             ));
@@ -1181,6 +1258,7 @@ mod tests {
         let path = temp.path().join("tuple.swift");
         let pid_path = temp.path().join("child.pid");
         std::fs::write(&path, ORIGINAL).unwrap();
+        let diagnostics = rollback_diagnostics::Capture::start(&path);
         let child_pid_path = pid_path.clone();
         let started = Instant::now();
         let result = with_runner(
@@ -1232,7 +1310,14 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "deadline must bound blocked stdin too"
         );
-        assert!(result.rolled_back);
+        assert!(
+            result.rolled_back,
+            "expected rollback: syntax_valid={:?}, rollback_skipped_reason={:?}, test_thread={:?}\n{}",
+            result.syntax_valid,
+            result.rollback_skipped_reason(),
+            std::thread::current().id(),
+            diagnostics.events(),
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), ORIGINAL);
         assert_eq!(
             unsafe { libc::kill(pid, 0) },
