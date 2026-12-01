@@ -414,7 +414,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
             *lock(&semantic.model) = model.take();
         }
     }
-    if let Some(reason) = semantic.gap_reason("semantic") {
+    if let Some(reason) = query_for_embedding.and_then(|_| semantic.gap_reason("semantic")) {
         // A normal answer without semantic search is incomplete too; the
         // parent says why once instead of once per child.
         gaps.push("parent_semantic_unavailable", ".".into(), reason);
@@ -534,6 +534,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     let mut first: Option<Value> = None;
     let mut more_available = false;
     let mut engine_capped = false;
+    let mut pattern_incomplete = false;
     let mut fully_degraded = true;
     let mut lexical_only_fallback = false;
     let mut bounded_disk_fallback = false;
@@ -547,7 +548,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
                 gaps.child(child, reason);
             }
         }
-        if session.planes.semantic && semantic.ready().is_some() {
+        if query_for_embedding.is_some() && session.planes.semantic && semantic.ready().is_some() {
             let reason = data_child.and_then(|search| search.meaning_gap.clone());
             if let Some(reason) = reason {
                 gaps.child(child, reason);
@@ -560,16 +561,20 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
                 continue;
             }
         };
-        // Without semantic search every child's answer is incomplete for the
-        // reason already named once above.
-        if data["complete"] == false && semantic.ready().is_some() {
-            gaps.child(
-                child,
-                format!(
-                    "aft_search: this repository's answer is incomplete (semantic status: {})",
-                    data["semantic_status"].as_str().unwrap_or("unknown")
-                ),
-            );
+        if data["complete"] == false {
+            if query_for_embedding.is_none() {
+                pattern_incomplete = true;
+            } else if semantic.ready().is_some() {
+                // When the parent meaning lane is unavailable, its gap is
+                // already named above for the whole ranked answer.
+                gaps.child(
+                    child,
+                    format!(
+                        "aft_search: this repository's answer is incomplete (semantic status: {})",
+                        data["semantic_status"].as_str().unwrap_or("unknown")
+                    ),
+                );
+            }
         }
         more_available |= data["more_available"].as_bool().unwrap_or(false);
         engine_capped |= data["engine_capped"].as_bool().unwrap_or(false);
@@ -659,7 +664,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     }
     let mut body = json!({
         "status": first["status"].as_str().unwrap_or("unavailable"),
-        "complete": true,
+        "complete": !pattern_incomplete,
         "text": text,
         "query": query,
         "include_tests": include_tests,

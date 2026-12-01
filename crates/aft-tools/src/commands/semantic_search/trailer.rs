@@ -23,6 +23,28 @@ pub(super) fn observe_trigram(
     }
 }
 
+pub(super) fn fallback_search_envelope(
+    shown: usize,
+    more_available: bool,
+    engine_capped: bool,
+    walk_limited: bool,
+) -> Option<ListEnvelope> {
+    crate::list_surfaces::search::build_fallback_search_envelope(
+        shown,
+        walk_limited,
+        more_available,
+        engine_capped,
+    )
+}
+
+pub(super) fn semantic_not_observed(worker: bool) -> &'static str {
+    if worker {
+        "semantic: unavailable (meaning search runs only for projects a main agent has open)"
+    } else {
+        "semantic: no index ready or building for this project; open it in a main session or use grep"
+    }
+}
+
 /// Distinguish a backend warming up from other pauses in the `semantic:` status line that aft_search prints after its results.
 pub(super) fn paused_backend_detail(
     backend: &crate::context::EmbeddingBackendHealthSnapshot,

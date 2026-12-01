@@ -872,7 +872,7 @@ fn audit1432_parent_search_collects_ceiling_skips_from_both_children() {
 }
 
 #[test]
-fn parent_session_search_accepts_pattern_only_and_split_requests() {
+fn search_status_parent_session_accepts_pattern_only_and_split_requests() {
     let temp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(temp.path()).unwrap();
     let root = base.join("projects");
@@ -923,8 +923,16 @@ fn parent_session_search_accepts_pattern_only_and_split_requests() {
     };
     let mention = "alpha/src/mention.rs";
     let definition = "beta/src/definition.rs";
-    let pattern = search(json!({"pattern":"cross_parent"}));
+    // Grep can finish from disk before the children publish their text indexes.
+    // Wait for that separate gap to clear before checking the semantic gap.
+    let pattern = settled(
+        || search(json!({"pattern":"cross_parent"})),
+        |reply| reply.success && child_gaps(&reply.data).is_empty(),
+    );
     assert!(pattern.success, "{pattern:?}");
+    assert_eq!(pattern.data["complete"], true, "{pattern:?}");
+    let text = crate::subc_format::format_response("search", &pattern, false);
+    assert!(!text.contains("partial/incomplete"), "{text}");
     assert_eq!(files(&pattern.data), [definition, mention]);
     assert!(pattern.data["text"].as_str().unwrap().starts_with(&format!(
         "{definition}\n1: pub fn cross_parent() {{}}\n\n{mention}\n2:     cross_parent();\n\n\

@@ -134,6 +134,7 @@ impl Corpus<'_> {
             data.insert("unindexed_scan".to_string(), self.check.to_json());
             if !self.check.verified() {
                 data.insert("complete".to_string(), serde_json::json!(false));
+                data.remove("pattern_coverage_complete");
             }
         }
         if let Some(data) = response.data.as_object_mut() {

@@ -33,6 +33,23 @@ fn handle_semantic_search_with_disclosure(req: &RawRequest, ctx: &AppContext) ->
     response
 }
 
+pub(super) fn disclose_skipped_folders(
+    req: &RawRequest,
+    ctx: &AppContext,
+    response: &mut Response,
+) {
+    let Some(root) = ctx.config().project_root.clone() else {
+        return;
+    };
+    let scope = req
+        .params
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| root.clone(), |path| root.join(path));
+    let scope = std::fs::canonicalize(&scope).unwrap_or(scope);
+    crate::data_layer::surfaces::disclose_index_gaps(ctx, &[scope], response);
+}
+
 pub(crate) struct SearchInput<'a> {
     pub(crate) query: &'a str,
     pub(crate) pattern: Option<(&'a str, pattern_compile::CompiledPattern)>,

@@ -267,6 +267,7 @@ pub(crate) struct PatternList {
     pub pattern: String,
     pub files: Vec<PatternFile>,
     pub examination: PatternExamination,
+    pub coverage_complete: bool,
     /// The pattern's top-level alternatives, each judged on its own.
     pub alternatives: Vec<PatternAlternative>,
 }
@@ -285,6 +286,9 @@ impl PatternList {
             files_examined: collection.files_examined,
             candidate_files: collection.candidate_files,
         };
+        let coverage_complete = !collection.examination_capped
+            && collection.files_examined == collection.candidate_files
+            && collection.files_verified == collection.candidate_files;
         let alternatives = judge_alternatives(&collection.files, pattern);
         let ranked = regex_route::rank_collection(
             collection,
@@ -305,6 +309,7 @@ impl PatternList {
             pattern: pattern.to_string(),
             files,
             examination,
+            coverage_complete,
             alternatives,
         }
     }
@@ -319,6 +324,7 @@ impl PatternList {
                 files_examined: 0,
                 candidate_files: 0,
             },
+            coverage_complete: false,
             alternatives: Vec::new(),
         }
     }
@@ -409,6 +415,7 @@ impl PatternList {
                 files,
                 candidate_files: result.files_searched,
                 files_examined: result.files_searched,
+                files_verified: 0,
                 examination_capped: capped,
                 fully_degraded: result.fully_degraded,
                 index_status: result.index_status,
@@ -417,6 +424,9 @@ impl PatternList {
             project_root,
             pattern,
         );
+        // The fallback's searched-file count does not establish how many
+        // eligible files the walk failed to read.
+        list.coverage_complete = false;
         list.index_read_gaps = result.index_read_gaps;
         list
     }
@@ -1156,6 +1166,7 @@ mod tests {
         GrepFileCollection {
             candidate_files: files.len() + usize::from(capped) * 10,
             files_examined: files.len(),
+            files_verified: files.len(),
             files,
             examination_capped: capped,
             fully_degraded: false,
