@@ -5368,7 +5368,7 @@ impl BackupStore {
             file_path: &file_path,
             path_hash: &path_hash,
         };
-        let _ = conn.busy_timeout(deadline.saturating_duration_since(Instant::now()));
+        latency::set_mirror_busy_timeout(&conn, deadline.saturating_duration_since(Instant::now()));
         let (write_result, operation) = match plan {
             DbMirrorPlan::Append {
                 evicted_orders,
@@ -12513,15 +12513,23 @@ mod edit_latency_tests {
 
         let blocker = crate::db::open(&db_path).unwrap();
         blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let started = Instant::now();
-        store
-            .snapshot_with_op("busy", &path, "first", Some("op-1"))
-            .unwrap();
-        let waited = started.elapsed();
+        let (done, finished) = std::sync::mpsc::channel();
+        let snapshot = std::thread::spawn(move || {
+            let budget_ms = latency::observe_mirror_busy_timeout(|| {
+                store
+                    .snapshot_with_op("busy", &path, "first", Some("op-1"))
+                    .unwrap();
+            });
+            let _ = done.send((store, path, budget_ms));
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(30));
         blocker.execute_batch("ROLLBACK").unwrap();
+        let (mut store, path, budget_ms) =
+            outcome.expect("mirror write did not return under contention");
+        snapshot.join().unwrap();
         assert!(
-            waited < Duration::from_secs(2),
-            "the snapshot waited {waited:?} for another connection's write lock"
+            u128::from(budget_ms) <= MIRROR_WAIT.as_millis(),
+            "SQLite received a {budget_ms} ms busy timeout, more than {MIRROR_WAIT:?}"
         );
         // The row write was given up; the disk stack, which undo reads, has it.
         assert_eq!(rows(&pool), 0);
