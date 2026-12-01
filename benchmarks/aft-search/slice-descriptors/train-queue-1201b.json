@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Combined check branch for the 1 Dec PR queue. Only #1592 touches ranking-capable code (engine_unwired); every other PR is non_ranking. Ranking must be byte-identical."
+}
