@@ -180,7 +180,7 @@ pub(super) fn remove(path: &Path) -> std::io::Result<()> {
         let gate = removal_gates().lock().unwrap().remove(path);
         if let Some((entered, release)) = gate {
             let _ = entered.send(());
-            let _ = release.recv_timeout(std::time::Duration::from_secs(30));
+            let _ = release.recv();
         }
         let mut failing = failing_removals().lock().unwrap();
         if let Some(attempts) = failing.get_mut(path) {

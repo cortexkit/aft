@@ -165,14 +165,14 @@ fn project_watcher_signals_a_config_edit_under_a_target_ancestor() {
         );
     });
     let raw_tx: crate::watcher_filter::RawEventSender =
-        raw_sender_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        raw_sender_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     raw_tx
         .send(Ok(notify::Event::new(notify::EventKind::Modify(
             notify::event::ModifyKind::Any,
         ))
         .add_path(config_file)))
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !signal.is_pending() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

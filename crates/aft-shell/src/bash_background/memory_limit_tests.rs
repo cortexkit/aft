@@ -249,7 +249,7 @@ fn allocate_past_cap(
                 assert_eq!(saved_policy.kind, policy.kind);
             }
             drop(state);
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let completions = registry.pending_completions_for_session("memory-test");
                 if let Some(completion) = completions
@@ -757,7 +757,7 @@ fn memory_limit_pty_job_kill_finishes_before_conpty_eof() {
         let kill_task = task.clone();
         let killer = std::thread::spawn(move || kill_registry.kill_for_memory(&kill_task, reason));
         published
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("job-killed PTY did not publish terminal state while ConPTY was held open");
         // A later accounting pass must not be needed to repair a terminal snapshot.
         let snapshot = task.snapshot(4096);

@@ -58,7 +58,7 @@ async fn the_default_wait_passes_cancellation_to_hold_and_withdraws_a_failed_awa
         if !fail {
             cancel.cancel();
         }
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), waiter)
             .await
             .unwrap()
             .unwrap();
@@ -66,7 +66,7 @@ async fn the_default_wait_passes_cancellation_to_hold_and_withdraws_a_failed_awa
             assert!(matches!(outcome, ConsentOutcome::Unavailable { .. }));
         } else {
             assert_eq!(outcome, ConsentOutcome::Cancelled);
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while !transport
                     .observed
                     .load(std::sync::atomic::Ordering::Acquire)

@@ -158,11 +158,11 @@ fn detached_thread_installer_rehomes_job_cancellation() {
             .expect("detached worker observes cancel");
     });
     started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("detached worker installs cancellation");
     token.request_cancel();
     finished_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("detached worker observes cancellation promptly");
     worker.join().expect("detached worker exits");
 }

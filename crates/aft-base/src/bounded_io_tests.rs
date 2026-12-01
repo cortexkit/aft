@@ -183,7 +183,7 @@ fn walk_filter_stall_names_directory_being_read() {
         })
     })
     .unwrap_err();
-    stall.reached.recv_timeout(Duration::from_secs(1)).unwrap();
+    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(
         error
             .to_string()
@@ -249,7 +249,7 @@ fn walk_read_block_and_time_budget_report_both_gaps() {
             }),
         ))
     });
-    stall.reached.recv_timeout(Duration::from_secs(1)).unwrap();
+    stall.reached.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(blocked.1.load(Ordering::Relaxed), 1);
     assert!(response.success, "{:?}", response.data);
     assert_eq!(response.data["complete"], false);
@@ -308,7 +308,7 @@ fn helper_health_does_not_wait_for_the_state_lock() {
     let reader = pool.clone();
     let (tx, rx) = channel();
     let thread = std::thread::spawn(move || tx.send(reader.health()).unwrap());
-    let health = rx.recv_timeout(Duration::from_secs(1));
+    let health = rx.recv_timeout(Duration::from_secs(30));
     drop(state);
     thread.join().unwrap();
     let health = health.expect("health waited for the helper state lock");

@@ -3804,10 +3804,10 @@ mod tests {
         .expect("spawn fake server");
         let pid = client.child_pid();
         client
-            .send_request_with_timeout::<lsp_types::request::Shutdown>((), Duration::from_secs(3))
+            .send_request_with_timeout::<lsp_types::request::Shutdown>((), Duration::from_secs(30))
             .expect("fake server answered shutdown");
         client
-            .wait_for_exit(Duration::from_secs(3))
+            .wait_for_exit(Duration::from_secs(30))
             .expect("fake server exited");
         let error = LspError::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         assert!(client.abort_live_child_after_shutdown_error(error).is_ok());

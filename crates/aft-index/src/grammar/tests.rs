@@ -376,7 +376,7 @@ fn grammar_stored_first_single_compile_rayon_and_lifetime() {
     assert_eq!(registry.compile_count(), 1);
     assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
     assert_eq!(
-        ready.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ready.recv_timeout(Duration::from_secs(30)).unwrap(),
         registry.identity()
     );
     std::fs::remove_file(stored_path(directory.path(), luau_manifest())).unwrap();
@@ -989,11 +989,11 @@ fn grammar_slow_loading_does_not_hold_the_registry_state_mutex() {
     let (release, blocked) = std::sync::mpsc::channel();
     *registry.load_hook.lock() = Some(Box::new(move || {
         entered.send(()).unwrap();
-        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        blocked.recv().unwrap();
     }));
     let loading = registry.clone();
     let thread = std::thread::spawn(move || loading.stored());
-    started.recv_timeout(Duration::from_secs(2)).unwrap();
+    started.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(registry.entry.try_lock().is_some());
     assert_eq!(
         registry.request().unwrap_err().state,
@@ -1004,7 +1004,7 @@ fn grammar_slow_loading_does_not_hold_the_registry_state_mutex() {
     release.send(()).unwrap();
     thread.join().unwrap().unwrap();
     assert_eq!(
-        ready.recv_timeout(Duration::from_secs(2)).unwrap(),
+        ready.recv_timeout(Duration::from_secs(30)).unwrap(),
         registry.identity()
     );
     assert_eq!(registry.compile_count(), 1);

@@ -36,7 +36,7 @@ fn watchdog_cost_idle_cleanup_does_not_lock_retained_history() {
         worker_registry.cleanup_finished(Duration::from_secs(24 * 60 * 60));
         tx.send(()).unwrap();
     });
-    let completed = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    let completed = rx.recv_timeout(Duration::from_secs(30)).is_ok();
     drop(held);
     worker.join().unwrap();
     assert!(

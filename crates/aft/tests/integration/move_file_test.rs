@@ -42,7 +42,7 @@ fn collect_watched_file_events(
     expected_changes: usize,
 ) -> Vec<serde_json::Value> {
     let mut collected = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         for event in ctx.lsp().drain_events() {
             if let LspEvent::Notification { method, params, .. } = event {

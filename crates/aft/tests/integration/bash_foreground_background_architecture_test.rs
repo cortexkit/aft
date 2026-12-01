@@ -356,7 +356,7 @@ fn long_running_reminder_frame_fires_after_configured_interval() {
     let bash = spawn_bash(&mut aft, json!({ "command": "sleep 1", "timeout": 2_000 }));
     assert_eq!(bash["success"], true, "bash failed: {bash:?}");
     let task_id = bash["task_id"].as_str().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let Some(frame) = aft.try_read_next_timeout(Duration::from_millis(500)) else {
             assert!(

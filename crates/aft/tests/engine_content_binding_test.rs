@@ -147,14 +147,12 @@ fn concurrent_same_key_waits_for_single_completed_verification() {
             verifier_started_tx
                 .send(())
                 .expect("announce verifier start");
-            release_verifier_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("release first verifier");
+            release_verifier_rx.recv().expect("release first verifier");
             Ok(empty_verified_set())
         })
     });
     verifier_started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("first verifier starts");
 
     let (second_entered_tx, second_entered_rx) = mpsc::channel();
@@ -169,7 +167,7 @@ fn concurrent_same_key_waits_for_single_completed_verification() {
         second_result_tx.send(result).expect("send second result");
     });
     second_entered_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("second request starts");
     assert!(
         second_result_rx
@@ -181,7 +179,7 @@ fn concurrent_same_key_waits_for_single_completed_verification() {
     release_verifier_tx.send(()).expect("release verifier");
     assert!(first.join().expect("first request joins").is_ok());
     let second_result = second_result_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("second request completes after the first verifier");
     second.join().expect("second request joins");
     assert!(

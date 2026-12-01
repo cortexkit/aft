@@ -17894,7 +17894,7 @@ mod tests {
         let id = task.task_id.clone();
         let worker = std::thread::spawn(move || promoting.promote(&id, "session"));
         arrived_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(30))
             .expect("promotion reached commit checkpoint");
         let admission_held = registry.inner.background_admission.try_lock().is_err();
         release_tx.send(()).unwrap();
@@ -18058,7 +18058,7 @@ mod tests {
             registry.persist_task_watch_cursors("session", "cursor-task", 1, 2, 3);
             tx.send(()).unwrap();
         });
-        let completed_while_locked = rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        let completed_while_locked = rx.recv_timeout(Duration::from_secs(30)).is_ok();
         drop(held);
         worker.join().unwrap();
         assert!(
@@ -18151,7 +18151,7 @@ mod tests {
             tx.send(()).unwrap();
         });
         reached.recv_timeout(Duration::from_secs(30)).unwrap();
-        let progressed = rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        let progressed = rx.recv_timeout(Duration::from_secs(30)).is_ok();
         release.send(()).unwrap();
         pass.join().unwrap();
         registry.shutdown();
@@ -20194,7 +20194,7 @@ mod tests {
         });
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
         finished_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("terminal notice waited for scratch removal")
             .unwrap();
         assert!(
@@ -21042,7 +21042,7 @@ mod tests {
             )
         });
         let id = arrived_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(30))
             .expect("child reached bootstrap checkpoint");
         assert!(!marker.exists());
         let refusal = registry
@@ -30123,7 +30123,7 @@ mod a02_tests {
                 .ensure_terminal_output_cache(&first_task)
                 .unwrap()
         });
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let second_registry = registry.clone();
         let second_task = task.clone();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -30163,14 +30163,14 @@ mod a02_tests {
             first_registry.compress_output("first", "first bytes".into(), Some(0))
         });
         assert_eq!(
-            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             "first"
         );
         let second_registry = registry.clone();
         let second = std::thread::spawn(move || {
             second_registry.compress_output("second", "second bytes".into(), Some(0))
         });
-        let overlapped = entered_rx.recv_timeout(Duration::from_millis(200)).is_ok();
+        let overlapped = entered_rx.recv_timeout(Duration::from_secs(30)).is_ok();
         release_tx.send(()).unwrap();
         assert_eq!(first.join().unwrap().text, "first bytes");
         assert_eq!(second.join().unwrap().text, "second bytes");

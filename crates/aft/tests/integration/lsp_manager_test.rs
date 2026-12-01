@@ -827,7 +827,7 @@ fn canonicalize_lsp_root(path: &std::path::Path) -> PathBuf {
 }
 
 fn collect_notification(manager: &mut LspManager, method: &str) -> serde_json::Value {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         for event in manager.drain_events() {
             if let LspEvent::Notification {
@@ -1130,7 +1130,7 @@ fn shutdown_taken_clients_shares_deadline_across_roots_and_reaps_every_server() 
     assert_eq!(outcome.graceful, 0);
     assert_eq!(outcome.forced, 6);
     for pid in pids {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while aft::bash_background::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }

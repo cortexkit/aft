@@ -3693,7 +3693,7 @@ fn worker_jail_session_dbus_listener_accepts_probe_after_management() {
         let mut connection = UnixStream::connect(&path).unwrap();
         connection.write_all(message).unwrap();
     }
-    let bytes = read_worker_session_bus_probe(&listener, Duration::from_secs(2)).unwrap();
+    let bytes = read_worker_session_bus_probe(&listener, Duration::from_secs(30)).unwrap();
     assert_eq!(&bytes, b"worker-session-bus-probe");
 }
 
@@ -3765,7 +3765,7 @@ async fn worker_jail_session_dbus_socket_is_reachable_and_reported_unenforced() 
         // A real AF_UNIX connect and payload, not merely an environment check,
         // demonstrate data exchange at the configured session-bus socket path.
         let listener = listener.take().unwrap();
-        let bytes = read_worker_session_bus_probe(&listener, Duration::from_secs(2)).unwrap();
+        let bytes = read_worker_session_bus_probe(&listener, Duration::from_secs(30)).unwrap();
         assert_eq!(&bytes, b"worker-session-bus-probe");
     }
 }

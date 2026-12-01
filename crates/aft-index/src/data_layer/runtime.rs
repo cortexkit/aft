@@ -3403,10 +3403,16 @@ pub(crate) mod tests {
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
         std::fs::write(root.join("src/lib.rs"), "pub fn caller() {}\n").unwrap();
         let handle = DataCheckout::open(&root, storage.path(), None).unwrap();
-        if let Fresh::Building | Fresh::Failed(_) = handle.fresh_view(Duration::from_secs(60)) {
-            panic!("the checkout was never built");
-        }
+        // A ready view can precede release of the build reservation. Wait
+        // for the opening build and its follow-up work without requesting
+        // more work through fresh_view.
+        wait_until(|| {
+            handle.work.build_tasks.load(Ordering::Acquire) == 0 && !handle.work.running()
+        });
         let checkout = handle.checkout();
+        assert!(!checkout.needs_build(), "the opening build did not finish");
+        assert_eq!(checkout.store_segments().unwrap(), 1);
+        handle.set_background_refresh(false);
         let mut report = None;
         // Each round adds a file nothing changes again, so each round's
         // segment stays read.
@@ -3415,13 +3421,23 @@ pub(crate) mod tests {
             std::fs::write(root.join(&path), format!("pub fn added{round}() {{}}\n")).unwrap();
             checkout.record_paths(&[path.into_bytes()]).unwrap();
             checkout.refresh_callgraph().unwrap();
-            report = checkout.publish_changes().unwrap();
+            let published = checkout
+                .publish_changes()
+                .unwrap()
+                .unwrap_or_else(|| panic!("round {round} did not publish"));
+            assert_eq!(
+                published.segments,
+                round + 2,
+                "round {round}: {published:?}"
+            );
+            report = Some(published);
         }
         let report = report.expect("published");
         assert!(report.wants_fold(), "{report:?}");
         let segments = checkout.store_segments().unwrap();
         let work = super::super::checkout::source_work_for_test(&root);
 
+        handle.set_background_refresh(true);
         handle.work.after_publish(&report);
         let deadline = Instant::now() + Duration::from_secs(60);
         while checkout.store_segments().unwrap() == segments && Instant::now() < deadline {

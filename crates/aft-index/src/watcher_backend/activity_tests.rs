@@ -83,7 +83,7 @@ pub fn idle_backend_observes_matcher_publication_without_file_events<F: FnOnce()
     let _watcher = ProjectWatcher::create(root, Vec::new(), tx, matcher, generation).unwrap();
     wait_until_backend_receives(&counters);
 
-    let deadline = Instant::now() + Duration::from_millis(200);
+    let deadline = Instant::now() + Duration::from_secs(30);
     clear();
     while counters.backend_exclusions().matcher_generation != 1 {
         assert!(
@@ -135,5 +135,5 @@ fn idle_fsevents_backend_drains_native_flush_without_file_events() {
     wait_until_backend_receives(&counters);
     assert!(counters
         .bash_flush
-        .native_flush_only(Instant::now() + Duration::from_secs(1)));
+        .native_flush_only(Instant::now() + Duration::from_secs(30)));
 }

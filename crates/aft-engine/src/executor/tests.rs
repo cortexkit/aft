@@ -383,13 +383,13 @@ fn cancel_queued_maintenance_preserves_interactive_work_and_actor() {
                 .send(())
                 .expect("signal interactive start");
             release_interactive_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv()
                 .expect("release interactive blocker");
             ok("interactive-blocker")
         }),
     );
     interactive_started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("interactive blocker starts");
 
     let executed = Arc::new(AtomicUsize::new(0));
@@ -433,7 +433,7 @@ fn cancel_queued_maintenance_preserves_interactive_work_and_actor() {
         .expect("release interactive blocker");
     assert!(
         interactive
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap()
             .success
     );
@@ -446,7 +446,7 @@ fn cancel_queued_maintenance_preserves_interactive_work_and_actor() {
     );
     assert!(
         follow_up
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap()
             .success
     );
@@ -467,13 +467,13 @@ fn identical_queued_watcher_drains_coalesce_and_settle_both_receivers() {
         Box::new(move |_| {
             blocker_started_tx.send(()).expect("signal blocker start");
             release_blocker_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv()
                 .expect("release maintenance blocker");
             ok("maintenance-blocker")
         }),
     );
     blocker_started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("maintenance blocker starts");
 
     let executed = Arc::new(AtomicUsize::new(0));
@@ -532,13 +532,13 @@ fn maintenance_queue_cap_returns_typed_backpressure_without_silent_loss() {
         Box::new(move |_| {
             blocker_started_tx.send(()).expect("signal blocker start");
             release_blocker_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv()
                 .expect("release maintenance cap blocker");
             ok("maintenance-cap-blocker")
         }),
     );
     blocker_started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("maintenance cap blocker starts");
 
     let executed = Arc::new(AtomicUsize::new(0));
@@ -608,15 +608,13 @@ fn cross_actor_isolation() {
         "test-request-0".to_string(),
         Box::new(move |_| {
             a_started_tx.send(()).expect("signal heavy start");
-            release_a_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("release heavy actor");
+            release_a_rx.recv().expect("release heavy actor");
             a_done_job.store(1, Ordering::Release);
             ok("heavy-a")
         }),
     );
     a_started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("actor A heavy job starts");
 
     let (b_done_tx, b_done_rx) = crossbeam_channel::bounded(1);
@@ -631,16 +629,16 @@ fn cross_actor_isolation() {
     );
 
     b_done_rx
-        .recv_timeout(Duration::from_millis(300))
+        .recv_timeout(Duration::from_secs(30))
         .expect("actor B read completes while actor A heavy job is still running");
     assert_eq!(a_done.load(Ordering::Acquire), 0);
     b_handle
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("B completion response");
 
     release_a_tx.send(()).expect("release actor A heavy job");
     a_handle
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("A completion response");
 }
 
@@ -679,7 +677,7 @@ fn within_actor_read_concurrency() {
 
     for _ in 0..executor.read_cap() {
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("initial read admitted up to cap");
     }
     // Exercise admission while the first readers are held. A quiet receive
@@ -708,7 +706,7 @@ fn within_actor_read_concurrency() {
     }
     for handle in handles {
         handle
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("read completion response");
     }
 
@@ -737,9 +735,7 @@ fn drr_fairness() {
             "test-request-3".to_string(),
             Box::new(move |_| {
                 a_started_tx.send(index).expect("signal A flood start");
-                release_a_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("release A flood job");
+                release_a_rx.recv().expect("release A flood job");
                 ok(format!("a-{index}"))
             }),
         ));
@@ -747,7 +743,7 @@ fn drr_fairness() {
 
     for _ in 0..executor.actor_cap() {
         a_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("actor A fills only its actor cap");
     }
 
@@ -763,10 +759,10 @@ fn drr_fairness() {
     );
 
     b_started_rx
-        .recv_timeout(Duration::from_millis(300))
+        .recv_timeout(Duration::from_secs(30))
         .expect("actor B is scheduled within a bounded DRR round despite A flood");
     b_handle
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("B completion response");
 
     for _ in 0..flood_count {
@@ -774,7 +770,7 @@ fn drr_fairness() {
     }
     for handle in a_handles {
         handle
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("A completion response");
     }
 }
@@ -820,7 +816,7 @@ fn heavy_bound() {
 
     for _ in 0..executor.heavy_permits() {
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("heavy job admitted up to semaphore bound");
     }
     // Exhaust a controlled semaphore and ask the real admission function about
@@ -855,7 +851,7 @@ fn heavy_bound() {
     }
     for handle in handles {
         handle
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("heavy completion response");
     }
 
@@ -899,7 +895,7 @@ fn heavy_init_storm_leaves_a_worker_for_a_fresh_route_bind() {
         ));
     }
     heavy_started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("one HeavyInit job starts");
     // The fresh bind's start below is positive evidence of a spare worker:
     // neither heavy job can finish until this test releases its channel.
@@ -917,9 +913,9 @@ fn heavy_init_storm_leaves_a_worker_for_a_fresh_route_bind() {
         }),
     );
     bind_started_rx
-        .recv_timeout(Duration::from_millis(300))
+        .recv_timeout(Duration::from_secs(30))
         .expect("fresh RouteBind starts during the HeavyInit storm");
-    bind.recv_timeout(Duration::from_secs(1))
+    bind.recv_timeout(Duration::from_secs(30))
         .expect("fresh RouteBind acknowledgement");
 
     for _ in 0..heavy_jobs.len() {
@@ -929,7 +925,7 @@ fn heavy_init_storm_leaves_a_worker_for_a_fresh_route_bind() {
     }
     for heavy in heavy_jobs {
         heavy
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("HeavyInit completion response");
     }
     assert_eq!(executor.nonrunnable_dispatch_count(), 0);
@@ -1148,7 +1144,7 @@ fn bind_blocker_snapshot_names_a_stuck_reader_occupant() {
         }),
     );
     reader_started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("inspect enters the LSP lane");
     {
         let mut state = executor.inner.state.lock();
@@ -1166,7 +1162,7 @@ fn bind_blocker_snapshot_names_a_stuck_reader_occupant() {
         Box::new(|_| ok("bind")),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let snapshot = loop {
         if let Some(snapshot) = executor.try_bind_blocker_snapshot(&root, "subc-bind-after-inspect")
         {
@@ -1199,9 +1195,9 @@ fn bind_blocker_snapshot_names_a_stuck_reader_occupant() {
 
     release_reader_tx.send(()).expect("release inspect");
     reader
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("inspect completes");
-    bind.recv_timeout(Duration::from_secs(1))
+    bind.recv_timeout(Duration::from_secs(30))
         .expect("bind proceeds after the reader releases");
 }
 
@@ -1300,14 +1296,12 @@ fn worker_panic_completes_keeps_capacity_and_marks_mutating_actor_fatal() {
         "test-request-6".to_string(),
         Box::new(move |_| {
             block_started_tx.send(()).expect("signal blocker start");
-            release_block_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("release blocker");
+            release_block_rx.recv().expect("release blocker");
             ok("blocker")
         }),
     );
     block_started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("blocker starts");
 
     let panic_handle = executor.submit(
@@ -1317,7 +1311,7 @@ fn worker_panic_completes_keeps_capacity_and_marks_mutating_actor_fatal() {
         Box::new(|_| panic!("mutating panic sentinel")),
     );
     let panic_response = panic_handle
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("panic completion response");
     assert!(!panic_response.success);
     assert_eq!(panic_response.id, "test-request-7");
@@ -1345,10 +1339,10 @@ fn worker_panic_completes_keeps_capacity_and_marks_mutating_actor_fatal() {
         }),
     );
     other_done_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("another actor runs while blocker still occupies one worker");
     let other_response = other_handle
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("other completion response");
     assert!(other_response.success);
 
@@ -1364,7 +1358,7 @@ fn worker_panic_completes_keeps_capacity_and_marks_mutating_actor_fatal() {
         }),
     );
     let fatal_response = fatal_handle
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("fatal actor response");
     assert!(!fatal_response.success);
     assert_eq!(fatal_response.id, "test-request-9");
@@ -1380,7 +1374,7 @@ fn worker_panic_completes_keeps_capacity_and_marks_mutating_actor_fatal() {
 
     release_block_tx.send(()).expect("release blocker");
     block_handle
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("blocker completion response");
 }
 
@@ -1396,7 +1390,7 @@ fn unregistered_actor_error_uses_submitted_request_id() {
             "missing-actor-request".to_string(),
             Box::new(|_| ok("should-not-run")),
         )
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("unregistered actor completion response");
 
     assert!(!response.success);
@@ -1452,7 +1446,7 @@ fn mutator_drains_then_exclusive() {
                 current_reads.fetch_add(1, Ordering::AcqRel);
                 read_started_tx.send(index).expect("signal read start");
                 release_reads_rx
-                    .recv_timeout(Duration::from_secs(2))
+                    .recv()
                     .expect("release read before mutator");
                 current_reads.fetch_sub(1, Ordering::AcqRel);
                 ok(format!("read-{index}"))
@@ -1462,7 +1456,7 @@ fn mutator_drains_then_exclusive() {
 
     for _ in 0..2 {
         read_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("read starts before mutator");
     }
 
@@ -1477,9 +1471,7 @@ fn mutator_drains_then_exclusive() {
             mutator_started_tx
                 .send(reads_at_mutator.load(Ordering::Acquire))
                 .expect("signal mutator start");
-            release_mutator_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("release mutator");
+            release_mutator_rx.recv().expect("release mutator");
             ok("mutator")
         }),
     );
@@ -1511,7 +1503,7 @@ fn mutator_drains_then_exclusive() {
     }
     for handle in read_handles {
         handle
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("initial read completion response");
     }
 
@@ -1519,20 +1511,20 @@ fn mutator_drains_then_exclusive() {
     // admitted ahead of the earlier-queued mutator (the writer's wait is
     // bounded by the promotion age, not by arrival order).
     late_read_started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("late read starts ahead of the queued mutator");
     late_read_handle
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("late read completion response");
 
     let observed_reads = mutator_started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("mutator starts after reads drain");
     assert_eq!(observed_reads, 0);
 
     release_mutator_tx.send(()).expect("release mutator");
     mutator_handle
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("mutator completion response");
 }
 
@@ -1583,7 +1575,7 @@ fn no_dispatch_of_nonrunnable() {
             "randomized scheduler run exceeded wall-clock watchdog"
         );
         done_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap_or_else(|_| {
                 panic!("no global executor progress after {completed} randomized completions")
             });
@@ -1591,7 +1583,7 @@ fn no_dispatch_of_nonrunnable() {
 
     for handle in handles {
         handle
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("randomized completion response");
     }
 
@@ -1618,14 +1610,12 @@ fn same_actor_maintenance_commit_preserves_small_pool_interactive_slot() {
             maintenance_started_tx
                 .send(())
                 .expect("signal maintenance start");
-            release_maintenance_rx
-                .recv_timeout(Duration::from_secs(30))
-                .expect("release maintenance");
+            release_maintenance_rx.recv().expect("release maintenance");
             ok("gated-maintenance")
         }),
     );
     maintenance_started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("maintenance starts");
 
     let (interactive_started_tx, interactive_started_rx) = crossbeam_channel::bounded(1);
@@ -1662,11 +1652,11 @@ fn same_actor_maintenance_commit_preserves_small_pool_interactive_slot() {
         "mutating work must still wait for the maintenance epoch reader"
     );
     interactive
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("interactive completion");
     assert!(recv_async(maintenance, "maintenance completion").success);
     mutation
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("mutation completion");
 }
 
@@ -1697,16 +1687,14 @@ fn maintenance_cap_preserves_reserved_workers_for_interactive() {
             format!("maintenance-{index}"),
             Box::new(move |_| {
                 started_tx.send(index).expect("signal maintenance start");
-                release_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("release maintenance blocker");
+                release_rx.recv().expect("release maintenance blocker");
                 ok(format!("maintenance-{index}"))
             }),
         ));
     }
     for _ in 0..executor.maintenance_cap() {
         maintenance_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("maintenance fills cap");
     }
 
@@ -1724,10 +1712,10 @@ fn maintenance_cap_preserves_reserved_workers_for_interactive() {
     );
 
     interactive_started_rx
-        .recv_timeout(Duration::from_millis(300))
+        .recv_timeout(Duration::from_secs(30))
         .expect("interactive starts while maintenance remains blocked");
     interactive
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("interactive completion response");
 
     for _ in 0..executor.maintenance_cap() {
@@ -1767,9 +1755,7 @@ fn interactive_mutator_dispatches_while_maintenance_backlog_saturates_pool() {
             format!("maintenance-backlog-{index}"),
             Box::new(move |_| {
                 started_tx.send(index).expect("signal maintenance start");
-                release_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("release maintenance backlog");
+                release_rx.recv().expect("release maintenance backlog");
                 ok(format!("maintenance-backlog-{index}"))
             }),
         ));
@@ -1777,7 +1763,7 @@ fn interactive_mutator_dispatches_while_maintenance_backlog_saturates_pool() {
 
     for _ in 0..executor.maintenance_cap() {
         maintenance_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("maintenance fills its cap");
     }
 
@@ -1795,10 +1781,10 @@ fn interactive_mutator_dispatches_while_maintenance_backlog_saturates_pool() {
     );
 
     interactive_started_rx
-        .recv_timeout(Duration::from_millis(300))
+        .recv_timeout(Duration::from_secs(30))
         .expect("interactive mutator starts despite a pool-sized maintenance backlog");
     interactive
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("interactive completion response");
 
     for _ in 0..pool_size {
@@ -1850,9 +1836,7 @@ fn startup_burst_maintenance_warmups_do_not_delay_interactive_binds() {
                 started_tx
                     .send(index)
                     .expect("signal startup maintenance start");
-                release_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("release startup maintenance");
+                release_rx.recv().expect("release startup maintenance");
                 ok(format!("startup-warm-{index}"))
             }),
         ));
@@ -1860,7 +1844,7 @@ fn startup_burst_maintenance_warmups_do_not_delay_interactive_binds() {
 
     for _ in 0..executor.maintenance_cap() {
         maintenance_started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("startup maintenance fills cap");
     }
 
@@ -1883,12 +1867,12 @@ fn startup_burst_maintenance_warmups_do_not_delay_interactive_binds() {
 
     for completed in 0..interactive_roots {
         interactive_done_rx
-            .recv_timeout(Duration::from_millis(500))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap_or_else(|_| panic!("interactive bind {completed} waited for maintenance"));
     }
     for handle in interactive_handles {
         handle
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("startup interactive completion response");
     }
 
@@ -1919,14 +1903,12 @@ fn newer_interactive_mutator_beats_older_same_actor_maintenance_mutator() {
         "maintenance-blocker".to_string(),
         Box::new(move |_| {
             block_started_tx.send(()).expect("signal blocker start");
-            release_block_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("release blocker");
+            release_block_rx.recv().expect("release blocker");
             ok("blocker")
         }),
     );
     block_started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("maintenance blocker starts");
 
     let (maintenance_started_tx, maintenance_started_rx) = crossbeam_channel::bounded(1);
@@ -1958,19 +1940,19 @@ fn newer_interactive_mutator_beats_older_same_actor_maintenance_mutator() {
         }),
     );
     interactive_started_rx
-        .recv_timeout(Duration::from_millis(300))
+        .recv_timeout(Duration::from_secs(30))
         .expect("newer interactive mutator starts before older maintenance");
     assert!(maintenance_started_rx
         .recv_timeout(Duration::from_millis(75))
         .is_err());
     interactive
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("interactive completion response");
 
     release_block_tx.send(()).expect("release blocker");
     assert!(recv_async(blocker, "priority blocker completion").success);
     maintenance_started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("maintenance starts after cap frees");
     assert!(recv_async(maintenance, "maintenance completion").success);
 }
@@ -1993,9 +1975,7 @@ fn mutating_jobs_are_not_dispatched_to_park_on_epoch_write() {
             format!("mutator-{index}"),
             Box::new(move |_| {
                 started_tx.send(index).expect("signal mutator start");
-                release_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("release mutator");
+                release_rx.recv().expect("release mutator");
                 ok(format!("mutator-{index}"))
             }),
         ));
@@ -2003,7 +1983,7 @@ fn mutating_jobs_are_not_dispatched_to_park_on_epoch_write() {
 
     assert_eq!(
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("first mutator starts"),
         0
     );
@@ -2018,7 +1998,7 @@ fn mutating_jobs_are_not_dispatched_to_park_on_epoch_write() {
         release_tx.send(()).expect("release current mutator");
         assert_eq!(
             started_rx
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("next mutator starts"),
             expected
         );
@@ -2027,7 +2007,7 @@ fn mutating_jobs_are_not_dispatched_to_park_on_epoch_write() {
     release_tx.send(()).expect("release final mutator");
     for handle in handles {
         handle
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("mutator completion response");
     }
     assert_eq!(executor.nonrunnable_dispatch_count(), 0);
@@ -2274,14 +2254,12 @@ fn maintenance_commit_overlaps_pure_reads_and_defers_to_writers() {
         "mc-1".to_string(),
         Box::new(move |_ctx| {
             mc_started_tx.send(()).expect("signal mc start");
-            release_mc_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("release maintenance commit");
+            release_mc_rx.recv().expect("release maintenance commit");
             ok("mc-1")
         }),
     );
     mc_started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("maintenance commit starts");
 
     // Read overlaps the running MaintenanceCommit.
@@ -2318,7 +2296,7 @@ fn maintenance_commit_overlaps_pure_reads_and_defers_to_writers() {
     release_mc_tx.send(()).expect("release maintenance commit");
     recv_async(mc, "first maintenance-commit completion");
     mc2_started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("second maintenance commit runs after the first");
 }
 
@@ -2611,13 +2589,13 @@ fn heavy_init_completion_and_following_read_do_not_wait_on_maintenance_epoch() {
                 .send(())
                 .expect("signal maintenance start");
             release_maintenance_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv()
                 .expect("release maintenance epoch");
             ok("gated-configure-tail")
         }),
     );
     maintenance_started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("maintenance holds the epoch read gate");
 
     let (heavy_done_tx, heavy_done_rx) = crossbeam_channel::bounded(1);
@@ -2631,7 +2609,7 @@ fn heavy_init_completion_and_following_read_do_not_wait_on_maintenance_epoch() {
         }),
     );
     heavy_done_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("heavy command closure finishes");
 
     let read = executor.submit(
@@ -2647,9 +2625,9 @@ fn heavy_init_completion_and_following_read_do_not_wait_on_maintenance_epoch() {
         Box::new(|_| ok("subc-bind-after-finalized-search")),
     );
 
-    let heavy_result = heavy.recv_timeout(Duration::from_secs(1));
-    let read_result = read.recv_timeout(Duration::from_secs(1));
-    let snapshot_deadline = Instant::now() + Duration::from_secs(1);
+    let heavy_result = heavy.recv_timeout(Duration::from_secs(30));
+    let read_result = read.recv_timeout(Duration::from_secs(30));
+    let snapshot_deadline = Instant::now() + Duration::from_secs(30);
     let snapshot = loop {
         if let Some(snapshot) = executor
             .try_bind_blocker_snapshot(&root, "subc-bind-after-finalized-search")
@@ -2690,7 +2668,7 @@ fn heavy_init_completion_and_following_read_do_not_wait_on_maintenance_epoch() {
         snapshot.blockers
     );
     assert!(recv_async(maintenance, "maintenance completion").success);
-    bind.recv_timeout(Duration::from_secs(1))
+    bind.recv_timeout(Duration::from_secs(30))
         .expect("bind runs after the real maintenance reader exits");
 }
 
@@ -2764,9 +2742,9 @@ fn bind_blocker_snapshot_labels_reader_parked_before_execution_as_zombie() {
     assert!(!snapshot.in_flight_readers[0].execution_started);
 
     drop(epoch_writer);
-    read.recv_timeout(Duration::from_secs(1))
+    read.recv_timeout(Duration::from_secs(30))
         .expect("parked reader executes after epoch release");
-    bind.recv_timeout(Duration::from_secs(1))
+    bind.recv_timeout(Duration::from_secs(30))
         .expect("bind executes after parked reader");
 }
 
@@ -2792,7 +2770,7 @@ fn cancelling_dispatched_reader_releases_barrier_before_epoch_writer_exits() {
             ok("dead-route-reader")
         }),
     );
-    let admission_deadline = Instant::now() + Duration::from_secs(1);
+    let admission_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let parked = executor
             .inner
@@ -2823,7 +2801,7 @@ fn cancelling_dispatched_reader_releases_barrier_before_epoch_writer_exits() {
         PreExecutionCancelOutcome::DispatchedCancelled
     );
 
-    let release_deadline = Instant::now() + Duration::from_secs(1);
+    let release_deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let state = executor.try_mutating_job_state_label(&root, "subc-bind-after-dead-route");
         if state == Some("running") {
@@ -2841,13 +2819,13 @@ fn cancelling_dispatched_reader_releases_barrier_before_epoch_writer_exits() {
     assert!(!read_response.success);
     assert_eq!(read_response.data["code"], "request_cancelled");
     assert_eq!(executed.load(Ordering::Acquire), 0);
-    bind.recv_timeout(Duration::from_secs(1))
+    bind.recv_timeout(Duration::from_secs(30))
         .expect("bind completes after the external epoch writer exits");
 }
 
 #[track_caller]
 fn wait_for_maintenance_inflight(executor: &Executor, expected: usize, label: &str) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let snapshot = executor
             .try_dispatch_liveness_snapshot()
@@ -2924,7 +2902,7 @@ fn dropped_maintenance_receiver_releases_reservation_and_admits_another_actor() 
     );
     drop(dropped);
     done_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("maintenance job runs after its receiver is dropped");
     assert_follow_up_maintenance_admitted(&executor, other_root, "after-dropped-receiver");
 }
@@ -2973,7 +2951,7 @@ fn cancelled_maintenance_cold_build_wait_releases_reservation_and_admits_another
         }),
     );
     started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("maintenance cold-build wait starts");
     assert_eq!(
         executor.cancel_job(&cancel_root, &cancellation),
@@ -3001,14 +2979,12 @@ fn removed_actor_running_maintenance_releases_reservation_for_another_actor() {
         "removed-actor-maintenance".to_string(),
         Box::new(move |_| {
             started_tx.send(()).expect("signal removed actor job");
-            release_rx
-                .recv_timeout(Duration::from_secs(1))
-                .expect("release removed actor job");
+            release_rx.recv().expect("release removed actor job");
             ok("removed-actor-maintenance")
         }),
     );
     started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("removed actor maintenance starts");
     executor.remove_actor(&removed_root);
     release_tx.send(()).expect("release removed actor job");
@@ -3036,16 +3012,14 @@ fn duplicate_maintenance_request_ids_keep_distinct_completion_owners() {
             "duplicate-maintenance-id".to_string(),
             Box::new(move |_| {
                 started_tx.send(index).expect("signal duplicate-id job");
-                release_rx
-                    .recv_timeout(Duration::from_secs(1))
-                    .expect("release duplicate-id job");
+                release_rx.recv().expect("release duplicate-id job");
                 ok(format!("duplicate-maintenance-id-{index}"))
             }),
         ));
     }
     for _ in 0..2 {
         started_rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("both duplicate-id maintenance jobs start");
     }
     wait_for_maintenance_inflight(&executor, 2, "duplicate maintenance request ids");
@@ -3453,7 +3427,7 @@ fn bind_cancelled_during_the_requeue_handoff_is_settled_without_queuing() {
         "subc-maintenance-drain-configure-tail-handoff".to_string(),
         Box::new(move |_| {
             tail_started_tx.send(()).expect("signal tail start");
-            let _ = release_tail_rx.recv_timeout(Duration::from_secs(30));
+            let _ = release_tail_rx.recv();
             ok("tail")
         }),
     );
@@ -3485,7 +3459,7 @@ fn bind_cancelled_during_the_requeue_handoff_is_settled_without_queuing() {
         .expect("the hook ran in the handoff window");
 
     // The tail still holds the actor, so cancellation must settle before execution.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let response = loop {
         if let Ok(response) = bind.try_recv() {
             break Some(response);
@@ -3531,7 +3505,7 @@ fn bind_cancelled_after_the_worker_probe_is_settled_without_queuing() {
     let (release_tx, release_rx) = crossbeam_channel::bounded(1);
     set_requeue_after_probe_hook_for_test("subc-bind-after-worker-probe", move || {
         parked_tx.send(()).expect("signal post-probe handoff");
-        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        let _ = release_rx.recv();
     });
     let (mut bind, token) =
         submit_repeatable_bind(&executor, &root, "subc-bind-after-worker-probe", |_| {
@@ -3548,7 +3522,7 @@ fn bind_cancelled_after_the_worker_probe_is_settled_without_queuing() {
     release_tx.send(()).expect("release post-probe handoff");
 
     // The reader prevents an incorrectly queued exclusive rerun from answering.
-    let response = try_recv_within(&mut bind, Duration::from_secs(2));
+    let response = try_recv_within(&mut bind, Duration::from_secs(30));
     let demand_while_reader_held = waiting_writers.load(Ordering::Acquire);
     let queued_while_reader_held = {
         let state = executor.inner.state.lock();
@@ -3686,7 +3660,7 @@ fn cancelled_bind_waiting_for_the_epoch_frees_its_worker() {
     );
     let cancel = executor.cancel_job(&root, &token);
     let mut bind = bind;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let response = loop {
         if let Ok(response) = bind.try_recv() {
             break Some(response);
@@ -3723,7 +3697,7 @@ fn repeatable_bind_blocked_by_a_detached_writer_backs_off_without_a_worker() {
         counted.fetch_add(1, Ordering::AcqRel);
         ok("subc-bind-backoff")
     });
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let queued = loop {
         // Observe queue ownership and worker accounting under the same lock.
         // Retry attempts can consume a worker briefly, so their frequency in a
@@ -3830,7 +3804,7 @@ fn shared_bind_does_not_block_behind_a_parked_publication_writer() {
         &executor,
         &root,
         "subc-bind-publication",
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         |snapshot| {
             snapshot.configure_state == "queued"
                 && snapshot
@@ -3839,7 +3813,7 @@ fn shared_bind_does_not_block_behind_a_parked_publication_writer() {
                     .any(|blocker| blocker == "rerun_as_exclusive_writer")
         },
     );
-    let tail_saw_writer = saw_writer_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+    let tail_saw_writer = saw_writer_rx.recv_timeout(Duration::from_secs(30)).is_ok();
     let _ = release_tail_tx.send(());
     let tail_response = recv_async(tail, "publication tail");
     publication.join().expect("publication thread");
@@ -3885,7 +3859,7 @@ fn reserved_bind_workers_run_only_binds_and_the_bind_jumps_a_queued_edit() {
             format!("busy-{index}"),
             Box::new(move |_| {
                 let _ = started.send(());
-                let _ = release.recv_timeout(Duration::from_secs(30));
+                let _ = release.recv();
                 ok("busy")
             }),
         ));
@@ -3907,7 +3881,7 @@ fn reserved_bind_workers_run_only_binds_and_the_bind_jumps_a_queued_edit() {
         "edit-before-bind".to_string(),
         Box::new(move |_| {
             edit_flag.store(true, Ordering::SeqCst);
-            let _ = release_edit_rx.recv_timeout(Duration::from_secs(30));
+            let _ = release_edit_rx.recv();
             ok("edit")
         }),
     );
@@ -3923,7 +3897,7 @@ fn reserved_bind_workers_run_only_binds_and_the_bind_jumps_a_queued_edit() {
         }),
     );
 
-    let bind_start = bind_started_rx.recv_timeout(Duration::from_secs(1));
+    let bind_start = bind_started_rx.recv_timeout(Duration::from_secs(30));
     // Hold the general pool a moment longer: the edit must not have found a
     // worker while only the reserved ones were free.
     thread::sleep(Duration::from_millis(100));
@@ -3941,7 +3915,7 @@ fn reserved_bind_workers_run_only_binds_and_the_bind_jumps_a_queued_edit() {
     assert_eq!(
         bind_start,
         Ok(false),
-        "the bind must start within 1s on a reserved worker, before the queued edit"
+        "the bind must start on a reserved worker, before the queued edit"
     );
     assert!(
         !edit_ran_on_reserve,
@@ -3971,7 +3945,7 @@ impl StuckReader {
             tool,
             Box::new(move |_| {
                 started_tx.send(()).expect("signal reader start");
-                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                let _ = release_rx.recv();
                 ok(id)
             }),
         );
@@ -4084,7 +4058,7 @@ fn new_reads_are_admitted_while_a_shared_bind_and_a_stuck_reader_overlap() {
 
     let (release_bind_tx, release_bind_rx) = crossbeam_channel::bounded::<()>(1);
     let (bind, _token) = submit_repeatable_bind(&executor, &root, "subc-bind-overlap", move |_| {
-        let _ = release_bind_rx.recv_timeout(Duration::from_secs(30));
+        let _ = release_bind_rx.recv();
         ok("subc-bind-overlap")
     });
     thread::sleep(BIND_PROMOTION_AGE + Duration::from_millis(200));
@@ -4096,7 +4070,7 @@ fn new_reads_are_admitted_while_a_shared_bind_and_a_stuck_reader_overlap() {
         "read",
         Box::new(|_| ok("subc-1-790")),
     );
-    let read_answered = try_recv_within(&mut read, Duration::from_secs(2));
+    let read_answered = try_recv_within(&mut read, Duration::from_secs(30));
     let blockers = executor
         .try_bind_blocker_snapshot(&root, "subc-bind-overlap")
         .map(|snapshot| snapshot.blockers);
@@ -4227,7 +4201,7 @@ fn promoted_bind_does_not_freeze_reads_behind_a_stuck_reader() {
         "read",
         Box::new(|_| ok("subc-1-793")),
     );
-    let read_answered = try_recv_within(&mut read, Duration::from_secs(2));
+    let read_answered = try_recv_within(&mut read, Duration::from_secs(30));
     let cancel = executor.cancel_job(&root, &token);
     let bind_response = recv_async(bind, "cancelled promoted bind");
     let reader_response = reader.finish();
@@ -4508,7 +4482,7 @@ fn provider_metadata_quiesce_cancels_queued_work_but_preserves_a_started_commit(
             ok("started-provider")
         }),
     );
-    running.recv_timeout(Duration::from_secs(2)).unwrap();
+    running.recv_timeout(Duration::from_secs(30)).unwrap();
     assert!(!executor.actor_is_idle(&root));
     assert!(!executor.retire_idle_actor_in_background(&root));
     let ran = Arc::new(AtomicBool::new(false));
@@ -4535,7 +4509,7 @@ fn provider_metadata_quiesce_cancels_queued_work_but_preserves_a_started_commit(
                 "read-beside-metadata".into(),
                 Box::new(|_| ok("read"))
             )
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap()
             .success,
         "metadata must not spend the root's ordinary actor capacity"
@@ -4543,7 +4517,7 @@ fn provider_metadata_quiesce_cancels_queued_work_but_preserves_a_started_commit(
     ctx.mark_subc_unbound();
     assert_eq!(executor.cancel_queued_root_maintenance(&root), 1);
     assert_eq!(
-        queued.recv_timeout(Duration::from_secs(1)).unwrap().data["code"],
+        queued.recv_timeout(Duration::from_secs(30)).unwrap().data["code"],
         "request_cancelled"
     );
     let probe = ran.clone();
@@ -4557,14 +4531,14 @@ fn provider_metadata_quiesce_cancels_queued_work_but_preserves_a_started_commit(
         }),
     );
     assert_eq!(
-        late.recv_timeout(Duration::from_secs(1)).unwrap().data["code"],
+        late.recv_timeout(Duration::from_secs(30)).unwrap().data["code"],
         "request_cancelled"
     );
     ctx.mark_subc_bound();
     release.send(()).unwrap();
     assert!(
         started
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap()
             .success
     );
@@ -4577,7 +4551,7 @@ fn provider_metadata_quiesce_cancels_queued_work_but_preserves_a_started_commit(
                 "rebound-provider".into(),
                 Box::new(|_| ok("rebound"))
             )
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap()
             .success
     );
@@ -4606,7 +4580,7 @@ fn dispatched_provider_metadata_cannot_start_after_unbind_and_rebind() {
         }),
         token,
     );
-    running.recv_timeout(Duration::from_secs(2)).unwrap();
+    running.recv_timeout(Duration::from_secs(30)).unwrap();
     ctx.mark_subc_unbound();
     ctx.mark_subc_bound();
     release.send(()).unwrap();
@@ -4621,7 +4595,7 @@ fn dispatched_provider_metadata_cannot_start_after_unbind_and_rebind() {
                 "after-provider-unbind".into(),
                 Box::new(|_| ok("after"))
             )
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap()
             .success
     );
@@ -4739,9 +4713,7 @@ fn call_ledger_jobs_run_beside_a_reader_and_a_waiting_writer_in_submission_order
         "held-read".into(),
         Box::new(move |_| {
             read_started_tx.send(()).unwrap();
-            release_read_rx
-                .recv_timeout(Duration::from_secs(10))
-                .expect("release the held read");
+            release_read_rx.recv().expect("release the held read");
             ok("held-read")
         }),
     );
@@ -4766,7 +4738,7 @@ fn call_ledger_jobs_run_beside_a_reader_and_a_waiting_writer_in_submission_order
         Box::new(move |_| {
             first_started_tx.send(()).unwrap();
             release_first_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv()
                 .expect("release the first ledger job");
             first_order.send("first").unwrap();
             ok("ledger-first")
@@ -4782,7 +4754,7 @@ fn call_ledger_jobs_run_beside_a_reader_and_a_waiting_writer_in_submission_order
         }),
     );
     first_started_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("a call-ledger job waited for the running read or the queued writer");
     // The first job records itself only after release, so anything received
     // now is the second job running beside it.

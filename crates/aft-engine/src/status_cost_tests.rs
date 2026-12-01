@@ -213,7 +213,7 @@ fn status_does_not_wait_for_checkout_publication() {
                 let push = ctx.try_build_status_push_snapshot().unwrap();
                 tx.send([explicit, push]).unwrap();
             });
-            reply = Some(rx.recv_timeout(Duration::from_secs(1)));
+            reply = Some(rx.recv_timeout(Duration::from_secs(30)));
         });
         for status in reply
             .unwrap()

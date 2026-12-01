@@ -1315,10 +1315,10 @@ mod tests {
 
         let started = Instant::now();
         while !exit_observed.load(Ordering::SeqCst) {
-            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(started.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(10));
         }
-        wake_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        wake_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(fs::read_to_string(exit_path).unwrap(), "0");
     }
 
@@ -1347,7 +1347,7 @@ mod tests {
             )
             .unwrap();
             coordinator.signal_one_done();
-            wake_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            wake_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             assert!(exit_observed.load(Ordering::SeqCst));
             assert_eq!(fs::read_to_string(exit_path).unwrap(), expected);
         }

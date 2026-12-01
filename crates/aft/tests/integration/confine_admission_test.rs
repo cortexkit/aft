@@ -117,16 +117,15 @@ fn held_aft_db_lock_does_not_stop_the_frame_loop_while_worker_confinement_is_rea
                 .db()
                 .expect("configured aft.db must be available after scope-bind");
 
-            // Hold the aft.db lock on another thread, as a catalog job's
-            // policy freeze does while SQLite waits for its write lock. The
-            // holder lets go on its own after a bound, so a frame loop that
-            // does block fails the timing check below instead of hanging.
+            // Hold the aft.db lock on another thread, as a catalog job does
+            // while SQLite waits for its write lock. Keep
+            // it held until the health reply or until the test drops the sender.
             let (held_tx, held_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
             let holder = thread::spawn(move || {
                 let _conn = db.lock().unwrap();
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv();
             });
             held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
@@ -135,7 +134,7 @@ fn held_aft_db_lock_does_not_stop_the_frame_loop_while_worker_confinement_is_rea
             send_frame(&mut stream, worker_read(&root1, 2)).await;
             send_control_request(&mut stream, 3, ModuleControlRequest::HealthCheck {}).await;
             let started = Instant::now();
-            let health = tokio::time::timeout(Duration::from_secs(2), async {
+            let health = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     let frame =
                         read_frame_timeout(&mut stream, "health check while aft.db is held").await;

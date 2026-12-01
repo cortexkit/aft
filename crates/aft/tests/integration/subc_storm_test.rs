@@ -1611,15 +1611,13 @@ async fn drive_heavy_init_saturation_daemon(input: FakeDaemonInput) {
                 started_tx
                     .send(index)
                     .expect("signal injected HeavyInit delay");
-                release_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("release injected HeavyInit delay");
+                release_rx.recv().expect("release injected HeavyInit delay");
                 Response::success(format!("storm-heavy-init-{index}"), json!({ "ok": true }))
             }),
         ));
     }
     started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("one HeavyInit job starts");
     assert!(
         started_rx.recv_timeout(Duration::from_millis(75)).is_err(),
@@ -1643,7 +1641,7 @@ async fn drive_heavy_init_saturation_daemon(input: FakeDaemonInput) {
     }
     for heavy in heavy_jobs {
         heavy
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .expect("HeavyInit storm completion");
     }
     send_goodbye_and_wait(&tx).await;

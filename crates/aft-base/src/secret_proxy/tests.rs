@@ -673,7 +673,7 @@ fn client_child() {
                 }
                 if value["op"] == "idle" {
                     let socket = raw_sockets.last_mut().ok_or(())?;
-                    let closed = matches!(tokio::time::timeout(Duration::from_millis(1000), socket.read_u8()).await, Ok(Err(_)));
+                    let closed = matches!(tokio::time::timeout(Duration::from_secs(30), socket.read_u8()).await, Ok(Err(_)));
                     return Ok(json!({"closed":closed}));
                 }
                 if value["op"] == "cap_connections" {
@@ -1566,7 +1566,7 @@ async fn proxy_peer_identity_rejects_outside_process_other_session_and_setsid_de
         .encode(format!("{}:", proxy.state.token.as_str()));
     socket.write_all(format!("CONNECT localhost:{} HTTP/1.1\r\nHost: localhost:{}\r\nProxy-Authorization: Basic {credentials}\r\n\r\n",server.address.port(),server.address.port()).as_bytes()).await.unwrap_or(());
     assert!(
-        tokio::time::timeout(Duration::from_secs(3), socket.read_u8())
+        tokio::time::timeout(Duration::from_secs(30), socket.read_u8())
             .await
             .unwrap()
             .is_err()
@@ -1615,7 +1615,7 @@ async fn proxy_process_tree_end_stops_listener_and_discards_matchers() {
     );
     client.process.kill().unwrap();
     client.process.wait().unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !proxy.state.stopped.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

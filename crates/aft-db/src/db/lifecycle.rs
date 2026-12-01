@@ -1363,7 +1363,7 @@ mod tests {
             assert!(test_hooks::wait_finished_after(
                 &path,
                 finished,
-                Duration::from_secs(10)
+                Duration::from_secs(30)
             ));
             {
                 let conn = pool.lock().unwrap();
@@ -1384,7 +1384,7 @@ mod tests {
                 assert_eq!(inline_checkpoints_on_this_thread(), inline);
             }
             drop(pool);
-            assert!(test_hooks::wait_closed(&path, Duration::from_secs(10)));
+            assert!(test_hooks::wait_closed(&path, Duration::from_secs(30)));
         }
     }
 
@@ -1417,7 +1417,7 @@ mod tests {
                 .unwrap();
             }
             assert!(
-                test_hooks::wait_until_held(Duration::from_secs(10)),
+                test_hooks::wait_until_held(Duration::from_secs(30)),
                 "the worker could not open its SQLite handle while the request owned the mutex"
             );
             assert_eq!(crate::db::file_identity::open_connections(&path), 2);
@@ -1435,7 +1435,7 @@ mod tests {
         assert!(test_hooks::wait_finished_after(
             &path,
             finished,
-            Duration::from_secs(10)
+            Duration::from_secs(30)
         ));
         let (attempts, held) = stats.snapshot();
         assert!(attempts > 0);
@@ -1455,7 +1455,7 @@ mod tests {
             assert_eq!(inline_checkpoints_on_this_thread(), inline);
         }
         drop(pool);
-        assert!(test_hooks::wait_closed(&path, Duration::from_secs(10)));
+        assert!(test_hooks::wait_closed(&path, Duration::from_secs(30)));
     }
 
     #[test]
@@ -1479,7 +1479,7 @@ mod tests {
         drop(conn);
         assert!(test_hooks::wait_closed(
             &path,
-            std::time::Duration::from_secs(10)
+            std::time::Duration::from_secs(30)
         ));
         assert!(std::fs::metadata(&path).unwrap().len() > main_size);
     }

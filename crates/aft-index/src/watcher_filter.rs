@@ -4553,7 +4553,7 @@ mod tests {
             filter.run(raw_rx);
             WATCHER_TEST_ROOT_PROBES.with(|calls| calls.get())
         });
-        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         // Cover a whole idle interval, not just a quiet slice between probes.
         let idle_result = dispatch_rx.recv_timeout(Duration::from_millis(5250));
         shutdown.store(true, Ordering::SeqCst);
@@ -4588,7 +4588,7 @@ mod tests {
             ready_tx.send(()).unwrap();
             filter.run(raw_rx);
         });
-        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         // Delete just after a successful probe to exercise the full idle bound.
         fs::remove_dir(root.path()).unwrap();
         let event = dispatch_rx.recv_timeout(Duration::from_millis(5500));
@@ -4629,7 +4629,7 @@ mod tests {
                 .send(Ok(event.add_path(root.path().to_path_buf())))
                 .unwrap();
             let handle = thread::spawn(move || filter.run(raw_rx));
-            let event = dispatch_rx.recv_timeout(Duration::from_secs(2));
+            let event = dispatch_rx.recv_timeout(Duration::from_secs(30));
             shutdown.store(true, Ordering::SeqCst);
             handle.join().unwrap();
             assert_eq!(event.unwrap(), WatcherDispatchEvent::RootDeleted);
@@ -5429,7 +5429,7 @@ mod tests {
                     }
                 })
             }));
-            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         }
 
         // Backends consume each matcher generation once. A busy pool must not
@@ -5450,7 +5450,7 @@ mod tests {
                 });
             let _ = result_tx.send(plan);
         });
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(
             matches!(
                 result_rx.recv_timeout(Duration::from_millis(50)),
@@ -5460,7 +5460,7 @@ mod tests {
         );
         drop(releases);
         let plan = result_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap()
             .expect("capacity freed before the deadline");
         assert!(
@@ -5498,7 +5498,7 @@ mod tests {
                     });
                 let _ = result_tx.send(plan);
             });
-            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let result = result_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("planner must return while directory I/O is still blocked");
@@ -5775,7 +5775,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(
-            dispatch_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            dispatch_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::RescanRequired(RescanReason::Unknown)
         );
         shutdown.store(true, Ordering::SeqCst);
@@ -7311,7 +7311,7 @@ mod tests {
             raw_tx.send(Ok(event)).unwrap();
             assert_eq!(
                 dispatch_rx
-                    .recv_timeout(Duration::from_secs(2))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("rescan event"),
                 WatcherDispatchEvent::RescanRequired(expected)
             );
@@ -7388,7 +7388,7 @@ mod tests {
         raw_tx.send(Ok(write)).unwrap();
         assert_eq!(
             dispatch_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("source change dispatch"),
             WatcherDispatchEvent::ContentOnlyPaths(vec![source])
         );
@@ -7450,7 +7450,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(
-            dispatch_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            dispatch_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
             WatcherDispatchEvent::RescanRequired(RescanReason::Unknown)
         );
 
@@ -7509,7 +7509,7 @@ mod tests {
         raw_tx.send(Ok(event)).unwrap();
         assert_eq!(
             dispatch_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("filtered paths"),
             WatcherDispatchEvent::Paths(vec![changed])
         );

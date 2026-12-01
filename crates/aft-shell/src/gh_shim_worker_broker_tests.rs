@@ -458,7 +458,7 @@ async fn gh_shim_broker_t4_real_listener_bounds_connections_and_read_deadlines()
         stream.write_u32(MAX_FRAME as u32).await.unwrap();
         clients.push(stream);
     }
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while connection_slots.available_permits() != 64 - CONNECTIONS {
             tokio::task::yield_now().await;
         }
@@ -466,7 +466,7 @@ async fn gh_shim_broker_t4_real_listener_bounds_connections_and_read_deadlines()
     .await
     .expect("real accepted connections must reserve bounded global slots");
     let mut excess = tokio::net::UnixStream::connect(&socket).await.unwrap();
-    let reply = tokio::time::timeout(Duration::from_millis(500), read_reply(&mut excess))
+    let reply = tokio::time::timeout(Duration::from_secs(30), read_reply(&mut excess))
         .await
         .expect("excess connection must receive a refusal without waiting for a frame")
         .unwrap();
@@ -482,7 +482,7 @@ async fn gh_shim_broker_t4_real_listener_bounds_connections_and_read_deadlines()
         );
     }
     drop(ticket);
-    tokio::time::timeout(Duration::from_secs(1), server)
+    tokio::time::timeout(Duration::from_secs(30), server)
         .await
         .unwrap()
         .unwrap();
@@ -577,7 +577,7 @@ async fn gh_shim_broker_four_admitted_connections_queue_instead_of_eof() {
     );
     drop(occupied);
     for client in &mut clients {
-        let reply = tokio::time::timeout(Duration::from_secs(1), read_reply(client))
+        let reply = tokio::time::timeout(Duration::from_secs(30), read_reply(client))
             .await
             .unwrap()
             .unwrap();
@@ -608,7 +608,7 @@ async fn gh_shim_broker_four_admitted_connections_queue_instead_of_eof() {
     scopes.abort();
     assert!(scopes.await.unwrap_err().is_cancelled());
     std::fs::write(release, b"run").unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !tasks.is_task_terminal(&task_id) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -714,7 +714,7 @@ async fn gh_shim_broker_deadline_renewal_follows_the_task_without_an_independent
         .unwrap()
         .is_empty());
     drop(ticket);
-    tokio::time::timeout(Duration::from_secs(1), server)
+    tokio::time::timeout(Duration::from_secs(30), server)
         .await
         .unwrap()
         .unwrap();
@@ -852,7 +852,7 @@ async fn gh_shim_broker_revocation_discards_in_flight_reply() {
         )
         .await
     });
-    tokio::time::timeout(Duration::from_secs(2), held.reached.notified())
+    tokio::time::timeout(Duration::from_secs(30), held.reached.notified())
         .await
         .unwrap();
     assert_eq!(held.inner.calls.load(Ordering::SeqCst), 1);

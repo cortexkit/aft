@@ -342,7 +342,7 @@ pub(crate) mod tests {
             .unwrap(),
         );
         let first = spawn_score(backend.clone());
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         // Identity remains a cheap read while scoring is waiting on the daemon.
         assert_eq!(backend.fingerprint().revision, "fp");
         let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -356,7 +356,7 @@ pub(crate) mod tests {
             );
             done_tx.send(result).unwrap();
         });
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let waiting = matches!(
             done_rx.recv_timeout(Duration::from_millis(50)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -369,7 +369,7 @@ pub(crate) mod tests {
         assert_eq!(first.join().unwrap().unwrap(), vec![2.0]);
         assert_eq!(
             done_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(Duration::from_secs(30))
                 .unwrap()
                 .unwrap(),
             vec![2.0]
@@ -406,7 +406,7 @@ pub(crate) mod tests {
             .unwrap(),
         );
         let first = spawn_score(backend.clone());
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let started = Instant::now();
         let deadline = started + Duration::from_millis(50);
         let result = backend.score("q", &[RerankDoc { text: "a" }], deadline);

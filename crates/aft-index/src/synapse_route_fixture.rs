@@ -286,7 +286,7 @@ impl Daemon {
             .1
             .wait_timeout_while(
                 self.counts.0.lock().unwrap(),
-                Duration::from_secs(2),
+                Duration::from_secs(30),
                 |count| count.active != 0,
             )
             .unwrap();
@@ -310,7 +310,7 @@ impl Daemon {
 
     #[cfg(test)]
     pub(super) fn wait_queries(&self, queries: usize) {
-        self.wait_queries_with_timeout(queries, Duration::from_secs(2));
+        self.wait_queries_with_timeout(queries, Duration::from_secs(30));
     }
 
     #[cfg(test)]

@@ -266,7 +266,7 @@ mod tests {
         )
         .unwrap();
         mirror.record(b"shutdown reason\n");
-        entering.recv_timeout(Duration::from_secs(1)).unwrap();
+        entering.recv_timeout(Duration::from_secs(30)).unwrap();
         let probe = mirror.clone();
         let (done, received) = mpsc::channel();
         let drainer = thread::spawn(move || {

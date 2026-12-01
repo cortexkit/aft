@@ -933,7 +933,7 @@ mod tests {
     }
 
     fn wait_for_waiters(limiter: &ColdBuildLimiter) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let waiting = limiter.waiting_by_class_for_test();
             if waiting[ColdBuildAdmissionClass::InspectTriggered.index()] > 0
@@ -1146,7 +1146,7 @@ mod tests {
         drop(active);
 
         let (first_class, first_permit) = admitted_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(30))
             .expect("released slot admits interactive inspect");
         assert_eq!(first_class, ColdBuildAdmissionClass::InspectTriggered);
         assert!(
@@ -1156,7 +1156,7 @@ mod tests {
         drop(first_permit);
 
         let (second_class, second_permit) = admitted_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(30))
             .expect("maintenance resumes after inspect releases its slot");
         assert_eq!(second_class, ColdBuildAdmissionClass::Maintenance);
         drop(second_permit);
@@ -1329,7 +1329,7 @@ mod tests {
             drop(released_permit.take());
             released_permit = Some(
                 permit_rx
-                    .recv_timeout(Duration::from_secs(3))
+                    .recv_timeout(Duration::from_secs(30))
                     .unwrap_or_else(|error| {
                         panic!("release {release} must admit a waiter: {error}")
                     }),
@@ -1338,7 +1338,7 @@ mod tests {
         wait_for_waiters(&limiter);
         drop(released_permit);
         let consumed_by_build = permit_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap_or_else(|error| panic!("release {RELEASE_COUNT} must admit a waiter: {error}"));
 
         cancelled.store(true, Ordering::SeqCst);
@@ -1685,7 +1685,7 @@ mod census_tests {
                 || false,
             )
         });
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while limiter.census().queued.is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }

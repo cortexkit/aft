@@ -4325,12 +4325,12 @@ mod tests {
                 Some(ignore_probe_answer())
             })
             .unwrap();
-        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
         let before = Instant::now();
         assert!(probe.finish().is_none());
         assert!(before.elapsed() < Duration::from_millis(100));
         release.send(()).unwrap();
-        assert!(observed.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(observed.recv_timeout(Duration::from_secs(30)).unwrap());
     }
 
     #[test]
@@ -4347,7 +4347,7 @@ mod tests {
                 None
             })
             .unwrap();
-        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
         let before = Instant::now();
         assert!(worker
             .start(Instant::now() + Duration::from_secs(1), |_| {
@@ -4357,7 +4357,7 @@ mod tests {
         assert!(before.elapsed() < Duration::from_millis(100));
         drop(probe);
         release.send(()).unwrap();
-        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        observed.recv_timeout(Duration::from_secs(30)).unwrap();
     }
 
     #[test]

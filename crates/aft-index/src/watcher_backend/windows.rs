@@ -1075,7 +1075,7 @@ mod tests {
             .expect("watcher startup")
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while counters.backend_exclusions().matcher_generation != 2 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }

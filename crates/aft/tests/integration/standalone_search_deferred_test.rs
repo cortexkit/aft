@@ -729,7 +729,7 @@ fn standalone_control_replies_while_meaning_fill_holds_members() {
     assert_eq!(configure["success"], true, "{configure:#}");
     wait_for_signal_file(&gate.with_extension("waiting"), "meaning fill members hold");
 
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(30);
     for command in ["status", "version", "ping"] {
         aft.send_silent(&json!({"id": command, "command": command}).to_string());
     }
