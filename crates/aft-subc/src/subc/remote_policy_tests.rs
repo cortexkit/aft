@@ -2459,6 +2459,7 @@ async fn exec_remote_module_loop_captures_its_authenticated_daemon_endpoint() {
                 subc_capabilities: vec![],
                 storage: None,
                 machine_id: None,
+                resume_token: None,
             })
             .unwrap(),
         )

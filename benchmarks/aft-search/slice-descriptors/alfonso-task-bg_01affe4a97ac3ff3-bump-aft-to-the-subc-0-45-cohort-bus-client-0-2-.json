@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/tool_provider_conformance.rs"],
+  "note": "Bumps the SUBC dependency cohort, updates handshake fixtures, and preserves existing routed error handling. No search ranking or query routing changes."
+}

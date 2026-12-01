@@ -297,7 +297,7 @@ impl SubcSecretUseTransport {
                 },
             )
             .await;
-        let result = match reply {
+        let result = match reply.map_err(crate::protocol::preserve_module_call_error) {
             Ok(bytes) => {
                 let bytes = Zeroizing::new(bytes);
                 Ok(bytes)

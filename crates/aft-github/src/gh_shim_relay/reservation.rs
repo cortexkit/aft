@@ -221,7 +221,7 @@ impl SubcRelayTransport {
                             return Err(QueuedResponseError::Unknown("reply_timeout".into()));
                         }
                     };
-                    match response {
+                    match response.map_err(aft_base::protocol::preserve_module_call_error) {
                         Ok(bytes) => serde_json::from_slice(&bytes)
                             .map_err(|_| QueuedResponseError::Unknown("malformed_reply".into())),
                         Err(subc_client_rs::CallError::NotSent(_)) => {

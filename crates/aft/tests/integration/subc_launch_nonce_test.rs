@@ -126,6 +126,7 @@ async fn accept_module_hello(listener: &TcpListener) -> (TcpStream, ModuleHelloB
                 subc_capabilities: Vec::new(),
                 storage: None,
                 machine_id: None,
+                resume_token: None,
             })
             .expect("hello ack body"),
         )

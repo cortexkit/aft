@@ -5865,8 +5865,8 @@ where
                         }
                     }
                     FrameType::Push if frame.header.channel == 0 => {
-                        match serde_json::from_slice::<ModuleControlCommand>(&frame.body) {
-                            Ok(ModuleControlCommand::Draining { reason, deadline_ms }) => {
+                        match drain::decode_notice(&frame.body) {
+                            Some((reason, deadline_ms)) => {
                                 let census = drain::held_request_census(
                                     &active_tool_calls,
                                     &pending_responses,
@@ -5981,11 +5981,7 @@ where
                                     lifecycle_probe.as_ref(),
                                 );
                             }
-                            Err(error) => {
-                                log::debug!(
-                                    "subc attach: ignoring unrecognized channel-0 push: {error}"
-                                );
-                            }
+                            None => {}
                         }
                     }
                     // Incoming push messages are ignored here. Cancel frames are

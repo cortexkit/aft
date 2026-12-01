@@ -57,7 +57,7 @@ fn error_code(error: &CallError) -> &'static str {
         CallError::DaemonTooOld { .. } => "daemon_too_old",
         CallError::NotSent(_) => "not_sent",
         CallError::OutcomeUnknown(_) => "outcome_unknown",
-        CallError::Module(_) => "module_error",
+        CallError::Module(_) | CallError::RouteDead(_) => "module_error",
         CallError::SubscriptionBackpressure(_) => "subscription_backpressure",
         CallError::StaleRouteHandle(_) => "stale_route_handle",
         CallError::CapabilityUnprovided { .. } => "capability_unprovided",

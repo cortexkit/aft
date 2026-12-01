@@ -94,6 +94,8 @@ pub(in crate::subc) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unp
         protocol_ver: PROTOCOL_VERSION,
         control_ops: Some(ops),
         launch_nonce: launch_nonce.map(|nonce| nonce.value().to_string()),
+        module_capabilities: None,
+        resume_token: None,
     };
     let frame = Frame::build(
         FrameType::Hello,
