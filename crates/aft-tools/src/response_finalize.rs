@@ -1329,13 +1329,41 @@ pub fn attach_callgraph_pending_gaps(
     response: &mut Response,
     pending: Option<&crate::context::CallgraphUnappliedChanges>,
 ) {
+    attach_admitted_callgraph_pending_gaps(response, pending, &|_| true);
+}
+
+/// [`attach_callgraph_pending_gaps`] for a request's answer: a pending file
+/// the request may not read is neither named nor counted in a small group.
+/// A large group is reported by its size alone, as before.
+pub fn attach_request_callgraph_pending_gaps(
+    response: &mut Response,
+    pending: Option<&crate::context::CallgraphUnappliedChanges>,
+    ctx: &AppContext,
+    req_id: &str,
+    session: &str,
+) {
+    attach_admitted_callgraph_pending_gaps(response, pending, &|path| {
+        crate::commands::data_callgraph::pending_path_admits(ctx, req_id, session, path)
+    });
+}
+
+fn attach_admitted_callgraph_pending_gaps(
+    response: &mut Response,
+    pending: Option<&crate::context::CallgraphUnappliedChanges>,
+    admits: &dyn Fn(&str) -> bool,
+) {
     let Some(pending) = pending else {
         return;
     };
     if !response.success || response.notices.side_copy_callgraph {
         return;
     }
-    let pending = pending.clone();
+    let mut pending = pending.clone();
+    for paths in [&mut pending.view_paths, &mut pending.store_paths] {
+        if paths.len() <= NAMED_PENDING_FILE_LIMIT {
+            paths.retain(|path| admits(path));
+        }
+    }
     if pending.is_empty() {
         return;
     }

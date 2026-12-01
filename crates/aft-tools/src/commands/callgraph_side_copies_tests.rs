@@ -534,6 +534,10 @@ fn session_callgraph_read_deny_excludes_members_and_paths() {
     // The shared index still parses the denied file, as a side copy's does;
     // the read policy belongs to each request, so replies are filtered
     // instead.
+    // A successful trace_to_symbol keeps `complete` for its own depth and
+    // readable parse gaps, as for side copies; the denial is reported by
+    // `skipped_denied` and the text's "Incomplete" line. Every other
+    // operation says `complete: false`.
     let mut leaks = Vec::new();
     let mut undisclosed = Vec::new();
     for (op, response) in read_deny_queries(&ctx, &public) {
@@ -641,34 +645,57 @@ fn side_copy_callgraph_read_deny_omits_named_parse_gaps() {
     );
 }
 
+/// Gives `file` a second name outside every checkout, which makes it a
+/// dynamic member: one whose read is checked live on every request.
+#[cfg(unix)]
+fn give_second_name(file: &Path) {
+    let name = file.file_name().unwrap().to_string_lossy().into_owned();
+    let base = file.ancestors().nth(3).unwrap();
+    std::fs::hard_link(file, base.join(format!("second-name-{name}"))).unwrap();
+}
+
+/// Runs `ask` with reads of `path` stalled; reports whether a read of it
+/// was attempted.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn with_stalled(path: &Path, ask: impl FnOnce() -> Response) -> (bool, Response) {
+    use crate::bounded_io::{finish_response, stall_running_helper, with_budget, Budget};
+    let stall = stall_running_helper(path);
+    let budget = Budget::after(Duration::from_secs(10))
+        .with_path_access_budget(path, Duration::from_secs(1));
+    let response = with_budget(Some(budget), || finish_response(ask()));
+    let reached = stall.reached.try_recv().is_ok();
+    (reached, response)
+}
+
+// #1617 counted a stalled check as a denial and recounted when a query saw a
+// refusal its totals lacked. Counts are now checkout-wide and independent of
+// the query: a regular file with one name is judged by its path and never
+// read again while its record is unchanged, and a stalled live check hides
+// its member and marks the answer incomplete without counting it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn side_copy_callgraph_read_deny_does_not_name_a_stalled_candidate() {
-    use crate::bounded_io::{finish_response, stall_running_helper, with_budget, Budget};
-
+fn side_copy_callgraph_stalled_checks_hide_only_dynamic_members() {
     let f = Fixture::new();
     let (public, private) = read_deny_graph(&f.side);
+    let note = f.side.join("README.md");
+    std::fs::write(&note, "a member no reply shows\n").unwrap();
+    give_second_name(&private);
     let ctx = f.context();
     assert!(leaked_private(
         "callers",
         &settled(|| callers(&ctx, &public))
     ));
-    // Invalidate the cached count without denying this candidate; the
-    // next checkout-wide check must encounter the temporary I/O failure.
-    ctx.update_config(|config| config.sandbox.read_deny.push(f.side.join("other")));
-    let stall = stall_running_helper(&private);
-    let budget = Budget::after(Duration::from_secs(10))
-        .with_path_access_budget(&private, Duration::from_secs(1));
-    let after = with_budget(Some(budget), || finish_response(callers(&ctx, &public)));
-    stall
-        .reached
-        .try_recv()
-        .expect("candidate check reached the stalled lane");
+
+    let (reached, warm) = with_stalled(&note, || callers(&ctx, &public));
+    assert!(!reached, "a warm answer read a static member");
+    assert!(leaked_private("callers", &warm));
+
+    let (reached, after) = with_stalled(&private, || callers(&ctx, &public));
+    assert!(reached, "the dynamic member was not checked live");
     assert_caller(&after, "visible_caller");
     assert_eq!(after.data["complete"], false, "{after:?}");
-    assert_eq!(after.data["skipped_denied"], 1, "{after:?}");
+    assert!(after.data.get("skipped_denied").is_none(), "{after:?}");
     assert!(!leaked_private("callers", &after));
-    drop(stall);
     let retried = callers(&ctx, &public);
     assert!(leaked_private("callers", &retried));
     assert!(retried.data.get("skipped_denied").is_none(), "{retried:?}");
@@ -831,12 +858,11 @@ fn side_copy_callgraph_denial_does_not_change_trace_depth_completeness() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn side_copy_callgraph_recounts_when_a_warm_member_fails_its_live_check() {
-    use crate::bounded_io::{finish_response, stall_running_helper, with_budget, Budget};
-
+fn side_copy_callgraph_counts_stay_checkout_wide_when_a_dynamic_member_stalls() {
     for already_denied in [0, 1] {
         let f = Fixture::new();
         let (public, caller) = read_deny_graph(&f.side);
+        give_second_name(&caller);
         let ctx = f.context();
         if already_denied != 0 {
             let note = f.side.join("README.md");
@@ -850,20 +876,15 @@ fn side_copy_callgraph_recounts_when_a_warm_member_fails_its_live_check() {
             already_denied
         );
 
-        let stall = stall_running_helper(&caller);
-        let budget = Budget::after(Duration::from_secs(10))
-            .with_path_access_budget(&caller, Duration::from_secs(1));
-        let after = with_budget(Some(budget), || finish_response(callers(&ctx, &public)));
-        stall
-            .reached
-            .try_recv()
-            .expect("live caller check reached the stalled lane");
+        // The stalled member is hidden and left out of the files scanned,
+        // but not counted as denied: only settled refusals are counted.
+        let (reached, after) = with_stalled(&caller, || callers(&ctx, &public));
+        assert!(reached, "the dynamic member was not checked live");
         assert_caller(&after, "visible_caller");
         assert!(!leaked_private("callers", &after));
         assert_eq!(after.data["complete"], false, "{after:?}");
         assert_eq!(
-            after.data["skipped_denied"],
-            already_denied + 1,
+            after.data["skipped_denied"], before.data["skipped_denied"],
             "{after:?}"
         );
         assert_eq!(
@@ -871,7 +892,6 @@ fn side_copy_callgraph_recounts_when_a_warm_member_fails_its_live_check() {
             before.data["scanned_files"].as_u64().unwrap() - 1
         );
 
-        drop(stall);
         let retried = callers(&ctx, &public);
         assert!(leaked_private("callers", &retried));
         assert_eq!(

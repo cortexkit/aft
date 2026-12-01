@@ -480,16 +480,19 @@ pub(crate) fn is_registered_file_path(path: &Path) -> bool {
 }
 }
 
-/// Whether a live database file this process registered lies under `root`, a
-/// resolved directory. Lets a reader that skips per-file checks for a whole
-/// tree first confirm no registered database name is inside it.
-pub fn any_registered_file_under(root: &Path) -> bool {
+/// The live database file names this process registered that lie under
+/// `root`, a resolved directory. A reader that judges a tree's files by path
+/// checks these names one by one, since a live database is refused by what it
+/// is, not by where it is.
+pub fn registered_files_under(root: &Path) -> Vec<PathBuf> {
     live_files()
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .names
         .keys()
-        .any(|name| name.starts_with(root))
+        .filter(|name| name.starts_with(root))
+        .cloned()
+        .collect()
 }
 
 /// Source readers must also reject aliases to live databases and their

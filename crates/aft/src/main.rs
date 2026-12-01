@@ -1599,12 +1599,16 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     dispatch_config_probe_for_test(ctx);
     let (watcher_pending, callgraph_pending) =
         aft::response_finalize::query_pending(ctx, &req.command);
+    let requester = (req.id.clone(), req.session().to_owned());
     let backup_bookkeeping = !aft::run_tool_call::is_read_only_request(&req);
     let mut response = dispatch_command(req, ctx);
     aft::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
-    aft::response_finalize::attach_callgraph_pending_gaps(
+    aft::response_finalize::attach_request_callgraph_pending_gaps(
         &mut response,
         callgraph_pending.as_ref(),
+        ctx,
+        &requester.0,
+        &requester.1,
     );
     // Every mutation this request made is on disk now; record what it left so
     // a later undo can tell AFT's own result from a change made outside AFT.

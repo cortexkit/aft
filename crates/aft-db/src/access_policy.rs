@@ -570,6 +570,20 @@ enum FloorView {
     Shell,
 }
 
+/// Whether the decision on this thread is being made by name alone (see
+/// [`AccessPolicy::decide_read_by_path`]), and whether it found it needs the
+/// file after all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathOnly {
+    Off,
+    On,
+    NeedsFile,
+}
+
+thread_local! {
+    static PATH_ONLY: std::cell::Cell<PathOnly> = const { std::cell::Cell::new(PathOnly::Off) };
+}
+
 pub(crate) use crate::error::aft_storage_denial_message;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -850,51 +864,24 @@ impl AccessPolicy {
         )
     }
 
-    /// Whether a read of some path below `root`, a resolved directory, could be
-    /// refused by this policy's roots, floors, private stores or temp guards.
-    /// `false` means every such read is allowed, so a caller may skip checking
-    /// each path in the tree one by one. Name- and content-based refusals
-    /// (live database files, task directories) are not covered here; the
-    /// caller checks those for the paths it holds.
-    pub fn may_refuse_read_under(&self, root: &Path) -> bool {
-        // Matching either way round: a floor inside the tree denies part of
-        // it, and a floor above the tree denies all of it.
-        let overlaps = |floor: &Path| {
-            floor_contains_resolved(root, floor) || floor_contains_resolved(floor, root)
-        };
-        if !self.roots.iter().any(|allowed| root.starts_with(allowed)) {
-            return true;
+    /// The read decision for `path`, a resolved location, judged by its name
+    /// alone: the same as [`decide_resolved`](Self::decide_resolved) for a
+    /// read that names no owned artifact, except that nothing is read from
+    /// disk. It does not ask whether the file is a live database by its file
+    /// identity, so the caller must check registered database names and files
+    /// with more than one name itself. `None` when the decision needs the
+    /// file itself (a file under a guarded temp folder).
+    pub fn decide_read_by_path(&self, path: &Path) -> Option<AccessDecision> {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                PATH_ONLY.with(|state| state.set(PathOnly::Off));
+            }
         }
-        if self.absolute_floor.iter().any(|floor| overlaps(floor)) {
-            return true;
-        }
-        if self
-            .floor_rules
-            .iter()
-            .any(|floor| matches!(floor.rule, FloorRule::AftStorage) && overlaps(&floor.path))
-        {
-            return true;
-        }
-        let in_worktree = self
-            .private_store_carveouts
-            .iter()
-            .any(|carveout| root.starts_with(carveout));
-        let excepted = self
-            .private_stores
-            .read_allow
-            .iter()
-            .any(|allowed| root.starts_with(allowed));
-        if !in_worktree
-            && (self.floor_rules.iter().any(|floor| {
-                matches!(floor.rule, FloorRule::CortexkitModuleData) && overlaps(&floor.path)
-            }) || (!excepted && self.private_stores.deny.iter().any(|floor| overlaps(floor))))
-        {
-            return true;
-        }
-        self.standalone_temp_guard_roots
-            .iter()
-            .chain(&self.standalone_managed_temp_roots)
-            .any(|guarded| overlaps(guarded))
+        PATH_ONLY.with(|state| state.set(PathOnly::On));
+        let _restore = Restore;
+        let decision = self.decide_resolved(AccessOperation::Read, path, false);
+        (PATH_ONLY.with(std::cell::Cell::get) == PathOnly::On).then_some(decision)
     }
 
     fn decide_inner(
@@ -936,6 +923,11 @@ impl AccessPolicy {
                 .iter()
                 .any(|root| path.starts_with(root))
             {
+                if PATH_ONLY.with(std::cell::Cell::get) != PathOnly::Off {
+                    // Judging this file needs its type and link count.
+                    PATH_ONLY.with(|state| state.set(PathOnly::NeedsFile));
+                    return AccessDecision::Deny(AccessDenial::Floor);
+                }
                 let checked = crate::bounded_io::run(path, None, |path| Ok(temp::safe_file(&path)))
                     .unwrap_or_else(|_| {
                         Err(temp::TempDenial::new(path, temp::TempReason::Unreadable))
@@ -1109,7 +1101,9 @@ impl AccessPolicy {
             aft_base::policy_path::path_probe::Kind::SqliteFloor,
             path,
         );
-        if crate::db::file_identity::is_live_sqlite_file(path) {
+        if PATH_ONLY.with(std::cell::Cell::get) == PathOnly::Off
+            && crate::db::file_identity::is_live_sqlite_file(path)
+        {
             return Some(PolicyFloor {
                 path: path.to_path_buf(),
                 rule: FloorRule::AftStorage,

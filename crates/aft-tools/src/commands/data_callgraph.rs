@@ -30,8 +30,9 @@ pub(crate) enum Access {
     /// Edits are still being resolved after the wait.
     Building,
     /// The last build or refresh failed and nothing is running to replace
-    /// it; the error says why. A build is retried later.
-    Failed(CallGraphStoreError),
+    /// it; the error says why, and the view is the last one published, if
+    /// any. A build is retried later.
+    Failed(CallGraphStoreError, Option<CheckoutView>),
     /// A failure reading a checkout other than the session's own. Its
     /// diagnostic may name a path the caller cannot read.
     SideUnavailable,
@@ -61,14 +62,11 @@ fn fresh_graph(checkout: &DataCheckout) -> Access {
     match checkout.fresh_view(READ_WAIT) {
         Fresh::Ready(view) => Access::Ready(view.callgraph(), view, None),
         Fresh::Building => Access::Building,
-        Fresh::Failed(reason) => unavailable(reason),
+        Fresh::Failed(reason) => Access::Failed(
+            CallGraphStoreError::Unavailable(format!("the call graph is unavailable: {reason}")),
+            checkout.view(),
+        ),
     }
-}
-
-fn unavailable(reason: impl std::fmt::Display) -> Access {
-    Access::Failed(CallGraphStoreError::Unavailable(format!(
-        "the call graph is unavailable: {reason}"
-    )))
 }
 
 fn access_side_copy(ctx: &AppContext, side: &SideCopyFamily) -> Access {
@@ -98,7 +96,7 @@ fn access_side_copy(ctx: &AppContext, side: &SideCopyFamily) -> Access {
     }
     match fresh_graph(checkout) {
         Access::Ready(reader, view, _) => Access::Ready(reader, view, Some(handle)),
-        Access::Failed(reason) => {
+        Access::Failed(reason, _) => {
             crate::slog_debug!(
                 "side-copy callgraph build failed for {}: {reason}",
                 side.root().display()
@@ -171,7 +169,7 @@ pub(super) fn ops_graph<'a>(
     use crate::callgraph_store::access::CallgraphStoreAccess;
     use crate::commands::callgraph_store_adapter::{
         index_refusal_response, not_indexed_response, not_indexed_response_with_ignore,
-        store_error_response, unavailable_without_details,
+        unavailable_without_details,
     };
     let req_id = &req.id;
     #[cfg(not(feature = "wasm-grammars"))]
@@ -193,7 +191,17 @@ pub(super) fn ops_graph<'a>(
             ctx,
             &CallgraphStoreAccess::Building,
         )),
-        Access::Failed(error) => Err(store_error_response(req_id, operation, error)),
+        Access::Failed(error, view) => {
+            // The reason can name any file of the checkout. Show it only when
+            // the request may read every file of the last published view.
+            let discloses = view.is_some_and(|view| {
+                let reader = view.callgraph();
+                let request = (!fence_switched_off()).then_some((req, ctx));
+                answer::OpsGraph::new(reader, view, request, None, operation)
+                    .discloses_member_paths()
+            });
+            Err(graph_read_error(req_id, operation, error, !discloses))
+        }
         Access::SideUnavailable => Err(unavailable_without_details(req_id, operation)),
         Access::Ready(reader, view, side) => {
             let request = (!fence_switched_off()).then_some((req, ctx));
@@ -265,6 +273,19 @@ fn fence_switched_off() -> bool {
 fn fence_switched_off() -> bool {
     false
 }
+
+/// Whether a pending edit to `path` (relative to the session's root, or
+/// absolute) may be named in a reply to this request: the same live check
+/// a dynamic member of the call graph gets.
+pub fn pending_path_admits(ctx: &AppContext, req_id: &str, session: &str, path: &str) -> bool {
+    let path = Path::new(path);
+    let path = match ctx.config().project_root.as_deref() {
+        Some(root) if path.is_relative() => root.join(path),
+        _ => path.to_path_buf(),
+    };
+    answer::live_decision(ctx, req_id, session, &path).admitted
+}
+
 pub(crate) fn grammar_gap(
     req_id: &str,
     view: &CheckoutView,
@@ -293,13 +314,13 @@ fn graph_read_error(
     req_id: &str,
     operation: &str,
     error: CallGraphStoreError,
-    side: bool,
+    opaque: bool,
 ) -> crate::protocol::Response {
     use crate::commands::callgraph_store_adapter::{
         store_error_response, unavailable_without_details,
     };
-    if side {
-        crate::slog_debug!("{operation}: side-copy callgraph read failed: {error}");
+    if opaque {
+        crate::slog_debug!("{operation}: callgraph read failed: {error}");
         unavailable_without_details(req_id, operation)
     } else {
         store_error_response(req_id, operation, error)

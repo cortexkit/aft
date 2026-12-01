@@ -959,6 +959,12 @@ fn run_tool_call_with_origin(
                 (prepared.request.command == "outline" && phase_trace.is_some()).then(Instant::now);
             let (watcher_pending, callgraph_pending) =
                 crate::response_finalize::query_pending(app_ctx, &prepared.request.command);
+            let requester = callgraph_pending.as_ref().map(|_| {
+                (
+                    prepared.request.id.clone(),
+                    prepared.request.session().to_owned(),
+                )
+            });
             // URL fetch times ride on the slow-call line of the commands that
             // can fetch a web page, so they are collected only when that line
             // can exist.
@@ -976,10 +982,15 @@ fn run_tool_call_with_origin(
             let search_waits = search_waits.and_then(|scope| scope.finish());
             response = crate::bounded_io::finish_response(response);
             crate::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
-            crate::response_finalize::attach_callgraph_pending_gaps(
-                &mut response,
-                callgraph_pending.as_ref(),
-            );
+            if let Some((req_id, session)) = &requester {
+                crate::response_finalize::attach_request_callgraph_pending_gaps(
+                    &mut response,
+                    callgraph_pending.as_ref(),
+                    app_ctx,
+                    req_id,
+                    session,
+                );
+            }
             let outline_after = outline_after_started.map(|at| at.elapsed());
             let url_fetch_times = url_fetch_times.and_then(|scope| scope.finish());
             if let Some(trace) = phase_trace.as_mut() {

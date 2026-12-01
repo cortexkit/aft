@@ -1,15 +1,15 @@
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use aft_engine::context::external_checkouts::{
-    MemberDecisions, ReadCountCache, SideCallgraph, SideReadCounts,
+    MemberIdentities, ReadCountCache, SideCallgraph, StaticDecisions, ViewAdmission,
 };
 use aft_store::checkout::{PathKind, PathRecord};
 
-use super::{scope, DataGraph};
+use super::DataGraph;
 use crate::callgraph_store::CallGraphRead;
 use crate::commands::callgraph_store_adapter::{response_with_admitted_view, serialized_response};
 use crate::context::AppContext;
@@ -23,8 +23,7 @@ type RequestSlices<'a> = AdmittedSlices<Arc<dyn SliceSource + Send + Sync>, Path
 pub(in crate::commands) struct OpsGraph<'a> {
     reader: SliceReader<RequestSlices<'a>>,
     view: CheckoutView,
-    /// The read fence, when the request's policy can refuse some file of
-    /// the checkout.
+    /// The request's read fence; `None` only when a test switches it off.
     policy: Option<Rc<ResultPolicy<'a>>>,
     /// The side copy answering, kept open until the answer is built; `None`
     /// for the session's own checkout.
@@ -36,56 +35,266 @@ struct ResultPolicy<'a> {
     req: &'a RawRequest,
     ctx: &'a AppContext,
     root: PathBuf,
+    view: CheckoutView,
     counts: Arc<ReadCountCache>,
-    checked: RefCell<HashMap<PathBuf, Decision>>,
+    admission: OnceCell<Arc<ViewAdmission>>,
+    /// Registered live database names inside the checkout, relative to it.
+    registered: OnceCell<HashSet<String>>,
+    /// Live checks this request made, by the path the graph names.
+    live: RefCell<HashMap<String, Decision>>,
+    tally: OnceCell<Tally>,
 }
 
+/// A live read check's outcome. An unsettled check (a timeout or another
+/// I/O failure) hides the file without counting it as denied.
 #[derive(Clone, Copy)]
-struct Decision {
-    admitted: bool,
-    stable: bool,
+pub(super) struct Decision {
+    pub(super) admitted: bool,
+    pub(super) settled: bool,
+}
+
+/// The checkout-wide outcome for one request: how many members it may not
+/// read, how many of those the call graph holds, and whether any check could
+/// not be settled.
+#[derive(Clone, Copy)]
+struct Tally {
+    denied: usize,
+    denied_graph: usize,
+    unsettled: bool,
+}
+
+/// Checks a read of `path` (absolute, or relative to the session's root) the
+/// way a read of its contents would be checked: by the search read policy,
+/// then by opening it, which refuses a second name of a protected file.
+/// Returns only a verdict; refusals and I/O errors can name the file.
+pub(super) fn live_decision(
+    ctx: &AppContext,
+    req_id: &str,
+    session: &str,
+    path: &Path,
+) -> Decision {
+    use crate::context::WorkerSearchTool;
+    let checked = crate::bounded_io::with_private_read_diagnostics(|| {
+        ctx.validate_search_path(req_id, session, path, WorkerSearchTool::AftSearch)
+    });
+    let resolved = match checked {
+        Ok(resolved) => resolved,
+        Err(response) => {
+            return Decision {
+                admitted: false,
+                // Only an explicit policy refusal is settled. I/O, missing
+                // grants, and other uncertainty are checked again next time.
+                settled: matches!(
+                    response.data["code"].as_str(),
+                    Some(
+                        "denied_floor"
+                            | "path_outside_root"
+                            | "permission_required"
+                            | "access_ask_required"
+                            | "permission_ask_unavailable"
+                            | "fork_call_refused"
+                    )
+                ),
+            };
+        }
+    };
+    let opened = crate::bounded_io::with_private_read_diagnostics(|| {
+        crate::bounded_io::run(&resolved, None, |path| {
+            Ok(crate::bounded_io::open_content_file(&path).map(drop))
+        })
+    });
+    match opened {
+        Ok(Ok(())) => Decision {
+            admitted: true,
+            settled: true,
+        },
+        Ok(Err(error)) if aft_base::opened_floor::protected_alias(&error).is_some() => Decision {
+            admitted: false,
+            settled: true,
+        },
+        // Nothing to read: no file any more, or not a regular file. The
+        // policy allowed the name.
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Decision {
+                admitted: true,
+                settled: true,
+            }
+        }
+        _ => Decision {
+            admitted: false,
+            settled: false,
+        },
+    }
 }
 
 impl ResultPolicy<'_> {
-    fn admits(&self, path: &Path) -> bool {
-        self.check(path).admitted
+    fn admits(&self, path: &str) -> bool {
+        if self.registered().contains(path) {
+            return self.live(path).admitted;
+        }
+        match self.admission().statics.get(path.as_bytes()) {
+            Some(&admitted) => admitted,
+            None => self.live(path).admitted,
+        }
     }
 
-    fn check(&self, path: &Path) -> Decision {
-        let path = self.root.join(path);
-        *self
-            .checked
-            .borrow_mut()
-            .entry(path)
-            .or_insert_with_key(|path| {
-                // Return only an admission decision. I/O errors and requests
-                // for read permission can both name the omitted file.
-                match crate::bounded_io::with_private_read_diagnostics(|| {
-                    scope::read_for_search(self.req, self.ctx, path)
-                }) {
-                    Ok(_) => Decision {
-                        admitted: true,
-                        stable: true,
-                    },
-                    Err(response) => Decision {
-                        admitted: false,
-                        // Only an explicit policy refusal is safe to count
-                        // again. I/O, missing grants, and other uncertainty
-                        // are retried on the next query.
-                        stable: matches!(
-                            response.data["code"].as_str(),
-                            Some(
-                                "denied_floor"
-                                    | "path_outside_root"
-                                    | "permission_required"
-                                    | "access_ask_required"
-                                    | "permission_ask_unavailable"
-                                    | "fork_call_refused"
-                            )
-                        ),
-                    },
+    fn live(&self, path: &str) -> Decision {
+        if let Some(decision) = self.live.borrow().get(path) {
+            return *decision;
+        }
+        let decision = live_decision(
+            self.ctx,
+            &self.req.id,
+            self.req.session(),
+            &self.root.join(path),
+        );
+        self.live.borrow_mut().insert(path.to_owned(), decision);
+        decision
+    }
+
+    fn registered(&self) -> &HashSet<String> {
+        self.registered.get_or_init(|| {
+            let root = aft_base::policy_path::policy_path(&self.root);
+            aft_base::live_db_files::registered_files_under(&root)
+                .into_iter()
+                .filter_map(|name| {
+                    name.strip_prefix(&root)
+                        .ok()
+                        .and_then(crate::callgraph_store::facts::utf8_path_key)
+                })
+                .collect()
+        })
+    }
+
+    fn admission(&self) -> &Arc<ViewAdmission> {
+        self.admission.get_or_init(|| {
+            let _budget = crate::bounded_io::enter_if_absent(crate::bounded_io::IO_BUDGET);
+            self.counts.view_admission(
+                self.ctx,
+                &self.req.id,
+                self.req.session(),
+                view_key(&self.view),
+                |identities, known| self.examine(identities, known),
+            )
+        })
+    }
+
+    /// Sorts the view's members into static and dynamic ones and settles
+    /// the static ones' verdicts, reusing what is known from earlier views.
+    fn examine(
+        &self,
+        identities: &MemberIdentities,
+        known: Option<&StaticDecisions>,
+    ) -> (ViewAdmission, MemberIdentities, StaticDecisions) {
+        let policy = self.ctx.access_policy(&self.req.id).ok();
+        let root = aft_base::policy_path::policy_path(&self.root);
+        let state = self.view.current_state();
+        let records = state.paths();
+        // Members below a linked folder can resolve anywhere.
+        let links = records
+            .iter()
+            .filter(|record| record.kind == PathKind::Symlink)
+            .map(|record| record.path.as_slice())
+            .collect::<HashSet<_>>();
+        let mut admission = ViewAdmission {
+            statics: HashMap::with_capacity(records.len()),
+            dynamic: Vec::new(),
+            static_denied: 0,
+            static_denied_graph: 0,
+            uncheckable: 0,
+        };
+        let mut seen = MemberIdentities::with_capacity(records.len());
+        let mut decisions = StaticDecisions::new();
+        for record in records {
+            let Ok(path) = std::str::from_utf8(&record.path) else {
+                admission.uncheckable += 1;
+                continue;
+            };
+            let print = fingerprint(record);
+            // A member is classified when its record first appears or
+            // changes. A regular file replaced by a link is seen as static
+            // until the watcher records the change; its symbols were readable
+            // when they were indexed, and the new record makes it dynamic.
+            let single = match identities.get(&record.path) {
+                Some(&(earlier, single)) if earlier == print => single,
+                _ => regular_with_one_name(record, &self.root.join(path)),
+            };
+            seen.insert(record.path.clone(), (print, single));
+            let verdict = policy
+                .as_ref()
+                .filter(|_| single && !under_link(&record.path, &links))
+                .and_then(|policy| {
+                    known
+                        .and_then(|known| known.get(&record.path).copied())
+                        .or_else(|| {
+                            self.ctx
+                                .static_read_decision(&self.req.id, policy, &root.join(path))
+                        })
+                });
+            match verdict {
+                Some(admitted) => {
+                    decisions.insert(record.path.clone(), admitted);
+                    admission.statics.insert(record.path.clone(), admitted);
+                    admission.static_denied += usize::from(!admitted);
                 }
-            })
+                None => admission.dynamic.push(record.path.clone()),
+            }
+        }
+        if admission.static_denied > 0 {
+            admission.static_denied_graph = self
+                .view
+                .callgraph()
+                .member_files()
+                .iter()
+                .filter(|file| admission.statics.get(file.as_bytes()) == Some(&false))
+                .count();
+        }
+        (admission, seen, decisions)
+    }
+
+    /// Counts every member the request may not read, over the whole
+    /// checkout and whatever the query touched: the static denials, and a
+    /// live check of every dynamic member and registered database name.
+    fn tally(&self) -> Tally {
+        *self.tally.get_or_init(|| {
+            let admission = Arc::clone(self.admission());
+            let mut tally = Tally {
+                denied: admission.static_denied,
+                denied_graph: admission.static_denied_graph,
+                unsettled: admission.uncheckable > 0,
+            };
+            let registered = self.registered().iter().map(String::as_bytes);
+            let dynamic = admission.dynamic.iter().map(Vec::as_slice);
+            let mut checked = HashSet::new();
+            for path in dynamic.chain(registered) {
+                let Ok(path) = std::str::from_utf8(path) else {
+                    continue;
+                };
+                if !checked.insert(path) {
+                    continue;
+                }
+                let decision = self.live(path);
+                if !decision.settled {
+                    tally.unsettled = true;
+                }
+                let counted_static = admission.statics.get(path.as_bytes()) == Some(&false);
+                if decision.admitted || counted_static {
+                    continue;
+                }
+                if decision.settled {
+                    tally.denied += 1;
+                }
+                if self.view.callgraph_has_file(path) {
+                    tally.denied_graph += 1;
+                }
+            }
+            tally
+        })
     }
 }
 
@@ -99,30 +308,26 @@ impl<'a> OpsGraph<'a> {
         side: Option<Arc<SideCallgraph>>,
         operation: &str,
     ) -> Self {
-        let policy = request.and_then(|(req, ctx)| {
+        let policy = request.map(|(req, ctx)| {
             let counts = match &side {
                 Some(handle) => Arc::clone(&handle.read_counts),
                 None => ctx.session_callgraph_read_counts(),
             };
-            // The session's common case: nothing in its checkout can be
-            // refused, so the reply is built exactly as without a fence. A side
-            // copy keeps its per-file checks.
-            let fenced = side.is_some()
-                || ctx.read_policy_may_refuse_under(&req.id, view.root())
-                || counts.special_members(&view_key(&view), || has_special_members(&view));
-            fenced.then(|| {
-                Rc::new(ResultPolicy {
-                    req,
-                    ctx,
-                    root: view.root().to_path_buf(),
-                    counts,
-                    checked: RefCell::default(),
-                })
+            Rc::new(ResultPolicy {
+                req,
+                ctx,
+                root: view.root().to_path_buf(),
+                view: view.clone(),
+                counts,
+                admission: OnceCell::new(),
+                registered: OnceCell::new(),
+                live: RefCell::default(),
+                tally: OnceCell::new(),
             })
         });
-        let check = policy.clone().map(|policy| -> PathCheck<'a> {
-            Box::new(move |path| policy.admits(Path::new(path)))
-        });
+        let check = policy
+            .clone()
+            .map(|policy| -> PathCheck<'a> { Box::new(move |path| policy.admits(path)) });
         Self {
             reader: reader.with_path_admission(check),
             view,
@@ -140,13 +345,35 @@ impl<'a> OpsGraph<'a> {
         &self.view
     }
 
+    /// The error for a read of the call graph that failed. Its detail names
+    /// stored files, so it is shown only for the session's own checkout and
+    /// only when the request may read every file of it.
     pub(in crate::commands) fn failed_reads(
         &self,
         req_id: &str,
         operation: &str,
     ) -> Option<Response> {
-        super::read_failure(&self.view)
-            .map(|error| super::graph_read_error(req_id, operation, error, self.side.is_some()))
+        let error = super::read_failure(&self.view)?;
+        Some(super::graph_read_error(
+            req_id,
+            operation,
+            error,
+            !self.discloses_member_paths(),
+        ))
+    }
+
+    /// Whether a message naming any member may be shown: the session's own
+    /// checkout, every member readable and every check settled.
+    pub(super) fn discloses_member_paths(&self) -> bool {
+        if self.side.is_some() {
+            return false;
+        }
+        self.policy.as_deref().is_none_or(|policy| {
+            let tally = policy
+                .ctx
+                .with_read_policy_snapshot(&policy.req.id, || policy.tally());
+            tally.denied == 0 && !tally.unsettled
+        })
     }
 
     pub(in crate::commands) fn answer(&self, build: impl FnOnce() -> Response) -> Response {
@@ -167,123 +394,25 @@ impl<'a> OpsGraph<'a> {
         policy: &ResultPolicy<'_>,
         build: impl FnOnce() -> Response,
     ) -> Response {
-        let (mut response, counts) = policy.ctx.with_read_policy_snapshot(&policy.req.id, || {
-            let mut counts = policy.counts.read_counts(
-                policy.ctx,
-                &policy.req.id,
-                policy.req.session(),
-                view_key(&self.view),
-                |prior| self.count_members(policy, prior),
-            );
+        let (mut response, tally) = policy.ctx.with_read_policy_snapshot(&policy.req.id, || {
+            let tally = policy.tally();
+            let unread = self.reader.unadmitted_file_count();
             self.reader
-                .set_admitted_file_count(counts.admitted_graph_members);
-            let mut response = build();
-            if self.has_new_refusal(policy, &counts) {
-                counts = policy
-                    .counts
-                    .recount(&counts, |prior| self.count_members(policy, prior));
-                if let Some(scanned) = response.data.get_mut("scanned_files") {
-                    *scanned = counts.admitted_graph_members.into();
-                }
-            }
-            (response, counts)
+                .set_admitted_file_count(unread.saturating_sub(tally.denied_graph));
+            (build(), tally)
         });
-        let denied_members = counts.denied_members();
-        if denied_members > 0 {
+        if tally.denied > 0 {
+            // A successful trace keeps `complete` for its own depth and
+            // readable parse gaps; the denials are in `skipped_denied`.
             if !self.preserve_trace_depth || !response.success {
                 response.data["complete"] = false.into();
             }
-            response.data["skipped_denied"] = denied_members.into();
+            response.data["skipped_denied"] = tally.denied.into();
+        }
+        if tally.unsettled {
+            response.data["complete"] = false.into();
         }
         response
-    }
-
-    fn has_new_refusal(&self, policy: &ResultPolicy<'_>, counts: &SideReadCounts) -> bool {
-        let state = self.view.current_state();
-        policy.checked.borrow().iter().any(|(path, decision)| {
-            if decision.admitted {
-                return false;
-            }
-            let Some(relative) = path
-                .strip_prefix(&policy.root)
-                .ok()
-                .and_then(crate::callgraph_store::facts::utf8_path_key)
-            else {
-                return false;
-            };
-            state.get(relative.as_bytes()).is_some()
-                && !counts.counted_as_denied(relative.as_bytes())
-        })
-    }
-
-    /// Count the checkout's members the request may not read. A member whose
-    /// record is unchanged since an earlier view under the same policy keeps
-    /// that view's decision, so an edit costs checks of the changed files
-    /// only. A check this request already made live wins over both.
-    fn count_members(
-        &self,
-        policy: &ResultPolicy<'_>,
-        prior: Option<&MemberDecisions>,
-    ) -> (SideReadCounts, bool, MemberDecisions) {
-        let _budget = crate::bounded_io::enter_if_absent(crate::bounded_io::IO_BUDGET);
-        let mut denied_members = HashSet::new();
-        let mut decisions = MemberDecisions::new();
-        let mut stable = true;
-        let state = self.view.current_state();
-        for record in state.paths() {
-            let Ok(path) = std::str::from_utf8(&record.path) else {
-                denied_members.insert(record.path.clone());
-                stable = false;
-                continue;
-            };
-            let print = fingerprint(record);
-            let live = policy
-                .checked
-                .borrow()
-                .get(&policy.root.join(path))
-                .copied();
-            let earlier = || {
-                prior
-                    .and_then(|prior| prior.get(&record.path))
-                    .filter(|(earlier, _)| *earlier == print)
-                    .map(|&(_, admitted)| Decision {
-                        admitted,
-                        stable: true,
-                    })
-            };
-            let decision = live
-                .or_else(earlier)
-                .unwrap_or_else(|| policy.check(Path::new(path)));
-            if !decision.admitted {
-                denied_members.insert(record.path.clone());
-            }
-            if decision.stable {
-                decisions.insert(record.path.clone(), (print, decision.admitted));
-            }
-            stable &= decision.stable;
-        }
-        let admitted_graph_members = self
-            .reader
-            .unadmitted_files()
-            .into_iter()
-            .filter(|file| {
-                if state.get(file.as_bytes()).is_some() {
-                    !denied_members.contains(file.as_bytes())
-                } else {
-                    policy.admits(Path::new(file))
-                }
-            })
-            .count();
-        stable &= policy
-            .checked
-            .borrow()
-            .values()
-            .all(|decision| decision.stable);
-        (
-            SideReadCounts::new(denied_members, admitted_graph_members),
-            stable,
-            decisions,
-        )
     }
 
     pub(in crate::commands) fn respond(
@@ -294,7 +423,7 @@ impl<'a> OpsGraph<'a> {
         response_with_admitted_view(response, Some(&self.view), queried_paths, |path| {
             self.policy
                 .as_ref()
-                .is_none_or(|policy| policy.admits(path))
+                .is_none_or(|policy| path.to_str().is_some_and(|path| policy.admits(path)))
         })
     }
 
@@ -312,9 +441,9 @@ impl<'a> OpsGraph<'a> {
     }
 }
 
-/// Names one checkout's view for cached counts. The session's cache outlives
-/// a rebound root, so the root keeps one checkout's counts from answering
-/// for another's.
+/// Names one checkout's view for cached admission. The session's cache
+/// outlives a rebound root, so the root keeps one checkout's summary from
+/// answering for another's.
 fn view_key(view: &CheckoutView) -> String {
     format!(
         "{}:{}:{}",
@@ -324,31 +453,46 @@ fn view_key(view: &CheckoutView) -> String {
     )
 }
 
-/// Whether a member needs its own read check even when the policy refuses
-/// nothing under the checkout's root: a symbolic link can resolve outside
-/// it, a path that is not UTF-8 cannot be checked, and task folders and
-/// task temp folders are refused by name.
-fn has_special_members(view: &CheckoutView) -> bool {
-    let tasks = memchr::memmem::Finder::new(b"bash-tasks");
-    view.current_state().paths().into_iter().any(|record| {
-        record.kind == PathKind::Symlink
-            || std::str::from_utf8(&record.path).is_err()
-            || tasks.find(&record.path).is_some()
-            || record
-                .path
-                .split(|byte| *byte == b'/')
-                .any(|part| part.starts_with(b".sandbox-tmp-"))
-    })
+/// Whether a member's verdict can follow from its path: a regular file with
+/// one name. A link, or a file with a second name elsewhere, can be another
+/// file than its path describes; a file that cannot be examined is checked
+/// live too.
+fn regular_with_one_name(record: &PathRecord, path: &Path) -> bool {
+    if !matches!(
+        record.kind,
+        PathKind::Text | PathKind::Binary | PathKind::Oversize | PathKind::Large
+    ) {
+        return false;
+    }
+    let examined = crate::bounded_io::with_private_read_diagnostics(|| {
+        crate::bounded_io::run(path, None, |path| {
+            Ok(aft_base::file_identity::symlink_metadata_with_link_count(
+                &path,
+            ))
+        })
+    });
+    matches!(examined, Ok(Ok((metadata, 1))) if metadata.file_type().is_file())
 }
 
-/// What a member's read decision may depend on besides its path: its kind,
-/// its link target and its content (a live database is recognised by its
-/// file, not its name).
+/// Whether a folder above `path` is a linked member.
+fn under_link(path: &[u8], links: &HashSet<&[u8]>) -> bool {
+    !links.is_empty()
+        && path
+            .iter()
+            .enumerate()
+            .any(|(index, byte)| *byte == b'/' && links.contains(&path[..index]))
+}
+
+/// What a member's classification depends on besides its path: its kind, its
+/// link target, its content and its file evidence.
 fn fingerprint(record: &PathRecord) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::mem::discriminant(&record.kind).hash(&mut hasher);
     record.link.hash(&mut hasher);
     record.content.hash(&mut hasher);
+    record.stat.file_id.hash(&mut hasher);
+    record.stat.device.hash(&mut hasher);
+    record.stat.ctime_ns.hash(&mut hasher);
     hasher.finish()
 }

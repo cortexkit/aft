@@ -37,10 +37,18 @@ impl<S, F> SliceReader<AdmittedSlices<S, F>> {
 }
 
 impl<S: SliceSource, F> SliceReader<AdmittedSlices<S, F>> {
-    /// Every member of the graph, before the request's admission.
+    /// How many files the graph holds, before the request's admission.
     #[doc(hidden)]
-    pub fn unadmitted_files(&self) -> Vec<String> {
-        self.source.inner.files()
+    pub fn unadmitted_file_count(&self) -> usize {
+        self.source.inner.indexed_file_count()
+    }
+}
+
+impl<S: SliceSource> SliceReader<S> {
+    /// Every file the graph holds, in path order.
+    #[doc(hidden)]
+    pub fn member_files(&self) -> Vec<String> {
+        self.source.files()
     }
 }
 

@@ -108,24 +108,22 @@ fn checks_member(member: &Path, run: impl FnOnce() -> Response) -> (bool, Respon
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn session_callgraph_checks_no_file_when_nothing_can_be_denied() {
+fn session_callgraph_warm_answers_read_no_static_member() {
     let f = Fixture::new();
     let (public, _) = read_deny_graph(&f.main);
     let note = f.main.join("README.md");
     std::fs::write(&note, "a member no reply shows\n").unwrap();
     let ctx = f.context();
     let ask = || callers(&ctx, &public);
-    let unfenced = without_read_fence(|| settled(ask));
+    let first = settled(ask);
 
-    let (checked, fast) = checks_member(&note, ask);
-    assert!(!checked, "the fast path checked a member");
-    assert_eq!(rendered("callers", &fast), rendered("callers", &unfenced));
-
-    // Control: once a rule can refuse something in the checkout, counting
-    // checks every member, this one included.
+    let (checked, warm) = checks_member(&note, ask);
+    assert!(!checked, "a warm answer read a static member");
+    assert_eq!(rendered("callers", &warm), rendered("callers", &first));
+    // A policy change settles the verdicts again from the paths alone.
     ctx.update_config(|config| config.sandbox.read_deny.push(f.main.join("no-such-file")));
     let (checked, _) = checks_member(&note, ask);
-    assert!(checked, "the fenced count skipped a member");
+    assert!(!checked, "a policy change read a static member");
 }
 
 #[cfg(unix)]
@@ -259,72 +257,45 @@ fn request(op: &str, params: Value) -> RawRequest {
     }
 }
 
-/// Says whether this repository's session would answer through the fast
-/// path, under the same configuration as the latency measurement. Run
-/// explicitly next to it: `cargo test -p aft-tools --lib -- --ignored
-/// --nocapture session_callgraph_fast_path_probe`.
+/// Edge cases with nothing denied answer as the session did before the
+/// fence: a nested package whose manifest is not UTF-8 still owns its
+/// `fn main`, so an enclosing manifest naming that file as a binary does not
+/// make it a program root; and members checked live (a link, a file with a
+/// second name) change nothing when they are readable.
 #[test]
-#[ignore = "diagnostic for the latency measurement; run explicitly"]
-fn session_callgraph_fast_path_probe() {
-    let root = crate::path_identity::canonicalize_normalized(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
-    );
-    let storage = tempfile::tempdir().unwrap();
-    let config = crate::config::Config {
-        project_root: Some(root.clone()),
-        storage_dir: Some(storage.path().to_path_buf()),
-        ..crate::config::Config::default()
-    };
-    let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
-    ctx.set_canonical_cache_root(root.clone());
-    eprintln!(
-        "FAST PATH PROBE root={} may_refuse={}",
-        root.display(),
-        ctx.read_policy_may_refuse_under("probe", &root)
-    );
-    // What the fast path costs each request: the policy decision, and the
-    // view's name that keys the per-view member scan.
-    let started = std::time::Instant::now();
-    for _ in 0..200 {
-        std::hint::black_box(ctx.read_policy_may_refuse_under("probe", &root));
+fn session_callgraph_edge_cases_match_the_unfenced_answer() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let nested = f.main.join("nested");
+    std::fs::create_dir_all(nested.join("src")).unwrap();
+    std::fs::write(nested.join("Cargo.toml"), b"[package]\nname = \"n\xff\"\n").unwrap();
+    let nested_main = nested.join("src/main.rs");
+    std::fs::write(&nested_main, "fn main() { helper(); }\nfn helper() {}\n").unwrap();
+    std::fs::write(
+        f.main.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n\n[[bin]]\nname = \"nested\"\npath = \"nested/src/main.rs\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        let outside = f.main.with_file_name("readable");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("target.rs"), "pub fn elsewhere() {}\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("target.rs"), f.main.join("src/linked.rs"))
+            .unwrap();
+        std::fs::hard_link(&public, outside.join("public-second-name.rs")).unwrap();
     }
-    eprintln!(
-        "FAST PATH PROBE policy decision: {:?} each",
-        started.elapsed() / 200
+    let ctx = f.context();
+
+    let unfenced = without_read_fence(|| trace_to_named(&ctx, &nested_main, "helper"));
+    let fenced = trace_to_named(&ctx, &nested_main, "helper");
+    assert_eq!(
+        fenced.data["paths"][0]["root"], "no_caller_found",
+        "{fenced:?}"
     );
-    let started = std::time::Instant::now();
-    for _ in 0..200 {
-        std::hint::black_box(ctx.access_policy("probe").is_ok());
-    }
-    eprintln!(
-        "FAST PATH PROBE policy build: {:?} each",
-        started.elapsed() / 200
+    assert_eq!(
+        rendered("trace_to", &fenced),
+        rendered("trace_to", &unfenced)
     );
-    let target = root.join("crates/aft-tools/src/commands/data_callgraph/scope.rs");
-    let ask = || {
-        super::callers::handle_callers(
-            &request(
-                "callers",
-                json!({"file": target, "symbol": "read_for_search"}),
-            ),
-            &ctx,
-        )
-    };
-    while ask().data["code"] == "callgraph_building" {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let view = ctx.data_checkout().unwrap().view().unwrap();
-    let started = std::time::Instant::now();
-    for _ in 0..200 {
-        std::hint::black_box(format!(
-            "{}:{}:{}",
-            view.root().display(),
-            view.text_generation(),
-            view.parse_gaps_identity()
-        ));
-    }
-    eprintln!(
-        "FAST PATH PROBE view name: {:?} each",
-        started.elapsed() / 200
-    );
+    assert_replies_match_unfenced(&f, &public, &ctx);
 }
