@@ -2,7 +2,7 @@
 
 use tree_sitter::Node;
 
-use super::scan::{collect_commands, parse_tree};
+use super::scan::{collect_commands, parse_tree_best_effort};
 
 type Words = [Option<String>];
 
@@ -11,7 +11,7 @@ type Words = [Option<String>];
 /// parser, never searched inside arguments, scripts, or quoted prose.
 #[doc(hidden)]
 pub fn is_synthetic_load(source: &str) -> bool {
-    let Some(tree) = parse_tree(source) else {
+    let Some(tree) = parse_tree_best_effort(source) else {
         return false;
     };
     let mut commands = Vec::new();
