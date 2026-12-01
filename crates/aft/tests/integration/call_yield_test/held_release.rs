@@ -6,6 +6,7 @@ const RELEASE_CONSUMER: [&str; 4] = [
     "call-yield/v1",
     "held-release/v1",
 ];
+const NOTICE_SESSION: &str = "held-release-notice-session";
 
 fn broca() -> Principal {
     Principal::Reserved {
@@ -31,7 +32,7 @@ fn held_release_after_runner_restart_uses_fresh_route() {
         let root = daemon.root1.clone();
         write_config(&root);
         let stream = &mut daemon.stream;
-        bind_head(stream, &root, 1, SESSION, broca(), &YIELD_CONSUMER).await;
+        bind_head(stream, &root, 1, NOTICE_SESSION, broca(), &YIELD_CONSUMER).await;
         let mut inbox = Inbox::default();
         wait_for_ledger(stream, &mut inbox, 1, 900).await;
         let pid_path = root.join("held-release.pid");
@@ -52,7 +53,7 @@ fn held_release_after_runner_restart_uses_fresh_route() {
         let task = held["held"]["detail"]["task_id"]
             .as_str()
             .expect("held task ID");
-        bind_head(stream, &root, 2, SESSION, broca(), &RELEASE_CONSUMER).await;
+        bind_head(stream, &root, 2, NOTICE_SESSION, broca(), &RELEASE_CONSUMER).await;
         send_frame(
             stream,
             Frame::build(FrameType::Goodbye, control_flags(), 1, 1, 250, Vec::new()).unwrap(),
@@ -105,7 +106,7 @@ fn held_release_after_runner_restart_uses_fresh_route() {
                 .await,
         );
         assert_eq!(held_watch["held"]["yielded"], true, "{held_watch}");
-        bind_head(stream, &root, 3, SESSION, broca(), &RELEASE_CONSUMER).await;
+        bind_head(stream, &root, 3, NOTICE_SESSION, broca(), &RELEASE_CONSUMER).await;
         send_yield_reason(stream, 3, 600, &watch, URGENT_NOTICE).await;
         let answer = answer(
             &inbox
@@ -143,18 +144,32 @@ fn held_release_after_runner_restart_uses_fresh_route() {
                 panic!("completion notice timed out; task metadata: {metadata:?}");
             })
             .expect("runner notice channel closed");
-        assert_eq!(session, SESSION);
+        assert_eq!(session, NOTICE_SESSION);
         assert_eq!(notice["params"]["notice"], true, "{notice}");
         assert!(
             notice.to_string().contains(task) && notice.to_string().contains("released"),
             "{notice}"
         );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(500), received.recv())
-                .await
-                .is_err(),
-            "completion notice was repeated"
-        );
+        let ctx = daemon
+            .executor
+            .actor_context(&ProjectRootId::from_path(&root).unwrap())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ctx
+                .bash_background()
+                .notice_metadata(task)
+                .is_some_and(|metadata| metadata.completion_delivered)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("runner acknowledgement did not retire the completion notice");
+        if let Ok(Some((_, repeated))) =
+            tokio::time::timeout(Duration::from_millis(500), received.recv()).await
+        {
+            panic!("completion notice was repeated: {repeated}");
+        }
         assert_eq!(
             late_entries(stream, &mut inbox, 2, 700, &key).await.len(),
             1
@@ -415,7 +430,9 @@ async fn serve_runner_notices(
             respond(
                 &mut stream,
                 &open,
-                json!({"op":"route.open","route_channel":42,"route_epoch":1}),
+                json!({"op":"route.open","route_channel":42,"route_epoch":1})
+                    .to_string()
+                    .into_bytes(),
             )
             .await;
             while let Ok(Some(request)) = crate::subc_fake::read_frame(&mut stream).await {
@@ -424,7 +441,10 @@ async fn serve_runner_notices(
                 }
                 let message = body(&request);
                 let response = match message["method"].as_str() {
-                    Some("role.describe") => json!({"capabilities":["delivery_order"]}),
+                    Some("role.describe") => cortexkit_role_llm_runner::wire::reply_body(
+                        &json!({"capabilities":["delivery_order"]}),
+                    )
+                    .unwrap(),
                     Some("session.send") => {
                         let send_id = message["params"]["send_id"].as_str().unwrap();
                         let result = cortexkit_role_llm_runner::send::SendReply::new("active")
@@ -432,8 +452,10 @@ async fn serve_runner_notices(
                                 cortexkit_role_llm_runner::send::Delivered::new("step")
                                     .with_ref(send_id),
                             );
-                        let _ = notices.send((session.clone(), message));
-                        serde_json::to_value(result).unwrap()
+                        if session == NOTICE_SESSION {
+                            let _ = notices.send((session.clone(), message));
+                        }
+                        cortexkit_role_llm_runner::wire::reply_body(&result).unwrap()
                     }
                     _ if message["op"] == "route.close" => return,
                     _ => panic!("unexpected runner request: {message}"),
@@ -444,7 +466,7 @@ async fn serve_runner_notices(
     }
 }
 
-async fn respond(stream: &mut tokio::net::TcpStream, request: &Frame, response: Value) {
+async fn respond(stream: &mut tokio::net::TcpStream, request: &Frame, body: Vec<u8>) {
     let h = &request.header;
     send_frame(
         stream,
@@ -455,7 +477,7 @@ async fn respond(stream: &mut tokio::net::TcpStream, request: &Frame, response: 
             h.channel,
             h.epoch,
             h.corr,
-            response.to_string().into_bytes(),
+            body,
         )
         .unwrap(),
     )
