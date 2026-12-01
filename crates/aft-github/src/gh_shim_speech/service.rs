@@ -212,8 +212,8 @@ struct Registry {
 }
 
 static SERVICES: OnceLock<Mutex<Registry>> = OnceLock::new();
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
+// The daemon connection holds this guard in production to retire its own
+// service on teardown, so the export must not depend on `test-support`.
 pub use lifecycle::RuntimeGuard;
 mod lifecycle;
 mod revocation;
