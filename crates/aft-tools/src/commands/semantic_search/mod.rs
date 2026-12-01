@@ -1605,12 +1605,8 @@ fn handle_split_search<'a>(
                 .collect::<Vec<_>>(),
         }),
     );
-    if patterns.coverage_complete {
-        extras.insert(
-            "pattern_coverage_complete".into(),
-            serde_json::Value::Bool(true),
-        );
-    }
+    let project_index = external.is_none();
+    trailer::certify_pattern_coverage(ctx, patterns.coverage_complete, project_index, &mut extras);
     disclose_missing_on_disk(ranked.missing_on_disk, &mut text, &mut extras);
     disclose_index_gaps(&ranked.index_disclosures, &mut text, &mut extras);
     if let Some(gaps) = &semantic.checkout_gaps {
@@ -1933,6 +1929,7 @@ impl SearchLaneStatus {
             }
         }
         data.insert("lanes".to_string(), lanes.lanes_json());
+        trailer::withhold_paused_coverage(data, &lanes.trigram);
         data.insert(
             "omitted_lanes".to_string(),
             serde_json::json!(lanes.omitted_lanes()),

@@ -37,6 +37,41 @@ pub(super) fn fallback_search_envelope(
     )
 }
 
+/// Records `pattern_coverage_complete` on a split search whose pattern read
+/// and checked every candidate file. `project_index` is false for a corpus
+/// outside the project, which the project's text index does not serve.
+pub(super) fn certify_pattern_coverage(
+    ctx: &crate::context::AppContext,
+    coverage_complete: bool,
+    project_index: bool,
+    extras: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    use crate::feature_status::{observed_index_status, IndexPlane};
+    // A text index paused for lack of disk space keeps serving an older
+    // publication that can miss files changed since, so its candidates are
+    // not proof that every matching file was checked.
+    let paused =
+        project_index && observed_index_status(ctx, ctx, IndexPlane::Trigram).disk_paused();
+    if coverage_complete && !paused {
+        extras.insert(
+            "pattern_coverage_complete".into(),
+            serde_json::Value::Bool(true),
+        );
+    }
+}
+
+/// Drops the pattern coverage claim when the text-index label reports a disk
+/// pause: the paused index may serve an older publication, and the footer must
+/// not certify coverage beside a label saying so.
+pub(super) fn withhold_paused_coverage(
+    data: &mut serde_json::Map<String, serde_json::Value>,
+    trigram: &crate::feature_status::IndexObservation,
+) {
+    if trigram.disk_paused() {
+        data.remove("pattern_coverage_complete");
+    }
+}
+
 pub(super) fn semantic_not_observed(worker: bool) -> &'static str {
     if worker {
         "semantic: unavailable (meaning search runs only for projects a main agent has open)"
