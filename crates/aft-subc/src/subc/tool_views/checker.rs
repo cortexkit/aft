@@ -352,7 +352,7 @@ fn measure_page(
     }
 }
 
-fn evaluate(
+pub(in crate::subc) fn evaluate(
     file: &str,
     document: &Value,
     schema: &RecordSchema,
@@ -372,7 +372,7 @@ fn evaluate(
         view: HostProjection {
             value: json!({
                 "call":{"phase":"answered","startedAtMs":null,"finishedAtMs":null,
-                        "isError":null,"outputBytes":null,"unanswered":null},
+                        "isError":sample["isError"],"outputBytes":null,"unanswered":null},
                 "record":sample["record"],"completion":sample["completion"],
                 "detail":sample["detail"],"output":sample["output"]
             }),
