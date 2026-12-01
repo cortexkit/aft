@@ -4250,6 +4250,12 @@ async fn run_deferred_bash_wait(
                 .await
             } => {
                 let DeferredWaitObservation { target_finished, detach_pending, remote_handback_due } = observation;
+                #[cfg(all(unix, feature = "test-hooks"))]
+                if !target_finished && exit_observer.is_some() && exit_rx.is_none() {
+                    if let Some(dir) = std::env::var_os("AFT_TEST_BASH_EARLY_EXIT_DIR") {
+                        let _ = std::fs::write(PathBuf::from(dir).join("not-reapable"), b"");
+                    }
+                }
                 if !target_finished {
                     // tool-provider CONTRACT.md §4.4: supervising a child is
                     // work even when it is silent. Report only after the state
