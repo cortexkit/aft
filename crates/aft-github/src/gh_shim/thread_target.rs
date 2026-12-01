@@ -1,0 +1,62 @@
+use super::{canonical_repository_key, valid_repository_component, CanonicalizeError};
+
+/// A governed CLI call cannot look up a branch on GitHub to discover its PR.
+/// Require a positive thread number, optionally named by a URL of the right kind.
+pub(super) fn governed_thread_target<'a>(
+    target: &'a str,
+    segment: &str,
+) -> Option<(Option<String>, &'a str)> {
+    if let Some(path) = target.strip_prefix("https://github.com/") {
+        let (owner, name, kind, digits) = thread_url_parts(path)?;
+        if kind != segment
+            || !valid_repository_component(owner)
+            || !valid_repository_component(name)
+        {
+            return None;
+        }
+        let repository = canonical_repository_key(&format!("{owner}/{name}"))?;
+        return Some((Some(repository), positive_digits(digits)?));
+    }
+    let digits = target.strip_prefix('#').unwrap_or_else(|| target.trim());
+    Some((None, positive_digits(digits)?))
+}
+
+pub(super) fn invalid_thread_target(target: &str, segment: &str) -> CanonicalizeError {
+    CanonicalizeError::unclassified(format!(
+        "{target}: not a number or https://github.com/<owner>/<repo>/{segment}/<number> URL"
+    ))
+}
+
+fn positive_digits(digits: &str) -> Option<&str> {
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    (digits.parse::<u64>().ok()? > 0).then_some(digits)
+}
+
+/// Trailing path segments, a query, or a fragment do not change the thread
+/// that the positional URL names. Only its repository, kind and digits matter.
+fn thread_url_parts(path: &str) -> Option<(&str, &str, &str, &str)> {
+    let mut segments = path.split('/');
+    let owner = segments.next()?;
+    let name = segments.next()?;
+    let kind = segments.next()?;
+    if !matches!(kind, "issues" | "pull") {
+        return None;
+    }
+    let digits = segments.next()?.split(['#', '?']).next()?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((owner, name, kind, digits))
+}
+
+/// Repository discovery also runs for upstream commands, so it recognizes
+/// HTTP URLs even though governed thread writes accept only HTTPS.
+pub(super) fn thread_url_repository(value: &str) -> Option<String> {
+    let path = ["https://github.com/", "http://github.com/"]
+        .iter()
+        .find_map(|prefix| value.strip_prefix(prefix))?;
+    let (owner, name, _, _) = thread_url_parts(path)?;
+    canonical_repository_key(&format!("{owner}/{name}"))
+}

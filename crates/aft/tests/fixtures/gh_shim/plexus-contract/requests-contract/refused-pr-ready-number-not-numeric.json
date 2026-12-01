@@ -15,6 +15,6 @@
     "undo": false
   },
   "expect": {
-    "refused": "request_kind_unmapped"
+    "refused": "request_field_forbidden{field: number}"
   }
 }
