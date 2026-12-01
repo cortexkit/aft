@@ -35,8 +35,9 @@ pub struct SideCallgraph {
 /// computed once and reused. Every other member is dynamic and is checked
 /// live on every request.
 pub struct ViewAdmission {
-    /// Each static member's verdict, by path: whether the request may read it.
-    pub statics: HashMap<Vec<u8>, bool>,
+    /// Each static member's verdict, by path: whether the request may read
+    /// it. Kept as the policy's known verdicts for the next view.
+    pub statics: Arc<StaticDecisions>,
     /// Members to check live on every request.
     pub dynamic: Vec<Vec<u8>>,
     /// How many static members the policy refuses.
@@ -63,7 +64,7 @@ pub type StaticDecisions = HashMap<Vec<u8>, bool>;
 #[derive(Default)]
 pub struct ReadCountCache {
     identities: Mutex<MemberIdentities>,
-    decisions: Mutex<Option<(PolicyKey, StaticDecisions)>>,
+    decisions: Mutex<Option<(PolicyKey, Arc<StaticDecisions>)>>,
     views: Mutex<Option<(ReadCountKey, Arc<ViewAdmission>)>>,
 }
 
@@ -91,7 +92,7 @@ impl ReadCountCache {
     /// The admission summary of the view named `view` under the request's
     /// read policy, cached until either changes. `compute` gets the member
     /// identities and, under the same policy, the static verdicts known so
-    /// far, and returns the summary with both updated for this view.
+    /// far, and returns the summary and this view's member identities.
     pub fn view_admission(
         &self,
         ctx: &AppContext,
@@ -101,7 +102,7 @@ impl ReadCountCache {
         compute: impl FnOnce(
             &MemberIdentities,
             Option<&StaticDecisions>,
-        ) -> (ViewAdmission, MemberIdentities, StaticDecisions),
+        ) -> (ViewAdmission, MemberIdentities),
     ) -> Arc<ViewAdmission> {
         let (Ok(policy), Ok(unrestored)) = (
             ctx.access_policy(req_id),
@@ -132,10 +133,10 @@ impl ReadCountCache {
         let known = decisions
             .as_ref()
             .filter(|(policy, _)| *policy == key.policy)
-            .map(|(_, known)| known);
-        let (admission, new_identities, new_decisions) = compute(&identities, known);
+            .map(|(_, known)| known.as_ref());
+        let (admission, new_identities) = compute(&identities, known);
         *identities = new_identities;
-        *decisions = Some((key.policy.clone(), new_decisions));
+        *decisions = Some((key.policy.clone(), Arc::clone(&admission.statics)));
         let admission = Arc::new(admission);
         *views = Some((key, Arc::clone(&admission)));
         admission

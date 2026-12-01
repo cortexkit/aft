@@ -190,7 +190,7 @@ impl ResultPolicy<'_> {
         &self,
         identities: &MemberIdentities,
         known: Option<&StaticDecisions>,
-    ) -> (ViewAdmission, MemberIdentities, StaticDecisions) {
+    ) -> (ViewAdmission, MemberIdentities) {
         let policy = self.ctx.access_policy(&self.req.id).ok();
         let root = aft_base::policy_path::policy_path(&self.root);
         let state = self.view.current_state();
@@ -201,34 +201,32 @@ impl ResultPolicy<'_> {
             .filter(|record| record.kind == PathKind::Symlink)
             .map(|record| record.path.as_slice())
             .collect::<HashSet<_>>();
-        let mut admission = ViewAdmission {
-            statics: HashMap::with_capacity(records.len()),
-            dynamic: Vec::new(),
-            static_denied: 0,
-            static_denied_graph: 0,
-            uncheckable: 0,
-        };
-        let mut seen = MemberIdentities::with_capacity(records.len());
-        let mut decisions = StaticDecisions::new();
+        let prints = records.iter().map(fingerprint).collect::<Vec<_>>();
         // A member is classified when its record first appears or changes.
         // A regular file replaced by a link is seen as static until the
         // watcher records the change; its symbols were readable when they
         // were indexed, and the new record makes it dynamic.
         let unclassified = records
             .iter()
-            .filter(|record| {
+            .zip(&prints)
+            .filter(|(record, print)| {
                 identities
                     .get(&record.path)
-                    .is_none_or(|&(earlier, _)| earlier != fingerprint(record))
+                    .is_none_or(|(earlier, _)| earlier != *print)
             })
+            .map(|(record, _)| record)
             .collect::<Vec<_>>();
         let classified = regular_with_one_name(&self.root, &unclassified);
-        for record in records {
+        let mut statics = StaticDecisions::with_capacity(records.len());
+        let mut dynamic = Vec::new();
+        let mut static_denied = 0;
+        let mut uncheckable = 0;
+        let mut seen = MemberIdentities::with_capacity(records.len());
+        for (record, &print) in records.iter().zip(&prints) {
             let Ok(path) = std::str::from_utf8(&record.path) else {
-                admission.uncheckable += 1;
+                uncheckable += 1;
                 continue;
             };
-            let print = fingerprint(record);
             let single = match identities.get(&record.path) {
                 Some(&(earlier, single)) if earlier == print => single,
                 _ => classified.contains(record.path.as_slice()),
@@ -247,23 +245,30 @@ impl ResultPolicy<'_> {
                 });
             match verdict {
                 Some(admitted) => {
-                    decisions.insert(record.path.clone(), admitted);
-                    admission.statics.insert(record.path.clone(), admitted);
-                    admission.static_denied += usize::from(!admitted);
+                    statics.insert(record.path.clone(), admitted);
+                    static_denied += usize::from(!admitted);
                 }
-                None => admission.dynamic.push(record.path.clone()),
+                None => dynamic.push(record.path.clone()),
             }
         }
-        if admission.static_denied > 0 {
-            admission.static_denied_graph = self
-                .view
+        let static_denied_graph = if static_denied > 0 {
+            self.view
                 .callgraph()
                 .member_files()
                 .iter()
-                .filter(|file| admission.statics.get(file.as_bytes()) == Some(&false))
-                .count();
-        }
-        (admission, seen, decisions)
+                .filter(|file| statics.get(file.as_bytes()) == Some(&false))
+                .count()
+        } else {
+            0
+        };
+        let admission = ViewAdmission {
+            statics: Arc::new(statics),
+            dynamic,
+            static_denied,
+            static_denied_graph,
+            uncheckable,
+        };
+        (admission, seen)
     }
 
     /// Counts every member the request may not read, over the whole
