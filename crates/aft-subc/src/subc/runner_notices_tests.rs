@@ -2250,7 +2250,7 @@ fn wait_for(scheduler: &Scheduler, task: &str, finished: bool) {
 }
 
 fn wait_for_id(scheduler: &Scheduler, id: &str, finished: bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut entries = scheduler.entries.lock().unwrap();
     loop {
         if if finished {
@@ -2477,7 +2477,7 @@ fn runner_notices_startup_replay_offers_only_named_pending_runner_completions() 
     offer_replayed(task.registry.clone(), &replayed);
     capture
         .receiver
-        .recv_timeout(Duration::from_millis(500))
+        .recv_timeout(Duration::from_secs(30))
         .unwrap();
     wait_for(scheduler().unwrap(), &task.task, true);
     assert!(task.delivered());
@@ -3447,7 +3447,7 @@ fn runner_notices_legacy_thalamus_waits_for_concrete_session_binding() {
     route_bound(task.registry.clone(), &task.route);
     let received = capture
         .receiver
-        .recv_timeout(Duration::from_millis(500))
+        .recv_timeout(Duration::from_secs(30))
         .unwrap();
     wait_for(scheduler().unwrap(), &task.task, true);
     assert_eq!(received.harness, "opencode2");

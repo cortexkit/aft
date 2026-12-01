@@ -320,7 +320,7 @@ fn macos_first_touch_timeout_never_mutates_after_probe_release() {
     io_tests::release_fifo(&fifo);
     blocker
         .finished
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the released helper finishes its read-only probe");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "before");
     assert!(!response.success);

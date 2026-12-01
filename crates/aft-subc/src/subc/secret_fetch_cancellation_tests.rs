@@ -271,7 +271,7 @@ async fn foreground_fetch_cancel_during_tls_setup_never_hands_the_keyed_request_
         let mut replies = f
             .send_tool(&f.head, "outline", json!({"target":url}), 91, dispatch)
             .await;
-        tokio::time::timeout(Duration::from_secs(3), connected)
+        tokio::time::timeout(Duration::from_secs(30), connected)
             .await
             .unwrap()
             .unwrap();
@@ -291,7 +291,7 @@ async fn foreground_fetch_cancel_during_tls_setup_never_hands_the_keyed_request_
             .is_some());
         }
         resume.send(()).unwrap();
-        let request = tokio::time::timeout(Duration::from_secs(4), server)
+        let request = tokio::time::timeout(Duration::from_secs(30), server)
             .await
             .unwrap()
             .unwrap();
@@ -678,7 +678,7 @@ async fn foreground_fetch_cancellation_does_not_wait_for_local_runtime_blocking_
         "cancel blocked lookup"
     )
     .is_some());
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while FINISHED.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

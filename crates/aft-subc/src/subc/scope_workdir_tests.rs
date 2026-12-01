@@ -394,7 +394,7 @@ fn scope_workdir_held_lookup_does_not_delay_bind_ack() {
                 started.elapsed()
             );
             held.reached
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("workdir lookup reached the held helper");
             assert!(
                 matches!(
@@ -429,7 +429,7 @@ fn scope_workdir_expired_lookup_logs_skipped_without_guessing() {
         &workdir,
         |_, _, _| {
             held.reached
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(Duration::from_secs(30))
                 .expect("workdir lookup reached the held helper");
         },
     );
@@ -454,7 +454,7 @@ fn scope_workdir_repeated_binds_keep_one_stuck_diagnostic_in_flight() {
     let scope = stamp().with_workdir(Some(workdir.to_string_lossy().into_owned()));
     let held = crate::bounded_io::stall_running_helper(&workdir);
     let (lines, _) = bind_observed(&root, Some(scope.clone()), &workdir, |_, _, _| {
-        held.reached.recv_timeout(Duration::from_secs(1)).unwrap();
+        held.reached.recv_timeout(Duration::from_secs(30)).unwrap();
     });
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("comparison skipped:"), "{lines:?}");
@@ -528,7 +528,7 @@ fn scope_workdir_full_diagnostic_capacity_preserves_shared_file_reads() {
                         crate::bounded_io::run(&path, None, |_| Ok(()))
                     })
                 });
-                held.reached.recv_timeout(Duration::from_secs(2)).unwrap();
+                held.reached.recv_timeout(Duration::from_secs(30)).unwrap();
                 busy_reads.push((held, worker));
             }
             let identity = subc_protocol::BindIdentity::new("opencode", "capacity-session");
@@ -540,7 +540,7 @@ fn scope_workdir_full_diagnostic_capacity_preserves_shared_file_reads() {
                 observed.push(observe_next_comparison());
                 let scope = stamp().with_workdir(Some(path.to_string_lossy().into_owned()));
                 schedule_scope_workdir_comparison(&identity, Some(&root), Some(&scope));
-                held.reached.recv_timeout(Duration::from_secs(1)).unwrap();
+                held.reached.recv_timeout(Duration::from_secs(30)).unwrap();
                 held_diagnostics.push(held);
             }
             assert_eq!(

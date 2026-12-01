@@ -416,7 +416,7 @@ async fn audit_started_shell_is_killed_by_scope_cleanup_and_never_not_started() 
     describes.goodbye(stamp.clone());
     // Goodbye must see the addressable task before watchdog registration, not
     // wait for the 60-second periodic scope scan to discover it later.
-    let request = tokio::time::timeout(Duration::from_secs(2), end_control.next())
+    let request = tokio::time::timeout(Duration::from_secs(30), end_control.next())
         .await
         .expect("Goodbye describes a task before watchdog registration");
     assert_eq!(

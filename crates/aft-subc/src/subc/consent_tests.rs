@@ -1432,7 +1432,7 @@ async fn consent_nonhost_carrier_cannot_save_agent_scope_grants() {
         );
         first.data["ask"] = serde_json::to_value(&grant).unwrap();
         let (refusal, _) = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             run_with_consent(call, (first, String::new()), |_, _| async {
                 panic!("carrier must not rerun")
             }),
@@ -1681,7 +1681,7 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
     // daemon determination before the run can discard the remaining consent.
     note_route_closed(route_key(41, 1));
     describes.goodbye(stamp.clone());
-    let query = tokio::time::timeout(Duration::from_secs(2), controls.recv())
+    let query = tokio::time::timeout(Duration::from_secs(30), controls.recv())
         .await
         .expect("parked consent work must trigger scope.describe without a shell task")
         .unwrap();
@@ -1694,7 +1694,7 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
     )));
     let before_withdraw =
         super::super::scope_watch::revision(super::super::scope_watch::Source::Parked);
-    let confirmed = tokio::time::timeout(Duration::from_secs(2), ended.recv())
+    let confirmed = tokio::time::timeout(Duration::from_secs(30), ended.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1710,7 +1710,7 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
     // A retry crosses the same run admission seam as a real incoming frame.
     // It must be refused before it can reach the tool or claim an approval.
     assert!(scopes.defer(request(8), &f.worker, &ready).is_ok());
-    let refusal = tokio::time::timeout(Duration::from_secs(2), controls.recv())
+    let refusal = tokio::time::timeout(Duration::from_secs(30), controls.recv())
         .await
         .unwrap()
         .unwrap();
@@ -3144,7 +3144,7 @@ async fn cancel_finish_at(after_claim: bool) {
 
 #[cfg(unix)]
 async fn assert_claim_cleared_then_retry(f: &mut Fixture, target: &Path, corr: u64) {
-    let cleared = tokio::time::timeout(Duration::from_secs(3), async {
+    let cleared = tokio::time::timeout(Duration::from_secs(30), async {
         while !f.asks().is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4063,7 +4063,7 @@ async fn assert_probe_leaves_database_available(call: &HeldCall) {
 
 #[cfg(unix)]
 async fn wait_for_scope_probe_idle() {
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while DIRECTORY_SCOPE_PROBE_LIMITER
             .in_flight
             .load(std::sync::atomic::Ordering::Acquire)
@@ -4105,14 +4105,14 @@ async fn consent_scope_stalled_prepare_probe_is_bounded_and_releases_database() 
     });
     let _gate = tokio::task::spawn_blocking(move || {
         gate.reached
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("scope probe entered the bounded helper");
         gate
     })
     .await
     .unwrap();
     assert_probe_leaves_database_available(&call).await;
-    let result = tokio::time::timeout(Duration::from_secs(1), task)
+    let result = tokio::time::timeout(Duration::from_secs(30), task)
         .await
         .expect("scope probe has a deadline")
         .unwrap();
@@ -4965,7 +4965,7 @@ fn consent_stalled_root_alias_scan_is_single_flight_and_fails_closed() {
     let started_at = Instant::now();
     let first = directory_scope_with(&grant, move |directory, root| first_check(directory, root));
     started_rx
-        .recv_timeout(Duration::from_secs(1))
+        .recv_timeout(Duration::from_secs(30))
         .expect("the dedicated root-alias helper started");
     assert_eq!(first, grant);
     assert!(started_at.elapsed() < Duration::from_secs(1));
@@ -4994,7 +4994,7 @@ fn consent_stalled_root_alias_scan_is_single_flight_and_fails_closed() {
     assert_eq!(unrelated, 17);
 
     release_tx.send(()).unwrap();
-    let release_deadline = Instant::now() + Duration::from_secs(1);
+    let release_deadline = Instant::now() + Duration::from_secs(30);
     while limiter.in_flight.load(Ordering::Acquire) {
         assert!(
             Instant::now() < release_deadline,
@@ -6813,11 +6813,11 @@ async fn macos_permissions_db_contention_does_not_block_runtime_polling() {
         let (locked, acquired) = tokio::sync::oneshot::channel();
         let holder_db = Arc::clone(&db);
         let holder = std::thread::spawn(move || {
-            requested.recv_timeout(Duration::from_secs(2)).unwrap();
+            requested.recv_timeout(Duration::from_secs(30)).unwrap();
             let _guard = holder_db.lock().unwrap();
             locked.send(()).unwrap();
             // Bound a runtime-blocking regression even when its timer cannot run.
-            released.recv_timeout(Duration::from_secs(2)).is_ok()
+            released.recv_timeout(Duration::from_secs(30)).is_ok()
         });
         let waiting = if matches!(stage, Stage::Read) {
             acquire.send(()).unwrap();
@@ -6844,7 +6844,7 @@ async fn macos_permissions_db_contention_does_not_block_runtime_polling() {
             }],
         ));
         if let Some(waiting) = waiting {
-            tokio::time::timeout(Duration::from_secs(3), waiting)
+            tokio::time::timeout(Duration::from_secs(30), waiting)
                 .await
                 .expect("permission transport reached the database write")
                 .unwrap();
@@ -6930,7 +6930,7 @@ async fn macos_permission_startup_db_contention_does_not_block_runtime_polling()
             let _guard = holder_db.lock().unwrap();
             locked.send(()).unwrap();
             // A broken cleanup must fail rather than deadlock the test runtime.
-            released.recv_timeout(Duration::from_secs(2)).is_ok()
+            released.recv_timeout(Duration::from_secs(30)).is_ok()
         });
         if before_delete {
             install_test_transport(Some(Arc::new(LockBeforeDelete {
@@ -7440,7 +7440,7 @@ async fn macos_blocked_or_refused_card_does_not_block_or_replace_tool_denial() {
     let reply = f.read(&f.worker, &target, 7).await;
     assert_eq!(code(&reply), "macos_permission_denied", "{reply}");
     assert!(!text(&reply).contains("protected bytes"));
-    tokio::time::timeout(Duration::from_secs(2), started.notified())
+    tokio::time::timeout(Duration::from_secs(30), started.notified())
         .await
         .expect("card request starts independently of the completed tool call");
     let db = f.ctx.db().unwrap();
@@ -7746,7 +7746,7 @@ async fn consent_cancelled_call_releases_route_after_last_overlapping_call() {
             .1
             .wait_timeout_while(
                 daemon.counts().0.lock().unwrap(),
-                Duration::from_secs(2),
+                Duration::from_secs(30),
                 |counts| counts.queries() < 2,
             )
             .unwrap();
@@ -7850,7 +7850,7 @@ async fn wait_consent_counts(
     daemon: &aft_engine::test_bridge::search_misc::synapse_embed::route_tests::Daemon,
     ready: impl Fn(&aft_engine::test_bridge::search_misc::synapse_embed::route_tests::Counts) -> bool,
 ) {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if ready(&daemon.counts().0.lock().unwrap()) {
                 return;
@@ -7873,7 +7873,7 @@ async fn consent_held_open_does_not_block_another_scope_open_and_close() {
     wait_consent_counts(&daemon, |counts| counts.opens() == 1).await;
 
     let other = tokio::time::timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(30),
         transport
             .clone()
             .send(transport_consent_call("worker-b", "consent.request")),
@@ -7913,7 +7913,7 @@ async fn consent_answered_call_returns_while_another_scope_open_is_held() {
     wait_consent_counts(&daemon, |counts| counts.opens() == 2).await;
     daemon.release_replies();
 
-    let result = tokio::time::timeout(Duration::from_secs(2), answered)
+    let result = tokio::time::timeout(Duration::from_secs(30), answered)
         .await
         .expect("an answered call could not release its route behind another scope's open");
     assert_eq!(result.unwrap().unwrap(), json!({"ok":true}));

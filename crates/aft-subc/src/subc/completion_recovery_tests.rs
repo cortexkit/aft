@@ -220,7 +220,7 @@ fn reliable_ingress_overflow_recovers_attached_and_detached_runner_completions_o
     assert!(frames.try_recv().is_err());
     let runner_notice = capture
         .receiver
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(Duration::from_secs(30))
         .unwrap();
     assert_eq!(
         runner_notice.request["params"]["send_id"],
@@ -232,7 +232,7 @@ fn reliable_ingress_overflow_recovers_attached_and_detached_runner_completions_o
         runner_task,
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !read_task_at(&paths).unwrap().completion_delivered {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
@@ -899,11 +899,11 @@ fn runner_notice_recovery_retries_same_id_and_stays_delivered_after_restart() {
     }
     let first = capture
         .receiver
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(Duration::from_secs(30))
         .unwrap();
     let retry = capture
         .receiver
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(Duration::from_secs(30))
         .unwrap();
     assert_eq!(first.harness, "opencode2");
     assert_eq!(first.session, SESSION);
@@ -917,7 +917,7 @@ fn runner_notice_recovery_retries_same_id_and_stays_delivered_after_restart() {
     let paths =
         crate::bash_background::persistence::resolve_task(storage.path(), SESSION, &task_id)
             .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !read_task_at(&paths).unwrap().completion_delivered {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));

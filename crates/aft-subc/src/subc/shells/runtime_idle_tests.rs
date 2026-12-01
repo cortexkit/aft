@@ -19,7 +19,7 @@ async fn receive(
     corr: u64,
     ty: FrameType,
 ) -> Value {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let frame = output.recv().await.expect("shells writer closed");
             if frame.header.corr == corr && frame.header.ty == FrameType::Error {

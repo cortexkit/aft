@@ -1,0 +1,11 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs",
+    "crates/aft-tools/src/commands/semantic_search/rerank/tests.rs"
+  ],
+  "note": "Only test watchdogs change under the ranking fence. Production search results must remain byte-identical to the reference."
+}

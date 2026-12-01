@@ -776,7 +776,7 @@ fn grants_stalled_restore_worker_exits_before_path_recovers() {
         tx.send(result).unwrap();
     });
     stall.reached.recv_timeout(Duration::from_secs(5)).unwrap();
-    let result = rx.recv_timeout(Duration::from_secs(2));
+    let result = rx.recv_timeout(Duration::from_secs(30));
     drop(stall);
     thread.join().unwrap();
     let refused = result

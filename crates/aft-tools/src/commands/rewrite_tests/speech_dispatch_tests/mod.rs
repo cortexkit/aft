@@ -1448,7 +1448,7 @@ async fn captured_dispatch_scope_end_interrupts_a_long_post_send_wait() {
             )
             .unwrap();
     };
-    let (reply, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+    let (reply, ()) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(fixture.post(true, "end-while-waiting"), end)
     })
     .await

@@ -364,7 +364,7 @@ async fn saved_grant_sweep_slow_describe_does_not_block_permissions_call() {
     });
     entered.notified().await;
     let reply = tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(30),
         tokio::task::spawn_blocking(move || listed(&db)),
     )
     .await

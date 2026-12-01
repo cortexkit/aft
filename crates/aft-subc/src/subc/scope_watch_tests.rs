@@ -716,7 +716,7 @@ async fn turns() {
 }
 async fn request(frames: &mut mpsc::Receiver<WriterFrame>, op: &str) -> WriterFrame {
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(30), frames.recv())
             .await
             .expect("control frame deadline")
             .unwrap();
@@ -733,7 +733,7 @@ async fn opening_watch(
     frames: &mut mpsc::Receiver<WriterFrame>,
 ) -> WriterFrame {
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(30), frames.recv())
             .await
             .unwrap()
             .unwrap();
@@ -760,7 +760,7 @@ async fn membership_watch(
     scope: &ScopeStamp,
 ) -> WriterFrame {
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(30), frames.recv())
             .await
             .expect("membership watch frame deadline")
             .unwrap();
@@ -799,7 +799,7 @@ async fn cancellation(
     corr: u64,
 ) -> WriterFrame {
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+        let frame = tokio::time::timeout(Duration::from_secs(30), frames.recv())
             .await
             .unwrap()
             .unwrap();

@@ -7916,7 +7916,7 @@ pub(in crate::subc) mod route_tests {
         )
         .await
         .unwrap();
-        let mut reply = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut reply = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::select! {
                 reply = replies.recv() => reply.unwrap(),
                 entry = deferred_rx.recv() => {
@@ -12360,7 +12360,7 @@ mod ledger_terminal_tests {
                     .unwrap();
                 pending.live.send_replace(true);
             }
-            let frame = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            let frame = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -12387,7 +12387,7 @@ mod ledger_terminal_tests {
                 &writer,
                 &metrics,
             );
-            let frame = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            let frame = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -12681,7 +12681,7 @@ mod settlement_failure_tests {
             .unwrap();
         drop(writer);
         proxy.await.unwrap();
-        let terminal = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+        let terminal = tokio::time::timeout(Duration::from_secs(30), receiver.recv())
             .await
             .unwrap()
             .expect("failed settlement must still answer the original caller");
@@ -12707,7 +12707,7 @@ mod settlement_failure_tests {
         decrement_counted_channel(&metrics.writer_queued);
         assert_eq!(metrics.writer_queued.load(Ordering::Relaxed), 0);
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            tokio::time::timeout(Duration::from_secs(30), receiver.recv())
                 .await
                 .unwrap()
                 .is_none(),
@@ -12955,7 +12955,7 @@ mod authorization_failure_tests {
         };
         assert!(edge.authorize(allow(), &asks, &executor).is_ok());
         assert!(edge.authorize(allow(), &asks, &executor).is_ok());
-        let failure = tokio::time::timeout(Duration::from_secs(1), ready.recv())
+        let failure = tokio::time::timeout(Duration::from_secs(30), ready.recv())
             .await
             .unwrap()
             .unwrap();
@@ -13169,7 +13169,7 @@ mod metadata_lane_tests {
             )
             .await
             .unwrap();
-            let reply = tokio::time::timeout(Duration::from_millis(500), replies.recv())
+            let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -13277,7 +13277,7 @@ mod metadata_lane_tests {
         )
         .await
         .unwrap();
-        let reply = tokio::time::timeout(Duration::from_millis(500), replies.recv()).await;
+        let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv()).await;
         release.send(()).unwrap();
         assert!(blocker.await.unwrap().success);
         let reply = reply

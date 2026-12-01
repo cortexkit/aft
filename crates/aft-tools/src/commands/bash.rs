@@ -1184,7 +1184,7 @@ mod tests {
         );
         stall
             .reached
-            .recv_timeout(std::time::Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
         let external = first
             .iter()

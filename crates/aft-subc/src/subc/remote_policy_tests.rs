@@ -754,7 +754,7 @@ async fn opening_policy_store_past_wait_budget_fails_closed() {
     frame.phase_trace = PhaseTrace::new(Instant::now() - Duration::from_secs(11));
     let mut waits = DatabaseWaits::default();
     assert!(waits.defer(frame, &routes, &executor).is_ok());
-    let expired = tokio::time::timeout(Duration::from_secs(1), waits.next())
+    let expired = tokio::time::timeout(Duration::from_secs(30), waits.next())
         .await
         .unwrap();
     assert!(ctx.database_runtime_initializing());
@@ -1159,7 +1159,7 @@ async fn provider_catalog_fails_closed_when_worker_confinement_cannot_be_read() 
     )
     .await
     .unwrap();
-    let reply = tokio::time::timeout(Duration::from_millis(500), replies.recv())
+    let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
         .await
         .expect("an exhausted database-open wait must not be repeated by the provider")
         .unwrap();

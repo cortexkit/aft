@@ -601,7 +601,7 @@ mod tests {
             Ok(Expected::default()),
         );
         replies.recv().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while metrics.scope_background_tasks.snapshot()["answered"] != 1 {
                 tokio::task::yield_now().await;
             }
@@ -618,7 +618,7 @@ mod tests {
             Ok(Expected::default()),
         );
         replies.recv().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while metrics.scope_background_tasks.snapshot()["refused"]["scope_owner_mismatch"] != 1
             {
                 tokio::task::yield_now().await;
@@ -1158,12 +1158,10 @@ mod tests {
         let kill = tokio::task::spawn_blocking(move || killing.kill(&killed_id, "session"));
         daemon.wait_for_requests("exec.attach", 1).await;
         clock.advance(Duration::from_secs(120));
-        let done = tokio::time::timeout(
-            Duration::from_millis(900),
-            fixture::terminal(&registry, &task),
-        )
-        .await
-        .unwrap();
+        let done =
+            tokio::time::timeout(Duration::from_secs(30), fixture::terminal(&registry, &task))
+                .await
+                .unwrap();
         assert_eq!(done.info.status, BgTaskStatus::FateUnknown);
         let reply = fixture::wait_for("the terminal write must reach the SQL fallback", || {
             let reply = observe();

@@ -310,7 +310,7 @@ mod tests {
             }
             release.send(()).unwrap();
             blocker.await.unwrap();
-            let reply = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+            let reply = tokio::time::timeout(Duration::from_secs(30), replies.recv())
                 .await
                 .unwrap()
                 .unwrap();

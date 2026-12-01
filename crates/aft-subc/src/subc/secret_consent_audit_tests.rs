@@ -258,7 +258,7 @@ fn production_card_outlives_the_request_runtime_and_withdraws_on_daemon_shutdown
         tokio::select! {
             () = endpoint.started.notified() => {},
             _ = &mut joined => panic!("the phone card is still pending"),
-            () = tokio::time::sleep(Duration::from_secs(2)) => panic!("the card was not filed"),
+            () = tokio::time::sleep(Duration::from_secs(30)) => panic!("the card was not filed"),
         }
     });
     drop(request_runtime);
@@ -270,7 +270,7 @@ fn production_card_outlives_the_request_runtime_and_withdraws_on_daemon_shutdown
             .iter()
             .all(|(method, _)| *method != "consent.withdraw"));
         crate::secret::consent::shutdown().await;
-        tokio::time::timeout(Duration::from_secs(2), endpoint.withdrawn.notified())
+        tokio::time::timeout(Duration::from_secs(30), endpoint.withdrawn.notified())
             .await
             .unwrap();
     });

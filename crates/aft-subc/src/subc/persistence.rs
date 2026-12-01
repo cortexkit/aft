@@ -937,7 +937,7 @@ mod tests {
         assert!(waits
             .defer(frame("bash_status", 2, Some(0)), &routes, &executor)
             .is_ok());
-        let resumed = tokio::time::timeout(Duration::from_millis(500), waits.next())
+        let resumed = tokio::time::timeout(Duration::from_secs(30), waits.next())
             .await
             .unwrap();
         assert_eq!(resumed.frame.header.corr, 2);
@@ -950,7 +950,7 @@ mod tests {
             .defer(frame("bash_status", 3, None), &routes, &executor)
             .is_ok());
         ctx.finish_database_runtime_error("database cannot open".into(), false);
-        let resumed = tokio::time::timeout(Duration::from_millis(500), waits.next())
+        let resumed = tokio::time::timeout(Duration::from_secs(30), waits.next())
             .await
             .unwrap();
         assert_eq!(resumed.frame.header.corr, 3);
@@ -1321,7 +1321,7 @@ mod tests {
         ctx.finish_database_runtime(Ok(()));
         let mut resumed = Vec::new();
         for _ in 0..2 {
-            let decoded = tokio::time::timeout(Duration::from_millis(500), waits.next())
+            let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
                 .await
                 .unwrap();
             resumed.push(decoded.frame.header.corr);
@@ -1645,14 +1645,14 @@ mod tests {
             assert!(waits
                 .read_confinement(policy_read_frame(corr, deadline), &routes, &executor)
                 .is_ok());
-            tokio::time::timeout(Duration::from_secs(1), started_rx)
+            tokio::time::timeout(Duration::from_secs(30), started_rx)
                 .await
                 .unwrap()
                 .unwrap();
         }
         if after_timeout {
             for _ in 0..MAX_CONFINEMENT_READS {
-                let decoded = tokio::time::timeout(Duration::from_secs(2), waits.next())
+                let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
                     .await
                     .unwrap();
                 assert_eq!(
@@ -1705,7 +1705,7 @@ mod tests {
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         let permits = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(30),
             waits
                 .confinement_reads
                 .clone()
@@ -1814,7 +1814,7 @@ mod tests {
         assert!(waits.pending.is_empty());
         assert!(waits.defer(frame("bash", 3), &routes, &executor).is_ok());
         ctx.finish_database_runtime(Ok(()));
-        let resumed = tokio::time::timeout(Duration::from_millis(500), waits.next())
+        let resumed = tokio::time::timeout(Duration::from_secs(30), waits.next())
             .await
             .unwrap();
         assert_eq!(

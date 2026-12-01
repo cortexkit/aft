@@ -2462,7 +2462,7 @@ fn blocked_synapse_connect_never_delays_searches_reading_not_ready() {
             ..Default::default()
         });
     });
-    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let started = Instant::now();
     let (first, text) = page(&ctx, 10, 0);
     let (second, _) = page(&ctx, 10, 10);

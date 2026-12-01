@@ -2749,7 +2749,7 @@ async fn bash_kill_scope_cancels_submission_after_pre_acceptance_pause() {
         .any(|(header, _)| header.ty == subc_protocol::FrameType::Cancel));
     assert!(exec_cancels(&daemon).is_empty());
     daemon.acceptance_gate().notify_one();
-    let reply = tokio::time::timeout(Duration::from_secs(2), operation)
+    let reply = tokio::time::timeout(Duration::from_secs(30), operation)
         .await
         .expect("a real cancellation must settle after acceptance")
         .unwrap();

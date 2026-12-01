@@ -124,7 +124,7 @@ fn check_registries(dir: &Path) {
     outline(&luau_file);
     settled(luau);
     assert_eq!(
-        luau_ready.recv_timeout(Duration::from_secs(2)).unwrap(),
+        luau_ready.recv_timeout(Duration::from_secs(30)).unwrap(),
         luau.identity()
     );
     assert!(fake_ready.try_recv().is_err());

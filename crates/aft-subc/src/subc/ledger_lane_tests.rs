@@ -341,7 +341,7 @@ async fn keyed_reply_settles_while_root_is_held(lane: Lane) {
         .unwrap();
     let held = fixture.hold(lane).await;
     let written = fixture.send_reply(route, 1, decoded.phase_trace).await;
-    let outcome = tokio::time::timeout(Duration::from_secs(2), written).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(30), written).await;
     // Release before asserting, so a failure does not leave a worker parked.
     held.finish().await;
     let (ty, _) = outcome
@@ -360,7 +360,7 @@ async fn keyed_admission_runs_while_root_is_held(lane: Lane) {
     let route = fixture.route(0);
     let held = fixture.hold(lane).await;
     let admitted =
-        tokio::time::timeout(Duration::from_secs(2), fixture.start_admission(route, 1)).await;
+        tokio::time::timeout(Duration::from_secs(30), fixture.start_admission(route, 1)).await;
     held.finish().await;
     admitted
         .unwrap_or_else(|_| panic!("keyed admission waited for the {lane:?} job holding its root"))

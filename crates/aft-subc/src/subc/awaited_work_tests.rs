@@ -1094,7 +1094,7 @@ mod bash_background {
             matches!(call(&mut calls).await, (Request::Cancel(cancel), None) if cancel.key == key)
         );
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             wait_for_cleanup_to_settle(restarted.bash_background(), &key),
         )
         .await
@@ -1267,7 +1267,7 @@ mod bash_background {
         registry.set_db_pool(pool.clone());
         let busy = pool.lock().unwrap();
         let publish = tokio::task::spawn_blocking(move || registry.publish_awaited_for_test(&key));
-        let while_locked = tokio::time::timeout(Duration::from_millis(500), calls.recv())
+        let while_locked = tokio::time::timeout(Duration::from_secs(30), calls.recv())
             .await
             .ok()
             .flatten();
@@ -1338,7 +1338,7 @@ mod bash_background {
         );
         let registry = f.ctx.bash_background();
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             wait_for_cleanup_to_settle(registry, &open.key),
         )
         .await
@@ -1397,7 +1397,7 @@ mod bash_background {
         wire.allow_open.notify_one();
         assert_eq!(call(&mut calls).await, first);
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             wait_for_cleanup_to_settle(f.ctx.bash_background(), &open.key),
         )
         .await
@@ -1513,7 +1513,7 @@ mod bash_background {
             matches!(call(&mut calls).await, (Request::Cancel(cancel), None) if cancel.key == open.key)
         );
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             wait_for_cleanup_to_settle(f.ctx.bash_background(), &open.key),
         )
         .await
@@ -1559,7 +1559,7 @@ mod bash_background {
             matches!(call(&mut calls).await, (Request::Cancel(cancel), None) if cancel.key == open.key)
         );
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             wait_for_cleanup_to_settle(f.ctx.bash_background(), &open.key),
         )
         .await

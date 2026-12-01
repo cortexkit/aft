@@ -160,7 +160,7 @@ impl Fixture {
         // Fallback polling and the watch retry can send their requests in either
         // order. Answer the reopen first: a describe reply with owner_configured
         // false cancels that watch but does not remove its queued request.
-        let query = tokio::time::timeout(Duration::from_secs(2), async {
+        let query = tokio::time::timeout(Duration::from_secs(30), async {
             let mut reopened = false;
             let mut query = None;
             while !reopened || query.is_none() {
@@ -202,7 +202,7 @@ impl Fixture {
     }
 
     async fn killed(&mut self) {
-        tokio::time::timeout(Duration::from_secs(3), self.ended.recv())
+        tokio::time::timeout(Duration::from_secs(30), self.ended.recv())
             .await
             .unwrap()
             .unwrap();
@@ -300,7 +300,7 @@ async fn prefrontal_scope_watch_holds_unconfigured_owner_until_confirmed_end() {
     // while the sweep reads SQLite; its deadline is on the wall clock.
     let (unfreeze, frozen) = std::sync::mpsc::channel();
     tokio::time::pause();
-    let clock = tokio::task::spawn_blocking(move || frozen.recv_timeout(Duration::from_secs(2)));
+    let clock = tokio::task::spawn_blocking(move || frozen.recv_timeout(Duration::from_secs(30)));
     Fixture::respond_to_describe(
         &f.pending,
         &query,

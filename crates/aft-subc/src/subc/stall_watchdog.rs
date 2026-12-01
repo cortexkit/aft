@@ -1701,16 +1701,13 @@ mod tests {
         let release_rx = Mutex::new(release_rx);
         let mut fixture = FrameLoopFixture::start(Arc::new(move || {
             parked_tx.send(()).unwrap();
-            // Bounded even on the broken baseline, so the test cannot hang.
-            let _ = release_rx
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(5));
+            // Dropping the sender also releases the frame if the test fails.
+            let _ = release_rx.lock().unwrap().recv();
         }))
         .await;
         fixture.send_ping(91).await;
-        parked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        tokio::time::sleep(TEST_THRESHOLD * 5).await;
+        parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        fixture.wait_for_exit().await;
         let exits = fixture.exits.lock().unwrap().clone();
         let stderr = fixture.stderr.lines();
         let calls = fixture

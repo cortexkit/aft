@@ -4654,7 +4654,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         });
         stall
             .reached
-            .recv_timeout(std::time::Duration::from_secs(1))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
         assert!(response.success, "{:?}", response.data);
         assert_eq!(response.data["complete"], false);

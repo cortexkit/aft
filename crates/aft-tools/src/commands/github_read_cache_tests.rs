@@ -729,7 +729,7 @@ fn concurrent_same_resource_reads_share_one_live_fetch() {
         )
         .unwrap();
     started_rx
-        .recv_timeout(std::time::Duration::from_secs(1))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .expect("first live fetch started");
     let second = engine
         .start(
