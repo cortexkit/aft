@@ -201,7 +201,17 @@ pub struct Service {
     notified: Mutex<HashSet<ScopeKey>>,
 }
 
-static SERVICES: OnceLock<Mutex<HashMap<PathBuf, Arc<Service>>>> = OnceLock::new();
+mod startup;
+#[doc(hidden)]
+pub use startup::{OpenedStartup, StartupOwner};
+
+#[derive(Default)]
+struct Registry {
+    services: HashMap<PathBuf, Arc<Service>>,
+    starts: HashMap<PathBuf, std::sync::Weak<StartupOwner>>,
+}
+
+static SERVICES: OnceLock<Mutex<Registry>> = OnceLock::new();
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use lifecycle::RuntimeGuard;
@@ -250,6 +260,7 @@ pub(crate) fn lookup(root: &Path) -> Option<Arc<Service>> {
         .get()?
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+        .services
         .get(&key(root))
         .cloned()
 }
@@ -274,48 +285,44 @@ pub fn start_with_task_decoder(
     describe_supported: bool,
     decoder: Option<ColdTaskDecoder>,
 ) -> Arc<Service> {
-    start_managed(
-        root,
-        relay,
-        describe,
-        generation,
-        describe_supported,
+    let root = key(root);
+    let mut schema = startup::open_schema(&root);
+    register_managed(
+        &root,
+        &mut schema,
+        Runtime::new(relay, describe, generation, describe_supported),
         decoder,
         None,
-    )
-}
-
-#[doc(hidden)]
-pub fn start_with_end_notice(
-    root: &Path,
-    relay: &Arc<GhRelay>,
-    describe: Describe,
-    generation: String,
-    describe_supported: bool,
-    notice: EndNotice,
-) -> Arc<Service> {
-    start_managed(
-        root,
-        relay,
-        describe,
-        generation,
-        describe_supported,
         None,
-        Some(notice),
     )
+    .expect("startup without a connection owner is not fenced")
 }
 
-fn start_managed(
+impl Runtime {
+    fn new(
+        relay: &Arc<GhRelay>,
+        describe: Describe,
+        generation: String,
+        describe_supported: bool,
+    ) -> Self {
+        Self {
+            handle: tokio::runtime::Handle::current(),
+            relay: Arc::downgrade(relay),
+            describe,
+            generation,
+            describe_supported,
+        }
+    }
+}
+
+fn register_managed(
     root: &Path,
-    relay: &Arc<GhRelay>,
-    describe: Describe,
-    generation: String,
-    describe_supported: bool,
+    schema: &mut Option<crate::db::TrackedConnection>,
+    runtime: Runtime,
     decoder: Option<ColdTaskDecoder>,
     notice: Option<EndNotice>,
-) -> Arc<Service> {
-    let root = key(root);
-    let schema = crate::db::open(&root.join("aft.db"));
+    owner: Option<&Arc<StartupOwner>>,
+) -> Option<Arc<Service>> {
     let mut services = SERVICES
         .get_or_init(Default::default)
         .lock()
@@ -323,7 +330,8 @@ fn start_managed(
     // A live or retired runtime is never reconfigured into its successor.
     // Keeping separate service identities fences late callbacks from the old run.
     let service = services
-        .get(&root)
+        .services
+        .get(root)
         .filter(|service| {
             !service
                 .lifecycle
@@ -332,13 +340,19 @@ fn start_managed(
                 .managed
         })
         .cloned()
-        .unwrap_or_else(|| new_service(root.clone()));
+        .unwrap_or_else(|| new_service(root.to_path_buf()));
+    if let Some(owner) = owner {
+        owner.publish(&mut services, root, &service)?;
+    } else {
+        services
+            .services
+            .insert(root.to_path_buf(), service.clone());
+    }
     if let Some(decoder) = decoder {
         let _ = service.cold_task_decoder.set(decoder);
     }
-    match schema {
-        Ok(conn) => service.store.keep_schema_connection(conn),
-        Err(error) => log::warn!("speech authority initialization unavailable: {error}"),
+    if let Some(conn) = schema.take() {
+        service.store.keep_schema_connection(conn);
     }
     {
         let mut state = service
@@ -348,17 +362,10 @@ fn start_managed(
         state.managed = true;
         state.accepting = true;
     }
-    services.insert(root.clone(), service.clone());
     *service
         .runtime
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(Runtime {
-        handle: tokio::runtime::Handle::current(),
-        relay: Arc::downgrade(relay),
-        describe,
-        generation,
-        describe_supported,
-    });
+        .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
     service
         .cache
         .lock()
@@ -378,8 +385,8 @@ fn start_managed(
         service.set_end_notice(notice);
     }
     service.try_serve();
-    super::start_view::queue_sweep(&root);
-    service
+    super::start_view::queue_sweep(root);
+    Some(service)
 }
 
 impl Service {
@@ -1050,6 +1057,7 @@ pub(crate) fn record_service(root: &Path) -> Arc<Service> {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+        .services
         .entry(root.clone())
         .or_insert_with(|| new_service(root))
         .clone()
@@ -1144,6 +1152,7 @@ pub fn revocation_pending(session: &str, task: &str) -> bool {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+        .services
         .values()
         .any(|service| service.identity_pending(session, task))
 }

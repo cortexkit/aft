@@ -50,6 +50,7 @@ const AGENT_BINDINGS_READ_OPERATION: &str = "bindings.read_for_agent";
 const READ_BULK_OPERATION: &str = "github.read.bulk";
 const READ_BULK_CAPABILITY: &str = "plexus:github.read.bulk/v1";
 const RELAY_CALL_TIMEOUT: Duration = Duration::from_secs(20);
+const SPEECH_PROBE_WINDOW: Duration = Duration::from_millis(9_750);
 // Plexus admits writes for a 120 s receipt claim lease. A write begun just
 // before that lease expires can use its full 30 s vendor HTTP timeout, so
 // allow 120 + 30 + 10 s of margin, starting at send rather than preflight.
@@ -240,6 +241,7 @@ pub struct RouteScopes {
     )>,
     pub speech: Option<Arc<crate::gh_shim_speech::service::Service>>,
     pub speech_starting: bool,
+    pub speech_startup_store: Option<std::path::PathBuf>,
 }
 
 impl RouteScopes {
@@ -457,21 +459,11 @@ async fn relay_inner<T: RelayTransport>(
         let cold_operation = call.operation == BOT_REQUEST_OPERATION
             || (call.operation == BINDINGS_READ_OPERATION
                 && params.get("purpose").and_then(Value::as_str) == Some("speech"));
-        if call.route_scopes.speech_starting
-            && cold_operation
-            && (memory_ticket.is_none()
-                || (call.operation == BOT_REQUEST_OPERATION && durable_background))
-        {
-            break 'reply RelayReply::task_refused(crate::gh_shim_speech::Refusal::new(
-                crate::gh_shim_speech::Code::AuthorityUnavailable,
-                "serving_lock_unavailable",
-            ));
-        }
         if call.operation == BOT_REQUEST_OPERATION
             && (memory_ticket.is_none() || durable_background)
+            && (call.route_scopes.speech.is_some() || call.route_scopes.speech_starting)
         {
-            if let (Some(service), Some(digest), Some(nonce), Some(request)) = (
-                call.route_scopes.speech.as_ref(),
+            if let (Some(digest), Some(nonce), Some(request)) = (
                 crate::gh_shim_ticket::speech_digest(ticket),
                 params
                     .get("request_nonce")
@@ -483,12 +475,43 @@ async fn relay_inner<T: RelayTransport>(
                     "aft-gh-bound-request-v1",
                     &serde_json::to_vec(request).expect("a JSON value serializes"),
                 );
-                match service.store.legacy_replay_for_digest(&digest, nonce, &payload) {
-                    Ok(true) => break 'reply RelayReply::refused("outcome_unknown", "plexus", "this GitHub write was already queued and its outcome cannot be confirmed; do not repeat it with a new request key"),
-                    Ok(false) => {},
-                    Err(_) => break 'reply RelayReply::refused("outcome_unknown", "plexus", "AFT could not check this GitHub write's prior dispatch state; do not repeat it with a new request key"),
+                let queued = if let Some(service) = call.route_scopes.speech.as_ref() {
+                    service
+                        .store
+                        .legacy_replay_for_digest(&digest, nonce, &payload)
+                        .ok()
+                } else if let Some(path) = call.route_scopes.speech_startup_store.clone() {
+                    let nonce = nonce.to_owned();
+                    tokio::time::timeout(
+                        SPEECH_PROBE_WINDOW,
+                        tokio::task::spawn_blocking(move || {
+                            crate::gh_shim_speech::store::Store::new(path)
+                                .legacy_replay_for_digest(&digest, &nonce, &payload)
+                        }),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(Result::ok)
+                } else {
+                    None
+                };
+                match queued {
+                    Some(true) => break 'reply RelayReply::refused("outcome_unknown", "plexus", "this GitHub write was already queued and its outcome cannot be confirmed; do not repeat it with a new request key"),
+                    Some(false) => {},
+                    None => break 'reply RelayReply::refused("outcome_unknown", "plexus", "AFT could not check this GitHub write's prior dispatch state; do not repeat it with a new request key"),
                 }
             }
+        }
+        if call.route_scopes.speech_starting
+            && cold_operation
+            && (memory_ticket.is_none()
+                || (call.operation == BOT_REQUEST_OPERATION && durable_background))
+        {
+            break 'reply RelayReply::task_refused(crate::gh_shim_speech::Refusal::new(
+                crate::gh_shim_speech::Code::AuthorityUnavailable,
+                "serving_lock_unavailable",
+            ));
         }
         // Keep a previously queued write outcome-unknown before admitting a
         // retry. A stored ticket digest alone never authorizes a write.
@@ -1246,7 +1269,7 @@ async fn post_captured_inner(
 ) -> Result<RelayReply, crate::gh_shim_speech::Refusal> {
     use crate::gh_shim_speech::partner;
     use crate::gh_shim_speech::{Code, Refusal, ScopeRole};
-    let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(9_750);
+    let probe_deadline = tokio::time::Instant::now() + SPEECH_PROBE_WINDOW;
     let mut retry = PreSendRetry::new(probe_deadline);
     let invalid = |check| {
         crate::gh_shim_speech::snapshot_invalid(

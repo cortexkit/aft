@@ -5205,7 +5205,7 @@ where
             event = remote_calls.next() => remote_calls.advance(event, &root_channels, &routes),
             Some(query) = worker_read_scopes.recv() => {
                 dispatch_path_metrics.mark_frame_loop_step("gh_relay_route_scopes", "", 0);
-                let scopes = gh_shim_session::route_scopes(&routes, &speech);
+                let scopes = gh_shim_session::route_scopes(&routes, &speech, storage_dir);
                 let _ = query.reply.send(scopes.for_session(&query.session).cloned());
             }
             _ = shutdown.notified() => {
@@ -5678,7 +5678,7 @@ where
                                 &gh_relay,
                                 &dispatch_path_metrics,
                                 true,
-                                gh_shim_session::route_scopes(&routes, &speech),
+                                gh_shim_session::route_scopes(&routes, &speech, storage_dir),
                                 &gh_relay_requests,
                                 module_drain.is_active(),
                             );
@@ -5886,8 +5886,9 @@ where
                                 let until = drain::draining_window_end(deadline_ms);
                                 // Opening the window is what detaches foreground
                                 // bash waits: each checks it on its next poll.
-                                 scope_describe_task.abort();
-                                  module_drain.begin(until);
+                                  scope_describe_task.abort();
+                                  speech_runtime.handoff_startup();
+                                   module_drain.begin(until);
                                   root_quiesce::settle_goodbye_quiesces(tokio::time::Instant::now(), true, &mut live_roots, &pending_binds, &mut root_channels, &executor);
                                  gh_relay_requests.drain();
                                 drain_progress = Some(drain::DrainProgress {
@@ -6412,16 +6413,7 @@ where
     if let Some(worker) = bus_worker {
         worker.shutdown();
     }
-    // The flip retries until accepted; the connection ending is what stops it.
-    scope_describe_task.abort();
-    // Cancellation is not a join guarantee. If the monitor does not stop in
-    // 100 ms, keep the locks: it may still publish scope-end revocations.
-    if tokio::time::timeout(Duration::from_millis(100), &mut scope_describe_task)
-        .await
-        .is_err()
-    {
-        speech_runtime.retain_until_process_exit();
-    }
+    speech_runtime.stop_monitor(&mut scope_describe_task).await;
     shell_detaches.finish(&ledger_edge, &executor).await;
     if let Some(task) = settings_worker {
         task.abort();

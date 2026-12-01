@@ -173,7 +173,8 @@ impl Service {
         drop(state);
         drop(lease);
         if let Some(services) = SERVICES.get() {
-            let mut services = services.lock().unwrap_or_else(|error| error.into_inner());
+            let mut registry = services.lock().unwrap_or_else(|error| error.into_inner());
+            let services = &mut registry.services;
             if services
                 .get(&self.root)
                 .is_some_and(|service| std::ptr::eq(service.as_ref(), self))

@@ -636,8 +636,14 @@ impl Store {
     }
 
     pub(crate) fn record_end(&self, proof: &ValidatedEnd) -> Result<(), Refusal> {
+        Self::record_end_on(&mut *self.connect()?, proof)
+    }
+
+    pub(crate) fn record_end_on(
+        conn: &mut rusqlite::Connection,
+        proof: &ValidatedEnd,
+    ) -> Result<(), Refusal> {
         let key = proof.key();
-        let mut conn = self.connect()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;

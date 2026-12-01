@@ -61,8 +61,12 @@ fn fabricated_ticket_with_a_typed_head_session_is_refused_before_any_call() {
 fn cold_speech_requests_can_retry_while_the_speech_service_starts() {
     let transport = FakeTransport::scoped();
     let ticket = "0123456789abcdef0123456789abcdef";
+    let storage = tempfile::tempdir().unwrap();
+    let path = storage.path().join("aft.db");
+    drop(crate::db::open(&path).unwrap());
     let routes = RouteScopes {
         speech_starting: true,
+        speech_startup_store: Some(path),
         ..Default::default()
     };
     for (op, params) in [

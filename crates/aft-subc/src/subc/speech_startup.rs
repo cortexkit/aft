@@ -6,6 +6,9 @@ use tokio::{runtime::Handle, sync::Notify};
 use super::readiness;
 use crate::{gh_shim_relay::GhRelay, gh_shim_speech::service};
 
+mod ends;
+pub(super) use ends::EndAdmission;
+
 enum State {
     Starting,
     Ready(Arc<service::Service>, Option<service::RuntimeGuard>),
@@ -16,6 +19,8 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     updated: Notify,
+    ends: Mutex<ends::Queue>,
+    owner: Arc<service::StartupOwner>,
 }
 
 impl Shared {
@@ -24,6 +29,8 @@ impl Shared {
             state: Mutex::new(state),
             changed: Condvar::new(),
             updated: Notify::new(),
+            ends: Mutex::default(),
+            owner: service::StartupOwner::new(),
         }
     }
 
@@ -127,6 +134,8 @@ impl Startup {
     }
 
     pub(super) fn retire(&self) {
+        self.handoff_startup();
+        self.shared.owner.retire();
         let previous = std::mem::replace(&mut *self.shared.state.lock(), State::Unavailable);
         self.shared.notify();
         if let State::Ready(_, Some(guard)) = previous {
@@ -181,16 +190,17 @@ impl Startup {
             .name("aft-speech-startup".into())
             .spawn(move || {
                 let _completion = CompleteOnExit(&shared);
-                if !matches!(*shared.state.lock(), State::Starting) {
-                    return;
-                }
-                #[cfg(test)]
-                if let Some(before_open) = before_open {
-                    before_open();
-                }
                 let _entered = runtime.enter();
-                let service = service::start_with_end_notice(
-                    &storage_dir,
+                let mut opened =
+                    service::OpenedStartup::open(&storage_dir, shared.owner.clone(), move || {
+                        #[cfg(test)]
+                        if let Some(before_open) = before_open {
+                            before_open();
+                        }
+                    });
+                let store_opened = opened.store_opened();
+                let service = service::start_opened(
+                    &mut opened,
                     &relay,
                     Arc::new(move |scope| {
                         let control = speech_control.upgrade();
@@ -208,8 +218,7 @@ impl Startup {
                     describe_supported,
                     end_notice,
                 );
-                let guard = service.runtime_guard();
-                shared.settle_start(State::Ready(service, Some(guard)));
+                shared.finish_ends(&mut opened, service, store_opened);
             }) {
             Ok(worker) => Some(worker),
             Err(error) => {
@@ -226,6 +235,7 @@ struct CompleteOnExit<'a>(&'a Shared);
 impl Drop for CompleteOnExit<'_> {
     fn drop(&mut self) {
         self.0.settle_start(State::Unavailable);
+        self.0.drop_unsettled_ends();
     }
 }
 
@@ -272,6 +282,18 @@ mod tests {
         std::sync::mpsc::Sender<()>,
         std::thread::JoinHandle<()>,
     ) {
+        blocked_start_with_notice(storage, Arc::new(|_| {})).await
+    }
+
+    async fn blocked_start_with_notice(
+        storage: &Path,
+        notify: service::EndNotice,
+    ) -> (
+        Startup,
+        Readiness,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
         let (writer, _frames) = mpsc::channel(8);
         let control = Arc::new(readiness::DaemonControl::new(
             writer,
@@ -291,7 +313,7 @@ mod tests {
                 storage,
                 &relay,
                 &control,
-                Arc::new(|_| {}),
+                notify,
                 Some(Box::new(move || {
                     at_open.send(()).unwrap();
                     let _ = stay_blocked.recv();
@@ -434,5 +456,112 @@ mod tests {
             speech_for_ticket(after.value().unwrap()).is_some(),
             "late startup removed the live connection's launch capture"
         );
+    }
+
+    fn queue_end(
+        ready: &Readiness,
+        name: &str,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), crate::gh_shim_speech::Refusal>> {
+        use crate::gh_shim_speech::{
+            scope::{validate_scope_identity, Answer},
+            ScopeRole,
+        };
+        use subc_protocol::control::ModuleControlResponseToModule;
+        let stamp = ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "prefrontal".into(),
+            },
+            name,
+            1,
+            ScopeKind::Head,
+        );
+        let reply = ModuleControlResponseToModule::ScopeDescribe {
+            status: subc_protocol::scope::ScopeStatus::Ended,
+            scope_epoch: Some(stamp.scope_epoch),
+            daemon_incarnation: "fixture-daemon".into(),
+            owner_synced: true,
+            owner_configured: true,
+            scope: None,
+        };
+        let Answer::Ended(proof) = validate_scope_identity(
+            &stamp,
+            ScopeRole::Authority,
+            &reply,
+            ready.generation(),
+            ready.generation(),
+            0,
+        )
+        .unwrap() else {
+            panic!("expected a definitive scope end");
+        };
+        let EndAdmission::Queued(outcome) = ready.enqueue_end(stamp, proof) else {
+            panic!("startup was still behind the database latch");
+        };
+        outcome
+    }
+
+    #[tokio::test]
+    async fn startup_persists_queued_scope_ends_in_order_off_the_frame_runtime() {
+        let storage = tempfile::tempdir().unwrap();
+        let (notice, mut notices) = mpsc::unbounded_channel();
+        let (_startup, ready, release, worker) = blocked_start_with_notice(
+            storage.path(),
+            Arc::new(move |stamp| {
+                let _ = notice.send((stamp.scope_ref, std::thread::current().id()));
+            }),
+        )
+        .await;
+        let first = queue_end(&ready, "first-end");
+        let second = queue_end(&ready, "second-end");
+        assert!(notices.try_recv().is_err());
+        let worker_thread = worker.thread().id();
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            first.await.unwrap().unwrap();
+            second.await.unwrap().unwrap();
+            assert!(ready.service().await.is_some());
+            assert_eq!(
+                notices.try_recv().unwrap(),
+                ("first-end".into(), worker_thread)
+            );
+            assert_eq!(
+                notices.try_recv().unwrap(),
+                ("second-end".into(), worker_thread)
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retired_startup_persists_handed_off_scope_end_without_publishing() {
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage.path().join("aft.db");
+        drop(crate::db::open(&path).unwrap());
+        let (startup, ready, release, worker) = blocked_start(storage.path()).await;
+        let persisted = queue_end(&ready, "retired-end");
+        startup.handoff_startup();
+        assert!(ready.service().await.is_none());
+        let finished = startup.wait_for_handoff();
+        tokio::pin!(finished);
+        tokio::select! {
+            biased;
+            _ = &mut finished => panic!("handoff completed while the database was still blocked"),
+            _ = tokio::task::yield_now() => {},
+        }
+        drop(release);
+        finished.await;
+        persisted.await.unwrap().unwrap();
+        worker.join().unwrap();
+        assert!(crate::gh_shim_speech::test_bridge::lookup(storage.path()).is_none());
+        let conn = crate::db::open(&path).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM gh_speech_scope_ends WHERE scope_ref = 'retired-end'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

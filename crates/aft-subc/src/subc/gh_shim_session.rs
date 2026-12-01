@@ -6,9 +6,12 @@ use crate::gh_shim::{manifest_sync, trust_root};
 pub(super) fn route_scopes(
     routes: &HashMap<RouteChannel, RouteIdentity>,
     speech: &speech_startup::Readiness,
+    storage_dir: &Path,
 ) -> crate::gh_shim_relay::RouteScopes {
     let (service, starting) = speech.snapshot();
-    route_scopes_with_speech(routes, service, starting, speech.generation())
+    let mut scopes = route_scopes_with_speech(routes, service, starting, speech.generation());
+    scopes.speech_startup_store = starting.then(|| storage_dir.join("aft.db"));
+    scopes
 }
 
 /// The relay's own management route is unscoped. Only the tool route stamped
