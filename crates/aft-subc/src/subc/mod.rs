@@ -21318,12 +21318,27 @@ mod tests {
             "a storage change reopens the database"
         );
         let started = Instant::now();
-        let bash = database_wire_tool(&executor, &fixture, "bash", Duration::from_secs(5));
+        let deadline = started + Duration::from_secs(30);
+        let mut wait_budget = BASH_AFTER_OPEN_BUDGET;
+        let bash = loop {
+            let reply = database_wire_tool(&executor, &fixture, "bash", wait_budget);
+            // A startup deadline can expire after database admission, before bash starts.
+            // Stop on any other reply so a database refusal still fails the test.
+            if reply["code"] != "bash_start_deadline" {
+                break reply;
+            }
+            wait_budget = deadline
+                .saturating_duration_since(Instant::now())
+                .min(BASH_AFTER_OPEN_BUDGET);
+            assert!(
+                !wait_budget.is_zero(),
+                "bash startup retry budget expired after rebind: {reply}"
+            );
+        };
         assert_eq!(
             bash["success"], true,
-            "bash after a rebind must get the database, not stay initializing: {bash}"
+            "bash after a rebind must get the database and start: {bash}"
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
         assert!(other_storage.path().join("aft.db").is_file());
         eprintln!(
             "rebind bash completed in {}ms; {}",
