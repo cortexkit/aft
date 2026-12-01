@@ -7,6 +7,7 @@ fn deleted_path_notifications(diagnostics: bool) -> (usize, Vec<i64>) {
         unreachable!("three fixture files");
     };
     let log = root.join("document-changes.jsonl");
+    let watched_log = root.join("watched-changes.jsonl");
     let ctx = AppContext::new(
         Box::new(TreeSitterProvider::new()),
         crate::context_storage::isolate(Config {
@@ -24,6 +25,7 @@ fn deleted_path_notifications(diagnostics: bool) -> (usize, Vec<i64>) {
             r#"[{"globPattern":"**/*.ts"}]"#,
         );
         lsp.set_extra_env("AFT_FAKE_LSP_DID_CHANGE_LOG", log.to_str().unwrap());
+        lsp.set_extra_env("AFT_FAKE_LSP_WATCHED_LOG", watched_log.to_str().unwrap());
     }
     for path in [importer, removed, survivor] {
         let content = fs::read_to_string(path).unwrap();
@@ -66,7 +68,6 @@ fn deleted_path_notifications(diagnostics: bool) -> (usize, Vec<i64>) {
         .notify_file_changed(importer, "export const importerFence = 1;\n", &ctx.config())
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
-    let mut lifecycle = Vec::new();
     'acknowledgement: loop {
         for event in ctx.lsp().drain_events() {
             if let LspEvent::Notification {
@@ -75,13 +76,7 @@ fn deleted_path_notifications(diagnostics: bool) -> (usize, Vec<i64>) {
                 ..
             } = event
             {
-                if method == "custom/watchedFilesChanged" {
-                    lifecycle.extend(
-                        forwarded_changes(&root, &params)
-                            .into_iter()
-                            .filter_map(|(path, kind)| (path == "src/removed.ts").then_some(kind)),
-                    );
-                } else if method == "custom/documentChanged" && params["uri"] == uri.as_str() {
+                if method == "custom/documentChanged" && params["uri"] == uri.as_str() {
                     break 'acknowledgement;
                 }
             }
@@ -93,6 +88,14 @@ fn deleted_path_notifications(diagnostics: bool) -> (usize, Vec<i64>) {
         thread::sleep(Duration::from_millis(10));
     }
     let document_changes = fs::read_to_string(&log).unwrap().matches(transient).count();
+    // The opted-in collector can drain the server's echoed notifications.
+    // Read the fake server's receipts to compare everything it got in both modes.
+    let lifecycle = fs::read_to_string(&watched_log)
+        .unwrap()
+        .lines()
+        .flat_map(|line| forwarded_changes(&root, &serde_json::from_str(line).unwrap()))
+        .filter_map(|(path, kind)| (path == "src/removed.ts").then_some(kind))
+        .collect();
     (document_changes, lifecycle)
 }
 
