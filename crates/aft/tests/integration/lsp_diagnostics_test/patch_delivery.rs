@@ -169,3 +169,84 @@ fn lsp_patch_diagnostics_see_deleted_import_before_collecting_the_importer() {
         2
     );
 }
+
+#[test]
+fn lsp_patch_diagnostics_see_new_text_of_an_open_dependency() {
+    let (_temp, root, files) = typescript_workspace_with_files(&["a.ts", "b.ts"]);
+    let log = root.join("document-changes.jsonl");
+    let importer = &files[0];
+    let dependency = &files[1];
+    let importer_before =
+        "import { variant } from './b';\nexport const accepted: 'old' = variant;\n";
+    let dependency_before = "export const variant = 'old';\n";
+    fs::write(importer, importer_before).unwrap();
+    fs::write(dependency, dependency_before).unwrap();
+
+    let ctx = AppContext::new(
+        Box::new(TreeSitterProvider::new()),
+        crate::context_storage::isolate(Config {
+            project_root: Some(root),
+            format_on_edit: false,
+            ..Config::default()
+        }),
+    )
+    .with_test_checkpoint_store();
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::TypeScript(None), fake_server_path());
+        lsp.set_extra_env("AFT_FAKE_LSP_PATCH_DEPENDENCY_TEXT", "1");
+        lsp.set_extra_env("AFT_FAKE_LSP_DID_CHANGE_LOG", log.to_str().unwrap());
+    }
+    for (path, text) in [(dependency, dependency_before), (importer, importer_before)] {
+        let outcome = ctx.lsp_notify_and_collect_diagnostics(path, text, Duration::from_secs(10));
+        assert!(outcome.complete(), "fake server startup: {outcome:?}");
+        if path == importer {
+            assert!(outcome.diagnostics.is_empty(), "{outcome:?}");
+        }
+    }
+
+    let request = RawRequest {
+        id: "patch-open-dependency-and-importer".into(),
+        command: "apply_patch".into(),
+        params: serde_json::json!({
+            "diagnostics": true,
+            "wait_ms": 10_000,
+            "patch_text": format!("*** Begin Patch\n*** Update File: {}\n@@\n-export const accepted: 'old' = variant;\n+export const changed: 'old' = variant;\n*** Update File: {}\n@@\n-export const variant = 'old';\n+export const variant = 'new';\n*** End Patch", importer.display(), dependency.display()),
+        }),
+        lsp_hints: None,
+        session_id: None,
+    };
+    let response = aft::commands::apply_patch::handle_apply_patch(&request, &ctx);
+    assert!(response.success, "{:#}", response.data);
+    assert_eq!(response.data["lsp_complete"], true, "{:#}", response.data);
+    assert!(
+        response.data["lsp_diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic["message"] == "Type 'new' is not assignable to type 'old'."
+                    && diagnostic["file"]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with("a.ts"))
+            }),
+        "the server did not analyze the importer with the new dependency text: {:#}",
+        response.data
+    );
+    let order: Vec<_> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let change: serde_json::Value = serde_json::from_str(line).unwrap();
+            let text = change.pointer("/contentChanges/0/text")?.as_str()?;
+            if text.contains("export const changed:") {
+                Some("a.ts")
+            } else if text.contains("export const variant = 'new';") {
+                Some("b.ts")
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(order, ["a.ts", "b.ts", "a.ts", "b.ts"]);
+}

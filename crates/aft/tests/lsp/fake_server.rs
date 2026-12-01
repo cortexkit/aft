@@ -254,6 +254,32 @@ fn patch_importer_diagnostics(
     })
 }
 
+fn patch_dependency_text_diagnostics(
+    enabled: bool,
+    uri: &Value,
+    document_texts: &std::collections::BTreeMap<String, String>,
+) -> Option<Value> {
+    let root = uri.as_str()?.strip_suffix("/a.ts")?;
+    enabled.then(|| {
+        // Model an open dependency: only the text received over LSP counts.
+        let changed = document_texts.get(&format!("{root}/b.ts")).is_some_and(|text| {
+            text.contains("export const variant = 'new';")
+        });
+        if changed {
+            json!([{
+                "range": {
+                    "start": {"line": 1, "character": 28},
+                    "end": {"line": 1, "character": 35}
+                },
+                "severity": 1,
+                "message": "Type 'new' is not assignable to type 'old'."
+            }])
+        } else {
+            json!([])
+        }
+    })
+}
+
 fn write_flycheck_progress(writer: &mut impl Write, kind: &str) -> io::Result<()> {
     let mut value = json!({ "kind": kind });
     if kind == "begin" {
@@ -626,6 +652,7 @@ pub(crate) fn main() -> io::Result<()> {
     let mut reload_finishes_at: Option<std::time::Instant> = None;
     let mut should_register_watched_files = false;
     let patch_import_delete = std::env::var_os("AFT_FAKE_LSP_PATCH_IMPORT_DELETE").is_some();
+    let patch_dependency_text = std::env::var_os("AFT_FAKE_LSP_PATCH_DEPENDENCY_TEXT").is_some();
     let mut patch_dependency_deleted = false;
     // The workspace root from `initialize`, for modes that read project files.
     let mut workspace_root: Option<std::path::PathBuf> = None;
@@ -1904,7 +1931,8 @@ pub(crate) fn main() -> io::Result<()> {
                     if push_diagnostics_enabled() {
                         let mut diagnostics = patch_importer_diagnostics(
                             patch_import_delete, &uri, patch_dependency_deleted,
-                        ).unwrap_or_else(opened_diagnostics);
+                        ).or_else(|| patch_dependency_text_diagnostics(patch_dependency_text, &uri, &document_texts))
+                        .unwrap_or_else(opened_diagnostics);
                         if held_check.is_none()
                             && uri.as_str().is_some_and(|uri| check_errors.contains(uri))
                         {
@@ -2043,7 +2071,8 @@ pub(crate) fn main() -> io::Result<()> {
                     if push_diagnostics_enabled() {
                         let mut diagnostics = patch_importer_diagnostics(
                             patch_import_delete, &uri, patch_dependency_deleted,
-                        ).unwrap_or_else(changed_diagnostics);
+                        ).or_else(|| patch_dependency_text_diagnostics(patch_dependency_text, &uri, &document_texts))
+                        .unwrap_or_else(changed_diagnostics);
                         if uri.as_str().is_some_and(|uri| check_errors.contains(uri)) {
                             diagnostics
                                 .as_array_mut()
