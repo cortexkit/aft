@@ -16,6 +16,14 @@ type SideCheckoutSlot<T> = Arc<Mutex<Option<(FamilyId, Arc<T>)>>>;
 type SideCheckouts<T> = HashMap<PathBuf, SideCheckoutSlot<T>>;
 pub(super) type SideCallgraphs = SideCheckouts<SideCallgraph>;
 
+/// The context's call-graph state beyond its own checkout: the side copies'
+/// graphs it opened, and the session checkout's cached read counts.
+#[derive(Default)]
+pub(super) struct Callgraphs {
+    sides: Mutex<SideCallgraphs>,
+    session_counts: Arc<ReadCountCache>,
+}
+
 pub struct SideReadCounts {
     /// Remember these members only to tell whether a later refusal is new.
     denied_members: HashSet<Vec<u8>>,
@@ -42,7 +50,15 @@ impl SideReadCounts {
 
 pub struct SideCallgraph {
     pub checkout: Arc<DataCheckout>,
-    read_counts: Mutex<Option<(ReadCountKey, Arc<SideReadCounts>)>>,
+    pub read_counts: Arc<ReadCountCache>,
+}
+
+/// One checkout's cached denied-member counts, reused while its view and the
+/// request's read policy stay the same. The session's own checkout keeps one
+/// in the context; each side copy keeps its own.
+#[derive(Default)]
+pub struct ReadCountCache {
+    cached: Mutex<Option<(ReadCountKey, Arc<SideReadCounts>)>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -57,7 +73,7 @@ struct ReadCountKey {
     missing_plugin_route: bool,
 }
 
-impl SideCallgraph {
+impl ReadCountCache {
     /// Cache counts for the checkout view and the request's read policy. Each
     /// request still checks whether it may show the individual files it finds.
     pub fn read_counts(
@@ -84,7 +100,7 @@ impl SideCallgraph {
             force_restrict: ctx.request_force_restrict(req_id),
             missing_plugin_route: ctx.missing_plugin_route(),
         };
-        let mut cached = self.read_counts.lock();
+        let mut cached = self.cached.lock();
         if let Some((cached_key, counts)) = &*cached {
             if *cached_key == key {
                 return Arc::clone(counts);
@@ -103,7 +119,7 @@ impl SideCallgraph {
         previous: &Arc<SideReadCounts>,
         compute: impl FnOnce() -> (SideReadCounts, bool),
     ) -> Arc<SideReadCounts> {
-        let mut cached = self.read_counts.lock();
+        let mut cached = self.cached.lock();
         let key = if cached
             .as_ref()
             .is_some_and(|(_, counts)| Arc::ptr_eq(counts, previous))
@@ -178,19 +194,32 @@ impl AppContext {
         &self,
         family: &SideCopyFamily,
     ) -> Result<(Arc<SideCallgraph>, bool), DataError> {
-        open_in_slot(&self.side_callgraphs, family.root(), family.id(), || {
-            let executor = self.callgraph_executor.lock().clone();
-            let checkout =
-                DataCheckout::open_callgraph_side_copy(&self.storage_dir(), executor, family)?;
-            Ok(Arc::new(SideCallgraph {
-                checkout,
-                read_counts: Mutex::default(),
-            }))
-        })
+        open_in_slot(
+            &self.side_callgraphs.sides,
+            family.root(),
+            family.id(),
+            || {
+                let executor = self.callgraph_executor.lock().clone();
+                let checkout =
+                    DataCheckout::open_callgraph_side_copy(&self.storage_dir(), executor, family)?;
+                Ok(Arc::new(SideCallgraph {
+                    checkout,
+                    read_counts: Arc::default(),
+                }))
+            },
+        )
+    }
+
+    /// The read counts cached for this context's own checkout. A cached entry
+    /// names the checkout's root in its view key, so a rebound root never
+    /// reuses another checkout's counts.
+    #[doc(hidden)]
+    pub fn session_callgraph_read_counts(&self) -> Arc<ReadCountCache> {
+        Arc::clone(&self.side_callgraphs.session_counts)
     }
 
     pub(super) fn try_idle_side_callgraphs(&self) -> Option<MutexGuard<'_, SideCallgraphs>> {
-        try_idle_slots(&self.side_callgraphs)
+        try_idle_slots(&self.side_callgraphs.sides)
     }
 }
 

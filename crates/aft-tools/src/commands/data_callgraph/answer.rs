@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use aft_engine::context::external_checkouts::{SideCallgraph, SideReadCounts};
+use aft_engine::context::external_checkouts::{ReadCountCache, SideCallgraph, SideReadCounts};
 
 use super::{scope, DataGraph};
 use crate::callgraph_store::CallGraphRead;
@@ -28,7 +28,10 @@ struct ResultPolicy<'a> {
     req: &'a RawRequest,
     ctx: &'a AppContext,
     root: PathBuf,
-    handle: Arc<SideCallgraph>,
+    counts: Arc<ReadCountCache>,
+    /// The side copy answering, kept open until the answer is built; `None`
+    /// for the session's own checkout.
+    side: Option<Arc<SideCallgraph>>,
     checked: RefCell<HashMap<PathBuf, Decision>>,
 }
 
@@ -82,19 +85,26 @@ impl ResultPolicy<'_> {
 }
 
 impl<'a> OpsGraph<'a> {
+    /// `policy` is `None` only when a test compares replies with the read
+    /// fence switched off.
     pub(super) fn new(
         reader: DataGraph,
         view: CheckoutView,
-        policy: Option<(&'a RawRequest, &'a AppContext, Arc<SideCallgraph>)>,
+        policy: Option<(&'a RawRequest, &'a AppContext, Option<Arc<SideCallgraph>>)>,
         operation: &str,
     ) -> Self {
         let preserve_trace_depth = policy.is_some() && operation == "trace_to_symbol";
-        let policy = policy.map(|(req, ctx, handle)| {
+        let policy = policy.map(|(req, ctx, side)| {
+            let counts = match &side {
+                Some(handle) => Arc::clone(&handle.read_counts),
+                None => ctx.session_callgraph_read_counts(),
+            };
             Rc::new(ResultPolicy {
                 req,
                 ctx,
                 root: view.root().to_path_buf(),
-                handle,
+                counts,
+                side,
                 checked: RefCell::default(),
             })
         });
@@ -122,21 +132,28 @@ impl<'a> OpsGraph<'a> {
         req_id: &str,
         operation: &str,
     ) -> Option<Response> {
+        let side = self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.side.is_some());
         super::read_failure(&self.view)
-            .map(|error| super::graph_read_error(req_id, operation, error, self.policy.is_some()))
+            .map(|error| super::graph_read_error(req_id, operation, error, side))
     }
 
     pub(in crate::commands) fn answer(&self, build: impl FnOnce() -> Response) -> Response {
-        let Some(policy) = &self.policy else {
+        let Some(policy) = self.policy.as_deref() else {
             return build();
         };
         let (mut response, counts) = policy.ctx.with_read_policy_snapshot(&policy.req.id, || {
+            // The session's cache outlives a rebound root; the root keeps
+            // one checkout's counts from answering for another's.
             let view = format!(
-                "{}:{}",
+                "{}:{}:{}",
+                policy.root.display(),
                 self.view.text_generation(),
                 self.view.parse_gaps_identity()
             );
-            let mut counts = policy.handle.read_counts(
+            let mut counts = policy.counts.read_counts(
                 policy.ctx,
                 &policy.req.id,
                 policy.req.session(),
@@ -148,7 +165,7 @@ impl<'a> OpsGraph<'a> {
             let mut response = build();
             if self.has_new_refusal(policy, &counts) {
                 counts = policy
-                    .handle
+                    .counts
                     .recount(&counts, || self.count_members(policy));
                 if let Some(scanned) = response.data.get_mut("scanned_files") {
                     *scanned = counts.admitted_graph_members.into();
@@ -156,7 +173,11 @@ impl<'a> OpsGraph<'a> {
             }
             (response, counts)
         });
-        response.notices.side_copy_callgraph = true;
+        // Session pending and watcher notices describe the session's own
+        // checkout; a side copy's reply must not carry them.
+        if policy.side.is_some() {
+            response.notices.side_copy_callgraph = true;
+        }
         let denied_members = counts.denied_members();
         if denied_members > 0 {
             if !self.preserve_trace_depth || !response.success {

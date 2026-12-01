@@ -2677,7 +2677,7 @@ pub struct AppContext {
     data_external: parking_lot::Mutex<
         std::collections::HashMap<PathBuf, Arc<crate::parent_search::external::ExternalSearch>>,
     >,
-    side_callgraphs: parking_lot::Mutex<external_checkouts::SideCallgraphs>,
+    side_callgraphs: external_checkouts::Callgraphs,
     callgraph_executor: parking_lot::Mutex<Option<crate::executor::RootMaintenanceExecutor>>,
     /// Checkout view load failures of this project (see [`ViewLoadHealth`]).
     /// Read by the health snapshot; written by every query that loads a view.
@@ -3224,7 +3224,7 @@ impl AppContext {
             data_bind_failure: parking_lot::Mutex::new(None),
             data_children: Default::default(),
             data_external: parking_lot::Mutex::new(std::collections::HashMap::new()),
-            side_callgraphs: parking_lot::Mutex::default(),
+            side_callgraphs: Default::default(),
             callgraph_executor: parking_lot::Mutex::new(None),
             view_load_health: parking_lot::Mutex::new(ViewLoadHealth::default()),
             search_exact_memo: Arc::new(crate::search_state::memo::ExactMemoStore::new()),

@@ -9,18 +9,18 @@ use crate::context::AppContext;
 use crate::path_identity::canonicalize_normalized;
 use crate::protocol::{RawRequest, Response};
 
-struct Fixture {
+pub(super) struct Fixture {
     _dir: tempfile::TempDir,
-    main: PathBuf,
-    side: PathBuf,
+    pub(super) main: PathBuf,
+    pub(super) side: PathBuf,
     storage: PathBuf,
 }
 
-const SOURCE: &str = "src/main.rs";
+pub(super) const SOURCE: &str = "src/main.rs";
 const TARGET: &str = "src/util.rs";
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::in_dir(tempfile::tempdir().unwrap())
     }
 
@@ -42,7 +42,7 @@ impl Fixture {
         }
     }
 
-    fn context(&self) -> AppContext {
+    pub(super) fn context(&self) -> AppContext {
         let config = Config {
             project_root: Some(self.main.clone()),
             storage_dir: Some(self.storage.clone()),
@@ -99,7 +99,7 @@ fn write_caller(root: &Path, caller: &str) {
     .unwrap();
 }
 
-fn request(op: &str, params: Value) -> RawRequest {
+pub(super) fn request(op: &str, params: Value) -> RawRequest {
     RawRequest {
         id: "side-copy-callgraph".into(),
         command: op.into(),
@@ -109,14 +109,14 @@ fn request(op: &str, params: Value) -> RawRequest {
     }
 }
 
-fn callers(ctx: &AppContext, path: &Path) -> Response {
+pub(super) fn callers(ctx: &AppContext, path: &Path) -> Response {
     super::callers::handle_callers(
         &request("callers", json!({"file":path,"symbol":"callee"})),
         ctx,
     )
 }
 
-fn settled(ask: impl Fn() -> Response) -> Response {
+pub(super) fn settled(ask: impl Fn() -> Response) -> Response {
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let response = ask();
@@ -417,7 +417,7 @@ fn side_copies_report_unavailable_when_a_confirmed_family_cannot_open() {
     assert!(f.live_side().is_none());
 }
 
-fn read_deny_graph(root: &Path) -> (PathBuf, PathBuf) {
+pub(super) fn read_deny_graph(root: &Path) -> (PathBuf, PathBuf) {
     let public = root.join("src/public.rs");
     let private = root.join("src/private.rs");
     std::fs::write(
@@ -447,7 +447,7 @@ fn read_deny_graph(root: &Path) -> (PathBuf, PathBuf) {
     (public, private)
 }
 
-fn read_deny_queries(ctx: &AppContext, public: &Path) -> Vec<(&'static str, Response)> {
+pub(super) fn read_deny_queries(ctx: &AppContext, public: &Path) -> Vec<(&'static str, Response)> {
     let queries = [
         (
             "callers",
@@ -486,13 +486,13 @@ fn read_deny_queries(ctx: &AppContext, public: &Path) -> Vec<(&'static str, Resp
         .collect()
 }
 
-fn leaked_private(op: &str, response: &Response) -> bool {
+pub(super) fn leaked_private(op: &str, response: &Response) -> bool {
     assert!(response.success, "{op}: {response:?}");
     let output = response.data.to_string();
     output.contains("private.rs") || output.contains("denied_hop")
 }
 
-fn trace_to_named(ctx: &AppContext, public: &Path, symbol: &str) -> Response {
+pub(super) fn trace_to_named(ctx: &AppContext, public: &Path, symbol: &str) -> Response {
     settled(|| {
         super::trace_to::handle_trace_to(
             &request("trace_to", json!({"file":public,"symbol":symbol})),
@@ -501,7 +501,7 @@ fn trace_to_named(ctx: &AppContext, public: &Path, symbol: &str) -> Response {
     })
 }
 
-fn trace_between(ctx: &AppContext, public: &Path, target: &str) -> Response {
+pub(super) fn trace_between(ctx: &AppContext, public: &Path, target: &str) -> Response {
     settled(|| {
         super::trace_to_symbol::handle_trace_to_symbol(
             &request(
@@ -513,18 +513,17 @@ fn trace_between(ctx: &AppContext, public: &Path, target: &str) -> Response {
     })
 }
 
-fn deny_manifest(ctx: &AppContext, root: &Path) -> PathBuf {
+pub(super) fn deny_manifest(ctx: &AppContext, root: &Path) -> PathBuf {
     let manifest = root.join("Cargo.toml");
     ctx.update_config(|config| config.sandbox.read_deny.push(manifest.clone()));
     manifest
 }
 
-fn disable_auto_binaries(manifest: &Path) {
+pub(super) fn disable_auto_binaries(manifest: &Path) {
     std::fs::write(manifest, "[package]\nname = \"demo\"\nautobins = false\n").unwrap();
 }
 
 #[test]
-#[ignore = "session-root callgraph read-deny regression; run explicitly to reproduce"]
 fn session_callgraph_read_deny_excludes_members_and_paths() {
     let f = Fixture::new();
     let (public, private) = read_deny_graph(&f.main);
@@ -532,21 +531,28 @@ fn session_callgraph_read_deny_excludes_members_and_paths() {
     ctx.update_config(|config| config.sandbox.read_deny.push(private.clone()));
     assert_eq!(callers(&ctx, &private).data["code"], "denied_floor");
 
+    // The shared index still parses the denied file, as a side copy's does;
+    // the read policy belongs to each request, so replies are filtered
+    // instead.
     let mut leaks = Vec::new();
+    let mut undisclosed = Vec::new();
     for (op, response) in read_deny_queries(&ctx, &public) {
         if leaked_private(op, &response) {
             eprintln!("{op}: {}", response.data);
             leaks.push(op);
         }
-    }
-    if ctx
-        .data_checkout()
-        .unwrap()
-        .view()
-        .unwrap()
-        .callgraph_has_file("src/private.rs")
-    {
-        leaks.push("graph membership");
+        if response.data["complete"] != (op == "trace_to_symbol")
+            || response.data["skipped_denied"] != 1
+        {
+            undisclosed.push(op);
+        }
+        if op == "callers" {
+            assert!(
+                response.data.to_string().contains("visible_caller"),
+                "{response:?}"
+            );
+            assert_eq!(response.data["total_callers"], 2, "{response:?}");
+        }
     }
     let manifest = deny_manifest(&ctx, &f.main);
     let before = trace_to_named(&ctx, &public, "visible_caller");
@@ -561,8 +567,8 @@ fn session_callgraph_read_deny_excludes_members_and_paths() {
         leaks.push("denied Cargo.toml root classification");
     }
     assert!(
-        leaks.is_empty(),
-        "read_deny did not exclude the fixture's private file from {leaks:?}"
+        leaks.is_empty() && undisclosed.is_empty(),
+        "leaks: {leaks:?}; missing partial disclosure: {undisclosed:?}"
     );
 }
 

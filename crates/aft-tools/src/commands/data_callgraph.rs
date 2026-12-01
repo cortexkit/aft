@@ -196,7 +196,7 @@ pub(super) fn ops_graph<'a>(
         Access::Failed(error) => Err(store_error_response(req_id, operation, error)),
         Access::SideUnavailable => Err(unavailable_without_details(req_id, operation)),
         Access::Ready(reader, view, side) => {
-            let policy = side.map(|handle| (req, ctx, handle));
+            let policy = (!fence_switched_off()).then_some((req, ctx, side));
             let graph = answer::OpsGraph::new(reader, view, policy, operation);
             let view = graph.view();
             for file in std::iter::once(target.path.as_path()).chain(destination) {
@@ -241,6 +241,30 @@ pub(super) fn ops_graph<'a>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FENCE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Answer from the session's graph as it was answered before the read
+/// fence applied to it, so a test can compare the two replies.
+#[cfg(test)]
+pub(super) fn without_read_fence<R>(run: impl FnOnce() -> R) -> R {
+    FENCE_OFF.with(|off| off.set(true));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    FENCE_OFF.with(|off| off.set(false));
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[cfg(test)]
+fn fence_switched_off() -> bool {
+    FENCE_OFF.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn fence_switched_off() -> bool {
+    false
+}
 pub(crate) fn grammar_gap(
     req_id: &str,
     view: &CheckoutView,
