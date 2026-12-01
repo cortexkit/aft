@@ -125,6 +125,15 @@ if a[:2] == ['run', 'view']:
                       'conclusion': 'failure' if s.get('failed_required') or (queue and s.get('queue_red')) else 'success'}]})
 if not a or a[0] != 'api': raise SystemExit('unhandled fake gh: '+str(a))
 endpoint = next((x for x in a[1:] if x.startswith('repos/')), '')
+if '/actions/runs?' in endpoint:
+    sha = head()
+    assert endpoint == f'repos/example/repo/actions/runs?head_sha={sha}&per_page=100', a
+    assert '--paginate' in a and '--slurp' in a, a
+    pages = s.get('legacy_run_pages', [[{'id': 101, 'name': 'Tests', 'status': 'completed',
+                                        'conclusion': 'success'}]])
+    total = s.get('legacy_run_count', sum(map(len, pages)))
+    answer([{'total_count': total, 'workflow_runs': [{'head_sha': sha, **run} for run in page]}
+            for page in pages], s.get('legacy_listing_exit_code', 0))
 if endpoint.endswith('/check-runs?per_page=100'):
     s['greptile_polls'] = s.get('greptile_polls', 0) + 1
     pending = s.get('greptile_never_completes', False) or s['greptile_polls'] <= s.get('greptile_pending_polls', 0)
@@ -329,7 +338,8 @@ class PRFixture(unittest.TestCase):
         Path(self.env["HOME"]).mkdir()
         for file in ("merge-pr.sh", "land-pr.sh", "landing-policy.py", "merge-queue-search.py",
                      "release.sh", "release-ci-gate.sh", "lib/land_pr.py", "lib/landing_policy.py",
-                      "lib/release_queue.py", "lib/release_retry.py", "lib/operator-gh.sh"):
+                     "lib/release_queue.py", "lib/release_retry.py", "lib/operator-gh.sh",
+                     "lib/legacy-ci-gate.py"):
             dest = self.repo / "scripts" / file
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / "scripts" / file, dest)
@@ -446,6 +456,7 @@ class MergeAdmissionTests(PRFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.merges()[0]["args"], ["pr", "merge", "7", "--match-head-commit", head])
         self.assertEqual(self.merges()[0]["bypass"], "operator")
+        self.assertFalse(any("/actions/runs?" in " ".join(call["args"]) for call in self.calls()))
 
     def test_classic_protection_404_uses_readable_ruleset_checks(self) -> None:
         self.write_state(
@@ -823,6 +834,87 @@ class MergeAdmissionTests(PRFixture):
         self.assertTrue(any(i > self.merge_indexes()[0] for i in self.thread_reads()))
         state = json.loads(self.state_path.read_text())
         self.assertFalse(state["auto_merge_armed"])
+
+
+class LegacyMergeCITests(PRFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_state(queue=False)
+        self.head = self.git("rev-parse", "HEAD")
+
+    @staticmethod
+    def run_result(run_id: int, name: str = "Rust PR advisory", conclusion: str | None = "success",
+                   status: str = "completed") -> dict:
+        return {"id": run_id, "name": name, "conclusion": conclusion, "status": status}
+
+    def legacy_merge(self, *args: str) -> subprocess.CompletedProcess:
+        return self.merge("--legacy-merge", "--expected-head", self.head, *args)
+
+    def assert_refuses(self, diagnostic: str, *args: str) -> None:
+        result = self.legacy_merge(*args)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"merge-pr: REFUSED - {diagnostic}", result.stderr)
+        self.assertEqual(self.merges(), [])
+
+    def test_green_workflows_allow_legacy_merge(self) -> None:
+        self.write_state(legacy_run_pages=[[
+            self.run_result(101, "Tests"), self.run_result(102),
+            self.run_result(103, "Optional workflow", "skipped"),
+        ]])
+        result = self.legacy_merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.merges()[0]["args"], ["pr", "merge", "7", "--match-head-commit", self.head, "--merge"])
+
+    def test_red_advisory_on_later_page_refuses_even_with_a_successful_run_and_force_reason(self) -> None:
+        self.write_state(legacy_run_pages=[
+            [self.run_result(101, "Tests"), self.run_result(102)],
+            [self.run_result(103, conclusion="failure")],
+        ])
+        self.assert_refuses("workflow 'Rust PR advisory' run 103: status='completed', conclusion='failure'",
+                            "--force-reason", "cannot waive red CI")
+
+    def test_cancelled_duplicate_is_waived_by_success_on_a_later_page(self) -> None:
+        self.write_state(legacy_run_pages=[
+            [self.run_result(101, "Tests"), self.run_result(102, conclusion="cancelled")],
+            [self.run_result(103)],
+        ])
+        result = self.legacy_merge()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_cancelled_only_is_not_waived_by_another_workflow(self) -> None:
+        self.write_state(legacy_run_pages=[[
+            self.run_result(101, "Tests"), self.run_result(102, conclusion="cancelled"),
+        ]])
+        self.assert_refuses("workflow 'Rust PR advisory' run 102: status='completed', conclusion='cancelled'")
+
+    def test_queued_in_progress_and_waiting_refuse(self) -> None:
+        for status in ("queued", "in_progress", "waiting"):
+            with self.subTest(status=status):
+                self.write_state(legacy_run_pages=[[
+                    self.run_result(101, "Tests"), self.run_result(102, conclusion=None, status=status),
+                ]])
+                self.assert_refuses(f"workflow 'Rust PR advisory' run 102: status={status!r}, conclusion=None")
+
+    def test_action_required_refuses_as_status_or_conclusion(self) -> None:
+        for status, conclusion in (("action_required", None), ("completed", "action_required")):
+            with self.subTest(status=status, conclusion=conclusion):
+                self.write_state(legacy_run_pages=[[
+                    self.run_result(101, "Tests"), self.run_result(102, conclusion=conclusion, status=status),
+                ]])
+                self.assert_refuses(f"workflow 'Rust PR advisory' run 102: status={status!r}, conclusion={conclusion!r}")
+
+    def test_no_tests_run_refuses(self) -> None:
+        self.write_state(legacy_run_pages=[[self.run_result(102)]])
+        self.assert_refuses(f"no 'Tests' workflow run found for head {self.head}")
+
+    def test_listing_failure_refuses_even_with_green_output(self) -> None:
+        self.write_state(legacy_listing_exit_code=1)
+        self.assert_refuses(f"could not list all workflow runs for PR #7 at {self.head}")
+
+    def test_partial_listing_refuses_even_with_green_output(self) -> None:
+        self.write_state(legacy_run_count=2)
+        self.assert_refuses(f"could not verify all workflow runs for head {self.head}: partial workflow-run listing (1 of 2)")
 
 
 class DeliveryTests(PRFixture):
