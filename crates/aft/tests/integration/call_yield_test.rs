@@ -9,6 +9,9 @@ use super::*;
 use cortexkit_role_tool_provider::call_yield::{PERSON_MESSAGE, URGENT_NOTICE};
 use std::path::Path;
 
+#[path = "call_yield_test/held_release.rs"]
+mod held_release;
+
 const SESSION: &str = "yield-session";
 const OTHER_SESSION: &str = "yield-other-session";
 
