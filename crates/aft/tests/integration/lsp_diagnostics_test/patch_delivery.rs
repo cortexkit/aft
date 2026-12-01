@@ -1,0 +1,104 @@
+use super::*;
+
+fn deleted_path_notifications(diagnostics: bool) -> (usize, Vec<i64>) {
+    let (_temp, root, files) =
+        typescript_workspace_with_files(&["importer.ts", "removed.ts", "survivor.ts"]);
+    let [importer, removed, survivor] = files.as_slice() else {
+        unreachable!("three fixture files");
+    };
+    let log = root.join("document-changes.jsonl");
+    let ctx = AppContext::new(
+        Box::new(TreeSitterProvider::new()),
+        crate::context_storage::isolate(Config {
+            project_root: Some(root.clone()),
+            format_on_edit: false,
+            ..Config::default()
+        }),
+    )
+    .with_test_checkpoint_store();
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::TypeScript(None), fake_server_path());
+        lsp.set_extra_env(
+            "AFT_FAKE_LSP_WATCHED_GLOBS",
+            r#"[{"globPattern":"**/*.ts"}]"#,
+        );
+        lsp.set_extra_env("AFT_FAKE_LSP_DID_CHANGE_LOG", log.to_str().unwrap());
+    }
+    for path in [importer, removed, survivor] {
+        let content = fs::read_to_string(path).unwrap();
+        let outcome =
+            ctx.lsp_notify_and_collect_diagnostics(path, &content, Duration::from_secs(10));
+        assert!(outcome.complete(), "fake server startup: {outcome:?}");
+    }
+    ctx.lsp().drain_events();
+
+    let transient = "export const modifiedBeforeDelete = 2;";
+    let request = RawRequest {
+        id: "patch-delete-and-edit".into(),
+        command: "apply_patch".into(),
+        params: serde_json::json!({
+            "diagnostics": diagnostics,
+            "wait_ms": 1000,
+            "patch_text": format!("*** Begin Patch\n*** Update File: {}\n@@\n-export const value = 1;\n+{transient}\n*** Delete File: {}\n*** Update File: {}\n@@\n-export const value = 1;\n+export const survivingEdit = 3;\n*** End Patch", removed.display(), removed.display(), survivor.display()),
+        }),
+        lsp_hints: None,
+        session_id: None,
+    };
+    let response = aft::commands::apply_patch::handle_apply_patch(&request, &ctx);
+    assert!(
+        response.success && response.data["complete"] == true,
+        "{:#}",
+        response.data
+    );
+    assert_eq!(response.data.get("lsp_diagnostics").is_some(), diagnostics);
+    assert!(!removed.exists());
+    assert!(fs::read_to_string(survivor)
+        .unwrap()
+        .contains("survivingEdit"));
+
+    // The server acknowledges the unchanged importer's new message only
+    // after receiving all earlier document and watched notifications.
+    let uri =
+        aft::lsp::position::uri_for_path(&crate::helpers::canonicalize_like_product(importer))
+            .unwrap();
+    ctx.lsp()
+        .notify_file_changed(importer, "export const importerFence = 1;\n", &ctx.config())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut lifecycle = Vec::new();
+    'acknowledgement: loop {
+        for event in ctx.lsp().drain_events() {
+            if let LspEvent::Notification {
+                method,
+                params: Some(params),
+                ..
+            } = event
+            {
+                if method == "custom/watchedFilesChanged" {
+                    lifecycle.extend(
+                        forwarded_changes(&root, &params)
+                            .into_iter()
+                            .filter_map(|(path, kind)| (path == "src/removed.ts").then_some(kind)),
+                    );
+                } else if method == "custom/documentChanged" && params["uri"] == uri.as_str() {
+                    break 'acknowledgement;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "server missed the importer acknowledgement"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let document_changes = fs::read_to_string(&log).unwrap().matches(transient).count();
+    (document_changes, lifecycle)
+}
+
+#[test]
+fn lsp_patch_diagnostics_preserve_notifications_for_a_deleted_file() {
+    let ordinary = deleted_path_notifications(false);
+    assert_eq!(ordinary, (1, vec![3]));
+    assert_eq!(deleted_path_notifications(true), ordinary);
+}

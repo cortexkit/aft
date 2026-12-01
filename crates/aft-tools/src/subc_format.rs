@@ -577,6 +577,50 @@ fn import_file_name(response: &serde_json::Map<String, Value>, ctx: &FormatConte
 }
 
 fn format_apply_patch(data: &Value) -> String {
+    let mut output = format_apply_patch_summary(data);
+    let files = data.pointer("/metadata/files").and_then(Value::as_array);
+    if let Some(files) = files.filter(|files| files.len() > 1) {
+        let rows: Vec<_> = data
+            .get("lsp_diagnostics")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .filter(|item| item.get("severity").and_then(Value::as_str) == Some("error"))
+            .map(|item| {
+                let path = item
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .map(|p| p.replace('\\', "/"));
+                let relative = path.as_deref().and_then(|path| {
+                    files.iter().find_map(|file| {
+                        (file
+                            .get("movePath")
+                            .or_else(|| file.get("filePath"))
+                            .and_then(Value::as_str)
+                            == Some(path))
+                        .then(|| file.get("relativePath").and_then(Value::as_str))
+                        .flatten()
+                    })
+                });
+                format_diagnostic_row(item, relative)
+            })
+            .collect();
+        if !rows.is_empty() {
+            output.push_str("\n\ndiagnostics details:");
+            for row in rows {
+                output.push_str("\n- ");
+                output.push_str(&row);
+            }
+        }
+    } else {
+        append_lsp_error_lines(&mut output, data, false);
+    }
+    append_lsp_server_notes(&mut output, data);
+    output
+}
+
+fn format_apply_patch_summary(data: &Value) -> String {
     if let Some(output) = data
         .get("output")
         .and_then(Value::as_str)
@@ -1676,6 +1720,47 @@ fn append_lsp_server_notes(output: &mut String, data: &Value) {
 
 #[cfg(test)]
 mod edit_diagnostics_tests {
+    #[test]
+    fn patch_single_file_reuses_edit_diagnostic_lines() {
+        let result = serde_json::json!({
+            "output": "Updated first.ts",
+            "metadata": {"files": [{"relativePath": "first.ts"}]},
+            "lsp_diagnostics": [{"line": 2, "severity": "error", "message": "bad type"}],
+            "lsp_complete": false,
+            "lsp_status": "diagnostics unknown (no authoritative response within the diagnostics budget)"
+        });
+        assert_eq!(
+            super::format_apply_patch(&result),
+            concat!(
+                "Updated first.ts\n\nLSP errors detected, please fix:\n  Line 2: bad type",
+                "\n\ndiagnostics unknown (no authoritative response within the diagnostics budget)"
+            )
+        );
+    }
+
+    #[test]
+    fn patch_multiple_files_reuses_inspect_diagnostic_locations() {
+        let result = serde_json::json!({
+            "output": "Updated first.ts\nUpdated second.ts",
+            "metadata": {"files": [
+                {"filePath": "/project/first.ts", "relativePath": "first.ts"},
+                {"filePath": "/project/second.ts", "relativePath": "second.ts"}
+            ]},
+            "lsp_diagnostics": [
+                {"file": "/project/first.ts", "line": 2, "column": 5, "severity": "error", "message": "bad type", "source": "typescript"},
+                {"file": "/project/second.ts", "line": 2, "column": 1, "severity": "error", "message": "unknown name"}
+            ],
+            "lsp_complete": true
+        });
+        assert_eq!(
+            super::format_apply_patch(&result),
+            concat!(
+                "Updated first.ts\nUpdated second.ts\n\ndiagnostics details:",
+                "\n- first.ts:2:5 error bad type [typescript]\n- second.ts:2:1 error unknown name"
+            )
+        );
+    }
+
     #[test]
     fn syntax_rollback_omits_no_net_change_hint() {
         let output = super::format_edit_response(&serde_json::json!({
@@ -3434,33 +3519,29 @@ fn format_diagnostics_details(details: Option<&Value>) -> Vec<String> {
     };
     diagnostics
         .iter()
-        .filter_map(|item| {
-            let d = item.as_object()?;
-            let severity = d
-                .get("severity")
-                .and_then(Value::as_str)
-                .unwrap_or("information");
-            let message = d
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("(no message)");
-            let source = d.get("source").and_then(Value::as_str);
-            let suffix = source.map(|s| format!(" [{s}]")).unwrap_or_default();
-            Some(format!(
-                "{} {} {}{}",
-                format_diagnostic_location(d),
-                severity,
-                message,
-                suffix
-            ))
-        })
+        .filter_map(Value::as_object)
+        .map(|item| format_diagnostic_row(item, None))
         .collect()
 }
 
-fn format_diagnostic_location(d: &serde_json::Map<String, Value>) -> String {
-    let file = d
-        .get("file")
+fn format_diagnostic_row(d: &serde_json::Map<String, Value>, file: Option<&str>) -> String {
+    let severity = d
+        .get("severity")
         .and_then(Value::as_str)
+        .unwrap_or("information");
+    let message = d
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("(no message)");
+    let source = d.get("source").and_then(Value::as_str);
+    let suffix = source.map(|s| format!(" [{s}]")).unwrap_or_default();
+    let location = format_diagnostic_location(d, file);
+    format!("{location} {severity} {message}{suffix}")
+}
+
+fn format_diagnostic_location(d: &serde_json::Map<String, Value>, file: Option<&str>) -> String {
+    let file = file
+        .or_else(|| d.get("file").and_then(Value::as_str))
         .unwrap_or("(unknown file)");
     let line = d.get("line").and_then(Value::as_u64);
     let column = d.get("column").and_then(Value::as_u64);
