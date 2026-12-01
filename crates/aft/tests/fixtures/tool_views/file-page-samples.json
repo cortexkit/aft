@@ -123,7 +123,7 @@
       {
         "component": "ToolText",
         "props": {
-          "text": "The file doesn't exist."
+          "text": "The file doesn’t exist."
         }
       }
     ]
@@ -199,8 +199,14 @@
       {
         "component": "ToolText",
         "props": {
-          "text": "No match · 1 change",
+          "text": "Failed",
           "tone": "danger"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "The lines to replace weren’t found."
         }
       },
       {
@@ -643,7 +649,7 @@
       {
         "component": "ToolText",
         "props": {
-          "text": "The patch couldn't be read."
+          "text": "The patch couldn’t be read."
         }
       }
     ]
@@ -688,7 +694,7 @@
       {
         "component": "ToolText",
         "props": {
-          "text": "The surrounding lines didn't match."
+          "text": "The surrounding lines didn’t match."
         }
       }
     ]
@@ -809,7 +815,7 @@
       {
         "component": "ToolText",
         "props": {
-          "text": "The lines to replace weren't found."
+          "text": "The lines to replace weren’t found."
         }
       },
       {
