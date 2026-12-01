@@ -8589,24 +8589,6 @@ impl AppContext {
         )
     }
 
-    /// Notify LSP servers that a file was written.
-    /// Call this after write_format_validate in command handlers.
-    /// A busy manager queues the change rather than dropping it.
-    pub fn lsp_notify_file_changed(&self, file_path: &Path, content: &str) {
-        let config = self.config();
-        crate::lsp::pending_changes::send_or_queue_lsp_change(
-            &self.lsp_manager,
-            &self.lsp_pending_change_slot,
-            Arc::clone(&config),
-            |lsp| {
-                if let Err(e) = lsp.notify_file_changed_if_running(file_path, content, &config) {
-                    crate::slog_warn!("sync error for {}: {}", file_path.display(), e);
-                }
-            },
-            |pending| pending.queue_document(file_path, false),
-        );
-    }
-
     /// Whether document or configuration-file changes are still queued for
     /// the LSP manager.
     #[doc(hidden)]
@@ -8860,6 +8842,7 @@ impl AppContext {
             return false;
         }
 
+        let captured_at = Instant::now();
         let content = match std::fs::read_to_string(file_path) {
             Ok(content) => content,
             Err(err) => {
@@ -8881,7 +8864,9 @@ impl AppContext {
             &self.lsp_pending_change_slot,
             Arc::clone(&config),
             |lsp| {
-                if let Err(err) = lsp.notify_file_changed(file_path, &content, &config) {
+                if let Err(err) =
+                    lsp.notify_captured_file_change(file_path, &content, &config, captured_at, true)
+                {
                     crate::slog_warn!(
                         "LSP resync failed for {} after external edit: {}",
                         file_path.display(),
@@ -12659,17 +12644,10 @@ mod post_edit_diagnostics_tests {
         }
     }
 
-    fn collect_after_newer_backlog_sync(
-        older: &'static str,
-        newer: &'static str,
-    ) -> (crate::lsp::manager::PostEditWaitOutcome, String) {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("main.ts");
-        let log = dir.path().join("changes.jsonl");
+    fn open_logged_document(file: &Path, log: &Path) -> Arc<AppContext> {
         let original = "// original\n";
-        let fence = "// later fence edit\n";
-        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
-        std::fs::write(&file, original).unwrap();
+        std::fs::write(file.with_file_name("package.json"), "{}").unwrap();
+        std::fs::write(file, original).unwrap();
         let ctx = Arc::new(AppContext::new(
             Box::new(crate::parser::TreeSitterProvider::new()),
             Config::default(),
@@ -12681,9 +12659,22 @@ mod post_edit_diagnostics_tests {
                 crate::fake_lsp_test_helper::fake_server_binary(),
             );
             lsp.set_extra_env("AFT_FAKE_LSP_DID_CHANGE_LOG", log.to_str().unwrap());
-            lsp.notify_file_changed(&file, original, &ctx.config())
+            lsp.notify_file_changed(file, original, &ctx.config())
                 .unwrap();
         }
+        ctx
+    }
+
+    fn collect_after_newer_backlog_sync(
+        older: &'static str,
+        newer: &'static str,
+        latest_on_disk: Option<&str>,
+    ) -> (crate::lsp::manager::PostEditWaitOutcome, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.ts");
+        let log = dir.path().join("changes.jsonl");
+        let fence = "// later fence edit\n";
+        let ctx = open_logged_document(&file, &log);
 
         std::fs::write(&file, older).unwrap();
         let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
@@ -12703,12 +12694,20 @@ mod post_edit_diagnostics_tests {
             "{queued:?}"
         );
         wait_for_change(&log, newer.trim_end());
+        if let Some(latest) = latest_on_disk {
+            // Do not notify this write. A collector that skips its captured
+            // text must arrange for the backlog to read the newest bytes.
+            std::fs::write(&file, latest).unwrap();
+        }
         drop(release_tx);
         let outcome = old.join().unwrap();
         assert!(
             !ctx.lsp_post_edit_worker_running_for_test(),
             "collector did not finish in time: {outcome:?}"
         );
+        if let Some(latest) = latest_on_disk {
+            wait_for_change(&log, latest.trim_end());
+        }
 
         // The fake server logs its stdin in order. The fence proves there
         // cannot be a collector notification still waiting to be logged.
@@ -12724,7 +12723,8 @@ mod post_edit_diagnostics_tests {
     fn timed_post_edit_diagnostics_preserves_newer_backlog_text() {
         let older = "// older collected edit\n";
         let newer = "// newer backlogged edit\n";
-        let (outcome, changes) = collect_after_newer_backlog_sync(older, newer);
+        let latest = "// latest text on disk\n";
+        let (outcome, changes) = collect_after_newer_backlog_sync(older, newer, Some(latest));
         assert!(
             !changes.contains(older.trim_end()),
             "collector replayed an older edit: {changes}"
@@ -12739,10 +12739,69 @@ mod post_edit_diagnostics_tests {
     #[test]
     fn timed_post_edit_diagnostics_reuses_identical_backlog_text() {
         let content = "// identical edit\n";
-        let (outcome, changes) = collect_after_newer_backlog_sync(content, content);
+        let (outcome, changes) = collect_after_newer_backlog_sync(content, content, None);
         assert_eq!(changes.matches(content.trim_end()).count(), 1, "{changes}");
         assert!(outcome.complete(), "{outcome:?}");
         assert!(!outcome.accepted_snapshots.is_empty(), "{outcome:?}");
+    }
+
+    #[test]
+    fn timed_post_edit_diagnostics_sends_new_capture_after_late_backlog_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.ts");
+        let log = dir.path().join("changes.jsonl");
+        let older = "// old backlog capture\n";
+        let newer = "// new collector capture\n";
+        let ctx = open_logged_document(&file, &log);
+        // A zero-budget backlog can't start a server. Fence the fixture's
+        // asynchronous startup before queuing the first change.
+        let warm =
+            ctx.lsp_notify_and_collect_diagnostics(&file, "// original\n", Duration::from_secs(10));
+        assert!(
+            warm.complete() && !warm.accepted_snapshots.is_empty(),
+            "{warm:?}"
+        );
+
+        let (read_tx, read_rx) = crossbeam_channel::bounded(1);
+        let (release_old_tx, release_old_rx) = crossbeam_channel::bounded::<()>(1);
+        ctx.lsp_pending_change_slot
+            .after_next_document_read_for_test(move |_, content| {
+                read_tx.send(content.to_owned()).unwrap();
+                let _ = release_old_rx.recv();
+            });
+        std::fs::write(&file, older).unwrap();
+        let queued = ctx.lsp_notify_and_collect_diagnostics(&file, older, Duration::ZERO);
+        assert!(!queued.pending_servers.is_empty(), "{queued:?}");
+        assert_eq!(read_rx.recv_timeout(Duration::from_secs(5)).unwrap(), older);
+        assert!(!std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains(older.trim_end()));
+
+        std::fs::write(&file, newer).unwrap();
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_new_tx, release_new_rx) = crossbeam_channel::bounded(1);
+        let collector_file = file.clone();
+        let new = std::thread::spawn(move || {
+            stall_selection(entered_tx, release_new_rx);
+            ctx.lsp_notify_and_collect_diagnostics(&collector_file, newer, Duration::from_secs(10))
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The newer collector has captured its text, but the backlog still
+        // holds older bytes and is about to send them to the same server.
+        drop(release_old_tx);
+        wait_for_change(&log, older.trim_end());
+        drop(release_new_tx);
+        let outcome = new.join().unwrap();
+        assert!(
+            outcome.complete(),
+            "late backlog send incorrectly superseded the newer capture: {outcome:?}"
+        );
+        let changes = wait_for_change(&log, newer.trim_end());
+        assert!(
+            changes.find(older.trim_end()).unwrap() < changes.find(newer.trim_end()).unwrap(),
+            "{changes}"
+        );
     }
 }
 

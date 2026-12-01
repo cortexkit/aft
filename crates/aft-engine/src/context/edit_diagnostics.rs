@@ -1,7 +1,27 @@
 use super::AppContext;
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Instant};
 
 impl AppContext {
+    /// Notify LSP servers that a file was written.
+    /// A busy manager queues the change rather than dropping it.
+    pub fn lsp_notify_file_changed(&self, file_path: &Path, content: &str) {
+        let captured_at = Instant::now();
+        let config = self.config();
+        crate::lsp::pending_changes::send_or_queue_lsp_change(
+            &self.lsp_manager,
+            &self.lsp_pending_change_slot,
+            Arc::clone(&config),
+            |lsp| {
+                if let Err(err) =
+                    lsp.notify_captured_file_change(file_path, content, &config, captured_at, false)
+                {
+                    crate::slog_warn!("sync error for {}: {err}", file_path.display());
+                }
+            },
+            |pending| pending.queue_document(file_path, false),
+        );
+    }
+
     /// Post-write LSP hook: notify server and optionally collect diagnostics.
     ///
     /// This is the single call site for all command handlers after `write_format_validate`.

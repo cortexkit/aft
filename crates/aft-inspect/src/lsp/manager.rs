@@ -2675,10 +2675,11 @@ impl LspManager {
         // One read of the file's disk state serves every server's store:
         // reading and hashing it per server cost one full read each.
         let disk = DiskSnapshot::read(&canonical_path);
+        let initial_capture = Instant::now();
         let initial_content = needs_content
             .then(|| read_file_content(&canonical_path).map_err(LspError::Io))
             .transpose()?;
-        let mut drift_content: Option<String> = None;
+        let mut drift_content = None;
         let mut newly_opened = Vec::new();
 
         for key in &server_keys {
@@ -2733,7 +2734,7 @@ impl LspManager {
                 }
                 self.documents.entry(key.clone()).or_default().open_with(
                     canonical_path.clone(),
-                    &DiskSnapshot::for_content(&canonical_path, content)
+                    &DiskSnapshot::for_content(&canonical_path, content, initial_capture)
                         .with_sync_order(sync_order),
                 );
                 newly_opened.push(key.clone());
@@ -2756,15 +2757,16 @@ impl LspManager {
             if drifted {
                 self.invalidate_diagnostic_content(key, &canonical_path);
                 if drift_content.is_none() {
+                    let captured_at = Instant::now();
                     match read_file_content(&canonical_path) {
-                        Ok(content) => drift_content = Some(content),
+                        Ok(content) => drift_content = Some((content, captured_at)),
                         Err(err) => {
                             let _ = self.close_file_for_servers(&canonical_path, &newly_opened);
                             return Err(LspError::Io(err));
                         }
                     }
                 }
-                let content = drift_content.as_deref().unwrap_or_default();
+                let (content, captured_at) = drift_content.as_ref().expect("drift content loaded");
                 let next_version = self
                     .documents
                     .get(key)
@@ -2797,7 +2799,7 @@ impl LspManager {
                 if let Some(store) = self.documents.get_mut(key) {
                     store.bump_version_with(
                         &canonical_path,
-                        &DiskSnapshot::for_content(&canonical_path, content)
+                        &DiskSnapshot::for_content(&canonical_path, content, *captured_at)
                             .with_sync_order(sync_order),
                     );
                 }
@@ -2850,20 +2852,6 @@ impl LspManager {
             .map(|_| ())
     }
 
-    /// Notify only already-live servers and retain the document versions that
-    /// prove a subsequent diagnostics report belongs to this post-edit wait.
-    /// Unlike `notify_file_changed_versioned`, this path never starts a server.
-    pub fn notify_file_changed_if_running_versioned(
-        &mut self,
-        file_path: &Path,
-        content: &str,
-        config: &Config,
-    ) -> Result<Vec<(ServerKey, i32)>, LspError> {
-        let canonical_path = canonicalize_for_lsp(file_path)?;
-        let server_keys = self.running_server_keys_for_file(&canonical_path, config);
-        self.notify_file_changed_for_server_keys(canonical_path, content, server_keys)
-    }
-
     /// Bring a document that is open in `server_keys` up to date with the file
     /// on disk when it changed there since AFT last sent its text: a write by
     /// another tool or a shell, which only the project watcher reports, and
@@ -2903,10 +2891,16 @@ impl LspManager {
         for key in &drifted {
             self.invalidate_diagnostic_content(key, &canonical_path);
         }
+        let captured_at = Instant::now();
         read_file_content(&canonical_path)
             .map_err(LspError::Io)
             .and_then(|content| {
-                self.notify_file_changed_for_server_keys(canonical_path.clone(), &content, drifted)
+                self.notify_captured_file_change_for_keys(
+                    canonical_path,
+                    &content,
+                    drifted,
+                    captured_at,
+                )
             })
             .map(|_| ())
     }
@@ -2934,11 +2928,12 @@ impl LspManager {
             .collect::<Vec<_>>();
         let mut resynced = 0;
         for path in drifted {
+            let captured_at = Instant::now();
             let Ok(content) = read_file_content(&path) else {
                 continue;
             };
-            match self.notify_file_changed_if_running(&path, &content, config) {
-                Ok(()) => resynced += 1,
+            match self.notify_captured_file_change(&path, &content, config, captured_at, false) {
+                Ok(_) => resynced += 1,
                 Err(error) => {
                     crate::slog_warn!("drift resync failed for {}: {error}", path.display())
                 }
@@ -3649,6 +3644,7 @@ impl LspManager {
             return Ok(Vec::new());
         }
         let uri = uri_for_path(&canonical_path)?;
+        let captured_at = Instant::now();
         let content = read_file_content(&canonical_path).map_err(LspError::Io)?;
         let language_id = language_id_for_path(&canonical_path, Some(&content)).to_string();
         let mut opened = Vec::with_capacity(targets.len());
@@ -3681,7 +3677,8 @@ impl LspManager {
             log_did_open_sent(&key, &canonical_path, &language_id, version);
             self.documents.entry(key.clone()).or_default().open_with(
                 canonical_path.clone(),
-                &DiskSnapshot::for_content(&canonical_path, &content).with_sync_order(sync_order),
+                &DiskSnapshot::for_content(&canonical_path, &content, captured_at)
+                    .with_sync_order(sync_order),
             );
             self.reopen_inspect_closed_document(&key, &canonical_path);
             opened.push(key);
@@ -8104,8 +8101,9 @@ fn replay_startup_notifications(
         let mut write_attempted = false;
         let mut document_written = false;
         let sent = (|| -> Result<(DiskSnapshot, Option<(Instant, u64)>), LspError> {
+            let captured_at = Instant::now();
             let content = read_file_content(&path)?;
-            let disk = DiskSnapshot::for_content(&path, &content);
+            let disk = DiskSnapshot::for_content(&path, &content, captured_at);
             let uri = uri_for_path(&path)?;
             #[cfg(test)]
             if let Some(hook) = signal.replay_hook.lock().clone() {

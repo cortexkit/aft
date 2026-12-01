@@ -37,8 +37,8 @@ pub struct DocumentEntry {
     /// FIFO dispatch order of the acknowledged didOpen/didChange carrying this
     /// text. Absent for synthetic state and failed or unconfirmed writes.
     pub sync_order: Option<u64>,
-    /// Time of the last acknowledged text sync, independent of file timestamps.
-    pub(crate) last_synced_at: Option<Instant>,
+    /// Capture time of the last acknowledged text, not when the send finished.
+    pub(crate) last_synced_capture_at: Option<Instant>,
 }
 
 /// Tracks document state for LSP synchronization.
@@ -117,7 +117,7 @@ impl DocumentStore {
             size: snapshot.size,
             content_hash: snapshot.content_hash(&path),
             sync_order: snapshot.sync_order,
-            last_synced_at: snapshot.synced_at,
+            last_synced_capture_at: snapshot.sync_order.and(snapshot.captured_at),
         };
         if !self.entries.contains_key(&path) {
             self.entry_bytes = self.entry_bytes.saturating_add(Self::entry_bytes(&path));
@@ -149,7 +149,10 @@ impl DocumentStore {
         entry.size = snapshot.size;
         entry.content_hash = content_hash;
         entry.sync_order = snapshot.sync_order;
-        entry.last_synced_at = snapshot.synced_at.or(entry.last_synced_at);
+        entry.last_synced_capture_at = snapshot
+            .sync_order
+            .and(snapshot.captured_at)
+            .or(entry.last_synced_capture_at);
         Some(entry.version)
     }
 
@@ -254,19 +257,19 @@ pub struct DiskSnapshot {
     size: Option<u64>,
     content_hash: std::cell::OnceCell<Option<[u8; 32]>>,
     sync_order: Option<u64>,
-    synced_at: Option<Instant>,
+    captured_at: Option<Instant>,
 }
 
 impl DiskSnapshot {
     pub(crate) fn with_sync_order(mut self, order: Option<u64>) -> Self {
         self.sync_order = order;
-        self.synced_at = order.map(|_| Instant::now());
         self
     }
     /// Use the text actually sent, not a second disk read that could observe a
     /// concurrent write and incorrectly certify text the server never received.
-    pub(crate) fn for_content(path: &Path, content: &str) -> Self {
-        let snapshot = Self::read(path);
+    pub(crate) fn for_content(path: &Path, content: &str, captured_at: Instant) -> Self {
+        let mut snapshot = Self::read(path);
+        snapshot.captured_at = Some(captured_at);
         let _ = snapshot
             .content_hash
             .set(Some(*blake3::hash(content.as_bytes()).as_bytes()));
@@ -279,7 +282,7 @@ impl DiskSnapshot {
                 size: Some(meta.len()),
                 content_hash: std::cell::OnceCell::new(),
                 sync_order: None,
-                synced_at: None,
+                captured_at: None,
             },
             Err(_) => Self::default(),
         }
@@ -437,7 +440,7 @@ mod tests {
         let mut store = DocumentStore::new();
         store.open_with(
             path.clone(),
-            &DiskSnapshot::for_content(&path, "sent old text"),
+            &DiskSnapshot::for_content(&path, "sent old text", Instant::now()),
         );
         assert!(store.is_stale_on_disk(&path));
     }

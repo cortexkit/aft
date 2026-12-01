@@ -181,24 +181,40 @@ fn collect(
     // late pre-edit diagnostics cannot be mistaken for a fresh result.
     lsp.drain_events();
     let pre_snapshot = lsp.snapshot_pre_edit_state(file_path);
-    let notification =
+    let (notification, error) =
         match lsp.notify_post_edit_versioned(file_path, content, &config, captured_at) {
-            Ok(notification) => notification,
-            Err(err) => {
-                crate::slog_warn!("sync error for {}: {err}", file_path.display());
-                let pending_servers = manager::expected_server_keys_for_file(file_path, &config);
-                let unresponsive_servers = pending_servers
-                    .iter()
-                    .filter(|key| lsp.producer_failure(key) == Some("server not responding"))
-                    .cloned()
-                    .collect();
-                return Some(PostEditWaitOutcome {
-                    pending_servers,
-                    unresponsive_servers,
-                    ..Default::default()
-                });
+            Ok(mut notification) => {
+                let error = notification.sync_error.take();
+                (notification, error)
             }
+            Err(error) => (Default::default(), Some(error)),
         };
+    let failed = error.map(|err| {
+        crate::slog_warn!("sync error for {}: {err}", file_path.display());
+        let pending_servers = manager::expected_server_keys_for_file(file_path, &config);
+        let unresponsive_servers = pending_servers
+            .iter()
+            .filter(|key| lsp.producer_failure(key) == Some("server not responding"))
+            .cloned()
+            .collect();
+        PostEditWaitOutcome {
+            pending_servers,
+            unresponsive_servers,
+            ..Default::default()
+        }
+    });
+    drop(lsp);
+
+    if !notification.superseded.is_empty() {
+        // The text already sent to these servers may itself have drifted from
+        // disk. Refresh from disk instead of replaying this caller's old text.
+        queue_lsp_change(manager, slot, Arc::clone(&config), |pending| {
+            pending.queue_document(file_path, true)
+        });
+    }
+    if failed.is_some() {
+        return failed;
+    }
     if notification.versions.is_empty() {
         return Some(PostEditWaitOutcome {
             pending_servers: notification.superseded,
@@ -206,9 +222,8 @@ fn collect(
         });
     }
 
-    // A server that pulls diagnostics may not publish at all. Release the
-    // manager while waiting for the pull; the freshness wait rechecks the store.
-    drop(lsp);
+    // A server that pulls diagnostics may not publish at all. The freshness
+    // wait rechecks the store after waiting for the pull outside the manager.
     if let Err(err) = manager::pull_file_diagnostics_unlocked(
         || manager.lock(),
         file_path,
