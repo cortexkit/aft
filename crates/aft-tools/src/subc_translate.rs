@@ -1247,7 +1247,7 @@ pub fn subc_translate_owned_with_edit_target_probe(
         "read" => translate_read(agent_args, project_root),
         "write" => translate_write(agent_args, project_root, ctx),
         "edit" => translate_edit(agent_args, project_root, ctx, edit_target_is_glob),
-        "patch" | "apply_patch" => translate_apply_patch(bare_name, agent_args),
+        "patch" | "apply_patch" => translate_apply_patch(bare_name, agent_args, ctx),
         "grep" => translate_grep(agent_args, project_root),
         "glob" => translate_glob(agent_args, project_root),
         "search" => translate_search(agent_args, project_root),
@@ -1945,7 +1945,11 @@ fn translate_single_edit_match(
     })
 }
 
-fn translate_apply_patch(name: &str, args: Value) -> Result<Translated, TranslateError> {
+fn translate_apply_patch(
+    name: &str,
+    args: Value,
+    ctx: TranslateContext,
+) -> Result<Translated, TranslateError> {
     let map_in = agent_args_map(args);
     let patch_text = map_in
         .get("patchText")
@@ -1958,6 +1962,7 @@ fn translate_apply_patch(name: &str, args: Value) -> Result<Translated, Translat
         "patch_text".to_string(),
         Value::String(patch_text.to_string()),
     );
+    out.insert("diagnostics".into(), Value::Bool(ctx.diagnostics_on_edit));
     Ok(Translated {
         command: "apply_patch".into(),
         args: out,

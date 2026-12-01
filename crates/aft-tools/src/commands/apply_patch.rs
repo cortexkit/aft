@@ -1,14 +1,17 @@
 //! Rust implementation of the `apply_patch` command.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use lsp_types::FileChangeType;
 use serde_json::{json, Value};
 
 use crate::context::AppContext;
 use crate::edit;
+use crate::edit::ports::PostWriteDiagnostics;
+use crate::lsp::manager::PostEditWaitOutcome;
 use crate::patch::apply::apply_update_chunks;
 use crate::patch::parser::{parse_patch, Hunk};
 use crate::protocol::{RawRequest, Response};
@@ -30,14 +33,19 @@ struct ResolvedPath {
 struct PatchAdmission {
     locks: std::cell::RefCell<HashMap<PathBuf, edit::mutation::FileLock>>,
     last: HashMap<PathBuf, usize>,
+    last_removal: HashMap<PathBuf, usize>,
     index: std::cell::Cell<usize>,
 }
 
 impl PatchAdmission {
     fn acquire(resolved: &[ResolvedHunk]) -> Result<Self, crate::error::AftError> {
         let mut last = HashMap::new();
+        let mut last_removal = HashMap::new();
         for (index, hunk) in resolved.iter().enumerate() {
             last.insert(hunk.source.abs.clone(), index);
+            if matches!(hunk.hunk, Hunk::Delete { .. }) || hunk.move_dest.is_some() {
+                last_removal.insert(hunk.source.abs.clone(), index);
+            }
             if let Some(dest) = &hunk.move_dest {
                 last.insert(dest.abs.clone(), index);
             }
@@ -59,8 +67,15 @@ impl PatchAdmission {
         Ok(Self {
             locks: std::cell::RefCell::new(paths.into_iter().zip(locks).collect()),
             last,
+            last_removal,
             index: std::cell::Cell::new(0),
         })
+    }
+
+    fn may_remove_later(&self, path: &Path) -> bool {
+        self.last_removal
+            .get(path)
+            .is_some_and(|&index| index > self.index.get())
     }
 
     fn written(&self, path: &Path) {
@@ -500,7 +515,17 @@ fn write_patched_file(
         FileChangeType::CREATED
     };
     ctx.lsp_notify_watched_config_file(path, change_type);
-    write_result.lsp_outcome = ctx.lsp_post_write(path, &final_content, params);
+    if !patch_wants_diagnostics(params) {
+        let _ = ctx.lsp_post_write(path, &final_content, params);
+    } else if admission.may_remove_later(path) {
+        // A later hunk could delete or move this path. Send its write while
+        // the file is still present, just as a patch without diagnostics does.
+        let mut notify_params = params.clone();
+        notify_params["diagnostics"] = Value::Bool(false);
+        let _ = ctx.lsp_post_write(path, &final_content, &notify_params);
+    } else {
+        ctx.add_pending_tier2_paths([path.to_path_buf()]);
+    }
     Ok(PatchedFile {
         final_content,
         snapshot_taken,
@@ -1280,7 +1305,72 @@ fn metadata_files(
     (diff, files, budget)
 }
 
-fn apply_patch(req: &RawRequest, ctx: &AppContext, resolved: &[ResolvedHunk]) -> Response {
+fn patch_wants_diagnostics(params: &Value) -> bool {
+    params.get("diagnostics").and_then(Value::as_bool) == Some(true)
+}
+
+fn patch_diagnostics(
+    ctx: &AppContext,
+    params: &Value,
+    applied: &[AppliedHunkResult],
+) -> Option<(usize, PostEditWaitOutcome)> {
+    let wait_ms = params
+        .get("wait_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(3000)
+        .min(10_000);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut final_writes = BTreeMap::new();
+    for hunk in applied {
+        if hunk.move_path.is_some() {
+            final_writes.remove(hunk.file_path.as_path());
+        }
+        if hunk.kind == "delete" {
+            final_writes.remove(hunk.display_path.as_path());
+        } else {
+            final_writes.insert(hunk.display_path.as_path(), hunk.after.as_str());
+        }
+    }
+    let final_writes: Vec<_> = final_writes.into_iter().collect();
+    let file_count = final_writes.len();
+    let ready = file_count <= 1 || ctx.lsp_prime_patch_diagnostics(&final_writes, deadline);
+    let mut combined = None;
+    for (path, content) in final_writes {
+        // If the initial sync did not finish, keep using the existing
+        // fire-and-forget path without returning diagnostics for half the patch.
+        let remaining = if ready {
+            deadline.saturating_duration_since(Instant::now())
+        } else {
+            Duration::ZERO
+        };
+        let file = ctx.lsp_notify_and_collect_diagnostics(path, content, remaining);
+        let all: &mut PostEditWaitOutcome = combined.get_or_insert_with(Default::default);
+        all.diagnostics.extend(file.diagnostics);
+        all.server_selection_pending |= file.server_selection_pending;
+        for (servers, additional) in [
+            (&mut all.pending_servers, file.pending_servers),
+            (&mut all.unresponsive_servers, file.unresponsive_servers),
+            (&mut all.exited_servers, file.exited_servers),
+        ] {
+            for server in additional {
+                if !servers
+                    .iter()
+                    .any(|known| known.kind.id_str() == server.kind.id_str())
+                {
+                    servers.push(server);
+                }
+            }
+        }
+    }
+    combined.map(|outcome| (file_count, outcome))
+}
+
+fn apply_patch(
+    req: &RawRequest,
+    ctx: &AppContext,
+    resolved: &[ResolvedHunk],
+    mutation: &mut Option<crate::runtime_drain::FileMutationGuard<'_>>,
+) -> Response {
     let admission = match PatchAdmission::acquire(resolved) {
         Ok(admission) => admission,
         Err(error) => return Response::error(&req.id, error.code(), error.to_string()),
@@ -1401,6 +1491,16 @@ fn apply_patch(req: &RawRequest, ctx: &AppContext, resolved: &[ResolvedHunk]) ->
     }
 
     drop(admission);
+    let params = command_params(req);
+    let lsp = if patch_wants_diagnostics(params) {
+        // A surviving importer's diagnostics must see files added or removed
+        // by the patch before the server analyzes the importer's new text.
+        // Assigning None drops the mutation guard and releases it now.
+        *mutation = None;
+        patch_diagnostics(ctx, params, &applied)
+    } else {
+        None
+    };
     let created_checks = created_file_syntax_checks(tool_policy, &created);
     insert_created_syntax_notices(&mut output_lines, &created, &created_checks);
 
@@ -1516,6 +1616,10 @@ fn apply_patch(req: &RawRequest, ctx: &AppContext, resolved: &[ResolvedHunk]) ->
         "failures": failures,
         "metadata": { "diff": diff, "files": files },
     });
+    if let Some((file_count, lsp)) = lsp {
+        lsp.append_to(&mut result);
+        result["metadata"]["lsp_file_count"] = json!(file_count);
+    }
     budget.finish(&mut result);
     if !write_warnings.is_empty() {
         result["warnings"] = json!(write_warnings);
@@ -1883,11 +1987,11 @@ pub fn handle_apply_patch(req: &RawRequest, ctx: &AppContext) -> Response {
         return build_preview_response(req, &resolved, affected_abs, affected_rel);
     }
 
-    let _mutation = crate::runtime_drain::record_file_mutation(
+    let mut mutation = Some(crate::runtime_drain::record_leaf_file_mutation(
         ctx,
         affected_abs.iter().map(|path| std::path::Path::new(path)),
-    );
-    apply_patch(req, ctx, &resolved)
+    ));
+    apply_patch(req, ctx, &resolved, &mut mutation)
 }
 
 #[cfg(test)]

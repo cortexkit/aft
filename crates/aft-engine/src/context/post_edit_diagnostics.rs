@@ -2,7 +2,7 @@ use super::{assert_config_write_lock_not_held, pinned_config_for, AppContext};
 use crate::config::Config;
 use crate::lsp::manager::{self, DiagnosticsActivityGuard, LspManager, PostEditWaitOutcome};
 use crate::lsp::pending_changes::{queue_lsp_change, PendingLspChangeSlot};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -51,6 +51,55 @@ fn selection_pending() -> PostEditWaitOutcome {
 }
 
 impl AppContext {
+    /// Send a multi-file patch's final texts before requesting diagnostics.
+    /// A push-only server can analyze an importer as soon as it receives its
+    /// update, so the caller re-notifies each file through the normal collector
+    /// only after this pass has synced all its dependencies.
+    #[doc(hidden)]
+    pub fn lsp_prime_patch_diagnostics(&self, files: &[(&Path, &str)], deadline: Instant) -> bool {
+        let captured_at = Instant::now();
+        if captured_at >= deadline
+            || self
+                .lsp_post_edit_worker_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return false;
+        }
+
+        let running = RunningCollector(Arc::clone(&self.lsp_post_edit_worker_running));
+        let activity = Arc::clone(&self.lsp_diagnostics_activity);
+        let config = PostEditConfig::capture(self);
+        let manager = Arc::clone(&self.lsp_manager);
+        let mut captured_files = Vec::with_capacity(files.len());
+        for &(path, content) in files {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            captured_files.push((path.to_path_buf(), content.to_owned()));
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if let Err(error) = std::thread::Builder::new()
+            .name("aft-lsp-patch-prime".into())
+            .spawn(move || {
+                let _activity = DiagnosticsActivityGuard::begin(&activity);
+                let ready = prime_patch_files(
+                    &manager,
+                    &config.read(),
+                    &captured_files,
+                    captured_at,
+                    deadline,
+                );
+                drop(running);
+                let _ = tx.try_send(ready);
+            })
+        {
+            crate::slog_warn!("could not start patch LSP sync: {error}");
+            return false;
+        }
+        rx.recv_deadline(deadline).unwrap_or(false)
+    }
+
     /// Notify matching LSP servers of the edit and wait, within `timeout`, for
     /// diagnostics proved fresh against the version sent to each server.
     pub fn lsp_notify_and_collect_diagnostics(
@@ -149,6 +198,61 @@ impl AppContext {
     pub(crate) fn lsp_post_edit_worker_running_for_test(&self) -> bool {
         self.lsp_post_edit_worker_running.load(Ordering::Acquire)
     }
+}
+
+fn prime_patch_files(
+    manager: &Arc<parking_lot::Mutex<LspManager>>,
+    config: &Config,
+    files: &[(PathBuf, String)],
+    captured_at: Instant,
+    deadline: Instant,
+) -> bool {
+    let mut targets = Vec::new();
+    for (path, content) in files {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let expected = manager::expected_server_keys_for_file(path, config);
+        if !expected.is_empty() {
+            // Start any cold servers before sending the batch. Otherwise a
+            // server first started during collection misses the initial pass.
+            manager::start_servers_for_file_unlocked(|| manager.lock(), path, config);
+            targets.push((path, content, expected));
+        }
+    }
+    if targets.is_empty() {
+        return true;
+    }
+    let Some(mut lsp) = manager.try_lock_until(deadline) else {
+        return false;
+    };
+    lsp.drain_events();
+    for (path, content, expected) in targets {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let result = lsp.notify_post_edit_versioned(path, content, config, captured_at);
+        match result {
+            Ok(sent) => {
+                if let Some(error) = sent.sync_error {
+                    crate::slog_warn!("patch LSP sync failed for {}: {error}", path.display());
+                    return false;
+                }
+                if !sent.superseded.is_empty()
+                    || expected
+                        .iter()
+                        .any(|key| !sent.versions.iter().any(|(sent_key, _)| sent_key == key))
+                {
+                    return false;
+                }
+            }
+            Err(error) => {
+                crate::slog_warn!("patch LSP sync failed for {}: {error}", path.display());
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn collect(
