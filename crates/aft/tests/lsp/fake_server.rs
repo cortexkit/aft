@@ -1765,6 +1765,10 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                 }
                 "workspace/didChangeWatchedFiles" => {
+                    if let Some(path) = std::env::var_os("AFT_FAKE_LSP_WATCHED_LOG") {
+                        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                        writeln!(log, "{}", serde_json::to_string(&params)?)?;
+                    }
                     if patch_import_delete {
                         patch_dependency_deleted |= params
                             .as_ref()
