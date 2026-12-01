@@ -685,6 +685,47 @@ fn api_request(raw: &[&str], stdin: &str) -> Result<GovernedRequest, Canonicaliz
     canonicalize_governed_api_from(&argv, &tuple, &canonical, 22, &mut Cursor::new(stdin))
 }
 
+#[test]
+fn pr_close_github_url_sends_number_digits() {
+    let manifest = manifest();
+    let argv = args(&[
+        "pr",
+        "close",
+        "https://github.com/cortexkit/openai-auth/pull/12",
+        "-R",
+        "cortexkit/openai-auth",
+    ]);
+    let Classification::Governed { tuple, canonical } = classify(&argv, &manifest, "linux") else {
+        panic!("pr close must be governed");
+    };
+    let request = canonicalize_governed(&argv, &tuple, &canonical, manifest.manifest_version)
+        .expect("a pull request URL should canonicalize");
+    let determination = RungDetermination::r3(
+        100,
+        manifest.manifest_version,
+        &tests::test_rung_provenance(),
+    );
+    let wire = governed_wire_request(&determination.record, "alfonso-aft", request);
+    assert_eq!(wire["repository"], "cortexkit/openai-auth");
+    assert_eq!(wire["number"], "12");
+}
+
+#[test]
+fn pr_close_branch_refuses_instead_of_building_wire() {
+    let manifest = manifest();
+    let argv = args(&["pr", "close", "check/1.23.9", "-R", "cortexkit/openai-auth"]);
+    let Classification::Governed { tuple, canonical } = classify(&argv, &manifest, "linux") else {
+        panic!("pr close must be governed");
+    };
+    let error = canonicalize_governed(&argv, &tuple, &canonical, manifest.manifest_version)
+        .expect_err("a branch name cannot be a governed PR number");
+    assert_eq!(error.code, RefusalCode::Unclassified);
+    assert_eq!(
+        error.text,
+        "check/1.23.9: not a number or https://github.com/<owner>/<repo>/pull/<number> URL"
+    );
+}
+
 /// Every governed request shape the shim can emit, judged the way Plexus's
 /// `gh.route` facade would judge it. One row per governed tuple the shim's
 /// classification admits at the v22 manifest (which governs every older

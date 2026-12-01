@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft-github/src/gh_shim/number_target_tests.rs"],
+  "note": "Canonicalizes issue and pull request targets for governed GitHub CLI writes. No search inputs, routing, ranking, or result formatting changed."
+}
