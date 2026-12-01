@@ -1027,12 +1027,38 @@ fn ast_search_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
 impl Fixture {
     /// Send one `read` tool call on `identity`'s route and return the reply body.
     async fn read(&self, identity: &RouteIdentity, path: &Path, corr: u64) -> Value {
-        let mut replies = self.send_read(identity, path, corr).await;
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
-            .await
-            .expect("the call ends with one terminal frame")
-            .expect("writer stays open");
-        serde_json::from_slice(&reply.body).unwrap()
+        receive_tool_reply(self.send_read(identity, path, corr).await).await
+    }
+
+    #[cfg(unix)]
+    async fn retry_answered_read(
+        &self,
+        identity: &RouteIdentity,
+        path: &Path,
+        mut reply: Value,
+        first_retry_corr: u64,
+    ) -> Value {
+        let before = self.fake.calls("consent.request").len();
+        for corr in first_retry_corr..first_retry_corr + 20 {
+            if code(&reply) != "access_retry" {
+                return reply;
+            }
+            // Retry the same read with a fresh frame ID, without another answer.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            reply = self.read(identity, path, corr).await;
+            let requests = self.fake.calls("consent.request");
+            assert_eq!(
+                requests.len(),
+                before,
+                "retry for {path:?} sent another consent.request: {requests:?}"
+            );
+        }
+        assert_ne!(
+            code(&reply),
+            "access_retry",
+            "answer for {path:?} not applied after 20 retries: {reply}"
+        );
+        reply
     }
 
     async fn send_read(
@@ -1057,14 +1083,8 @@ impl Fixture {
 
     #[cfg(unix)]
     async fn tool(&self, name: &str, arguments: Value, corr: u64) -> Value {
-        let mut replies = self
-            .send_tool(&self.worker, name, arguments, corr, scope_dispatch)
-            .await;
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        self.checkout_tool(&self.worker, name, arguments, corr, scope_dispatch)
             .await
-            .expect("the scope test call terminates")
-            .unwrap();
-        serde_json::from_slice(&reply.body).unwrap()
     }
     async fn checkout_tool(
         &self,
@@ -1074,14 +1094,11 @@ impl Fixture {
         corr: u64,
         dispatch: DispatchFn,
     ) -> Value {
-        let mut replies = self
-            .send_tool(identity, name, arguments, corr, dispatch)
-            .await;
-        let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
-            .await
-            .expect("the call ends with one terminal frame")
-            .expect("writer stays open");
-        serde_json::from_slice(&reply.body).unwrap()
+        receive_tool_reply(
+            self.send_tool(identity, name, arguments, corr, dispatch)
+                .await,
+        )
+        .await
     }
 
     async fn send_tool(
@@ -1320,6 +1337,14 @@ impl Fixture {
 #[cfg(unix)]
 #[path = "consent_rust_sources_tests.rs"]
 mod rust_sources;
+
+async fn receive_tool_reply(mut replies: mpsc::Receiver<WriterFrame>) -> Value {
+    let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+        .await
+        .expect("the call ends with one terminal frame")
+        .expect("writer stays open");
+    serde_json::from_slice(&reply.body).unwrap()
+}
 
 fn code(reply: &Value) -> &str {
     reply["structuredContent"]["code"].as_str().unwrap_or("")
@@ -1794,7 +1819,11 @@ async fn consent_late_folder_approval_covers_a_later_file_without_another_ask() 
         json!({"state":"settled", "outcome":"allow_scope", "answered_by":"head"}),
     );
 
-    let allowed = f.read(&f.worker, &f.head_root.join("shared.txt"), 8).await;
+    let target = f.head_root.join("shared.txt");
+    let allowed = f.read(&f.worker, &target, 8).await;
+    let allowed = f
+        .retry_answered_read(&f.worker, &target, allowed, 1000)
+        .await;
     assert!(text(&allowed).contains("head-owned contents"), "{allowed}");
     assert_eq!(f.fake.calls("consent.request").len(), 1);
     assert!(f.asks().is_empty(), "the approved folder ask is settled");
@@ -1862,7 +1891,9 @@ async fn consent_late_folder_approval_is_confined_to_its_scope_and_epoch() {
         );
     }
     assert!(f.worker_grants().is_empty());
-    let child = f.read(&f.worker, &f.head_root.join("shared.txt"), 10).await;
+    let target = f.head_root.join("shared.txt");
+    let child = f.read(&f.worker, &target, 10).await;
+    let child = f.retry_answered_read(&f.worker, &target, child, 1000).await;
     assert!(text(&child).contains("head-owned contents"), "{child}");
     assert_eq!(f.fake.calls("consent.request").len(), 3);
 }
@@ -2407,25 +2438,18 @@ async fn consent_folder_grant_leaves_uncovered_asks_pending() {
         let b = sub_b.join("b.txt");
         std::fs::write(&a, "a contents\n").unwrap();
         std::fs::write(&b, "b contents\n").unwrap();
-        let mut rx1 = f.send_read(&f.worker, &a, 911).await;
-        let mut rx2 = f.send_read(&f.worker, &b, 912).await;
-        wait_for(|| f.fake.calls("consent.request").len() >= 2).await;
-        let key1 = call_key_for_file(&f.fake.calls("consent.request"), "a.txt");
+        let rx1 = f.send_read(&f.worker, &a, 911).await;
+        let rx2 = f.send_read(&f.worker, &b, 912).await;
+        let requests = wait_for_file_consent_requests(&f.fake, &[&a, &b]).await;
+        let key1 = call_key_for_file(&requests, "a.txt");
         f.fake.answer(
             &key1,
             json!({"state": "settled", "outcome": "allow_scope", "answered_by": "user"}),
         );
-        let r1 = tokio::time::timeout(Duration::from_secs(10), rx1.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let v1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let v1 = receive_tool_reply(rx1).await;
+        let v2 = receive_tool_reply(rx2).await;
+        let v1 = f.retry_answered_read(&f.worker, &a, v1, 1000).await;
         assert!(text(&v1).contains("a contents"), "{v1}");
-        let r2 = tokio::time::timeout(Duration::from_secs(10), rx2.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let v2: Value = serde_json::from_slice(&r2.body).unwrap();
         assert_eq!(code(&v2), "access_pending", "sibling stays pending {v2}");
         assert!(
             f.fake.calls("consent.withdraw").is_empty(),
@@ -2443,8 +2467,8 @@ async fn consent_folder_grant_leaves_uncovered_asks_pending() {
         let b = sub.join("b.txt");
         std::fs::write(&a, "a contents\n").unwrap();
         std::fs::write(&b, "old\n").unwrap();
-        let mut rx1 = f.send_read(&f.worker, &a, 913).await;
-        let mut rx2 = f
+        let rx1 = f.send_read(&f.worker, &a, 913).await;
+        let rx2 = f
             .send_tool(
                 &f.worker,
                 "write",
@@ -2453,30 +2477,16 @@ async fn consent_folder_grant_leaves_uncovered_asks_pending() {
                 scope_dispatch,
             )
             .await;
-        wait_for(|| f.fake.calls("consent.request").len() >= 2).await;
-        let requests = f.fake.calls("consent.request");
-        let read_key = requests
-            .iter()
-            .find(|request| request["operation"] == json!("read"))
-            .unwrap()["call_key"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let requests = wait_for_file_consent_requests(&f.fake, &[&a, &b]).await;
+        let read_key = call_key_for_file(&requests, "a.txt");
         f.fake.answer(
             &read_key,
             json!({"state": "settled", "outcome": "allow_scope", "answered_by": "user"}),
         );
-        let r1 = tokio::time::timeout(Duration::from_secs(10), rx1.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let v1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let v1 = receive_tool_reply(rx1).await;
+        let v2 = receive_tool_reply(rx2).await;
+        let v1 = f.retry_answered_read(&f.worker, &a, v1, 1000).await;
         assert!(text(&v1).contains("a contents"), "{v1}");
-        let r2 = tokio::time::timeout(Duration::from_secs(10), rx2.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let v2: Value = serde_json::from_slice(&r2.body).unwrap();
         assert_eq!(code(&v2), "access_pending", "write stays pending {v2}");
         assert!(
             f.fake.calls("consent.withdraw").is_empty(),
@@ -2500,25 +2510,18 @@ async fn consent_folder_grant_leaves_uncovered_asks_pending() {
         if let AuthenticatedPrincipal::RouteBind { session_id, .. } = &mut inner.spawn_principal {
             *session_id = "other-session".into();
         }
-        let mut rx1 = f.send_read(&f.worker, &a, 915).await;
-        let mut rx2 = f.send_read(&other, &b, 916).await;
-        wait_for(|| f.fake.calls("consent.request").len() >= 2).await;
-        let key1 = call_key_for_file(&f.fake.calls("consent.request"), "a.txt");
+        let rx1 = f.send_read(&f.worker, &a, 915).await;
+        let rx2 = f.send_read(&other, &b, 916).await;
+        let requests = wait_for_file_consent_requests(&f.fake, &[&a, &b]).await;
+        let key1 = call_key_for_file(&requests, "a.txt");
         f.fake.answer(
             &key1,
             json!({"state": "settled", "outcome": "allow_scope", "answered_by": "user"}),
         );
-        let r1 = tokio::time::timeout(Duration::from_secs(10), rx1.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let v1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let v1 = receive_tool_reply(rx1).await;
+        let v2 = receive_tool_reply(rx2).await;
+        let v1 = f.retry_answered_read(&f.worker, &a, v1, 1000).await;
         assert!(text(&v1).contains("a contents"), "{v1}");
-        let r2 = tokio::time::timeout(Duration::from_secs(10), rx2.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let v2: Value = serde_json::from_slice(&r2.body).unwrap();
         assert_eq!(
             code(&v2),
             "access_pending",
@@ -2550,25 +2553,18 @@ async fn consent_folder_grant_leaves_uncovered_asks_pending() {
         }))
         .unwrap();
         let other = identity(&f.worker.project_root, Some(epoch8));
-        let mut rx1 = f.send_read(&f.worker, &a, 917).await;
-        let mut rx2 = f.send_read(&other, &b, 918).await;
-        wait_for(|| f.fake.calls("consent.request").len() >= 2).await;
-        let key1 = call_key_for_file(&f.fake.calls("consent.request"), "a.txt");
+        let rx1 = f.send_read(&f.worker, &a, 917).await;
+        let rx2 = f.send_read(&other, &b, 918).await;
+        let requests = wait_for_file_consent_requests(&f.fake, &[&a, &b]).await;
+        let key1 = call_key_for_file(&requests, "a.txt");
         f.fake.answer(
             &key1,
             json!({"state": "settled", "outcome": "allow_scope", "answered_by": "user"}),
         );
-        let r1 = tokio::time::timeout(Duration::from_secs(10), rx1.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let v1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let v1 = receive_tool_reply(rx1).await;
+        let v2 = receive_tool_reply(rx2).await;
+        let v1 = f.retry_answered_read(&f.worker, &a, v1, 1000).await;
         assert!(text(&v1).contains("a contents"), "{v1}");
-        let r2 = tokio::time::timeout(Duration::from_secs(10), rx2.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let v2: Value = serde_json::from_slice(&r2.body).unwrap();
         assert_eq!(
             code(&v2),
             "access_pending",
