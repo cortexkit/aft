@@ -160,6 +160,7 @@ fn foreground_bash_early_exit_wake_survives_pending_reap() {
             ("AFT_TEST_BASH_EXIT_POLL_MS", "60000"),
             ("AFT_TEST_BASH_WATCHDOG_INTERVAL_MS", "60000"),
             ("AFT_TEST_BASH_EARLY_EXIT_DIR", probe_dir.to_str().unwrap()),
+            ("AFT_TEST_BASH_REAP_CONFIRM_BOUND_MS", "30000"),
         ],
         |mut h| async move {
             let release = h.project.path().join("release-child");
@@ -185,8 +186,9 @@ fn foreground_bash_early_exit_wake_survives_pending_reap() {
             );
             // Hold the child until a status read after the early event has
             // found it running, or for 200 ms when the observer instead waits
-            // for the child to become reapable. The observer waits at most 1 s
-            // after the event, so the real exit must follow well within that.
+            // for the child to become reapable. Production stops waiting 1 s
+            // after the event; this test raises that to 30 s so a loaded
+            // runner's slow release and exit still land inside it.
             let pending =
                 wait_for_probe_file(&probe_dir.join("not-reapable"), Duration::from_millis(200))
                     .await;
@@ -224,6 +226,7 @@ fn foreground_bash_exit_wake_survives_refused_observer_arm() {
                 "AFT_TEST_BASH_EXIT_ARM_REFUSED_DIR",
                 probe_dir.to_str().unwrap(),
             ),
+            ("AFT_TEST_BASH_REAP_CONFIRM_BOUND_MS", "30000"),
         ],
         |mut h| async move {
             let release = h.project.path().join("release-child");
@@ -245,8 +248,8 @@ fn foreground_bash_exit_wake_survives_refused_observer_arm() {
 
             // Release the child only after the arm was refused, so the read
             // that follows a refusal finds it running. The observer then waits
-            // at most 1 s for the child to become reapable, and the child
-            // notices the release within about 100 ms.
+            // for the child to become reapable, for up to 30 s here (1 s in
+            // production) so a loaded runner's slow exit still lands inside it.
             assert!(
                 wait_for_probe_file(&probe_dir.join("arm-refused"), Duration::from_secs(10)).await,
                 "the observer arm was never attempted"

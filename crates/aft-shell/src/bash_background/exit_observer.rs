@@ -48,12 +48,14 @@ pub(crate) fn observe_foreground_exit(
     let stopping = cancelled.clone();
     #[cfg(all(unix, feature = "test-hooks"))]
     let early_exit = std::env::var_os("AFT_TEST_BASH_EARLY_EXIT_DIR");
+    #[cfg(unix)]
+    let reap_bound = reap_confirm_bound();
     std::thread::Builder::new()
         .name("aft-foreground-exit".into())
         .spawn(move || {
             let Some(monitor) = monitor else {
                 #[cfg(unix)]
-                wait_until_reapable(pid, &stopping);
+                wait_until_reapable(pid, &stopping, reap_bound);
                 wake();
                 return;
             };
@@ -79,7 +81,7 @@ pub(crate) fn observe_foreground_exit(
                         // waitid call that succeeds at once, and it keeps the
                         // regression tests for this path running on Linux.
                         #[cfg(unix)]
-                        wait_until_reapable(pid, &stopping);
+                        wait_until_reapable(pid, &stopping, reap_bound);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
@@ -109,26 +111,45 @@ const REAP_CONFIRM_MAX_STEP: Duration = Duration::from_millis(2);
 #[cfg(unix)]
 const REAP_CONFIRM_BOUND: Duration = Duration::from_secs(1);
 
+/// The reapability bound for one observer: always `REAP_CONFIRM_BOUND` in
+/// production. Tests that release a held child some time after a simulated
+/// exit signal raise it, so a loaded runner cannot outlast the bound and turn
+/// a correct wake into a missed one.
+#[cfg(unix)]
+fn reap_confirm_bound() -> Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("AFT_TEST_BASH_REAP_CONFIRM_BOUND_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    REAP_CONFIRM_BOUND
+}
+
 /// Doubling pauses between reapability checks, capped per step and in total.
 #[cfg(unix)]
 struct ReapBackoff {
     started: Instant,
+    bound: Duration,
     step: Duration,
 }
 
 #[cfg(unix)]
 impl ReapBackoff {
-    fn new(started: Instant) -> Self {
+    fn new(started: Instant, bound: Duration) -> Self {
         Self {
             started,
+            bound,
             step: REAP_CONFIRM_FIRST_STEP,
         }
     }
 
     /// The pause before the next check, or `None` once the bound has passed.
     fn next_delay(&mut self, now: Instant) -> Option<Duration> {
-        let remaining =
-            REAP_CONFIRM_BOUND.checked_sub(now.saturating_duration_since(self.started))?;
+        let remaining = self
+            .bound
+            .checked_sub(now.saturating_duration_since(self.started))?;
         if remaining.is_zero() {
             return None;
         }
@@ -141,16 +162,14 @@ impl ReapBackoff {
 /// Returns once `pid` can be reaped, the bound passes, or the wait is dropped.
 /// Never reaps: the registry's status read owns reaping and the exit status.
 #[cfg(unix)]
-fn wait_until_reapable(pid: u32, stopping: &std::sync::atomic::AtomicBool) {
-    let mut backoff = ReapBackoff::new(Instant::now());
+fn wait_until_reapable(pid: u32, stopping: &std::sync::atomic::AtomicBool, bound: Duration) {
+    let mut backoff = ReapBackoff::new(Instant::now(), bound);
     while !stopping.load(std::sync::atomic::Ordering::Acquire) {
         if child_reapable(pid) {
             return;
         }
         let Some(delay) = backoff.next_delay(Instant::now()) else {
-            log::debug!(
-                "exited child {pid} not reapable after {REAP_CONFIRM_BOUND:?}; waking anyway"
-            );
+            log::debug!("exited child {pid} not reapable after {bound:?}; waking anyway");
             return;
         };
         std::thread::sleep(delay);
@@ -465,7 +484,7 @@ mod tests {
     #[test]
     fn reap_confirmation_backoff_doubles_to_its_cap_and_stops_at_the_bound() {
         let start = Instant::now();
-        let mut backoff = ReapBackoff::new(start);
+        let mut backoff = ReapBackoff::new(start, REAP_CONFIRM_BOUND);
         let mut now = start;
         let mut delays = Vec::new();
         while let Some(delay) = backoff.next_delay(now) {
@@ -490,7 +509,7 @@ mod tests {
         assert_eq!(delays.iter().sum::<Duration>(), REAP_CONFIRM_BOUND);
         // A check that starts after the bound has passed pauses no more.
         assert_eq!(
-            ReapBackoff::new(start).next_delay(start + REAP_CONFIRM_BOUND),
+            ReapBackoff::new(start, REAP_CONFIRM_BOUND).next_delay(start + REAP_CONFIRM_BOUND),
             None
         );
     }
