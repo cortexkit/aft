@@ -49,6 +49,7 @@ fn identity(root: &Path, kind: &str, id: &str, channel: u16) -> RouteIdentity {
         held_update: false,
         call_keepalive: false,
         call_yield: false,
+        held_release: false,
         tool_result_body: true,
         disabled_tools: Arc::new(vec![]),
         scope: Some(

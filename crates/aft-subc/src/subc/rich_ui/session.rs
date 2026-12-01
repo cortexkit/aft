@@ -186,6 +186,7 @@ fn effective_identity(
         held_update: false,
         call_keepalive: false,
         call_yield: false,
+        held_release: false,
         run_owner: None,
         run_scope: OnceLock::new(),
         made_tool_call: AtomicBool::new(true),

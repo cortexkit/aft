@@ -3493,6 +3493,7 @@ mod tests {
                 held_update: false,
                 call_keepalive: false,
                 call_yield: false,
+                held_release: false,
                 tool_result_body: false,
                 disabled_tools: Arc::default(),
                 run_scope: OnceLock::new(),

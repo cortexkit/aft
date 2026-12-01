@@ -103,6 +103,8 @@ pub(super) enum NotYieldable {
     /// The route never receives a task's completion notice, so a handed-back
     /// command's result would not reach the session.
     NoNotices,
+    /// There is no authorized session notice path for the held task.
+    NoSessionNotice,
     /// The provider does not act on this reason.
     Reason,
 }
@@ -115,6 +117,7 @@ impl NotYieldable {
             Self::NotWaiting => "not_waiting",
             Self::Scope => "scope_not_yieldable",
             Self::NoNotices => "no_completion_notices",
+            Self::NoSessionNotice => "no_session_notice",
             Self::Reason => "reason_not_supported",
         }
     }
@@ -181,6 +184,8 @@ impl YieldAnswer {
 #[derive(Default)]
 pub(super) struct WatchYields {
     watches: Mutex<HashMap<(RouteChannel, u64), Weak<crate::commands::bash_watch::YieldSignal>>>,
+    held:
+        Mutex<HashMap<crate::db::call_ledger::Key, Weak<crate::commands::bash_watch::YieldSignal>>>,
 }
 
 impl WatchYields {
@@ -210,6 +215,23 @@ impl WatchYields {
         corr: u64,
     ) -> Option<Arc<crate::commands::bash_watch::YieldSignal>> {
         self.lock().get(&(route, corr)).and_then(Weak::upgrade)
+    }
+
+    pub(super) fn remember_held(
+        &self,
+        key: crate::db::call_ledger::Key,
+        signal: &Arc<crate::commands::bash_watch::YieldSignal>,
+    ) {
+        let mut held = self.held.lock().unwrap();
+        held.retain(|_, signal| signal.strong_count() > 0);
+        held.insert(key, Arc::downgrade(signal));
+    }
+
+    pub(super) fn held(
+        &self,
+        key: &crate::db::call_ledger::Key,
+    ) -> Option<Arc<crate::commands::bash_watch::YieldSignal>> {
+        self.held.lock().unwrap().get(key).and_then(Weak::upgrade)
     }
 
     fn lock(
@@ -293,6 +315,33 @@ pub(crate) fn settle_watch(
     structured: bool,
     response: crate::protocol::Response,
 ) {
+    let stored = (|| -> Result<(), String> {
+        let (frame, source) = recorded_watch(wait, structured, response)?;
+        let ctx = wait.ctx();
+        let db = ctx.db().ok_or("Call ledger is unavailable")?;
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        crate::db::call_ledger::settle_with_tool_result_source(
+            &conn,
+            key,
+            &frame,
+            &crate::db::call_ledger::outcome(&frame),
+            None,
+            crate::db::call_ledger::now_ms(),
+            source.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(error) = stored {
+        log::warn!("held watch settlement failed: {error}");
+    }
+}
+
+pub(super) fn recorded_watch(
+    wait: &WatchWait,
+    structured: bool,
+    response: crate::protocol::Response,
+) -> Result<(crate::db::call_ledger::RecordedFrame, Option<Vec<u8>>), String> {
     let ctx = wait.ctx();
     let request = wait.request();
     let root = ctx.config().project_root.clone().unwrap_or_default();
@@ -316,48 +365,31 @@ pub(crate) fn settle_watch(
         Some(&finalizer),
         None,
     );
-    let stored = (|| -> Result<(), String> {
-        let mut outgoing = super::build_tool_response_frame(
-            subc_protocol::PROTOCOL_VERSION,
-            super::route_key(1, 1),
-            1,
-            super::control_flags(),
-            &result,
-            super::wire::ToolResponsePolicy::for_retention(),
-        )
+    let mut outgoing = super::build_tool_response_frame(
+        subc_protocol::PROTOCOL_VERSION,
+        super::route_key(1, 1),
+        1,
+        super::control_flags(),
+        &result,
+        super::wire::ToolResponsePolicy::for_retention(),
+    )
+    .map_err(|e| e.to_string())?;
+    let source = outgoing
+        .tool_result_source_for_retention()
         .map_err(|e| e.to_string())?;
-        let source = outgoing
-            .tool_result_source_for_retention()
-            .map_err(|e| e.to_string())?;
-        outgoing.project_tool_result().map_err(|e| e.to_string())?;
-        let frame = crate::db::call_ledger::RecordedFrame {
-            ty: outgoing.header.ty,
-            body: outgoing.frame.body,
-        };
-        let frame = super::project_held_ledger_result(&frame, source.as_deref(), structured)?;
-        let db = ctx.db().ok_or("Call ledger is unavailable")?;
-        let conn = db.lock().map_err(|e| e.to_string())?;
-        crate::db::call_ledger::settle_with_tool_result_source(
-            &conn,
-            key,
-            &frame,
-            &crate::db::call_ledger::outcome(&frame),
-            None,
-            crate::db::call_ledger::now_ms(),
-            source.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    if let Err(error) = stored {
-        log::warn!("held watch settlement failed: {error}");
-    }
+    outgoing.project_tool_result().map_err(|e| e.to_string())?;
+    let frame = crate::db::call_ledger::RecordedFrame {
+        ty: outgoing.header.ty,
+        body: outgoing.frame.body,
+    };
+    let frame = super::project_held_ledger_result(&frame, source.as_deref(), structured)?;
+    Ok((frame, source))
 }
 
 /// Recreate only waits whose original deadline is still knowable. If a timer
 /// or pattern could have fired while AFT was down, reporting a fresh wait's
 /// result would invent an outcome; retain the existing unknown-outcome result.
-pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>) {
+pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>, yields: &WatchYields) {
     use crate::db::call_ledger as ledger;
     let Some(db) = ctx.db() else {
         return;
@@ -457,10 +489,11 @@ pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>) {
         let signal = Arc::new(crate::commands::bash_watch::YieldSignal::default());
         crate::commands::bash_watch::restart::recover_watch_hold(
             &signal,
-            key,
+            key.clone(),
             body["_aft_include_structured"] == true,
             WatchWait::new(ctx.clone(), request.clone(), budget, limit_ms),
         );
+        yields.remember_held(key, &signal);
         let principal = serde_json::from_value(saved["principal"].clone());
         let Ok(principal) = principal else {
             watch_unknown(&signal);
@@ -659,7 +692,7 @@ mod tests {
                 .state,
             ledger::State::DispatchStarted
         );
-        recover_watches(restarted.clone());
+        recover_watches(restarted.clone(), &WatchYields::default());
         std::fs::write(release, "").unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let result = loop {
@@ -706,7 +739,7 @@ mod tests {
             .unwrap();
             ledger::hold_watch(&conn, &unknown, &serde_json::to_vec(&held).unwrap()).unwrap();
         }
-        recover_watches(restarted.clone());
+        recover_watches(restarted.clone(), &WatchYields::default());
         let row = ledger::get(&restarted.db().unwrap().lock().unwrap(), &unknown)
             .unwrap()
             .unwrap();

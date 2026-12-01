@@ -857,6 +857,7 @@ fn identity(root: &Path, session: &str, epoch: u64, scoped: bool) -> RouteIdenti
         held_update: false,
         call_keepalive: false,
         call_yield: false,
+        held_release: false,
         tool_result_body: false,
         disabled_tools: Arc::new(vec![]),
         run_scope: OnceLock::new(),

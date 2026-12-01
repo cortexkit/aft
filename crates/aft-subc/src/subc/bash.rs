@@ -1073,7 +1073,7 @@ async fn running_hold_frame(
     )?;
     let registry = target.registry.clone();
     let task = target.task_id.clone();
-    let body = frame.body.clone();
+    let body = retained_release_body(&frame, target)?;
     let persisted = tokio::task::spawn_blocking(move || {
         registry.hold_running_call(&task, &body, include_structured)
     })
@@ -1089,6 +1089,19 @@ async fn running_hold_frame(
             Err(SubcError::WriterClosed)
         }
     }
+}
+
+fn retained_release_body(
+    frame: &Frame,
+    target: &drain::BashDetachTarget,
+) -> Result<Vec<u8>, SubcError> {
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&frame.body).map_err(SubcError::Json)?;
+    body["_aft_release_watch_available"] = json!(target
+        .format_context
+        .bash_watch_available
+        .unwrap_or(target.worker_session));
+    serde_json::to_vec(&body).map_err(SubcError::Json)
 }
 
 fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) {
@@ -1286,16 +1299,36 @@ pub(super) async fn answer_yielded_bash_call(
     restart: bool,
 ) -> Result<(), SubcError> {
     if restart {
-        let frame = super::call_yield::restart_held_frame(
-            target.ver,
-            route,
-            corr,
-            target.flags,
-            Some(json!({"task_id": target.task_id})),
-        )?;
+        let detail = Some(json!({"task_id": target.task_id}));
+        let frame =
+            super::call_yield::restart_held_frame(target.ver, route, corr, target.flags, detail)?;
+        // The conformance kit expects a first reply that did not answer a
+        // yield. Its synthetic restart trigger still uses the real task and
+        // ledger hold, but emits the ordinary running-held first reply.
+        #[cfg(feature = "test-hooks")]
+        let frame = if runner_head_route(identity)
+            && std::env::var_os("AFT_TEST_CONFORMANCE_BASH_WAIT_READY").is_some_and(|dir| {
+                PathBuf::from(dir)
+                    .join(format!(
+                        "{}-{}-{corr}.held-release",
+                        route.channel, route.epoch
+                    ))
+                    .is_file()
+            }) {
+            wire::build_held_frame(
+                target.ver,
+                route,
+                corr,
+                target.flags,
+                "running",
+                Some(json!({"task_id": target.task_id})),
+            )?
+        } else {
+            frame
+        };
         let registry = target.registry.clone();
         let task = target.task_id.clone();
-        let body = frame.body.clone();
+        let body = retained_release_body(&frame, &target)?;
         let structured = !matches!(identity.trust, BindTrust::Untrusted);
         let persisted = tokio::task::spawn_blocking(move || {
             registry.hold_running_call(&task, &body, structured)

@@ -3428,10 +3428,16 @@ impl Route {
         .map_err(harness_error)?;
         #[cfg(feature = "test-hooks")]
         yield_fixture::track_bash_call(self, &body, &request);
+        #[cfg(feature = "test-hooks")]
+        let held_release = yield_fixture::prepare_held_call(self, &body, &request)?;
         // Registered before sending, so no reply can arrive unclaimed. Other
         // requests on the same connection proceed concurrently.
         let mut replies = self.wire.expect(self.channel, corr);
         self.wire.send(&request).await?;
+        #[cfg(feature = "test-hooks")]
+        if let Some(ready) = held_release {
+            yield_fixture::make_hold(self, &body, &ready).await?;
+        }
         if cancel {
             tokio::time::sleep(Duration::from_millis(100)).await;
             self.wire
@@ -3745,7 +3751,7 @@ impl ToolProviderSubject for Subject {
             .any(|cap| cap == "call-yield/v1")
         {
             stamp.principal = if stamp.principal == "reserved:conformance-carrier" {
-                "direct".into()
+                "reserved:broca".into()
             } else {
                 // The daemon restricts Basal routes bound to a head session
                 // to exact file reads. Use a peer that can call ordinary tools.
@@ -3826,6 +3832,18 @@ impl ToolProviderSubject for Subject {
             let _ = key;
             Err(HarnessError::new("no call-yield fixture"))
         }
+    }
+    #[cfg(feature = "test-hooks")]
+    fn held_release_call(&self) -> Option<CallSpec> {
+        yield_fixture::held_release_call(self)
+    }
+    #[cfg(feature = "test-hooks")]
+    async fn settle_held_release_call(
+        &self,
+        handle: &Process,
+        key: &str,
+    ) -> Result<(), HarnessError> {
+        yield_fixture::settle_held_release_call(self, handle, key).await
     }
     fn slow_call(&self) -> Option<CallSpec> {
         self.serves_shell().then(|| {
@@ -4537,7 +4555,7 @@ async fn conformance_inventory(subject: Subject) {
     if !cfg!(feature = "test-hooks") || cfg!(windows) {
         let unavailable: Vec<_> = expected_enabled
             .iter()
-            .filter(|name| name.starts_with("call_yield_"))
+            .filter(|name| name.starts_with("call_yield_") || name.starts_with("held_release_"))
             .cloned()
             .collect();
         for name in unavailable {

@@ -2,9 +2,9 @@
   "registry_artifacts": [
     {
       "name": "cortexkit-role-tool-provider",
-      "version": "0.15.23",
+      "version": "0.15.24",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "d564e479013e1b309b9a6387ab60b6dbea45f35d187405d6fc327397dc6e8f12",
+      "checksum": "ebf9fd65e32e5c7c35c094bc10fa137775c4dc139e09ec6e8f160bdcbffaf07b",
       "dependency_kind": "normal"
     },
     {
@@ -16,9 +16,9 @@
     },
     {
       "name": "cortexkit-role-tool-provider-conformance",
-      "version": "0.15.25",
+      "version": "0.15.27",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "b2fef8e47f35354f4be8163c1fa29760ab973587254e9ac0ed79536c70d8f7c4",
+      "checksum": "541fd4893f2f594af6ca002033bed599a68cf37a717d9133b4fc2cbf7d988296",
       "dependency_kind": "dev"
     },
     {
@@ -124,7 +124,8 @@
         "tool-views/v1",
         "system-text-facts/v1",
         "session-notices/v1",
-        "call-yield/v1"
+        "call-yield/v1",
+        "held-release/v1"
       ]
     },
     "presets": {
@@ -187,7 +188,14 @@
             "call_yield_accepted_final_deadline_urgent_notice",
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
-            "call_yield_non_carrier_unknown_call_urgent_notice"
+            "call_yield_non_carrier_unknown_call_urgent_notice",
+            "held_release_accepted_single_result",
+            "held_release_repeat_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_other_scope_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -287,7 +295,14 @@
             "call_yield_accepted_final_deadline_urgent_notice",
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
-            "call_yield_non_carrier_unknown_call_urgent_notice"
+            "call_yield_non_carrier_unknown_call_urgent_notice",
+            "held_release_accepted_single_result",
+            "held_release_repeat_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_other_scope_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -421,6 +436,13 @@
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
             "call_yield_non_carrier_unknown_call_urgent_notice",
+            "held_release_accepted_single_result",
+            "held_release_repeat_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_other_scope_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed",
             "stop_session_body_address_refused",
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
@@ -525,6 +547,13 @@
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
             "call_yield_non_carrier_unknown_call_urgent_notice",
+            "held_release_accepted_single_result",
+            "held_release_repeat_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_other_scope_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed",
             "stop_session_body_address_refused",
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
@@ -630,6 +659,13 @@
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
             "call_yield_non_carrier_unknown_call_urgent_notice",
+            "held_release_accepted_single_result",
+            "held_release_repeat_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_other_scope_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed",
             "stop_session_body_address_refused",
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
@@ -728,6 +764,13 @@
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
             "call_yield_non_carrier_unknown_call_urgent_notice",
+            "held_release_accepted_single_result",
+            "held_release_repeat_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_other_scope_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed",
             "stop_session_body_address_refused",
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",

@@ -90,6 +90,42 @@ pub(super) fn runner_route(route: &RouteIdentity) -> bool {
     is_runner(&route.task_identity())
 }
 
+/// A held release relies on a provider-owned send, not a local push on the
+/// old tool route. Require the task's launching session to be addressable by
+/// the same verified runner on the fresh bind.
+pub(super) fn can_send_held_completion(
+    route: &RouteIdentity,
+    task: &crate::bash_background::persistence::PersistedTask,
+) -> bool {
+    let Some(owner) = task.launching_identity.as_ref() else {
+        return false;
+    };
+    let raw = task
+        .launching_raw_harness
+        .as_ref()
+        .unwrap_or(&owner.harness);
+    let Some(scope) = task.scope.as_ref() else {
+        return false;
+    };
+    matches!(route.trust, super::BindTrust::FirstParty)
+        && owner.session == route.session
+        && !owner.session.is_empty()
+        && owner.principal == route.task_identity().principal
+        && owner
+            .principal
+            .as_deref()
+            .is_some_and(|id| RUNNER_CARRIERS.contains(&id))
+        && route.scope.as_ref().is_some_and(|stamp| {
+            super::tool_provider::ledger_scope(stamp) == super::tool_provider::ledger_scope(scope)
+        })
+        && CONNECTION.get().is_some()
+        && scheduler().is_some()
+        && task_notice_scope(Some(scope))
+            .ok()
+            .and_then(|scope| Address::with_scope(owner, raw.clone(), scope))
+            .is_some_and(|address| !address.worker)
+}
+
 pub(super) fn warning(
     route: &RouteIdentity,
     root: &ProjectRootId,

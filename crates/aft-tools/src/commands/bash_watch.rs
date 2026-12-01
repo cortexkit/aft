@@ -758,6 +758,11 @@ impl WatchJob {
                     .as_ref()
                     .is_some_and(|signal| signal.requested())
             {
+                if !terminal && now < deadline {
+                    if let Some(signal) = &self.yield_signal {
+                        restart::observe_watch_release(signal);
+                    }
+                }
                 let mut result = waited(
                     if terminal {
                         WaitReason::Exited

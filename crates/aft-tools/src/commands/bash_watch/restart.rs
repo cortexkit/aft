@@ -17,6 +17,26 @@ pub(super) struct WatchRestart {
     unknown: bool,
     response: Option<Response>,
     resume: Option<(crate::commands::blocking_wait::ReplyBudget, u64)>,
+    release: Option<ReleaseWatch>,
+    release_observed: bool,
+}
+
+type ReleaseWatch = Box<dyn FnOnce(&WatchWait, &ledger::Key, bool, &Response) -> bool + Send>;
+
+/// Wake a durably held watch. Its existing reply builder supplies the
+/// current-state result; the callback commits it or loses to settlement.
+pub fn request_watch_release(signal: &YieldSignal, release: ReleaseWatch) -> bool {
+    let mut state = signal.restart.lock().unwrap();
+    if state.finished || state.held.is_none() || state.release.is_some() || !signal.request() {
+        return false;
+    }
+    state.release = Some(release);
+    true
+}
+
+pub(super) fn observe_watch_release(signal: &YieldSignal) {
+    let mut state = signal.restart.lock().unwrap();
+    state.release_observed = state.release.is_some();
 }
 
 /// The original request, principal and timing of a watch that can survive a restart.
@@ -186,13 +206,19 @@ pub fn watch_finished(
                         );
                     }
                 }
-            } else {
+            } else if !(state.release_observed
+                && state
+                    .release
+                    .take()
+                    .is_some_and(|release| release(&wait, &key, structured, response)))
+            {
                 settle_watch(&wait, &key, structured, copy_watch_response(response));
             }
         }
     } else {
         state.response = Some(copy_watch_response(response));
     }
+    state.release = None;
     true
 }
 
@@ -211,6 +237,7 @@ pub fn watch_unknown(signal: &crate::commands::bash_watch::YieldSignal) {
     let mut state = signal.restart.lock().unwrap();
     state.finished = true;
     state.unknown = true;
+    state.release = None;
     if state.held.is_some() {
         if let (Some((key, _)), Some(wait)) = (state.held.take(), state.wait.take()) {
             if let Some(db) = wait.ctx.db() {

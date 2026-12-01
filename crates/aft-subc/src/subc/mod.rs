@@ -214,6 +214,7 @@ use bind_reply::*;
 mod call_policy;
 pub(crate) mod call_yield;
 mod carrier_read_only;
+mod held_release;
 pub(crate) mod lower_hooks;
 #[cfg(test)]
 mod straddling_tests;
@@ -1658,35 +1659,6 @@ enum ManagementAdmission {
     },
 }
 
-impl RouteIdentity {
-    fn task_identity(&self) -> crate::bash_background::TaskIdentity {
-        if let Some(identity) = self
-            .run_owner
-            .as_ref()
-            .and_then(|owner| owner.task_identity.as_ref())
-        {
-            return identity.clone();
-        }
-        let principal = match &self.spawn_principal {
-            AuthenticatedPrincipal::RouteBind { principal_id, .. } => principal_id.clone(),
-            AuthenticatedPrincipal::FirstParty => None,
-        };
-        crate::bash_background::TaskIdentity {
-            principal,
-            harness: self
-                .harness
-                .parse::<crate::harness::Harness>()
-                .map(|harness| harness.wire_label())
-                .unwrap_or_else(|_| self.harness.clone()),
-            session: self.session.clone(),
-        }
-    }
-
-    fn reply_policy(&self) -> wire::ToolResponsePolicy {
-        self.into()
-    }
-}
-
 #[derive(Debug)]
 struct RouteIdentityData {
     output_scope: OnceLock<Arc<crate::output_store::OutputScope>>,
@@ -1707,6 +1679,7 @@ struct RouteIdentityData {
     /// The consumer opted in to `tool.yield` when it opened the route (see
     /// `call_yield::consumer_reads_call_yield`).
     call_yield: bool,
+    held_release: bool,
     tool_result_body: bool,
     /// `disabled_tools` resolved from the config files when this route bound.
     /// Every tool call on the route is checked against this snapshot, so a
@@ -6196,7 +6169,8 @@ where
                 if let Some(keys) = completion.unacked_bg_keys {
                     bg_unacked_keys_by_root.insert(root_id.clone(), keys);
                     if let Some(ctx) = executor.actor_context(&root_id) {
-                        tokio::task::spawn_blocking(move || call_yield::recover_watches(ctx));
+                        let metrics = dispatch_path_metrics.clone();
+                        tokio::task::spawn_blocking(move || call_yield::recover_watches(ctx, &metrics.watch_yields));
                     }
                 }
                 if let Some(ctx) = executor.actor_context(&root_id) {
@@ -7997,6 +7971,9 @@ async fn handle_control_request(
                 .is_some_and(|caps| caps.iter().any(|cap| cap == "held-reply/v1"));
             let call_yield =
                 call_yield::consumer_reads_call_yield(consumer_capabilities.as_deref());
+            let held_release = cortexkit_role_tool_provider::consumer_reads_held_release_v1(
+                consumer_capabilities.as_deref(),
+            );
             log::info!(
                 "subc attach: route {} harness={} principal={} trust={} elicitation={}",
                 route_channel,
@@ -8112,6 +8089,7 @@ async fn handle_control_request(
                 held_update,
                 call_keepalive,
                 call_yield,
+                held_release,
                 disabled_tools: bind_disabled_tools,
                 run_scope: OnceLock::new(),
                 call_mode: call_mode.unwrap_or(subc_protocol::call_mode::CallMode::Classic),
@@ -13147,6 +13125,7 @@ pub(crate) mod test_support {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::new(vec![]),
             run_scope: OnceLock::new(),
@@ -14471,6 +14450,7 @@ pub(crate) mod test_support {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::default(),
             run_scope: OnceLock::new(),
@@ -18545,6 +18525,7 @@ mod tests {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::default(),
             run_scope: OnceLock::new(),
@@ -18687,6 +18668,7 @@ mod tests {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::default(),
             run_scope: OnceLock::new(),
