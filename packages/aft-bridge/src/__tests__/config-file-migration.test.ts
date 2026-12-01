@@ -318,5 +318,8 @@ describe("config file migration", () => {
       semantic_search: true,
       formatter: { typescript: "biome" },
     });
-  });
+    // Eight Bun children each start and load TypeScript; a busy hosted runner
+    // can take well over Bun's 5 s default, so allow a minute. The test still
+    // ends as soon as every child exits.
+  }, 60_000);
 });
