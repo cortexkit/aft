@@ -125,7 +125,7 @@ pub fn protected_alias(error: &io::Error) -> Option<&ProtectedAlias> {
     error.get_ref()?.downcast_ref::<ProtectedAlias>()
 }
 
-fn refusal(opened: &Path, protected: Option<PathBuf>) -> io::Error {
+pub(crate) fn refusal(opened: &Path, protected: Option<PathBuf>) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         ProtectedAlias {
