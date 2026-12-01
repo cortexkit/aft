@@ -235,7 +235,7 @@ fn handle_append_with_open(
         return Response::error(&req.id, error.code(), error.to_string());
     }
 
-    let _mutation = crate::runtime_drain::record_file_mutation(ctx, [path.as_path()]);
+    let _mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
     if create_dirs {
         if let Some(parent) = path.parent() {
             if !parent.exists() {
@@ -946,7 +946,7 @@ fn handle_glob_edit_match_inner(
     pending.retain(|edit| edit.original_source != edit.new_source);
     let tool_policy = &crate::sandbox_spawn::ToolLaunchPolicy::for_request(ctx);
 
-    let _mutation = crate::runtime_drain::record_file_mutation(
+    let _mutation = crate::runtime_drain::record_leaf_file_mutation(
         ctx,
         pending.iter().map(|edit| edit.path.as_path()),
     );
@@ -2165,7 +2165,7 @@ fn handle_single_file_edit_match(
         return edit::no_change_response(&req.id);
     }
 
-    let _mutation = crate::runtime_drain::record_file_mutation(ctx, [path.as_path()]);
+    let _mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
 
     // Auto-backup before mutation
     let label = if replace_all {

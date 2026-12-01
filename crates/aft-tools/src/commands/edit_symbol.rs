@@ -317,7 +317,7 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         return edit::no_change_response(&req.id);
     }
 
-    let _mutation = crate::runtime_drain::record_file_mutation(ctx, [path.as_path()]);
+    let _mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);
 
     // Auto-backup before writing
     let backup_id = match edit::auto_backup_observed(

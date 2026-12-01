@@ -1191,6 +1191,34 @@ pub fn record_file_mutation<'a, 'p>(
     }
 }
 
+/// Observe only the explicit targets of a file-edit command. The direct
+/// membership checks do not list directories, even if a target is a directory
+/// the edit will reject. The guard still publishes file lifecycle events.
+#[doc(hidden)]
+pub fn record_leaf_file_mutation<'a, 'p>(
+    ctx: &'a AppContext,
+    paths: impl IntoIterator<Item = &'p Path>,
+) -> FileMutationGuard<'a> {
+    let paths = paths.into_iter().collect::<std::collections::BTreeSet<_>>();
+    // A file edit cannot mutate a directory. Publishing a directory intent
+    // for a rejected target would make the index walk its descendants.
+    // This probe and the write-intent classifier are not atomic: a concurrent
+    // directory replacement can still publish an intent for the new entry.
+    let view_intent =
+        crate::write_intent::record_paths(paths.iter().copied().filter(|path| !path.is_dir()));
+    let files_before = paths
+        .into_iter()
+        .map(|path| (path.to_path_buf(), path.is_file()))
+        .collect();
+    FileMutationGuard {
+        ctx,
+        revisit: Vec::new(),
+        paths: Default::default(),
+        files_before,
+        _view_intent: view_intent,
+    }
+}
+
 impl Drop for FileMutationGuard<'_> {
     fn drop(&mut self) {
         // The index store learns of the write from its write intent. What is
