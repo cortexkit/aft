@@ -1,0 +1,637 @@
+[
+  {
+    "name": "edit-success",
+    "tool": "edit",
+    "input": {
+      "path": "src/sample.txt",
+      "edits": [
+        {
+          "oldString": "an old example",
+          "newString": "a new example"
+        }
+      ]
+    },
+    "isError": false,
+    "record": {
+      "outcome": "success",
+      "fileCount": 1,
+      "modifiedCount": 1,
+      "createdCount": 0,
+      "deletedCount": 0,
+      "movedCount": 0,
+      "addedLines": 1,
+      "removedLines": 1,
+      "path": "src/sample.txt",
+      "durationMs": 0
+    },
+    "detail": {
+      "schema": "aft/files-detail/1",
+      "revision": 1,
+      "files": [
+        {
+          "change": "modified",
+          "path": "src/sample.txt"
+        }
+      ],
+      "hunks": [
+        {
+          "title": "Change 1 · line 1",
+          "oldStart": 1,
+          "newStart": 1,
+          "lines": [
+            {
+              "kind": "delete",
+              "text": "an old example"
+            },
+            {
+              "kind": "add",
+              "text": "a new example"
+            }
+          ]
+        }
+      ]
+    },
+    "page": [
+      {
+        "component": "CardHeader",
+        "props": {
+          "title": "Edit",
+          "subtitle": "Applied · 1 change · +1 −1"
+        }
+      },
+      {
+        "component": "Diff",
+        "props": {
+          "hunks": [
+            {
+              "lines": [
+                {
+                  "kind": "delete",
+                  "text": "an old example"
+                },
+                {
+                  "kind": "add",
+                  "text": "a new example"
+                }
+              ],
+              "newStart": 1,
+              "oldStart": 1,
+              "title": "Change 1 · line 1"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "name": "edit-failed",
+    "tool": "edit",
+    "input": {
+      "path": "src/missing.txt",
+      "edits": [
+        {
+          "oldString": "an old example",
+          "newString": "a new example"
+        }
+      ]
+    },
+    "isError": true,
+    "record": {
+      "outcome": "error",
+      "fileCount": 0,
+      "modifiedCount": 0,
+      "createdCount": 0,
+      "deletedCount": 0,
+      "movedCount": 0,
+      "durationMs": 0,
+      "reason": "file_not_found"
+    },
+    "page": [
+      {
+        "component": "CardHeader",
+        "props": {
+          "title": "Edit"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "Failed",
+          "tone": "danger"
+        }
+      }
+    ]
+  },
+  {
+    "name": "edit-no-match",
+    "tool": "edit",
+    "input": {
+      "path": "src/sample.txt",
+      "edits": [
+        {
+          "oldString": "an old exemplar",
+          "newString": "a new example"
+        }
+      ]
+    },
+    "isError": true,
+    "record": {
+      "outcome": "error",
+      "fileCount": 0,
+      "modifiedCount": 0,
+      "createdCount": 0,
+      "deletedCount": 0,
+      "movedCount": 0,
+      "reason": "no_match",
+      "durationMs": 0
+    },
+    "detail": {
+      "schema": "aft/files-detail/1",
+      "revision": 1,
+      "noMatchChange": 1,
+      "path": "src/sample.txt",
+      "hunks": [
+        {
+          "title": "Looked for",
+          "lines": [
+            {
+              "kind": "plain",
+              "text": "an old exemplar",
+              "marks": [
+                {
+                  "start": 9,
+                  "end": 15
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "title": "Closest text in the file · line 1",
+          "lines": [
+            {
+              "kind": "plain",
+              "text": "an old example",
+              "marks": [
+                {
+                  "start": 9,
+                  "end": 14
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "page": [
+      {
+        "component": "CardHeader",
+        "props": {
+          "title": "Edit"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "No match · 1 change",
+          "tone": "danger"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "Change 1 · No match",
+          "tone": "danger"
+        }
+      },
+      {
+        "component": "Diff",
+        "props": {
+          "hunks": [
+            {
+              "lines": [
+                {
+                  "kind": "plain",
+                  "marks": [
+                    {
+                      "end": 15,
+                      "start": 9
+                    }
+                  ],
+                  "text": "an old exemplar"
+                }
+              ],
+              "title": "Looked for"
+            },
+            {
+              "lines": [
+                {
+                  "kind": "plain",
+                  "marks": [
+                    {
+                      "end": 14,
+                      "start": 9
+                    }
+                  ],
+                  "text": "an old example"
+                }
+              ],
+              "title": "Closest text in the file · line 1"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "name": "write-success",
+    "tool": "write",
+    "input": {
+      "path": "src/new.txt",
+      "content": "a new example\nsecond line\n"
+    },
+    "isError": false,
+    "record": {
+      "outcome": "success",
+      "fileCount": 1,
+      "modifiedCount": 0,
+      "createdCount": 1,
+      "deletedCount": 0,
+      "movedCount": 0,
+      "addedLines": 2,
+      "removedLines": 0,
+      "path": "src/new.txt",
+      "durationMs": 0
+    },
+    "detail": {
+      "schema": "aft/files-detail/1",
+      "revision": 1,
+      "files": [
+        {
+          "change": "created",
+          "path": "src/new.txt",
+          "diff": "--- /dev/null\n+++ b/src/new.txt\n@@ -0,0 +1,2 @@\n+a new example\n+second line\n"
+        }
+      ]
+    },
+    "page": [
+      {
+        "component": "CardHeader",
+        "props": {
+          "title": "Write",
+          "subtitle": "Applied · 1 change · +2 −0"
+        }
+      },
+      {
+        "component": "CodeBlock",
+        "props": {
+          "codeString": "a new example\nsecond line\n",
+          "maxLines": 40
+        }
+      }
+    ]
+  },
+  {
+    "name": "write-failed",
+    "tool": "write",
+    "input": {
+      "path": "src",
+      "content": "a new example\nsecond line\n"
+    },
+    "isError": true,
+    "record": {
+      "outcome": "error",
+      "fileCount": 0,
+      "modifiedCount": 0,
+      "createdCount": 0,
+      "deletedCount": 0,
+      "movedCount": 0,
+      "durationMs": 0,
+      "reason": "io_error"
+    },
+    "page": [
+      {
+        "component": "CardHeader",
+        "props": {
+          "title": "Write"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "Failed",
+          "tone": "danger"
+        }
+      },
+      {
+        "component": "CodeBlock",
+        "props": {
+          "codeString": "a new example\nsecond line\n",
+          "maxLines": 40
+        }
+      }
+    ]
+  },
+  {
+    "name": "patch-success",
+    "tool": "patch",
+    "input": {
+      "patchText": "*** Begin Patch\n*** Update File: src/sample.txt\n@@\n-an old example\n+a new example\n*** End Patch"
+    },
+    "isError": false,
+    "record": {
+      "outcome": "success",
+      "fileCount": 1,
+      "modifiedCount": 1,
+      "createdCount": 0,
+      "deletedCount": 0,
+      "movedCount": 0,
+      "addedLines": 1,
+      "removedLines": 1,
+      "path": "src/sample.txt",
+      "durationMs": 0
+    },
+    "detail": {
+      "schema": "aft/files-detail/1",
+      "revision": 1,
+      "files": [
+        {
+          "change": "modified",
+          "path": "src/sample.txt",
+          "diff": "--- a/src/sample.txt\n+++ b/src/sample.txt\n@@ -1 +1 @@\n-an old example\n+a new example\n"
+        }
+      ]
+    },
+    "page": [
+      {
+        "component": "CardHeader",
+        "props": {
+          "title": "Patch",
+          "subtitle": "Applied · 1 change · +1 −1"
+        }
+      },
+      {
+        "component": "Diff",
+        "props": {
+          "hunks": [
+            {
+              "lines": [
+                {
+                  "kind": "plain",
+                  "text": "@@ -1 +1 @@"
+                },
+                {
+                  "kind": "delete",
+                  "text": "an old example"
+                },
+                {
+                  "kind": "add",
+                  "text": "a new example"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "name": "patch-multiple",
+    "tool": "patch",
+    "input": {
+      "patchText": "*** Begin Patch\n*** Update File: src/sample.txt\n@@\n-an old example\n+a new example\n*** Update File: src/second.txt\n@@\n-an old example\n+a new example\n*** End Patch"
+    },
+    "isError": false,
+    "record": {
+      "outcome": "success",
+      "fileCount": 2,
+      "modifiedCount": 2,
+      "createdCount": 0,
+      "deletedCount": 0,
+      "movedCount": 0,
+      "addedLines": 2,
+      "removedLines": 2,
+      "durationMs": 0
+    },
+    "detail": {
+      "schema": "aft/files-detail/1",
+      "revision": 1,
+      "files": [
+        {
+          "change": "modified",
+          "path": "src/sample.txt",
+          "diff": "--- a/src/sample.txt\n+++ b/src/sample.txt\n@@ -1 +1 @@\n-an old example\n+a new example\n"
+        },
+        {
+          "change": "modified",
+          "path": "src/second.txt",
+          "diff": "--- a/src/second.txt\n+++ b/src/second.txt\n@@ -1 +1 @@\n-an old example\n+a new example\n"
+        }
+      ]
+    },
+    "page": [
+      {
+        "component": "CardHeader",
+        "props": {
+          "title": "Patch",
+          "subtitle": "Applied · 2 changes · +2 −2"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "size": "large",
+          "text": "sample.txt"
+        }
+      },
+      {
+        "component": "Diff",
+        "props": {
+          "hunks": [
+            {
+              "lines": [
+                {
+                  "kind": "plain",
+                  "text": "@@ -1 +1 @@"
+                },
+                {
+                  "kind": "delete",
+                  "text": "an old example"
+                },
+                {
+                  "kind": "add",
+                  "text": "a new example"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "size": "large",
+          "text": "second.txt"
+        }
+      },
+      {
+        "component": "Diff",
+        "props": {
+          "hunks": [
+            {
+              "lines": [
+                {
+                  "kind": "plain",
+                  "text": "@@ -1 +1 @@"
+                },
+                {
+                  "kind": "delete",
+                  "text": "an old example"
+                },
+                {
+                  "kind": "add",
+                  "text": "a new example"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "name": "patch-failed",
+    "tool": "patch",
+    "input": {
+      "patchText": "not a patch"
+    },
+    "isError": true,
+    "record": {
+      "outcome": "error",
+      "fileCount": 0,
+      "modifiedCount": 0,
+      "createdCount": 0,
+      "deletedCount": 0,
+      "movedCount": 0,
+      "durationMs": 0,
+      "reason": "invalid_request"
+    },
+    "page": [
+      {
+        "component": "CardHeader",
+        "props": {
+          "title": "Patch"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "Not applied",
+          "tone": "danger"
+        }
+      }
+    ]
+  },
+  {
+    "name": "patch-context-mismatch",
+    "tool": "patch",
+    "input": {
+      "patchText": "*** Begin Patch\n*** Update File: src/second.txt\n@@\n-an absent example\n+a new example\n*** End Patch"
+    },
+    "isError": true,
+    "record": {
+      "outcome": "error",
+      "fileCount": 0,
+      "modifiedCount": 0,
+      "createdCount": 0,
+      "deletedCount": 0,
+      "movedCount": 0,
+      "durationMs": 0,
+      "reason": "apply_patch_failed"
+    },
+    "page": [
+      {
+        "component": "CardHeader",
+        "props": {
+          "title": "Patch"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "Not applied",
+          "tone": "danger"
+        }
+      }
+    ]
+  },
+  {
+    "name": "patch-partial",
+    "tool": "patch",
+    "input": {
+      "patchText": "*** Begin Patch\n*** Update File: src/sample.txt\n@@\n-an old example\n+a new example\n*** Update File: src/second.txt\n@@\n-an absent example\n+a new example\n*** End Patch"
+    },
+    "isError": false,
+    "record": {
+      "outcome": "partial",
+      "fileCount": 1,
+      "modifiedCount": 1,
+      "createdCount": 0,
+      "deletedCount": 0,
+      "movedCount": 0,
+      "addedLines": 1,
+      "removedLines": 1,
+      "path": "src/sample.txt",
+      "durationMs": 0
+    },
+    "detail": {
+      "schema": "aft/files-detail/1",
+      "revision": 1,
+      "files": [
+        {
+          "change": "modified",
+          "path": "src/sample.txt",
+          "diff": "--- a/src/sample.txt\n+++ b/src/sample.txt\n@@ -1 +1 @@\n-an old example\n+a new example\n"
+        }
+      ]
+    },
+    "page": [
+      {
+        "component": "CardHeader",
+        "props": {
+          "title": "Patch"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "Partly applied",
+          "tone": "warning"
+        }
+      },
+      {
+        "component": "Diff",
+        "props": {
+          "hunks": [
+            {
+              "lines": [
+                {
+                  "kind": "plain",
+                  "text": "@@ -1 +1 @@"
+                },
+                {
+                  "kind": "delete",
+                  "text": "an old example"
+                },
+                {
+                  "kind": "add",
+                  "text": "a new example"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  }
+]
