@@ -13,8 +13,7 @@ export const files = view.detail.patchFileCount ?? total
 {outcome == "partial" && failed == null ? <ToolText text="Partly applied" tone="warning" />
  : outcome == "error" && count == 0 ? <ToolText text="Not applied" tone="danger" /> : null}
 
-{outcome == "error" && view.detail.failureKind == "patch_parse" ? <ToolText text="The patch couldn’t be read." />
- : outcome == "error" && view.detail.failureKind == "patch_mismatch" ? <ToolText text="The surrounding lines didn’t match." /> : null}
+{outcome == "error" && view.detail.failureKind == "patch_parse" ? <ToolText text="The patch couldn’t be read." /> : null}
 
 {Each(view.detail.files ?? [], "file", [
   files > 1 && file.path != null ? <ToolText size="large" text={FileName(file.path ?? "")} /> : null,
@@ -34,6 +33,8 @@ export const files = view.detail.patchFileCount ?? total
 {Each(view.detail.patchFailures ?? [], "failure", [
   <ToolText size="large" text={FileName(failure.path ?? "")} />,
   failure.kind == "expected_lines" ? <ToolText text="The lines to replace weren’t found." />
-    : failure.kind == "context" ? <ToolText text="The surrounding lines didn’t match." /> : null,
+    : failure.kind == "context" ? <ToolText text="The surrounding lines didn’t match." />
+    : <ToolText text="Failed" tone="danger" />,
+  failure.truncated == true ? <ToolText text="Only part of the diff was kept." tone="warning" /> : null,
   Count(failure.hunks ?? []) > 0 ? <Diff hunks={failure.hunks} /> : null
 ])}

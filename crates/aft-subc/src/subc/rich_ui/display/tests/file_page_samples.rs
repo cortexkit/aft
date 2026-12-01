@@ -368,6 +368,20 @@ fn samples() -> Vec<Value> {
                     body[1]["props"]["hunks"][1]["title"],
                     "Closest text in the file · line 1"
                 );
+            } else if name == "patch-context-mismatch" {
+                assert_eq!(body.len(), 3, "{body:?}");
+                assert_eq!(body[0]["props"]["text"], "second.txt");
+                assert_eq!(
+                    body[1]["props"]["text"],
+                    "The lines to replace weren’t found."
+                );
+                assert!(body[1]["props"].get("tone").is_none());
+                assert_eq!(body[2]["component"], "Diff");
+                assert_eq!(body[2]["props"]["hunks"][0]["title"], "Looked for");
+                assert_eq!(
+                    body[2]["props"]["hunks"][0]["lines"][0]["text"],
+                    "an absent example"
+                );
             } else if name == "patch-partial" {
                 assert_eq!(body.len(), 5, "{body:?}");
                 assert_eq!(body[0]["props"]["text"], "sample.txt");
@@ -389,7 +403,6 @@ fn samples() -> Vec<Value> {
                 "edit-failed" => Some("The file doesn’t exist."),
                 "write-failed" => Some("That path is a folder."),
                 "patch-failed" => Some("The patch couldn’t be read."),
-                "patch-context-mismatch" => Some("The surrounding lines didn’t match."),
                 _ => None,
             };
             if let Some(reason) = reason {
