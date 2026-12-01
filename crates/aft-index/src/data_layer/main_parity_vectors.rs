@@ -40,7 +40,7 @@ impl Meaning {
             Ok(report) if report.error.is_none() && report.files_left == 0 => Round::Done,
             Ok(report) if report.error.is_none() => Round::More,
             Ok(report) => Round::Failed(FillFailure::Failed(format!("{report:?}"))),
-            Err(error) => Round::Failed(FillFailure::Failed(error.to_string())),
+            Err(error) => Round::from_write_error(error),
         }
     }
 }

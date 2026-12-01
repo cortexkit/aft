@@ -372,7 +372,7 @@ impl Checkout {
             Err(UpdateError::Limit(limit)) => Ok(EngineUpdate::Cold(limit)),
             Err(UpdateError::Stop(RefreshStop::Memory(limit))) => Ok(EngineUpdate::Memory(limit)),
             Err(UpdateError::Stop(RefreshStop::Cancelled)) => Err(DataError::Cancelled),
-            Err(UpdateError::Resolve(error)) => Err(DataError::Resolve(error.to_string())),
+            Err(UpdateError::Resolve(error)) => Err(DataError::resolve(error)),
             Err(UpdateError::Data(error)) => Err(error),
         }
     }

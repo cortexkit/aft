@@ -23,6 +23,7 @@ use aft_store::ids::Digest128;
 use aft_store::segment::{KnownSection, Segment, SegmentMeta, SegmentWriter};
 
 use super::callgraph::{CheckoutInputs, FileResolution};
+use super::checkout::DataError;
 use super::content::blob_from_record;
 use super::query::{symbol_keys, SliceSource};
 use super::slice::FileSlice;
@@ -197,10 +198,10 @@ pub fn write_segment(
     inputs: &CheckoutInputs,
     resolved: &BTreeMap<String, FileResolution>,
     records: &HashMap<String, (RecordKey, Arc<ContentRecord>)>,
-) -> Result<BTreeMap<String, FragmentKey>, String> {
-    let mut writer = SegmentWriter::create(path, meta).map_err(|error| error.to_string())?;
+) -> Result<BTreeMap<String, FragmentKey>, DataError> {
+    let mut writer = SegmentWriter::create(path, meta).map_err(DataError::store)?;
     let keys = write_sections(&mut writer, inputs, resolved, records, true, None, None)?;
-    writer.finish().map_err(|error| error.to_string())?;
+    writer.finish().map_err(DataError::store)?;
     Ok(keys)
 }
 
@@ -226,7 +227,7 @@ pub(crate) fn write_sections<R: std::borrow::Borrow<FileResolution>>(
     all_records: bool,
     encoded: Option<ContentSectionsBuilder>,
     memory: Option<&mut Vec<(String, usize)>>,
-) -> Result<BTreeMap<String, FragmentKey>, String> {
+) -> Result<BTreeMap<String, FragmentKey>, DataError> {
     let mut sections = SectionsWriter::new(&inputs.state, records, all_records, encoded);
     for (file, resolution) in resolved {
         sections.add(inputs, file, std::borrow::Borrow::borrow(resolution))?;
@@ -300,13 +301,13 @@ impl ContentOutput {
         }
     }
 
-    fn write(self, writer: &mut SegmentWriter) -> Result<(), String> {
+    fn write(self, writer: &mut SegmentWriter) -> Result<(), DataError> {
         match self {
-            Self::Built(content) => content.write(writer).map_err(|error| error.to_string()),
+            Self::Built(content) => content.write(writer).map_err(DataError::store),
             Self::Staged(staged) => {
                 // A staged record that could not be read fails the build
                 // before anything built from it is written.
-                staged.records.check()?;
+                staged.records.check().map_err(DataError::Damaged)?;
                 staged
                     .records
                     .write_sections(writer, staged.units.into_iter())
@@ -425,17 +426,6 @@ impl<'i> SectionsWriter<'i> {
         self.graph = GraphOutput::Streamed(std::sync::Mutex::new(spill));
     }
 
-    pub(crate) fn prepare_finish(&self) -> Result<(), String> {
-        if let GraphOutput::Streamed(spill) = &self.graph {
-            spill
-                .lock()
-                .expect("graph spill lock")
-                .prepare_finish()
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(())
-    }
-
     /// Adds `file`'s record and fragment, reading its parse and the
     /// checkout's facts from `inputs`.
     ///
@@ -447,9 +437,9 @@ impl<'i> SectionsWriter<'i> {
         inputs: &CheckoutInputs,
         file: &String,
         resolution: &FileResolution,
-    ) -> Result<(), String> {
+    ) -> Result<(), DataError> {
         let built = self.built(inputs, file, resolution, &mut HashMap::new())?;
-        self.insert(inputs, file, built)
+        self.insert(inputs, file, built).map_err(DataError::Damaged)
     }
 
     /// [`Self::add`] for a batch of files, whose fragments are built in
@@ -463,7 +453,7 @@ impl<'i> SectionsWriter<'i> {
         &mut self,
         inputs: &CheckoutInputs,
         files: Vec<(String, FileResolution)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), DataError> {
         use rayon::prelude::*;
         let this = &*self;
         let carry = crate::alloc_trace::carry();
@@ -473,9 +463,10 @@ impl<'i> SectionsWriter<'i> {
                 let _label = carry.enter();
                 this.built(inputs, file, resolution, subjects)
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect::<Result<Vec<_>, DataError>>()?;
         for ((file, _), built) in files.iter().zip(built) {
-            self.insert(inputs, file, built)?;
+            self.insert(inputs, file, built)
+                .map_err(DataError::Damaged)?;
         }
         Ok(())
     }
@@ -487,7 +478,7 @@ impl<'i> SectionsWriter<'i> {
         file: &String,
         resolution: &FileResolution,
         subjects: &mut HashMap<crate::callgraph_store::fact_answers::FactQuestion, Vec<Vec<u8>>>,
-    ) -> Result<BuiltFragment, String> {
+    ) -> Result<BuiltFragment, DataError> {
         let facts = super::callgraph::CheckoutFacts { inputs };
         // Publication reads each fragment's parse once. Keeping newly decoded
         // parses in the shared input slots would retain them in the kept engine,
@@ -498,7 +489,11 @@ impl<'i> SectionsWriter<'i> {
             .parses
             .read(file)
             .filter(|(key, _)| !key.is_empty())
-            .ok_or_else(|| format!("parse of {file}: the stored parse could not be read"))?;
+            .ok_or_else(|| {
+                DataError::Damaged(format!(
+                    "parse of {file}: the stored parse could not be read"
+                ))
+            })?;
         let slice = FileSlice::build(file, &key, &parse, resolution);
         let mut terms = slice_terms(&slice);
         let inputs_terms = {
@@ -553,7 +548,7 @@ impl<'i> SectionsWriter<'i> {
                 .lock()
                 .expect("graph spill lock")
                 .add(fragment, packed)
-                .map_err(|e| e.to_string())?;
+                .map_err(DataError::store)?;
         }
         Ok(built)
     }
@@ -620,7 +615,7 @@ impl<'i> SectionsWriter<'i> {
         mut self,
         writer: &mut SegmentWriter,
         memory: Option<&mut Vec<(String, usize)>>,
-    ) -> Result<BTreeMap<String, FragmentKey>, String> {
+    ) -> Result<BTreeMap<String, FragmentKey>, DataError> {
         if let Some(memory) = memory {
             use aft_store::heap::HeapBytes as _;
             let mut seen = aft_store::heap::Seen::new();
@@ -645,7 +640,7 @@ impl<'i> SectionsWriter<'i> {
                 graph.into_inner().expect("graph spill lock").write(writer)
             }
         }
-        .map_err(|error| error.to_string())?;
+        .map_err(DataError::store)?;
         Ok(self.keys)
     }
 }

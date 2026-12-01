@@ -544,7 +544,7 @@ fn user_commands_index_file_count_states() {
 }
 
 #[test]
-fn user_commands_preview_shapes_progress_versions_and_low_disk() {
+fn user_commands_preview_shapes_progress_versions_and_disk_full() {
     let ready = preview(&snapshot(false), Some(1));
     let building = preview(&snapshot(true), Some(1));
     ready.check().unwrap();
@@ -579,11 +579,20 @@ fn user_commands_preview_shapes_progress_versions_and_low_disk() {
     let mut counts = snapshot(false);
     counts["status_bar_values"]["errors"] = json!(0);
     assert!(preview(&counts, None).facts.unwrap()[2].data.tone.is_none());
-    counts["search_index"] = json!({"status":"unavailable","reason":"disk_reserve"});
+    counts["search_index"] = json!({"status":"unavailable","reason":"disk_full"});
     let paused = preview(&counts, Some(0));
     paused.check().unwrap();
     assert!(!paused.available);
-    assert_eq!(paused.reason.as_deref(), Some("paused_low_disk"));
+    assert_eq!(paused.reason.as_deref(), Some("paused_disk_full"));
+    let mut serving = counts;
+    serving["search_index"]["status"] = json!("ready");
+    let paused = preview(&serving, Some(0));
+    paused.check().unwrap();
+    assert!(paused.available);
+    assert!(paused
+        .effect
+        .unwrap()
+        .contains("may not include the newest changes"));
 }
 
 #[test]

@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Index storage only: no free-space floor, atomic manifest install, and disk-full pause and retry handling. Search ranking and result order must stay byte-identical to the reference."
+}

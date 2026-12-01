@@ -86,22 +86,22 @@ describe("coerceAftStatus", () => {
     expect(dialog).not.toMatch(/^- (trigram|semantic) index:/m);
   });
 
-  test("disk-floor OpenCode text status and slash fallback warn once for the shared store", () => {
+  test("status warns once when disk-full writes pause behind a serving index", () => {
     const paused = {
       status: "unavailable",
-      reason: "disk_reserve",
+      reason: "disk_full",
       error:
-        "Index storage is paused: 3.7 GiB is free on this disk and AFT keeps 4.0 GiB free. Unused index data is being cleaned up; retry later.",
+        "Index storage is paused: the disk is full. AFT keeps serving the last complete index, if one exists, and tries again when more space frees up, or after a wait. The index may not include the newest changes.",
     };
     const status = coerceAftStatus({
       ...baseResponse,
-      search_index: paused,
+      search_index: { ...paused, status: "ready" },
       semantic_index: paused,
       callgraph_store: paused,
       disk: { data_store_bytes: 4096 },
     });
     for (const text of [formatStatusDialogMessage(status), formatStatusMarkdown(status)]) {
-      expect(text.match(/paused \(low disk space\)/g)).toHaveLength(2);
+      expect(text.match(/paused \(disk full\)/g)).toHaveLength(2);
       expect(text).toContain(`⚠ ${paused.error}`);
       expect(text.match(/Index storage is paused:/g)).toHaveLength(1);
     }

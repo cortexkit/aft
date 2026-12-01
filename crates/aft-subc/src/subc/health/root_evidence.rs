@@ -8,7 +8,7 @@ pub(super) fn root_findings_evidence(health: &RootHealthSnapshot, evidence: &Val
         "project_root": health.project_root,
         "state": health.state,
         "cache_unavailable_reason": health.cache_unavailable_reason,
-        "view_storage_reserve": health.view_storage_reserve,
+        "view_disk_full": health.view_disk_full,
         "suspended_domains": health.suspended_domains,
         "diagnostics_evidence": evidence,
     })
