@@ -44,13 +44,14 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
         other => other,
     });
     let request: RawRequest = serde_json::from_value(params).unwrap();
-    let _active = enter(Some(&f.key));
-    let response = match tool {
+    let active = enter(Some(&f.key));
+    let dispatch = || match tool {
         "edit" => crate::commands::batch::handle_batch(&request, &ctx),
         "write" => crate::commands::write::handle_write(&request, &ctx),
         "patch" => crate::commands::apply_patch::handle_apply_patch(&request, &ctx),
         _ => unreachable!(),
     };
+    let response = dispatch();
     handler_ready(Some(&f.key), &response);
     reply(
         &f.key,
@@ -58,6 +59,13 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
         !response.success,
         response.data["code"].as_str(),
     );
+    drop(active);
+    if !response.success {
+        assert_eq!(
+            serde_json::to_vec(&response).unwrap(),
+            serde_json::to_vec(&dispatch()).unwrap()
+        );
+    }
 
     let mut sample = json!({"name":name,"tool":tool,"input":input,"isError":!response.success});
     for mut publication in publications() {
@@ -66,10 +74,7 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
                 publication.body["durationMs"] = json!(0);
                 "record"
             }
-            DisplayKind::Detail => {
-                normalize_failure_paths(&mut publication.body, root);
-                "detail"
-            }
+            DisplayKind::Detail => "detail",
             kind => panic!("{name}: unexpected publication kind {kind:?}"),
         };
         assert!(sample.get(field).is_none(), "{name}: duplicate {field}");
@@ -87,28 +92,6 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
     );
     sample["page"] = json!(tree.blocks.iter().map(component).collect::<Vec<_>>());
     sample
-}
-
-fn normalize_failure_paths(detail: &mut Value, root: &Path) {
-    let Some(failures) = detail
-        .get_mut("patchFailures")
-        .and_then(Value::as_array_mut)
-    else {
-        return;
-    };
-    for failure in failures {
-        // The native reason includes the resolved path. Normalize just the
-        // temporary fixture path, not the reason or text the handler reports.
-        let relative = failure["path"].as_str().unwrap();
-        let path = root.join(relative);
-        let canonical = path.canonicalize().unwrap();
-        let error = failure["error"]
-            .as_str()
-            .unwrap()
-            .replace(canonical.to_string_lossy().as_ref(), relative)
-            .replace(path.to_string_lossy().as_ref(), relative);
-        failure["error"] = json!(error);
-    }
 }
 
 fn component(node: &TreeNode) -> Value {
@@ -156,6 +139,7 @@ fn samples() -> Vec<Value> {
     let first = update("src/sample.txt", "an old example");
     let second = update("src/second.txt", "an old example");
     let missing = update("src/second.txt", "an absent example");
+    let close_miss = update("src/second.txt", "an old exemplar");
     let separated = update("src/long.txt", "an old example")
         + "@@\n-a final example\n+a changed final example\n";
     let patch = |changes| json!({"patchText":format!("*** Begin Patch\n{changes}*** End Patch")});
@@ -179,7 +163,7 @@ fn samples() -> Vec<Value> {
             edit("src/missing.txt", "an old example"),
             None,
             failed,
-            None,
+            Some("ToolText"),
         ),
         (
             "edit",
@@ -206,7 +190,7 @@ fn samples() -> Vec<Value> {
             write("src"),
             None,
             failed,
-            Some("CodeBlock"),
+            Some("ToolText"),
         ),
         (
             "patch",
@@ -242,7 +226,7 @@ fn samples() -> Vec<Value> {
             json!({"patchText":"not a patch"}),
             None,
             not_applied,
-            None,
+            Some("ToolText"),
         ),
         (
             "patch",
@@ -251,16 +235,16 @@ fn samples() -> Vec<Value> {
             patch(missing.clone()),
             None,
             not_applied,
-            None,
+            Some("ToolText"),
         ),
         (
             "patch",
             "Patch",
             "patch-partial",
-            patch(format!("{first}{missing}")),
+            patch(format!("{first}{close_miss}")),
             Some("Partly applied · 1 of 2 changes"),
             None,
-            Some("Diff"),
+            Some("ToolText"),
         ),
     ];
     cases
@@ -298,16 +282,38 @@ fn samples() -> Vec<Value> {
                     "Closest text in the file · line 1"
                 );
             } else if name == "patch-partial" {
-                assert_eq!(body.len(), 3, "{body:?}");
-                assert_eq!(body[1]["props"]["text"], "src/second.txt");
-                assert_eq!(body[2]["props"]["tone"], "danger");
+                assert_eq!(body.len(), 5, "{body:?}");
+                assert_eq!(body[0]["props"]["text"], "sample.txt");
+                assert_eq!(body[2]["props"]["text"], "second.txt");
                 assert_eq!(
-                    body[2]["props"]["text"],
-                    sample["detail"]["patchFailures"][0]["error"]
+                    body[3]["props"]["text"],
+                    "The lines to replace weren't found."
                 );
+                assert!(body[3]["props"].get("tone").is_none());
+                let hunks = &body[4]["props"]["hunks"];
+                assert_eq!(hunks[0]["title"], "Looked for");
+                assert_eq!(hunks[0]["lines"][0]["text"], "an old exemplar");
+                assert_eq!(hunks[1]["title"], "Closest text in the file · line 1");
+                assert_eq!(hunks[1]["lines"][0]["text"], "an old example");
+                assert!(hunks[1]["lines"][0]["marks"].is_array());
+            }
+            let reason = match name {
+                "edit-failed" => Some("The file doesn't exist."),
+                "write-failed" => Some("That path is a folder."),
+                "patch-failed" => Some("The patch couldn't be read."),
+                "patch-context-mismatch" => Some("The surrounding lines didn't match."),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                assert_eq!(body[0]["props"]["text"], reason);
+                assert!(body[0]["props"].get("tone").is_none());
             }
             if tool == "patch" {
-                for block in body.iter().filter(|block| block["component"] == "Diff") {
+                for block in body
+                    .iter()
+                    .filter(|block| block["component"] == "Diff")
+                    .filter(|block| block["props"]["hunks"][0]["title"] != "Looked for")
+                {
                     let hunks = block["props"]["hunks"].as_array().unwrap();
                     let starts: Vec<_> = hunks
                         .iter()

@@ -4,15 +4,20 @@ export const added = view.completion.addedLines ?? view.record.addedLines
 export const removed = view.completion.removedLines ?? view.record.removedLines
 export const changes = count > 1 ? Text(count) + " changes" : "1 change"
 export const failed = view.detail.patchFailureCount
+export const total = count + (failed ?? 0)
+export const files = view.detail.patchFileCount ?? total
 
 <CardHeader title="Patch" subtitle={outcome == "success" ? "Applied · " + changes + (added != null && removed != null ? " · +" + Text(added) + " −" + Text(removed) : "")
- : outcome == "partial" && failed != null ? "Partly applied · " + Text(count) + " of " + Text(count + failed) + " changes" : null} />
+ : outcome == "partial" && failed != null ? "Partly applied · " + Text(count) + " of " + Text(total) + " changes" : null} />
 
 {outcome == "partial" && failed == null ? <ToolText text="Partly applied" tone="warning" />
  : outcome == "error" && count == 0 ? <ToolText text="Not applied" tone="danger" /> : null}
 
+{outcome == "error" && view.detail.failureKind == "patch_parse" ? <ToolText text="The patch couldn't be read." />
+ : outcome == "error" && view.detail.failureKind == "patch_mismatch" ? <ToolText text="The surrounding lines didn't match." /> : null}
+
 {Each(view.detail.files ?? [], "file", [
-  count > 1 && file.path != null ? <ToolText size="large" text={FileName(file.path ?? "")} /> : null,
+  files > 1 && file.path != null ? <ToolText size="large" text={FileName(file.path ?? "")} /> : null,
   file.diff == null || file.diff == "" ? null
   : Contains(file.diff, "\n@@ ") ? <Diff hunks={Each(Slice(Split(file.diff, "\n@@ "), 1), "hunk",
     First(Each([Split(hunk, "\n")], "lines", {
@@ -27,6 +32,8 @@ export const failed = view.detail.patchFailureCount
 ])}
 
 {Each(view.detail.patchFailures ?? [], "failure", [
-  <ToolText size="large" text={failure.path} />,
-  <ToolText text={failure.error} tone="danger" />
+  <ToolText size="large" text={FileName(failure.path ?? "")} />,
+  failure.kind == "expected_lines" ? <ToolText text="The lines to replace weren't found." />
+    : failure.kind == "context" ? <ToolText text="The surrounding lines didn't match." /> : null,
+  Count(failure.hunks ?? []) > 0 ? <Diff hunks={failure.hunks} /> : null
 ])}

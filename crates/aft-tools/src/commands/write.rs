@@ -62,7 +62,9 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
     };
     let metadata = path.metadata();
     let existed = metadata.is_ok();
-    if metadata.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    if metadata
+        .as_ref()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         && path.is_symlink()
     {
         return dangling_symlink_error(&req.id, file);
@@ -76,6 +78,9 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
         match edit::read_edit_bytes(path.as_path()) {
             Ok((content, observation)) => (content, observation),
             Err(error) => {
+                if metadata.as_ref().is_ok_and(|info| info.is_dir()) {
+                    super::report_file_page_failure(super::FilePageFailure::WriteDirectory);
+                }
                 crate::slog_warn!(
                     "write: failed to read existing file before diff for {}: {}",
                     file,
