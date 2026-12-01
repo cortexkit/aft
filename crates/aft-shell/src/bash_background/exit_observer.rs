@@ -31,7 +31,19 @@ pub(crate) fn observe_foreground_exit(
     };
     #[cfg(not(all(unix, feature = "test-hooks")))]
     let opened = ProcessExit::open(pid);
-    let monitor = opened?;
+    // Darwin refuses to arm with ESRCH once the child has begun exiting: the
+    // kernel hides it from lookups well before it becomes a reapable zombie.
+    // The registry still holds the child and has not reaped it, so ESRCH means
+    // the exit is under way; watch for reapability alone instead of giving up
+    // and leaving the waiter with only its periodic status reads. Linux's
+    // pidfd_open cannot refuse a child that has not been reaped, so there this
+    // branch only runs when a test hook simulates the refusal.
+    let monitor = match opened {
+        Ok(monitor) => Some(monitor),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => None,
+        Err(error) => return Err(error),
+    };
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopping = cancelled.clone();
     #[cfg(all(unix, feature = "test-hooks"))]
@@ -39,6 +51,12 @@ pub(crate) fn observe_foreground_exit(
     std::thread::Builder::new()
         .name("aft-foreground-exit".into())
         .spawn(move || {
+            let Some(monitor) = monitor else {
+                #[cfg(unix)]
+                wait_until_reapable(pid, &stopping);
+                wake();
+                return;
+            };
             while !stopping.load(std::sync::atomic::Ordering::Acquire) {
                 // Darwin can report NOTE_EXIT before the child can be reaped.
                 // Substitute that first ready result without reaping the child.
@@ -52,7 +70,17 @@ pub(crate) fn observe_foreground_exit(
                 let result = monitor.wait(Duration::from_millis(100));
                 match result {
                     Ok(false) => continue,
-                    Ok(true) => {}
+                    Ok(true) => {
+                        // Darwin publishes NOTE_EXIT before the child becomes
+                        // a zombie, so the waiter's status read could still
+                        // find it running and no second event would follow.
+                        // Linux runs the same check: its pidfd is only ready
+                        // once the child can be reaped, so the check costs one
+                        // waitid call that succeeds at once, and it keeps the
+                        // regression tests for this path running on Linux.
+                        #[cfg(unix)]
+                        wait_until_reapable(pid, &stopping);
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         log::debug!(
@@ -65,6 +93,90 @@ pub(crate) fn observe_foreground_exit(
             }
         })?;
     Ok(ForegroundExitObserver(cancelled))
+}
+
+/// First pause between reapability checks after an exit signal. On Darwin the
+/// child normally becomes reapable well under a millisecond after the signal.
+#[cfg(unix)]
+const REAP_CONFIRM_FIRST_STEP: Duration = Duration::from_micros(50);
+/// Longest pause between reapability checks.
+#[cfg(unix)]
+const REAP_CONFIRM_MAX_STEP: Duration = Duration::from_millis(2);
+/// How long to keep checking before waking the waiter anyway. Past this its
+/// own status read decides, exactly as it did before these checks existed, so
+/// a check that never succeeds (for example a reused PID) cannot delay a reply
+/// by more than this.
+#[cfg(unix)]
+const REAP_CONFIRM_BOUND: Duration = Duration::from_secs(1);
+
+/// Doubling pauses between reapability checks, capped per step and in total.
+#[cfg(unix)]
+struct ReapBackoff {
+    started: Instant,
+    step: Duration,
+}
+
+#[cfg(unix)]
+impl ReapBackoff {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            step: REAP_CONFIRM_FIRST_STEP,
+        }
+    }
+
+    /// The pause before the next check, or `None` once the bound has passed.
+    fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+        let remaining =
+            REAP_CONFIRM_BOUND.checked_sub(now.saturating_duration_since(self.started))?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let delay = self.step.min(remaining);
+        self.step = (self.step * 2).min(REAP_CONFIRM_MAX_STEP);
+        Some(delay)
+    }
+}
+
+/// Returns once `pid` can be reaped, the bound passes, or the wait is dropped.
+/// Never reaps: the registry's status read owns reaping and the exit status.
+#[cfg(unix)]
+fn wait_until_reapable(pid: u32, stopping: &std::sync::atomic::AtomicBool) {
+    let mut backoff = ReapBackoff::new(Instant::now());
+    while !stopping.load(std::sync::atomic::Ordering::Acquire) {
+        if child_reapable(pid) {
+            return;
+        }
+        let Some(delay) = backoff.next_delay(Instant::now()) else {
+            log::debug!(
+                "exited child {pid} not reapable after {REAP_CONFIRM_BOUND:?}; waking anyway"
+            );
+            return;
+        };
+        std::thread::sleep(delay);
+    }
+}
+
+/// Whether a status read would reap `pid` now, leaving it unreaped (`WNOWAIT`).
+/// Errors count as reapable so the waiter reads status at once; that includes
+/// `ECHILD` when the registry has already reaped the child.
+#[cfg(unix)]
+fn child_reapable(pid: u32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result < 0 {
+        return std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted;
+    }
+    // With WNOHANG and no exited child, waitid succeeds and leaves si_pid zero.
+    let reported = unsafe { info.si_pid() };
+    reported != 0
 }
 
 #[cfg(unix)]
@@ -347,6 +459,40 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(10))
             .expect("kernel exit wake");
         assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_confirmation_backoff_doubles_to_its_cap_and_stops_at_the_bound() {
+        let start = Instant::now();
+        let mut backoff = ReapBackoff::new(start);
+        let mut now = start;
+        let mut delays = Vec::new();
+        while let Some(delay) = backoff.next_delay(now) {
+            delays.push(delay);
+            now += delay;
+        }
+        let micros = |us| Duration::from_micros(us);
+        assert_eq!(
+            delays[..7],
+            [
+                micros(50),
+                micros(100),
+                micros(200),
+                micros(400),
+                micros(800),
+                micros(1600),
+                micros(2000)
+            ]
+        );
+        assert!(delays.iter().all(|delay| *delay <= REAP_CONFIRM_MAX_STEP));
+        // The last pause is trimmed so the total lands exactly on the bound.
+        assert_eq!(delays.iter().sum::<Duration>(), REAP_CONFIRM_BOUND);
+        // A check that starts after the bound has passed pauses no more.
+        assert_eq!(
+            ReapBackoff::new(start).next_delay(start + REAP_CONFIRM_BOUND),
+            None
+        );
     }
 
     #[cfg(unix)]

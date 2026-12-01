@@ -149,8 +149,10 @@ fn foreground_bash_exit_wakes_without_observation_ticks() {
 }
 
 #[test]
-#[ignore = "reproduces a lost foreground wake when exit readiness precedes reapability"]
 fn foreground_bash_early_exit_wake_survives_pending_reap() {
+    // Darwin can publish a child's exit event before the child can be reaped.
+    // The hook supplies that event at once while the child is still held, so a
+    // waiter that reads status straight after the event finds it running.
     let probe = tempfile::tempdir().unwrap();
     let probe_dir = probe.path();
     run_subc_with_env(
@@ -163,7 +165,7 @@ fn foreground_bash_early_exit_wake_survives_pending_reap() {
             let release = h.project.path().join("release-child");
             let finished = h.project.path().join("command-finished");
             let command = format!(
-                "for ((i = 0; i < 300; i++)); do test -f {release} && break; sleep 0.1; done; \
+                "for ((i = 0; i < 1500; i++)); do test -f {release} && break; sleep 0.02; done; \
                  test -f {release} || exit 99; printf final-output; : > {finished}; exit 7",
                 release = shell_quote(&release),
                 finished = shell_quote(&finished),
@@ -181,10 +183,13 @@ fn foreground_bash_early_exit_wake_survives_pending_reap() {
                 wait_for_probe_file(&probe_dir.join("notified"), Duration::from_secs(10)).await,
                 "the observer did not report synthetic exit readiness"
             );
-            // Hold the child until the early wake has actually produced a pending
-            // read. Release it anyway if the waiter instead waits for reaping.
+            // Hold the child until a status read after the early event has
+            // found it running, or for 200 ms when the observer instead waits
+            // for the child to become reapable. The observer waits at most 1 s
+            // after the event, so the real exit must follow well within that.
             let pending =
-                wait_for_probe_file(&probe_dir.join("not-reapable"), Duration::from_secs(5)).await;
+                wait_for_probe_file(&probe_dir.join("not-reapable"), Duration::from_millis(200))
+                    .await;
             eprintln!("early exit wake injected; post-wake status still running: {pending}");
             std::fs::write(&release, b"").unwrap();
             assert!(
@@ -203,7 +208,6 @@ fn foreground_bash_early_exit_wake_survives_pending_reap() {
 }
 
 #[test]
-#[ignore = "reproduces a lost foreground wake when arming the exit observer is refused"]
 fn foreground_bash_exit_wake_survives_refused_observer_arm() {
     // On Darwin, arming fails with ESRCH once the child has started exiting,
     // yet waitpid keeps reporting it running until it becomes a zombie. The
@@ -240,11 +244,13 @@ fn foreground_bash_exit_wake_survives_refused_observer_arm() {
             .await;
 
             // Release the child only after the arm was refused, so the read
-            // that follows a refusal finds it running. The time limit keeps
-            // the release independent of how a fix handles the refusal.
-            let refused =
-                wait_for_probe_file(&probe_dir.join("arm-refused"), Duration::from_secs(10)).await;
-            eprintln!("observer arm refused: {refused}");
+            // that follows a refusal finds it running. The observer then waits
+            // at most 1 s for the child to become reapable, and the child
+            // notices the release within about 100 ms.
+            assert!(
+                wait_for_probe_file(&probe_dir.join("arm-refused"), Duration::from_secs(10)).await,
+                "the observer arm was never attempted"
+            );
             std::fs::write(&release, b"").unwrap();
             assert!(
                 wait_for_probe_file(&finished, Duration::from_secs(10)).await,
