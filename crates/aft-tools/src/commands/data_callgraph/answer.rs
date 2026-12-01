@@ -210,19 +210,28 @@ impl ResultPolicy<'_> {
         };
         let mut seen = MemberIdentities::with_capacity(records.len());
         let mut decisions = StaticDecisions::new();
+        // A member is classified when its record first appears or changes.
+        // A regular file replaced by a link is seen as static until the
+        // watcher records the change; its symbols were readable when they
+        // were indexed, and the new record makes it dynamic.
+        let unclassified = records
+            .iter()
+            .filter(|record| {
+                identities
+                    .get(&record.path)
+                    .is_none_or(|&(earlier, _)| earlier != fingerprint(record))
+            })
+            .collect::<Vec<_>>();
+        let classified = regular_with_one_name(&self.root, &unclassified);
         for record in records {
             let Ok(path) = std::str::from_utf8(&record.path) else {
                 admission.uncheckable += 1;
                 continue;
             };
             let print = fingerprint(record);
-            // A member is classified when its record first appears or
-            // changes. A regular file replaced by a link is seen as static
-            // until the watcher records the change; its symbols were readable
-            // when they were indexed, and the new record makes it dynamic.
             let single = match identities.get(&record.path) {
                 Some(&(earlier, single)) if earlier == print => single,
-                _ => regular_with_one_name(record, &self.root.join(path)),
+                _ => classified.contains(record.path.as_slice()),
             };
             seen.insert(record.path.clone(), (print, single));
             let verdict = policy
@@ -453,25 +462,54 @@ fn view_key(view: &CheckoutView) -> String {
     )
 }
 
-/// Whether a member's verdict can follow from its path: a regular file with
-/// one name. A link, or a file with a second name elsewhere, can be another
-/// file than its path describes; a file that cannot be examined is checked
-/// live too.
-fn regular_with_one_name(record: &PathRecord, path: &Path) -> bool {
-    if !matches!(
-        record.kind,
-        PathKind::Text | PathKind::Binary | PathKind::Oversize | PathKind::Large
-    ) {
-        return false;
+/// Which of `records` (members of the checkout at `root`) can be judged by
+/// path: regular files with one name. A link, or a file with a second name
+/// elsewhere, can be another file than its path describes. The files are
+/// examined in one bounded batch; if it cannot finish, none of them is
+/// treated as static, and each is checked live instead.
+fn regular_with_one_name<'r>(root: &Path, records: &[&'r PathRecord]) -> HashSet<&'r [u8]> {
+    let candidates = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.kind,
+                PathKind::Text | PathKind::Binary | PathKind::Oversize | PathKind::Large
+            )
+        })
+        .filter_map(|record| {
+            std::str::from_utf8(&record.path)
+                .ok()
+                .map(|path| (record.path.as_slice(), root.join(path)))
+        })
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return HashSet::new();
     }
+    let paths = candidates
+        .iter()
+        .map(|(_, path)| path.clone())
+        .collect::<Vec<_>>();
     let examined = crate::bounded_io::with_private_read_diagnostics(|| {
-        crate::bounded_io::run(path, None, |path| {
-            Ok(aft_base::file_identity::symlink_metadata_with_link_count(
-                &path,
-            ))
+        crate::bounded_io::run(root, None, move |_| {
+            Ok(paths
+                .iter()
+                .map(|path| {
+                    matches!(
+                        aft_base::file_identity::symlink_metadata_with_link_count(path),
+                        Ok((metadata, 1)) if metadata.file_type().is_file()
+                    )
+                })
+                .collect::<Vec<_>>())
         })
     });
-    matches!(examined, Ok(Ok((metadata, 1))) if metadata.file_type().is_file())
+    let Ok(single) = examined else {
+        return HashSet::new();
+    };
+    candidates
+        .iter()
+        .zip(single)
+        .filter_map(|((path, _), single)| single.then_some(*path))
+        .collect()
 }
 
 /// Whether a folder above `path` is a linked member.

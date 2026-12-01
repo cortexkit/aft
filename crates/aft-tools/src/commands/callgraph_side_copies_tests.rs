@@ -667,13 +667,14 @@ fn with_stalled(path: &Path, ask: impl FnOnce() -> Response) -> (bool, Response)
     (reached, response)
 }
 
-// #1617 counted a stalled check as a denial and recounted when a query saw a
-// refusal its totals lacked. Counts are now checkout-wide and independent of
-// the query: a regular file with one name is judged by its path, and a
-// stalled live check of any other member hides it and marks the answer
-// incomplete without counting it. (A side copy rescans its files on every
-// call, so whether a static member is read again is tested on the session
-// root.)
+// Side-copy answers used to count a stalled check as a denial, and to
+// recount when a query saw a refusal its totals lacked. Counts are now
+// checkout-wide and independent of the query: a regular file with one name is
+// judged by its path, and a stalled live check of any other member (a link,
+// or a file with a second name) hides it and marks the answer incomplete
+// without counting it. (A side copy rescans its files on every call, so
+// whether such a regular file is read again on a warm answer is tested on the
+// session root.)
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn side_copy_callgraph_stalled_checks_hide_only_dynamic_members() {
