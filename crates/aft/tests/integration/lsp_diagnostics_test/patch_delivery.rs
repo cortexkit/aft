@@ -160,4 +160,9 @@ fn lsp_patch_diagnostics_see_deleted_import_before_collecting_the_importer() {
         "the server did not see the delete before the importer edit: {:#}",
         response.data
     );
+    assert_eq!(response.data["metadata"]["lsp_file_count"], 1);
+    assert_eq!(
+        response.data["metadata"]["files"].as_array().unwrap().len(),
+        2
+    );
 }

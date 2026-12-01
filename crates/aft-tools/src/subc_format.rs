@@ -578,8 +578,16 @@ fn import_file_name(response: &serde_json::Map<String, Value>, ctx: &FormatConte
 
 fn format_apply_patch(data: &Value) -> String {
     let mut output = format_apply_patch_summary(data);
-    let files = data.pointer("/metadata/files").and_then(Value::as_array);
-    if let Some(files) = files.filter(|files| files.len() > 1) {
+    if data
+        .pointer("/metadata/lsp_file_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|count| count > 1)
+    {
+        let files = data
+            .pointer("/metadata/files")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let rows: Vec<_> = data
             .get("lsp_diagnostics")
             .and_then(Value::as_array)
@@ -1745,7 +1753,7 @@ mod edit_diagnostics_tests {
     fn patch_single_file_reuses_edit_diagnostic_lines() {
         let result = serde_json::json!({
             "output": "Updated first.ts",
-            "metadata": {"files": [{"relativePath": "first.ts"}]},
+            "metadata": {"lsp_file_count": 1, "files": [{"relativePath": "first.ts"}]},
             "lsp_diagnostics": [{"line": 2, "severity": "error", "message": "bad type"}],
             "lsp_complete": false,
             "lsp_status": "diagnostics unknown (no authoritative response within the diagnostics budget)"
@@ -1763,7 +1771,7 @@ mod edit_diagnostics_tests {
     fn patch_multiple_files_reuses_inspect_diagnostic_locations() {
         let result = serde_json::json!({
             "output": "Updated first.ts\nUpdated second.ts",
-            "metadata": {"files": [
+            "metadata": {"lsp_file_count": 2, "files": [
                 {"filePath": "/project/first.ts", "relativePath": "first.ts"},
                 {"filePath": "/project/second.ts", "relativePath": "second.ts"}
             ]},

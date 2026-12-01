@@ -1313,10 +1313,7 @@ fn patch_diagnostics(
     ctx: &AppContext,
     params: &Value,
     applied: &[AppliedHunkResult],
-) -> Option<PostEditWaitOutcome> {
-    if !patch_wants_diagnostics(params) {
-        return None;
-    }
+) -> Option<(usize, PostEditWaitOutcome)> {
     let wait_ms = params
         .get("wait_ms")
         .and_then(Value::as_u64)
@@ -1334,6 +1331,7 @@ fn patch_diagnostics(
             final_writes.insert(hunk.display_path.as_path(), hunk.after.as_str());
         }
     }
+    let file_count = final_writes.len();
     let mut combined = None;
     for (path, content) in final_writes {
         let file = ctx.lsp_notify_and_collect_diagnostics(
@@ -1359,10 +1357,15 @@ fn patch_diagnostics(
             }
         }
     }
-    combined
+    combined.map(|outcome| (file_count, outcome))
 }
 
-fn apply_patch(req: &RawRequest, ctx: &AppContext, resolved: &[ResolvedHunk]) -> Response {
+fn apply_patch(
+    req: &RawRequest,
+    ctx: &AppContext,
+    resolved: &[ResolvedHunk],
+    mutation: &mut Option<crate::runtime_drain::FileMutationGuard<'_>>,
+) -> Response {
     let admission = match PatchAdmission::acquire(resolved) {
         Ok(admission) => admission,
         Err(error) => return Response::error(&req.id, error.code(), error.to_string()),
@@ -1483,7 +1486,15 @@ fn apply_patch(req: &RawRequest, ctx: &AppContext, resolved: &[ResolvedHunk]) ->
     }
 
     drop(admission);
-    let lsp = patch_diagnostics(ctx, command_params(req), &applied);
+    let params = command_params(req);
+    let lsp = if patch_wants_diagnostics(params) {
+        // A surviving importer's diagnostics must see files added or removed
+        // by the patch before the server analyzes the importer's new text.
+        drop(mutation.take());
+        patch_diagnostics(ctx, params, &applied)
+    } else {
+        None
+    };
     let created_checks = created_file_syntax_checks(tool_policy, &created);
     insert_created_syntax_notices(&mut output_lines, &created, &created_checks);
 
@@ -1599,8 +1610,9 @@ fn apply_patch(req: &RawRequest, ctx: &AppContext, resolved: &[ResolvedHunk]) ->
         "failures": failures,
         "metadata": { "diff": diff, "files": files },
     });
-    if let Some(lsp) = lsp {
+    if let Some((file_count, lsp)) = lsp {
         lsp.append_to(&mut result);
+        result["metadata"]["lsp_file_count"] = json!(file_count);
     }
     budget.finish(&mut result);
     if !write_warnings.is_empty() {
@@ -1969,11 +1981,11 @@ pub fn handle_apply_patch(req: &RawRequest, ctx: &AppContext) -> Response {
         return build_preview_response(req, &resolved, affected_abs, affected_rel);
     }
 
-    let _mutation = crate::runtime_drain::record_leaf_file_mutation(
+    let mut mutation = Some(crate::runtime_drain::record_leaf_file_mutation(
         ctx,
         affected_abs.iter().map(|path| std::path::Path::new(path)),
-    );
-    apply_patch(req, ctx, &resolved)
+    ));
+    apply_patch(req, ctx, &resolved, &mut mutation)
 }
 
 #[cfg(test)]

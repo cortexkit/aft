@@ -159,6 +159,7 @@ fn apply_patch_returns_fresh_diagnostics_for_each_final_written_file() {
     );
     assert_eq!(response["success"], true, "{response:#}");
     assert_eq!(response["lsp_complete"], true, "{response:#}");
+    assert_eq!(response["metadata"]["lsp_file_count"], 2, "{response:#}");
     let items = response["lsp_diagnostics"]
         .as_array()
         .expect("diagnostics array");
