@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Bash permission scanning only (heredoc ends, fail-closed parsing, OpenCode 2 always-ask hook). No ranking input changes."
+}
