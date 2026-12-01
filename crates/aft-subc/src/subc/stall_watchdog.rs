@@ -1249,6 +1249,7 @@ mod tests {
         metrics: Arc<DispatchPathMetrics>,
         stderr: RecordedLog,
         exits: Arc<Mutex<Vec<(i32, Vec<String>)>>>,
+        exit_completed: Arc<tokio::sync::Notify>,
         capture: Arc<RecordingCapture>,
         executor: Arc<crate::context::Executor>,
         log: RecordedLog,
@@ -1271,16 +1272,19 @@ mod tests {
             let stderr = RecordedLog::default();
             let capture = Arc::new(RecordingCapture::default());
             let exits = Arc::new(Mutex::new(Vec::new()));
+            let exit_completed = Arc::new(tokio::sync::Notify::new());
             let log = RecordedLog::default();
             let mut config = test_config(&log, &capture, &path.join("diagnostics"));
             config.stderr = stderr.sink();
             let recorded_exits = Arc::clone(&exits);
+            let notify_exit = Arc::clone(&exit_completed);
             let exit_stderr = stderr.clone();
             config.exit = Arc::new(move |code| {
                 recorded_exits
                     .lock()
                     .unwrap()
                     .push((code, exit_stderr.lines()));
+                notify_exit.notify_one();
             });
             let hooks = FrameLoopTestHooks {
                 metrics: Arc::clone(&metrics),
@@ -1335,6 +1339,7 @@ mod tests {
                 metrics,
                 stderr,
                 exits,
+                exit_completed,
                 capture,
                 executor,
                 log,
@@ -1358,6 +1363,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!((pong.header.ty, pong.header.corr), (FrameType::Pong, corr));
+        }
+
+        async fn wait_for_exit(&self) {
+            tokio::time::timeout(Duration::from_secs(30), self.exit_completed.notified())
+                .await
+                .expect("watchdog exit after recording the stall capture");
         }
 
         fn finish(self) {
@@ -1609,10 +1620,10 @@ mod tests {
         let holder = thread::spawn(move || {
             executor.hold_state_lock_for_test(|| {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                let _ = release_rx.recv();
             })
         });
-        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let root = fixture._storage.path().to_path_buf();
         let request = {
             let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
@@ -1647,7 +1658,7 @@ mod tests {
         )
         .unwrap();
         write_frame(&mut fixture.daemon, &frame).await.unwrap();
-        tokio::time::sleep(TEST_THRESHOLD * 5).await;
+        fixture.wait_for_exit().await;
         let lines = fixture.log.lines();
         let terminal = fixture.stderr.lines();
         let capture = fixture

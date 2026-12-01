@@ -581,6 +581,9 @@ async fn keyed_call_waits_for_slow_policy_store_before_confinement_admission() {
 
     let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
+    // Prepare the handle before the admission clock starts. The context stays
+    // in the opening state until the test explicitly publishes readiness.
+    let db = crate::db::open(&storage.path().join("aft.db")).unwrap();
     let ctx = Arc::new(context_without_database(root.path(), storage.path()));
     ctx.mark_database_runtime_initializing_for_test();
     let route = identity(root.path(), "designer", 7, true);
@@ -598,11 +601,9 @@ async fn keyed_call_waits_for_slow_policy_store_before_confinement_admission() {
             .await
             .is_err()
     );
-    ctx.set_db(Arc::new(std::sync::Mutex::new(
-        crate::db::open(&storage.path().join("aft.db")).unwrap(),
-    )));
+    ctx.set_db(Arc::new(std::sync::Mutex::new(db)));
     ctx.finish_database_runtime(Ok(()));
-    let decoded = tokio::time::timeout(Duration::from_secs(5), waits.next())
+    let decoded = tokio::time::timeout(Duration::from_secs(30), waits.next())
         .await
         .unwrap();
     assert_eq!(
