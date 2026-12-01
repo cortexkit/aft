@@ -1,4 +1,4 @@
-use super::*;
+use super::super::*;
 use crate::gh_shim::tests::{write_signed_manifest, ScopedTestEnvVar as Env};
 
 const LIST: &[&str] = &["cache", "list"];
@@ -13,7 +13,12 @@ fn manifest(version: u64, rows: &[(Tier, &str)]) -> Manifest {
             .tiers
             .entry(*tier)
             .or_default()
-            .push(TupleDecl::Name((*tuple).into()));
+            .push(TupleDecl::Details {
+                tuple: (*tuple).into(),
+                platform: ["macos", "linux"].map(str::to_string).to_vec(),
+                api_match: None,
+                rationale: None,
+            });
     }
     manifest
 }
@@ -36,9 +41,19 @@ fn cache_rows_require_v32_and_the_correct_declared_tier() {
             Classification::Mechanical
         ));
         assert!(matches!(
+            classify(&argv(&["cache", "ls"]), &declared, "linux"),
+            Classification::Mechanical
+        ));
+        assert!(matches!(
             classify(&argv(DELETE), &declared, "linux"),
             Classification::Admin { tuple } if tuple == "cache delete"
         ));
+        for raw in [LIST, DELETE] {
+            assert!(matches!(
+                classify(&argv(raw), &declared, "windows"),
+                Classification::Unclassified
+            ));
+        }
     }
     let wrong = [
         (Tier::Admin, "cache list"),
@@ -95,7 +110,9 @@ impl Fixture {
             env.push(Env::set(key, None));
         }
         let paths = StatePaths::from_process();
-        write_signed_manifest(&paths, manifest(version, rows), unix_seconds());
+        let manifest = manifest(version, rows);
+        manifest.validate().unwrap();
+        write_signed_manifest(&paths, manifest, unix_seconds());
         Self {
             paths,
             _env: env,
@@ -139,12 +156,13 @@ fn cache_rows_refuse_until_declared_even_with_operator_bypass() {
 }
 
 #[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cache_list_forwards_reviewed_flags_without_operator_bypass_or_audit() {
     let fixture = Fixture::new(32, ROWS);
     let raw = [
         "cache",
         "list",
-        "--repo=Test-Org/Explicit",
+        "--repo=github.com/Test-Org/Explicit",
         "-L25",
         "--key",
         "build-",
@@ -191,6 +209,7 @@ fn cache_list_forwards_reviewed_flags_without_operator_bypass_or_audit() {
 }
 
 #[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cache_delete_requires_operator_and_audits_before_delegating() {
     let fixture = Fixture::new(32, ROWS);
     fixture.refuses(
@@ -241,6 +260,7 @@ fn cache_delete_requires_operator_and_audits_before_delegating() {
 }
 
 #[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cache_rows_refuse_unreviewed_flags_and_shapes() {
     let fixture = Fixture::new(32, ROWS);
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
@@ -253,8 +273,24 @@ fn cache_rows_refuse_unreviewed_flags_and_shapes() {
         &["cache", "delete", "123", "-ax"][..],
         &["cache", "delete", "--ref", "--all"][..],
         &["cache", "delete", "123", "456"][..],
+        &["cache", "delete", "123", "--all"][..],
         &["cache", "delete"][..],
     ] {
         fixture.refuses(raw, RefusalCode::UnsupportedFlag, "");
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cache_rows_refuse_worker_native_access_even_with_operator_bypass() {
+    let fixture = Fixture::new(32, ROWS);
+    let _worker = Env::set("AFT_GH_SHIM_WORKER", Some("1"));
+    let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
+    for raw in [LIST, DELETE] {
+        fixture.refuses(
+            raw,
+            RefusalCode::WorkerNativeGh,
+            native_guard::WORKER_MARKED_REFUSAL,
+        );
     }
 }

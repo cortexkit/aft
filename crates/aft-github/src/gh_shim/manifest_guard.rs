@@ -5,10 +5,61 @@ use std::path::Path;
 
 use super::manifest_acceptance::{resolve_with_basis, DecisionBasis};
 use super::{
-    current_platform, delegate_after_invalid_manifest_notice, enable_gate, gh_shim_state_dir_from,
-    is_unbound_safe, refuse, regressed_disposition, trust_root, unix_seconds, ManifestProblem,
-    ManifestResolution, RefusalCode, RegressedDisposition, StatePaths, NO_TRUST_ROOT_REFUSAL,
+    api_request_shape, command_head, current_platform, delegate_after_invalid_manifest_notice,
+    enable_gate, gh_shim_state_dir_from, graphql_document_shape, invocation_verb, is_unbound_safe,
+    refuse, regressed_disposition, trust_root, unix_seconds, ManifestProblem, ManifestResolution,
+    RefusalCode, RegressedDisposition, StatePaths, NO_TRUST_ROOT_REFUSAL,
 };
+
+/// Refusal text for an undeclared invocation.
+///
+/// Native commands name their verb; API commands name their method and endpoint
+/// or GraphQL operation kind, so an undeclared mutation does not look like a
+/// refusal of all API reads. Output flags are not the classification boundary.
+pub(super) fn unclassified_refusal_text(args: &[OsString], manifest_version: u64) -> String {
+    let subject = match invocation_verb(args) {
+        Some(verb) if verb == "api" => api_refusal_subject(args),
+        Some(verb) => format!("verb \"{verb}\""),
+        // A non-UTF-8 argument vector has no verb that can be quoted back.
+        None => "this invocation".to_string(),
+    };
+    format!(
+        "{subject} is not declared in manifest {manifest_version} (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration"
+    )
+}
+
+pub(super) fn api_refusal_subject(args: &[OsString]) -> String {
+    let Some((_, _, index)) = command_head(args) else {
+        return "api (uninspectable endpoint)".into();
+    };
+    let args = &args[index..];
+    let Some(shape) = api_request_shape(args) else {
+        return "api (uninspectable endpoint)".into();
+    };
+    if shape.path != "/graphql" {
+        return format!("api {} {}", shape.effective_method(), shape.path);
+    }
+    let mutation = args.iter().filter_map(|arg| arg.to_str()).any(|arg| {
+        let field = arg
+            .strip_prefix("--field=")
+            .or_else(|| arg.strip_prefix("--raw-field="))
+            .or_else(|| arg.strip_prefix("-f"))
+            .or_else(|| arg.strip_prefix("-F"))
+            .unwrap_or(arg);
+        let Some(document) = field.strip_prefix("query=") else {
+            return false;
+        };
+        graphql_document_shape(document).has_mutation
+    });
+    format!(
+        "api graphql ({})",
+        if mutation {
+            "mutation"
+        } else {
+            "uninspectable query"
+        }
+    )
+}
 
 pub(super) struct ManifestGuard<'a> {
     paths: &'a StatePaths,
