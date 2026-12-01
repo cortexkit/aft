@@ -850,6 +850,53 @@ impl AccessPolicy {
         )
     }
 
+    /// Whether a read of some path below `root`, a resolved directory, could be
+    /// refused by this policy's roots, floors, private stores or temp guards.
+    /// `false` means every such read is allowed, so a caller may skip checking
+    /// each path in the tree one by one. Name- and content-based refusals
+    /// (live database files, task directories) are not covered here; the
+    /// caller checks those for the paths it holds.
+    pub fn may_refuse_read_under(&self, root: &Path) -> bool {
+        // Matching either way round: a floor inside the tree denies part of
+        // it, and a floor above the tree denies all of it.
+        let overlaps = |floor: &Path| {
+            floor_contains_resolved(root, floor) || floor_contains_resolved(floor, root)
+        };
+        if !self.roots.iter().any(|allowed| root.starts_with(allowed)) {
+            return true;
+        }
+        if self.absolute_floor.iter().any(|floor| overlaps(floor)) {
+            return true;
+        }
+        if self
+            .floor_rules
+            .iter()
+            .any(|floor| matches!(floor.rule, FloorRule::AftStorage) && overlaps(&floor.path))
+        {
+            return true;
+        }
+        let in_worktree = self
+            .private_store_carveouts
+            .iter()
+            .any(|carveout| root.starts_with(carveout));
+        let excepted = self
+            .private_stores
+            .read_allow
+            .iter()
+            .any(|allowed| root.starts_with(allowed));
+        if !in_worktree
+            && (self.floor_rules.iter().any(|floor| {
+                matches!(floor.rule, FloorRule::CortexkitModuleData) && overlaps(&floor.path)
+            }) || (!excepted && self.private_stores.deny.iter().any(|floor| overlaps(floor))))
+        {
+            return true;
+        }
+        self.standalone_temp_guard_roots
+            .iter()
+            .chain(&self.standalone_managed_temp_roots)
+            .any(|guarded| overlaps(guarded))
+    }
+
     fn decide_inner(
         &self,
         operation: AccessOperation,

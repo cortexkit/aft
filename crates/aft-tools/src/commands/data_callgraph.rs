@@ -196,8 +196,8 @@ pub(super) fn ops_graph<'a>(
         Access::Failed(error) => Err(store_error_response(req_id, operation, error)),
         Access::SideUnavailable => Err(unavailable_without_details(req_id, operation)),
         Access::Ready(reader, view, side) => {
-            let policy = (!fence_switched_off()).then_some((req, ctx, side));
-            let graph = answer::OpsGraph::new(reader, view, policy, operation);
+            let request = (!fence_switched_off()).then_some((req, ctx));
+            let graph = answer::OpsGraph::new(reader, view, request, side, operation);
             let view = graph.view();
             for file in std::iter::once(target.path.as_path()).chain(destination) {
                 if let Some(response) = grammar_gap(req_id, view, file) {

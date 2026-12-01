@@ -59,11 +59,28 @@ pub struct SideCallgraph {
 #[derive(Default)]
 pub struct ReadCountCache {
     cached: Mutex<Option<(ReadCountKey, Arc<SideReadCounts>)>>,
+    /// The last full set of settled member decisions, for the policy they
+    /// were made under. A later view under the same policy rechecks only the
+    /// members that changed.
+    decisions: Mutex<Option<(PolicyKey, Arc<MemberDecisions>)>>,
+    /// Per view: whether some member needs its own check even when the
+    /// policy refuses nothing in the checkout's tree.
+    special_members: Mutex<Option<(String, bool)>>,
 }
+
+/// Settled read decisions by member path: a fingerprint of the member's
+/// record when it was checked, and whether the read was allowed. Only
+/// explicit policy decisions are kept; uncertain ones are checked again.
+pub type MemberDecisions = HashMap<Vec<u8>, (u64, bool)>;
 
 #[derive(PartialEq, Eq)]
 struct ReadCountKey {
     view: String,
+    policy: PolicyKey,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PolicyKey {
     policy: crate::access_policy::AccessPolicy,
     route: crate::access_policy::AskRoute,
     scope: Option<crate::db::access_grants::ScopeKey>,
@@ -76,22 +93,23 @@ struct ReadCountKey {
 impl ReadCountCache {
     /// Cache counts for the checkout view and the request's read policy. Each
     /// request still checks whether it may show the individual files it finds.
+    /// `compute` gets the settled decisions of an earlier view under the same
+    /// policy, when there are any, and returns this view's.
     pub fn read_counts(
         &self,
         ctx: &AppContext,
         req_id: &str,
         session: &str,
         view: String,
-        compute: impl FnOnce() -> (SideReadCounts, bool),
+        compute: impl FnOnce(Option<&MemberDecisions>) -> (SideReadCounts, bool, MemberDecisions),
     ) -> Arc<SideReadCounts> {
         let (Ok(policy), Ok(unrestored)) = (
             ctx.access_policy(req_id),
             ctx.unrestored_launch_grants(req_id),
         ) else {
-            return Arc::new(compute().0);
+            return Arc::new(compute(None).0);
         };
-        let key = ReadCountKey {
-            view,
+        let policy = PolicyKey {
             policy,
             route: crate::access_policy::current_ask_route(),
             scope: crate::access_policy::current_scope(),
@@ -100,16 +118,38 @@ impl ReadCountCache {
             force_restrict: ctx.request_force_restrict(req_id),
             missing_plugin_route: ctx.missing_plugin_route(),
         };
+        let key = ReadCountKey { view, policy };
         let mut cached = self.cached.lock();
         if let Some((cached_key, counts)) = &*cached {
             if *cached_key == key {
                 return Arc::clone(counts);
             }
         }
-        let (counts, stable) = compute();
+        let prior = self
+            .decisions
+            .lock()
+            .as_ref()
+            .filter(|(policy, _)| *policy == key.policy)
+            .map(|(_, decisions)| Arc::clone(decisions));
+        let (counts, stable, decisions) = compute(prior.as_deref());
+        *self.decisions.lock() = Some((key.policy.clone(), Arc::new(decisions)));
         let counts = Arc::new(counts);
         *cached = stable.then(|| (key, Arc::clone(&counts)));
         counts
+    }
+
+    /// Whether the view named `view` holds a member that needs its own read
+    /// check, computed once per view.
+    pub fn special_members(&self, view: &str, compute: impl FnOnce() -> bool) -> bool {
+        let mut cached = self.special_members.lock();
+        if let Some((cached_view, special)) = &*cached {
+            if cached_view == view {
+                return *special;
+            }
+        }
+        let special = compute();
+        *cached = Some((view.to_owned(), special));
+        special
     }
 
     /// Refresh the reply from its live observations, without replacing an
@@ -117,7 +157,7 @@ impl ReadCountCache {
     pub fn recount(
         &self,
         previous: &Arc<SideReadCounts>,
-        compute: impl FnOnce() -> (SideReadCounts, bool),
+        compute: impl FnOnce(Option<&MemberDecisions>) -> (SideReadCounts, bool, MemberDecisions),
     ) -> Arc<SideReadCounts> {
         let mut cached = self.cached.lock();
         let key = if cached
@@ -128,12 +168,42 @@ impl ReadCountCache {
         } else {
             None
         };
-        let (counts, stable) = compute();
+        // A live check disagreed with the cached totals; count every member
+        // again rather than trust earlier decisions.
+        let (counts, stable, decisions) = compute(None);
         let counts = Arc::new(counts);
         if let Some(key) = key.filter(|_| stable) {
+            *self.decisions.lock() = Some((key.policy.clone(), Arc::new(decisions)));
             *cached = Some((key, Arc::clone(&counts)));
         }
         counts
+    }
+}
+
+impl AppContext {
+    /// Whether the request's read policy can refuse a read of some path below
+    /// `root`, a checkout's resolved root. When it cannot, a call-graph reply
+    /// from that checkout needs no per-file checks. Errs on the side of
+    /// `true`: confined requests, a lost plugin route, and a policy that
+    /// cannot be loaded all keep the checks.
+    #[doc(hidden)]
+    pub fn read_policy_may_refuse_under(&self, req_id: &str, root: &Path) -> bool {
+        if super::confinement::for_request(req_id) || self.missing_plugin_route() {
+            return true;
+        }
+        let Ok(policy) = self.shared_access_policy(req_id) else {
+            return true;
+        };
+        let root = crate::policy_path::policy_path(root);
+        // Saved tool results are refused by location; they live under the
+        // task storage folder, which need not be the policy's storage floor.
+        let results =
+            crate::policy_path::policy_path(&crate::bash_background::task_storage_dir(self));
+        policy.may_refuse_read_under(&root)
+            || results.starts_with(&root)
+            || root.starts_with(&results)
+            || aft_base::live_db_files::any_registered_file_under(&root)
+            || aft_base::task_temp_reads::is_scratch(&root)
     }
 }
 

@@ -480,6 +480,18 @@ pub(crate) fn is_registered_file_path(path: &Path) -> bool {
 }
 }
 
+/// Whether a live database file this process registered lies under `root`, a
+/// resolved directory. Lets a reader that skips per-file checks for a whole
+/// tree first confirm no registered database name is inside it.
+pub fn any_registered_file_under(root: &Path) -> bool {
+    live_files()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .names
+        .keys()
+        .any(|name| name.starts_with(root))
+}
+
 /// Source readers must also reject aliases to live databases and their
 /// sidecars. `stat` inspects the inode without opening a descriptor, so it does
 /// not release SQLite's process-wide file locks.

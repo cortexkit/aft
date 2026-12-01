@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use aft_engine::context::external_checkouts::{ReadCountCache, SideCallgraph, SideReadCounts};
+use aft_engine::context::external_checkouts::{
+    MemberDecisions, ReadCountCache, SideCallgraph, SideReadCounts,
+};
+use aft_store::checkout::{PathKind, PathRecord};
 
 use super::{scope, DataGraph};
 use crate::callgraph_store::CallGraphRead;
@@ -20,7 +23,12 @@ type RequestSlices<'a> = AdmittedSlices<Arc<dyn SliceSource + Send + Sync>, Path
 pub(in crate::commands) struct OpsGraph<'a> {
     reader: SliceReader<RequestSlices<'a>>,
     view: CheckoutView,
+    /// The read fence, when the request's policy can refuse some file of
+    /// the checkout.
     policy: Option<Rc<ResultPolicy<'a>>>,
+    /// The side copy answering, kept open until the answer is built; `None`
+    /// for the session's own checkout.
+    side: Option<Arc<SideCallgraph>>,
     preserve_trace_depth: bool,
 }
 
@@ -29,9 +37,6 @@ struct ResultPolicy<'a> {
     ctx: &'a AppContext,
     root: PathBuf,
     counts: Arc<ReadCountCache>,
-    /// The side copy answering, kept open until the answer is built; `None`
-    /// for the session's own checkout.
-    side: Option<Arc<SideCallgraph>>,
     checked: RefCell<HashMap<PathBuf, Decision>>,
 }
 
@@ -85,27 +90,34 @@ impl ResultPolicy<'_> {
 }
 
 impl<'a> OpsGraph<'a> {
-    /// `policy` is `None` only when a test compares replies with the read
+    /// `request` is `None` only when a test compares replies with the read
     /// fence switched off.
     pub(super) fn new(
         reader: DataGraph,
         view: CheckoutView,
-        policy: Option<(&'a RawRequest, &'a AppContext, Option<Arc<SideCallgraph>>)>,
+        request: Option<(&'a RawRequest, &'a AppContext)>,
+        side: Option<Arc<SideCallgraph>>,
         operation: &str,
     ) -> Self {
-        let preserve_trace_depth = policy.is_some() && operation == "trace_to_symbol";
-        let policy = policy.map(|(req, ctx, side)| {
+        let policy = request.and_then(|(req, ctx)| {
             let counts = match &side {
                 Some(handle) => Arc::clone(&handle.read_counts),
                 None => ctx.session_callgraph_read_counts(),
             };
-            Rc::new(ResultPolicy {
-                req,
-                ctx,
-                root: view.root().to_path_buf(),
-                counts,
-                side,
-                checked: RefCell::default(),
+            // The session's common case: nothing in its checkout can be
+            // refused, so the reply is built exactly as without a fence. A side
+            // copy keeps its per-file checks.
+            let fenced = side.is_some()
+                || ctx.read_policy_may_refuse_under(&req.id, view.root())
+                || counts.special_members(&view_key(&view), || has_special_members(&view));
+            fenced.then(|| {
+                Rc::new(ResultPolicy {
+                    req,
+                    ctx,
+                    root: view.root().to_path_buf(),
+                    counts,
+                    checked: RefCell::default(),
+                })
             })
         });
         let check = policy.clone().map(|policy| -> PathCheck<'a> {
@@ -115,7 +127,8 @@ impl<'a> OpsGraph<'a> {
             reader: reader.with_path_admission(check),
             view,
             policy,
-            preserve_trace_depth,
+            side,
+            preserve_trace_depth: operation == "trace_to_symbol",
         }
     }
 
@@ -132,33 +145,35 @@ impl<'a> OpsGraph<'a> {
         req_id: &str,
         operation: &str,
     ) -> Option<Response> {
-        let side = self
-            .policy
-            .as_ref()
-            .is_some_and(|policy| policy.side.is_some());
         super::read_failure(&self.view)
-            .map(|error| super::graph_read_error(req_id, operation, error, side))
+            .map(|error| super::graph_read_error(req_id, operation, error, self.side.is_some()))
     }
 
     pub(in crate::commands) fn answer(&self, build: impl FnOnce() -> Response) -> Response {
-        let Some(policy) = self.policy.as_deref() else {
-            return build();
+        let mut response = match self.policy.as_deref() {
+            Some(policy) => self.fenced_answer(policy, build),
+            None => build(),
         };
+        // Session pending and watcher notices describe the session's own
+        // checkout; a side copy's reply must not carry them.
+        if self.side.is_some() {
+            response.notices.side_copy_callgraph = true;
+        }
+        response
+    }
+
+    fn fenced_answer(
+        &self,
+        policy: &ResultPolicy<'_>,
+        build: impl FnOnce() -> Response,
+    ) -> Response {
         let (mut response, counts) = policy.ctx.with_read_policy_snapshot(&policy.req.id, || {
-            // The session's cache outlives a rebound root; the root keeps
-            // one checkout's counts from answering for another's.
-            let view = format!(
-                "{}:{}:{}",
-                policy.root.display(),
-                self.view.text_generation(),
-                self.view.parse_gaps_identity()
-            );
             let mut counts = policy.counts.read_counts(
                 policy.ctx,
                 &policy.req.id,
                 policy.req.session(),
-                view,
-                || self.count_members(policy),
+                view_key(&self.view),
+                |prior| self.count_members(policy, prior),
             );
             self.reader
                 .set_admitted_file_count(counts.admitted_graph_members);
@@ -166,18 +181,13 @@ impl<'a> OpsGraph<'a> {
             if self.has_new_refusal(policy, &counts) {
                 counts = policy
                     .counts
-                    .recount(&counts, || self.count_members(policy));
+                    .recount(&counts, |prior| self.count_members(policy, prior));
                 if let Some(scanned) = response.data.get_mut("scanned_files") {
                     *scanned = counts.admitted_graph_members.into();
                 }
             }
             (response, counts)
         });
-        // Session pending and watcher notices describe the session's own
-        // checkout; a side copy's reply must not carry them.
-        if policy.side.is_some() {
-            response.notices.side_copy_callgraph = true;
-        }
         let denied_members = counts.denied_members();
         if denied_members > 0 {
             if !self.preserve_trace_depth || !response.success {
@@ -206,23 +216,64 @@ impl<'a> OpsGraph<'a> {
         })
     }
 
-    fn count_members(&self, policy: &ResultPolicy<'_>) -> (SideReadCounts, bool) {
+    /// Count the checkout's members the request may not read. A member whose
+    /// record is unchanged since an earlier view under the same policy keeps
+    /// that view's decision, so an edit costs checks of the changed files
+    /// only. A check this request already made live wins over both.
+    fn count_members(
+        &self,
+        policy: &ResultPolicy<'_>,
+        prior: Option<&MemberDecisions>,
+    ) -> (SideReadCounts, bool, MemberDecisions) {
         let _budget = crate::bounded_io::enter_if_absent(crate::bounded_io::IO_BUDGET);
         let mut denied_members = HashSet::new();
+        let mut decisions = MemberDecisions::new();
         let mut stable = true;
-        for record in self.view.current_state().paths() {
+        let state = self.view.current_state();
+        for record in state.paths() {
             let Ok(path) = std::str::from_utf8(&record.path) else {
                 denied_members.insert(record.path.clone());
                 stable = false;
                 continue;
             };
-            let decision = policy.check(Path::new(path));
+            let print = fingerprint(record);
+            let live = policy
+                .checked
+                .borrow()
+                .get(&policy.root.join(path))
+                .copied();
+            let earlier = || {
+                prior
+                    .and_then(|prior| prior.get(&record.path))
+                    .filter(|(earlier, _)| *earlier == print)
+                    .map(|&(_, admitted)| Decision {
+                        admitted,
+                        stable: true,
+                    })
+            };
+            let decision = live
+                .or_else(earlier)
+                .unwrap_or_else(|| policy.check(Path::new(path)));
             if !decision.admitted {
                 denied_members.insert(record.path.clone());
             }
+            if decision.stable {
+                decisions.insert(record.path.clone(), (print, decision.admitted));
+            }
             stable &= decision.stable;
         }
-        let admitted_graph_members = self.reader.count_admitted_files();
+        let admitted_graph_members = self
+            .reader
+            .unadmitted_files()
+            .into_iter()
+            .filter(|file| {
+                if state.get(file.as_bytes()).is_some() {
+                    !denied_members.contains(file.as_bytes())
+                } else {
+                    policy.admits(Path::new(file))
+                }
+            })
+            .count();
         stable &= policy
             .checked
             .borrow()
@@ -231,6 +282,7 @@ impl<'a> OpsGraph<'a> {
         (
             SideReadCounts::new(denied_members, admitted_graph_members),
             stable,
+            decisions,
         )
     }
 
@@ -258,4 +310,45 @@ impl<'a> OpsGraph<'a> {
             queried_paths,
         )
     }
+}
+
+/// Names one checkout's view for cached counts. The session's cache outlives
+/// a rebound root, so the root keeps one checkout's counts from answering
+/// for another's.
+fn view_key(view: &CheckoutView) -> String {
+    format!(
+        "{}:{}:{}",
+        view.root().display(),
+        view.text_generation(),
+        view.parse_gaps_identity()
+    )
+}
+
+/// Whether a member needs its own read check even when the policy refuses
+/// nothing under the checkout's root: a symbolic link can resolve outside
+/// it, a path that is not UTF-8 cannot be checked, and task folders and
+/// task temp folders are refused by name.
+fn has_special_members(view: &CheckoutView) -> bool {
+    let tasks = memchr::memmem::Finder::new(b"bash-tasks");
+    view.current_state().paths().into_iter().any(|record| {
+        record.kind == PathKind::Symlink
+            || std::str::from_utf8(&record.path).is_err()
+            || tasks.find(&record.path).is_some()
+            || record
+                .path
+                .split(|byte| *byte == b'/')
+                .any(|part| part.starts_with(b".sandbox-tmp-"))
+    })
+}
+
+/// What a member's read decision may depend on besides its path: its kind,
+/// its link target and its content (a live database is recognised by its
+/// file, not its name).
+fn fingerprint(record: &PathRecord) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(&record.kind).hash(&mut hasher);
+    record.link.hash(&mut hasher);
+    record.content.hash(&mut hasher);
+    hasher.finish()
 }
