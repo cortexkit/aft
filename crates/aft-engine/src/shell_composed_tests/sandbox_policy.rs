@@ -212,9 +212,11 @@ fn context(project_root: PathBuf) -> AppContext {
 fn pending_provider_grant_does_not_keep_its_context_alive() {
     let project = tempfile::tempdir().unwrap();
     let ctx = context(project.path().to_owned());
+    // The grant outlives the 30 s wait below by far, so the release this test
+    // observes comes from dropping the owner, never from the grant expiring.
     let (_, scratch) = aft_shell::test_bridge::sandbox_spawn::provider_layout_grant_for_test(
         &ctx,
-        Duration::from_secs(30),
+        Duration::from_secs(600),
     );
     assert!(scratch.exists());
     let weak = Arc::downgrade(ctx.escalation_grants());
