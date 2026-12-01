@@ -1,0 +1,155 @@
+use super::super::tests::{blocked_start, finish_worker, queue_end};
+use super::*;
+use crate::db::TrackedConnection;
+use std::sync::mpsc;
+use tokio::sync::mpsc as async_mpsc;
+
+type Attempt = (String, bool);
+
+struct BlockedWrite {
+    startup: Startup,
+    ready: Readiness,
+    worker: std::thread::JoinHandle<()>,
+    storage: tempfile::TempDir,
+    connection: TrackedConnection,
+    first: oneshot::Receiver<Result<(), Refusal>>,
+    second: oneshot::Receiver<Result<(), Refusal>>,
+}
+
+async fn block_after_registration(after_write: Hook<Attempt>) -> BlockedWrite {
+    let storage = tempfile::tempdir().unwrap();
+    let (startup, ready, release_open, worker) = blocked_start(storage.path()).await;
+    let first = queue_end(&ready, "first-end");
+    let second = queue_end(&ready, "second-end");
+    let (registered, worker_registered) = oneshot::channel();
+    let (release_attempt, worker_can_write) = mpsc::channel::<()>();
+    {
+        let mut hooks = ready.shared.end_hooks.lock();
+        hooks.before_first_write = Some(Box::new(move || {
+            registered.send(()).unwrap();
+            let _ = worker_can_write.recv();
+        }));
+        hooks.after_write = Some(after_write);
+    }
+    drop(release_open);
+    tokio::time::timeout(Duration::from_secs(5), worker_registered)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ready.snapshot().1, "connection must still be Starting");
+    assert!(
+        crate::gh_shim_speech::test_bridge::lookup(storage.path()).is_some(),
+        "service must have registered before injecting the write conflict"
+    );
+    assert!(
+        aft_base::cache_location::acquire_speech_serving_lease(storage.path()).is_err(),
+        "startup must own the serving lease before the write conflict"
+    );
+    let connection = crate::db::open(&storage.path().join("aft.db")).unwrap();
+    connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+    drop(release_attempt);
+    BlockedWrite {
+        startup,
+        ready,
+        worker,
+        storage,
+        connection,
+        first,
+        second,
+    }
+}
+
+async fn next_attempt(attempts: &mut async_mpsc::UnboundedReceiver<Attempt>) -> Attempt {
+    tokio::time::timeout(Duration::from_secs(5), attempts.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn registered_startup_retries_the_failed_head_before_attempting_the_next_proof() {
+    let (sent, mut attempts) = async_mpsc::unbounded_channel();
+    let fixture = block_after_registration(Arc::new(move |attempt| {
+        let _ = sent.send(attempt);
+    }))
+    .await;
+    let first_attempt = next_attempt(&mut attempts).await;
+    let second_attempt = next_attempt(&mut attempts).await;
+    fixture.connection.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(first_attempt, ("first-end".into(), false));
+    assert_eq!(
+        second_attempt,
+        ("first-end".into(), false),
+        "a failed startup write allowed the next proof to overtake it"
+    );
+    finish_worker(fixture.worker).await;
+    assert!(fixture.ready.service().await.is_some());
+    assert_eq!(attempts.try_recv().unwrap(), ("first-end".into(), true));
+    assert_eq!(attempts.try_recv().unwrap(), ("second-end".into(), true));
+    fixture.first.await.unwrap().unwrap();
+    fixture.second.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn registered_startup_cutoff_warns_at_one_second_and_releases_the_old_lease() {
+    let (sent, mut attempts) = async_mpsc::unbounded_channel();
+    let (release_failure, blocked_failure) = mpsc::channel::<()>();
+    let blocked_failure = parking_lot::Mutex::new(Some(blocked_failure));
+    let fixture = block_after_registration(Arc::new(move |attempt| {
+        let wait = blocked_failure.lock().take();
+        let _ = sent.send(attempt);
+        if let Some(wait) = wait {
+            let _ = wait.recv();
+        }
+    }))
+    .await;
+    assert_eq!(
+        next_attempt(&mut attempts).await,
+        ("first-end".into(), false)
+    );
+    let (warn, mut warnings) = async_mpsc::unbounded_channel();
+    fixture.ready.shared.end_hooks.lock().warning = Some(Arc::new(move |message| {
+        let _ = warn.send(message);
+    }));
+
+    tokio::time::pause();
+    let handoff_start = handoff_now();
+    fixture.startup.handoff_startup();
+    assert_eq!(
+        fixture.startup.shared.ends.lock().deadline,
+        Some(handoff_start + Duration::from_secs(1))
+    );
+    let wait = fixture.startup.wait_for_handoff();
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(999)).await;
+    assert!(futures_util::poll!(wait.as_mut()).is_pending());
+    assert!(warnings.try_recv().is_err());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(futures_util::poll!(wait.as_mut()).is_ready());
+    assert_eq!(
+        warnings.try_recv().unwrap(),
+        "speech startup handoff deadline expired with 2 exact scope end(s) not yet persisted"
+    );
+    tokio::time::resume();
+
+    drop(release_failure);
+    finish_worker(fixture.worker).await;
+    let successor_lease =
+        aft_base::cache_location::acquire_speech_serving_lease(fixture.storage.path());
+    fixture.connection.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        successor_lease.is_ok(),
+        "a failed startup proof kept the old serving lease alive past the cutoff"
+    );
+    assert!(
+        attempts.try_recv().is_err(),
+        "no proof should start a new write after the cutoff"
+    );
+    assert!(
+        warnings.try_recv().is_err(),
+        "one cutoff should produce one warning"
+    );
+    assert!(fixture.first.await.is_err());
+    assert!(fixture.second.await.is_err());
+}

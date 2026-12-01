@@ -6,6 +6,24 @@ use tokio::sync::oneshot;
 
 const HANDOFF_WINDOW: Duration = Duration::from_secs(1);
 
+fn handoff_now() -> Instant {
+    #[cfg(test)]
+    return tokio::time::Instant::now().into_std();
+    #[cfg(not(test))]
+    Instant::now()
+}
+
+#[cfg(test)]
+type Hook<T> = Arc<dyn Fn(T) + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TestHooks {
+    before_first_write: Option<Box<dyn FnOnce() + Send>>,
+    after_write: Option<Hook<(String, bool)>>,
+    warning: Option<Hook<String>>,
+}
+
 struct End {
     stamp: ScopeStamp,
     proof: ValidatedEnd,
@@ -31,12 +49,6 @@ impl Queue {
             return Some(self.unsettled());
         }
         None
-    }
-}
-
-fn report_timeout(count: Option<usize>) {
-    if let Some(count) = count {
-        log::warn!("speech startup handoff deadline expired with {count} exact scope end(s) not yet persisted");
     }
 }
 
@@ -70,6 +82,36 @@ impl Readiness {
 }
 
 impl Shared {
+    fn report_timeout(&self, count: Option<usize>) {
+        let Some(count) = count else { return };
+        let message = format!("speech startup handoff deadline expired with {count} exact scope end(s) not yet persisted");
+        #[cfg(test)]
+        {
+            let warning = self.end_hooks.lock().warning.clone();
+            if let Some(warning) = warning {
+                warning(message);
+                return;
+            }
+        }
+        log::warn!("{message}");
+    }
+
+    #[cfg(test)]
+    fn before_first_end_write(&self) {
+        let before = self.end_hooks.lock().before_first_write.take();
+        if let Some(before) = before {
+            before();
+        }
+    }
+
+    #[cfg(test)]
+    fn observe_end_write(&self, stamp: &ScopeStamp, persisted: bool) {
+        let after = self.end_hooks.lock().after_write.clone();
+        if let Some(after) = after {
+            after((stamp.scope_ref.clone(), persisted));
+        }
+    }
+
     pub(super) fn drop_unsettled_ends(&self) {
         let mut ends = self.ends.lock();
         let count = ends.unsettled();
@@ -101,13 +143,13 @@ impl Shared {
                 let mut ends = self.ends.lock();
                 let budget = ends
                     .deadline
-                    .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+                    .map(|deadline| deadline.saturating_duration_since(handoff_now()));
                 if budget.is_some_and(|budget| budget.is_zero()) {
                     let report = ends.take_timeout_report();
                     let expired = std::mem::take(&mut ends.pending);
                     drop(ends);
                     drop(state);
-                    report_timeout(report);
+                    self.report_timeout(report);
                     drop(expired);
                     self.notify();
                     return;
@@ -124,11 +166,15 @@ impl Shared {
                 ends.writing = true;
                 (end, budget)
             };
+            #[cfg(test)]
+            self.before_first_end_write();
             let result = if let (Some(service), true) = (&service, store_opened) {
-                service.record_end(&end.stamp, end.proof)
+                service.record_end(&end.stamp, end.proof.clone())
             } else {
                 opened.persist_end(&end.proof, budget.unwrap_or(HANDOFF_WINDOW))
             };
+            #[cfg(test)]
+            self.observe_end_write(&end.stamp, result.is_ok());
             if let Err(error) = &result {
                 log::warn!("speech scope-end persistence failed scope_ref={:?} scope_epoch={} code={:?} reason={}", end.stamp.scope_ref, end.stamp.scope_epoch, error.code, error.reason);
             }
@@ -165,7 +211,7 @@ impl Startup {
         *state = State::Unavailable;
         let mut ends = self.shared.ends.lock();
         if ends.unsettled() != 0 {
-            ends.deadline = Some(Instant::now() + HANDOFF_WINDOW);
+            ends.deadline = Some(handoff_now() + HANDOFF_WINDOW);
         }
         drop(ends);
         drop(state);
@@ -190,7 +236,10 @@ impl Startup {
         .is_err()
         {
             let report = self.shared.ends.lock().take_timeout_report();
-            report_timeout(report);
+            self.shared.report_timeout(report);
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

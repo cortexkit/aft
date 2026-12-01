@@ -21,6 +21,8 @@ struct Shared {
     updated: Notify,
     ends: Mutex<ends::Queue>,
     owner: Arc<service::StartupOwner>,
+    #[cfg(test)]
+    end_hooks: Mutex<ends::TestHooks>,
 }
 
 impl Shared {
@@ -31,6 +33,8 @@ impl Shared {
             updated: Notify::new(),
             ends: Mutex::default(),
             owner: service::StartupOwner::new(),
+            #[cfg(test)]
+            end_hooks: Mutex::default(),
         }
     }
 
@@ -274,7 +278,7 @@ mod tests {
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
     use tokio::sync::mpsc;
 
-    async fn blocked_start(
+    pub(super) async fn blocked_start(
         storage: &Path,
     ) -> (
         Startup,
@@ -327,7 +331,7 @@ mod tests {
         (startup, ready, release, worker)
     }
 
-    async fn finish_worker(worker: std::thread::JoinHandle<()>) {
+    pub(super) async fn finish_worker(worker: std::thread::JoinHandle<()>) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !worker.is_finished() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -469,7 +473,7 @@ mod tests {
         );
     }
 
-    fn queue_end(
+    pub(super) fn queue_end(
         ready: &Readiness,
         name: &str,
     ) -> tokio::sync::oneshot::Receiver<Result<(), crate::gh_shim_speech::Refusal>> {
