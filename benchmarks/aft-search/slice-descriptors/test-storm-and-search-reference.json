@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Re-records the main search reference with the current regex-summary wording. All 108 rows retain their ranked paths and metrics; no search code changes."
+}
