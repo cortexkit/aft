@@ -1721,6 +1721,27 @@ fn append_lsp_server_notes(output: &mut String, data: &Value) {
 #[cfg(test)]
 mod edit_diagnostics_tests {
     #[test]
+    fn patch_with_one_diagnosed_survivor_and_a_deletion_uses_edit_lines() {
+        let result = serde_json::json!({
+            "output": "Deleted b.ts\nUpdated a.ts",
+            "metadata": {"lsp_file_count": 1, "files": [
+                {"filePath": "/project/b.ts", "relativePath": "b.ts", "type": "delete"},
+                {"filePath": "/project/a.ts", "relativePath": "a.ts", "type": "update"}
+            ]},
+            "lsp_diagnostics": [{"file": "/project/a.ts", "line": 1, "column": 23,
+                "severity": "error", "message": "Cannot find module './b'."}],
+            "lsp_complete": true
+        });
+        assert_eq!(
+            super::format_apply_patch(&result),
+            concat!(
+                "Deleted b.ts\nUpdated a.ts\n\nLSP errors detected, please fix:",
+                "\n  Line 1: Cannot find module './b'."
+            )
+        );
+    }
+
+    #[test]
     fn patch_single_file_reuses_edit_diagnostic_lines() {
         let result = serde_json::json!({
             "output": "Updated first.ts",
