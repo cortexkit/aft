@@ -1,0 +1,255 @@
+//! The session call graph's read fence for members whose identity a path
+//! check cannot settle, for auxiliary reads, and for output produced outside
+//! the graph filter.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+
+use super::callgraph_side_copies_tests::{
+    callers, read_deny_graph, settled, trace_to_named, Fixture,
+};
+use crate::context::AppContext;
+use crate::protocol::Response;
+
+/// A directory beside the fixture's checkouts, outside every project root.
+fn outside(f: &Fixture, name: &str) -> PathBuf {
+    let dir = f.main.with_file_name(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn deny(ctx: &AppContext, path: &Path) {
+    let path = path.to_path_buf();
+    ctx.update_config(|config| config.sandbox.read_deny.push(path));
+}
+
+fn names(response: &Response, needle: &str) -> bool {
+    response.data.to_string().contains(needle)
+}
+
+/// A hard link inside the checkout to a denied file outside it has an
+/// allowed name, but reading it opens the denied file. Its member must be
+/// checked against the opened file, and its graph facts kept out.
+#[cfg(unix)]
+#[test]
+fn session_callgraph_checks_hard_link_aliases_live() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let secret = outside(&f, "secrets").join("secret.rs");
+    std::fs::write(
+        &secret,
+        "pub fn hidden_alias() -> u32 { crate::public::callee(1) }\n",
+    )
+    .unwrap();
+    std::fs::hard_link(&secret, f.main.join("src/alias.rs")).unwrap();
+    let ctx = f.context();
+    deny(&ctx, &secret);
+    let reply = settled(|| callers(&ctx, &public));
+    assert!(reply.success, "{reply:?}");
+    assert!(!names(&reply, "hidden_alias"), "{reply:?}");
+    assert!(!names(&reply, "alias.rs"), "{reply:?}");
+    assert_eq!(reply.data["skipped_denied"], 1, "{reply:?}");
+    assert_eq!(reply.data["complete"], false, "{reply:?}");
+}
+
+/// A link's verdict follows where it resolves now: retargeting a hop outside
+/// the checkout changes the count with no change to any member.
+#[cfg(unix)]
+#[test]
+fn session_callgraph_counts_dynamic_members_live() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let allowed = outside(&f, "allowed");
+    let denied = outside(&f, "denied");
+    std::fs::write(allowed.join("target.rs"), "pub fn elsewhere() {}\n").unwrap();
+    std::fs::write(denied.join("target.rs"), "pub fn elsewhere() {}\n").unwrap();
+    let hop = outside(&f, "hops").join("hop");
+    std::os::unix::fs::symlink(&allowed, &hop).unwrap();
+    std::os::unix::fs::symlink(hop.join("target.rs"), f.main.join("src/linked.rs")).unwrap();
+    let ctx = f.context();
+    deny(&ctx, &denied);
+    let query = || {
+        settled(|| {
+            super::call_tree::handle_call_tree(
+                &super::callgraph_side_copies_tests::request(
+                    "call_tree",
+                    json!({"file": public, "symbol": "visible_caller"}),
+                ),
+                &ctx,
+            )
+        })
+    };
+    let before = query();
+    assert!(before.data.get("skipped_denied").is_none(), "{before:?}");
+
+    std::fs::remove_file(&hop).unwrap();
+    std::os::unix::fs::symlink(&denied, &hop).unwrap();
+    let after = query();
+    assert_eq!(after.data["skipped_denied"], 1, "{after:?}");
+    assert_eq!(after.data["complete"], false, "{after:?}");
+}
+
+/// A live check that cannot finish neither counts the member as denied nor
+/// shows it: the answer is only marked incomplete.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn session_callgraph_stalled_dynamic_member_is_incomplete_without_a_count() {
+    use crate::bounded_io::{finish_response, stall_running_helper, with_budget, Budget};
+    use std::time::Duration;
+
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let target = outside(&f, "allowed").join("target.rs");
+    std::fs::write(
+        &target,
+        "pub fn linked() -> u32 { crate::public::callee(3) }\n",
+    )
+    .unwrap();
+    let link = f.main.join("src/linked.rs");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let ctx = f.context();
+    let before = settled(|| callers(&ctx, &public));
+    assert!(before.success, "{before:?}");
+
+    let stall = stall_running_helper(&link);
+    let budget = Budget::after(Duration::from_secs(10))
+        .with_path_access_budget(&link, Duration::from_secs(1));
+    let after = with_budget(Some(budget), || finish_response(callers(&ctx, &public)));
+    stall
+        .reached
+        .try_recv()
+        .expect("the link's live check reached the stalled lane");
+    assert!(after.success, "{after:?}");
+    assert_eq!(after.data["complete"], false, "{after:?}");
+    assert!(after.data.get("skipped_denied").is_none(), "{after:?}");
+    assert!(!names(&after, "linked"), "{after:?}");
+}
+
+/// Root classification reads Cargo manifests that need not be members: an
+/// ignored manifest that links to a denied file outside the checkout must be
+/// treated as absent.
+#[cfg(unix)]
+#[test]
+fn session_callgraph_reads_ignored_manifests_through_the_policy() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let manifest = outside(&f, "manifests").join("Cargo.toml");
+    std::fs::write(&manifest, "[package]\nname = \"demo\"\n").unwrap();
+    std::fs::remove_file(f.main.join("Cargo.toml")).unwrap();
+    std::os::unix::fs::symlink(&manifest, f.main.join("Cargo.toml")).unwrap();
+    std::fs::write(f.main.join(".gitignore"), "Cargo.toml\n").unwrap();
+    let ctx = f.context();
+    deny(&ctx, &manifest);
+
+    let before = trace_to_named(&ctx, &public, "visible_caller");
+    std::fs::write(&manifest, "[package]\nname = \"demo\"\nautobins = false\n").unwrap();
+    let after = trace_to_named(&ctx, &public, "visible_caller");
+    assert!(before.success && after.success, "{before:?} -> {after:?}");
+    assert_eq!(before.data["root_counts"], after.data["root_counts"]);
+    assert_eq!(
+        before.data["paths"][0]["root"], "no_caller_found",
+        "{before:?}"
+    );
+}
+
+/// Edits the watcher has not applied yet are named after the answer is
+/// built. A pending edit to a denied file is neither named nor counted.
+#[test]
+fn session_callgraph_pending_notice_omits_denied_paths() {
+    use crate::run_tool_call::{run_tool_call, ToolCallContext, ToolCallOutcome};
+
+    let f = Fixture::new();
+    let (public, private) = read_deny_graph(&f.main);
+    let ctx = f.context();
+    deny(&ctx, &private);
+    settled(|| callers(&ctx, &public));
+
+    let call = |pending: &[&Path]| {
+        let counters = ctx.watcher_counters();
+        let pending = pending
+            .iter()
+            .map(|path| path.to_path_buf())
+            .collect::<Vec<_>>();
+        aft_engine::test_bridge::search_misc::watcher::note_unflushed_paths(&counters, &pending);
+        let args = json!({"op": "callers", "path": public, "symbol": "callee"});
+        let format = crate::subc_format::FormatContext::from_tool_call("callgraph", &args, &f.main);
+        let tool_ctx = ToolCallContext {
+            project_root: f.main.clone(),
+            session_id: Some("side-copy-session".into()),
+            request_id: "pending-callgraph".into(),
+            ..Default::default()
+        };
+        let dispatch = |req: crate::protocol::RawRequest, ctx: &AppContext| {
+            super::callers::handle_callers(&req, ctx)
+        };
+        let ToolCallOutcome::Unary(result) = run_tool_call(
+            "callgraph",
+            args,
+            &format,
+            &tool_ctx,
+            &ctx,
+            &dispatch,
+            None,
+            None,
+        ) else {
+            panic!("callgraph is a unary call");
+        };
+        aft_engine::test_bridge::search_misc::watcher::clear_unflushed_paths(&counters);
+        result
+    };
+
+    let denied = call(&[&private]);
+    assert!(denied.response.success, "{:?}", denied.response);
+    assert!(
+        !names(&denied.response, "private.rs"),
+        "{:?}",
+        denied.response
+    );
+    assert!(!denied.text.contains("private.rs"), "{}", denied.text);
+    assert!(!denied.text.contains("1 files"), "{}", denied.text);
+
+    // An allowed pending file is still named, as before.
+    let allowed = call(&[&private, &public]);
+    assert!(
+        names(&allowed.response, "src/public.rs"),
+        "{:?}",
+        allowed.response
+    );
+    assert!(
+        !names(&allowed.response, "private.rs"),
+        "{:?}",
+        allowed.response
+    );
+    assert_eq!(allowed.response.data["complete"], false);
+}
+
+/// A read failure recorded by the shared store can name any member. A
+/// request that may not read every member gets the opaque diagnostic; one
+/// that may still gets the detail.
+#[test]
+fn session_callgraph_failure_text_omits_denied_paths() {
+    use aft_engine::test_bridge::display_data::data_layer::checkout::inject_read_failures_for_test;
+
+    let f = Fixture::new();
+    let (public, private) = read_deny_graph(&f.main);
+    let ctx = f.context();
+    settled(|| callers(&ctx, &public));
+    let failure = "src/private.rs: checksum mismatch".to_string();
+
+    let readable = {
+        let _failing = inject_read_failures_for_test(vec![failure.clone()]);
+        callers(&ctx, &public)
+    };
+    assert!(!readable.success, "{readable:?}");
+    assert!(names(&readable, "src/private.rs"), "{readable:?}");
+
+    deny(&ctx, &private);
+    let denied = {
+        let _failing = inject_read_failures_for_test(vec![failure]);
+        callers(&ctx, &public)
+    };
+    assert!(!denied.success, "{denied:?}");
+    assert_eq!(denied.data["code"], "callgraph_unavailable", "{denied:?}");
+    assert!(!names(&denied, "private.rs"), "{denied:?}");
+}
