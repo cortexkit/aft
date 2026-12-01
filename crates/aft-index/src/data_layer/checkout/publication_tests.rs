@@ -2,7 +2,7 @@
 
 use super::*;
 use std::cell::{Cell, RefCell};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 thread_local! {
@@ -30,6 +30,54 @@ pub(super) fn after_delta_commit() {
             let _ = gate.resume.recv();
         }
     }
+}
+
+static WRITER_WAITS: Mutex<BTreeMap<PathBuf, mpsc::Sender<()>>> = Mutex::new(BTreeMap::new());
+
+pub(in crate::data_layer) struct WriterWait {
+    root: PathBuf,
+    reached: mpsc::Receiver<()>,
+}
+
+pub(in crate::data_layer) fn watch_writer_wait(root: &Path) -> WriterWait {
+    let (notify, reached) = mpsc::channel();
+    WRITER_WAITS
+        .lock()
+        .unwrap()
+        .insert(root.to_path_buf(), notify);
+    WriterWait {
+        root: root.to_path_buf(),
+        reached,
+    }
+}
+
+impl WriterWait {
+    pub(in crate::data_layer) fn wait(&self) {
+        self.reached
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the sibling did not reach the held writer");
+    }
+}
+
+impl Drop for WriterWait {
+    fn drop(&mut self) {
+        WRITER_WAITS.lock().unwrap().remove(&self.root);
+    }
+}
+
+pub(super) fn note_writer_wait(root: &Path) {
+    if let Some(notify) = WRITER_WAITS.lock().unwrap().remove(root) {
+        let _ = notify.send(());
+    }
+}
+
+pub(in crate::data_layer) fn disk_full_sync_error() -> std::io::Error {
+    #[cfg(unix)]
+    return std::io::Error::from_raw_os_error(libc::ENOSPC);
+    #[cfg(windows)]
+    return std::io::Error::from_raw_os_error(112);
+    #[cfg(not(any(unix, windows)))]
+    std::io::Error::from(std::io::ErrorKind::StorageFull)
 }
 
 pub(super) fn reuse_lookups() -> bool {
@@ -338,12 +386,13 @@ fn publication_family_scaling() {
                     .unwrap(),
             );
         }
-        session
+        let outcome = session
             .publish(&Publication {
                 states,
                 ..Publication::default()
             })
             .unwrap();
+        assert_eq!(outcome.sync, aft_store::family::PublishSync::Synced);
         drop(session);
         // ABBA order separates the algorithm from first-run cache effects.
         for (run, reuse) in [false, true, true, false].into_iter().enumerate() {

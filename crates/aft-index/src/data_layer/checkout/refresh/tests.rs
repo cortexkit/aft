@@ -77,7 +77,7 @@ fn refresh_memory_guard_publishes_the_cold_graph_byte_for_byte() {
     let guard = RefreshMemory::simulated(1, |files, _| Some(if files > 0 { 2 } else { 0 }));
     let (stats, log) = crate::logging::capture_log_lines(|| {
         checkout
-            .refresh_callgraph_with(false, &guard)
+            .refresh_callgraph_with(None, &guard)
             .unwrap()
             .unwrap()
     });

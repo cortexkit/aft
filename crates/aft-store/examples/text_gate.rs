@@ -108,13 +108,14 @@ fn main() {
         builder.write(pending.writer()).unwrap();
         let segment = session.finish_segment(pending).unwrap();
         let state = session.write_checkout_state(checkout, &cold.state).unwrap();
-        session
+        let published = session
             .publish(&Publication {
                 add_segments: vec![segment],
                 states: vec![state],
                 ..Publication::default()
             })
             .unwrap();
+        assert_eq!(published.sync, aft_store::family::PublishSync::Synced);
     }
     let publish_ms = started.elapsed().as_secs_f64() * 1000.0;
 

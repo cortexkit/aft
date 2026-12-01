@@ -15,6 +15,39 @@ const BATCH_BYTES: usize = 256 * 1024 * 1024;
 const UNIT_BYTES: usize = 128;
 
 impl Checkout {
+    /// [`Self::publish_text_first`], filling in what it did in `report`.
+    pub(super) fn publish_text(
+        &self,
+        report: &mut BuildReport,
+        attempt: &mut DiskWrite<'_>,
+    ) -> Result<bool, DataError> {
+        let covered = self
+            .live
+            .read()
+            .expect("no panics while holding it")
+            .sequence;
+        // Scratch creation waits for the writer. Use the state before that
+        // wait so a publication made by the other writer supersedes this scan.
+        let started_from = self
+            .family
+            .snapshot()
+            .map_err(DataError::store)?
+            .manifest()
+            .checkout(self.checkout)
+            .cloned();
+        let scratch = self.build_scratch()?;
+        let result = self.publish_text_in(report, &scratch, covered, started_from, attempt);
+        // If a file is still open on Windows, the next writer's sweep can
+        // remove the workspace after this build releases its checkout lock.
+        let _ = scratch.remove();
+        result
+    }
+
+    #[cfg(test)]
+    pub(super) fn text_build(&self) -> Result<TextBuild, DataError> {
+        Ok(TextBuild::new(self.build_scratch()?, self.family.id()))
+    }
+
     pub(super) fn build_scratch(&self) -> Result<Arc<BuildScratch<DataError>>, DataError> {
         #[cfg(test)]
         super::tests::note_before_build_scratch();

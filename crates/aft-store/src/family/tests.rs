@@ -66,14 +66,16 @@ fn publish(family: &Family, bytes: &[u8], state: &[u8]) -> Generation {
         .iter()
         .map(|entry| entry.id)
         .collect();
-    session
+    let outcome = session
         .publish(&Publication {
             add_segments: vec![id],
             remove_segments: old,
             states: vec![state],
             retire_checkouts: Vec::new(),
         })
-        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.sync, PublishSync::Synced);
+    outcome.generation
 }
 
 #[test]
@@ -751,7 +753,7 @@ fn disk_full_sync_after_install_is_reported_as_published() {
     let id = segment(&mut session, b"next").unwrap();
     let state = session.write_state(checkout("main"), b"next").unwrap();
     crate::fault::disk_full_at("sync_dir", 2);
-    let generation = session
+    let outcome = session
         .publish(&Publication {
             add_segments: vec![id],
             remove_segments: vec![old],
@@ -759,7 +761,8 @@ fn disk_full_sync_after_install_is_reported_as_published() {
             ..Publication::default()
         })
         .unwrap();
-    assert_eq!(family.snapshot().unwrap().generation(), generation);
+    assert_eq!(outcome.sync, PublishSync::DiskFull);
+    assert_eq!(family.snapshot().unwrap().generation(), outcome.generation);
     crate::fault::disk_full_at("sync_dir", 0);
     assert!(
         session.reclaim().is_err(),
@@ -799,12 +802,13 @@ fn a_crash_at_any_step_leaves_the_newest_complete_generation_readable() {
             let state = session
                 .write_state(checkout("worktree"), b"worktree state")
                 .unwrap();
-            session
+            let outcome = session
                 .publish(&Publication {
                     states: vec![state],
                     ..Publication::default()
                 })
                 .unwrap();
+            assert_eq!(outcome.sync, PublishSync::Synced);
         }
         let held = family.snapshot().unwrap();
 
@@ -820,7 +824,7 @@ fn a_crash_at_any_step_leaves_the_newest_complete_generation_readable() {
                 .iter()
                 .map(|entry| entry.id)
                 .collect();
-            session.publish(&Publication {
+            let _installed = session.publish(&Publication {
                 add_segments: vec![id],
                 remove_segments: old,
                 states: vec![state],
@@ -1327,7 +1331,7 @@ fn a_checkout_state_with_gaps_is_unusable_to_v064_without_refusing_its_family() 
     let sibling = writer
         .write_checkout_state(checkout("sibling"), &gap_free)
         .unwrap();
-    writer
+    let outcome = writer
         .publish(&Publication {
             add_segments: Vec::new(),
             remove_segments: Vec::new(),
@@ -1335,6 +1339,7 @@ fn a_checkout_state_with_gaps_is_unusable_to_v064_without_refusing_its_family() 
             retire_checkouts: Vec::new(),
         })
         .unwrap();
+    assert_eq!(outcome.sync, PublishSync::Synced);
     drop(writer);
     let snapshot = family.snapshot().unwrap();
     assert_eq!(

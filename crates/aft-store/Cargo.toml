@@ -6,6 +6,9 @@ description = "On-disk index formats for Agent Foundational Toolkit"
 license = "MIT"
 rust-version.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 blake3 = "1"
 content_inspector = "0.2.4"

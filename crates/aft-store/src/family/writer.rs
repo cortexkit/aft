@@ -742,6 +742,50 @@ pub struct Publication {
     pub retire_checkouts: Vec<CheckoutId>,
 }
 
+/// A generation installed by manifest rename, with the result of the final
+/// directory durability step. A sync failure cannot unpublish the generation.
+#[must_use = "check the manifest sync outcome before treating publication as a durable write"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishOutcome {
+    pub generation: Generation,
+    pub sync: PublishSync,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishSync {
+    /// The final directory step succeeded under the platform's sync contract.
+    Synced,
+    /// The final sync ran out of space or exceeded the storage quota.
+    DiskFull,
+    /// The final sync failed for another reason; the writer logged the error.
+    Unconfirmed,
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static MANIFEST_SYNC_ERROR: std::cell::RefCell<Option<std::io::Error>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "test-support")]
+pub fn with_manifest_sync_error_for_test<T>(error: std::io::Error, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<std::io::Error>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MANIFEST_SYNC_ERROR.replace(self.0.take());
+        }
+    }
+    let _reset = Reset(MANIFEST_SYNC_ERROR.replace(Some(error)));
+    run()
+}
+
+fn sync_manifest_parent(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(feature = "test-support")]
+    if let Some(error) = MANIFEST_SYNC_ERROR.take() {
+        return Err(error);
+    }
+    crate::fs::sync_parent(path)
+}
+
 /// The result of one reclamation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReclaimReport {
@@ -1002,14 +1046,15 @@ impl<'f> WriteSession<'f> {
     }
 
     /// Publishes a new generation: the current one with `change` applied.
-    /// Returns the new generation.
+    /// Returns the installed generation and whether its directory sync was
+    /// confirmed. A failed sync does not roll back the manifest rename.
     ///
     /// # Errors
     ///
     /// When `change` names something this session did not stage or the
-    /// current generation does not hold, or a file step fails. After a failed
-    /// file step the session cannot publish again.
-    pub fn publish(&mut self, change: &Publication) -> Result<Generation, FamilyError> {
+    /// current generation does not hold, or a file step before the manifest
+    /// rename fails. After a failed file step the session cannot publish again.
+    pub fn publish(&mut self, change: &Publication) -> Result<PublishOutcome, FamilyError> {
         if self.poisoned {
             return Err(FamilyError::Poisoned);
         }
@@ -1105,14 +1150,22 @@ impl<'f> WriteSession<'f> {
         }
         self.base = manifest;
         self.next_generation = generation.next();
-        if let Err(error) = crate::fs::sync_parent(&path) {
-            log::warn!(
-                "index manifest {} is visible but its directory sync failed: {error}",
-                path.display()
-            );
-        }
+        let sync = match sync_manifest_parent(&path) {
+            Ok(()) => PublishSync::Synced,
+            Err(error) => {
+                log::warn!(
+                    "index manifest {} is visible but its directory sync failed: {error}",
+                    path.display()
+                );
+                if crate::is_disk_full_io(&error) {
+                    PublishSync::DiskFull
+                } else {
+                    PublishSync::Unconfirmed
+                }
+            }
+        };
         self.poisoned = false;
-        Ok(generation)
+        Ok(PublishOutcome { generation, sync })
     }
 
     /// Under disk pressure, discard even recent workspaces that no build

@@ -1,8 +1,8 @@
 use super::{BuildReport, Checkout, DataError, DeltaReport, Failure};
 use crate::disk_full::VolumeSpace;
 use aft_store::{
-    family::{Family, Publication, WriteSession},
-    ids::FamilyId,
+    family::{Family, Publication, PublishSync, WriteSession},
+    ids::{FamilyId, Generation},
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -111,18 +111,19 @@ struct Pause {
     at_ms: u64,
 }
 
-struct Attempt<'a> {
-    gate: &'a DiskRetry,
+pub(in crate::data_layer) struct DiskWrite<'a> {
+    checkout: &'a Checkout,
     class: WriteClass,
     sampled: Option<u64>,
     retry: Option<u64>,
-    cleaning: bool,
+    recoveries: Option<[u64; 2]>,
+    published: Option<PublishSync>,
 }
 
-impl Drop for Attempt<'_> {
+impl Drop for DiskWrite<'_> {
     fn drop(&mut self) {
-        let mut state = self.gate.0.lock().unwrap();
-        if self.cleaning {
+        let mut state = self.checkout.disk_retry.0.lock().unwrap();
+        if self.recoveries.is_some() {
             for &class in self.class.affected_by_failure() {
                 state.class_mut(class).cleanups -= 1;
             }
@@ -130,6 +131,89 @@ impl Drop for Attempt<'_> {
         let class = state.class_mut(self.class);
         if self.retry.is_some() && self.retry == class.retrying {
             class.retrying = None;
+        }
+    }
+}
+
+impl DiskWrite<'_> {
+    pub(in crate::data_layer) fn publish(
+        &mut self,
+        session: &mut WriteSession<'_>,
+        change: &Publication,
+    ) -> Result<Generation, DataError> {
+        let outcome = session.publish(change).map_err(DataError::store)?;
+        self.published = Some(outcome.sync);
+        match outcome.sync {
+            // Admit siblings as soon as the writer is released, even if
+            // installing the new live view takes longer.
+            PublishSync::Synced => self.checkout.record_disk_write_success(self.class),
+            PublishSync::DiskFull => self.fence_disk_full(),
+            PublishSync::Unconfirmed => {}
+        }
+        Ok(outcome.generation)
+    }
+
+    /// Once the installed generation is serving, only start another write
+    /// phase if the previous one did not run out of space.
+    pub(in crate::data_layer) fn next_phase(&mut self) -> Result<(), DataError> {
+        if self.published == Some(PublishSync::DiskFull) {
+            return Err(DataError::DiskFull);
+        }
+        self.published = None;
+        Ok(())
+    }
+
+    pub(super) fn commit_delta(
+        &mut self,
+        mut session: WriteSession<'_>,
+        change: &Publication,
+    ) -> Result<(), DataError> {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::disk_full::inject_for_test(self.checkout.family.dir(), "publish")
+            .map_err(DataError::store)?;
+        self.publish(&mut session, change)?;
+        #[cfg(test)]
+        super::publication_tests::after_delta_commit();
+        let _ = session.reclaim();
+        Ok(())
+    }
+
+    fn fence_disk_full(&mut self) {
+        if self.recoveries.is_some() {
+            return;
+        }
+        let mut state = self.checkout.disk_retry.0.lock().unwrap();
+        for &affected in self.class.affected_by_failure() {
+            state.class_mut(affected).cleanups += 1;
+        }
+        self.recoveries = Some(state.classes.each_ref().map(|class| class.recovery));
+    }
+
+    fn finish_disk_full(&mut self) {
+        self.fence_disk_full();
+        // The operation has dropped its handles and session. Do not wait on
+        // another writer or treat a cleanup error as a retry.
+        if let Ok(Some(mut writer)) = self.checkout.family.try_write() {
+            writer.reclaim_dead_build_workspaces();
+            let _ = writer.reclaim();
+        }
+        let after = crate::disk_full::volume_space(self.checkout.family.dir());
+        let baseline = self
+            .sampled
+            .zip(after)
+            .map(|(before, after)| before.min(after.available));
+        let mut state = self.checkout.disk_retry.0.lock().unwrap();
+        let now = state.now();
+        let recoveries = self.recoveries.expect("disk-full cleanup is fenced");
+        // A newer success wins over this cleanup. A failed edit can start a
+        // pause for larger writes but must not move their existing schedule.
+        for &affected in self.class.affected_by_failure() {
+            let class_state = state.class_mut(affected);
+            if class_state.recovery == recoveries[affected as usize]
+                && (affected == self.class || class_state.pause.is_none())
+            {
+                class_state.failed(baseline, now);
+            }
         }
     }
 }
@@ -183,11 +267,9 @@ impl Checkout {
     /// Returns false if another process published first and we serve its view.
     #[doc(hidden)]
     pub fn publish_text_first(&self) -> Result<bool, DataError> {
-        let result = self.disk_write_if(
-            WriteClass::Large,
-            || self.publish_text(&mut BuildReport::default()),
-            |written| *written,
-        );
+        let result = self.disk_write_attempt(WriteClass::Large, |write| {
+            self.publish_text(&mut BuildReport::default(), write)
+        });
         if matches!(result, Err(DataError::DiskFull)) {
             self.note_outcome("build", &result);
         }
@@ -208,37 +290,16 @@ impl Checkout {
     ///
     /// When stored call-graph data is damaged or the store cannot be written.
     /// A failed commit publishes nothing; an error preparing the view or
-    /// report afterwards does not undo a successful commit.
+    /// report afterwards does not undo a successful commit. If the final
+    /// directory sync runs out of space, the installed generation still serves.
     pub fn publish_changes(&self) -> Result<Option<DeltaReport>, DataError> {
-        let result = self.disk_write_recording_commit(
-            WriteClass::Small,
-            |commit| self.publish_changes_as(false, commit),
-            |_| false,
-        );
+        let result = self.disk_write_attempt(WriteClass::Small, |write| {
+            self.publish_changes_as(false, write)
+        });
         if !matches!(result, Ok(None)) {
             self.note_write_pause("publish", &result);
         }
         result
-    }
-
-    pub(super) fn commit_delta(
-        &self,
-        mut session: WriteSession<'_>,
-        change: &Publication,
-        committed: impl FnOnce(),
-    ) -> Result<(), DataError> {
-        #[cfg(any(test, feature = "test-support"))]
-        crate::disk_full::inject_for_test(self.family.dir(), "publish")
-            .map_err(DataError::store)?;
-        session.publish(change).map_err(DataError::store)?;
-        // A sibling can write as soon as the writer is released. Open the
-        // retry gate now; serving the new publication may take longer.
-        committed();
-        let _ = session.reclaim();
-        drop(session);
-        #[cfg(test)]
-        super::publication_tests::after_delta_commit();
-        Ok(())
     }
 
     pub(super) fn note_write_pause<T>(&self, stage: &'static str, result: &Result<T, DataError>) {
@@ -307,7 +368,7 @@ impl Checkout {
         state.class(class).ready(sample, state.now())
     }
 
-    fn begin_disk_write(&self, class: WriteClass) -> Result<Attempt<'_>, DataError> {
+    fn begin_disk_write(&self, class: WriteClass) -> Result<DiskWrite<'_>, DataError> {
         let sampled = crate::disk_full::volume_space(self.family.dir());
         let mut state = self.disk_retry.0.lock().unwrap();
         if !state.class(class).ready(sampled, state.now()) {
@@ -323,12 +384,13 @@ impl Checkout {
         if retry.is_some() {
             class_state.retrying = retry;
         }
-        Ok(Attempt {
-            gate: &self.disk_retry,
+        Ok(DiskWrite {
+            checkout: self,
             class,
             sampled: sampled.map(|space| space.available),
             retry,
-            cleaning: false,
+            recoveries: None,
+            published: None,
         })
     }
 
@@ -337,70 +399,29 @@ impl Checkout {
         &self,
         run: impl FnOnce() -> Result<T, DataError>,
     ) -> Result<T, DataError> {
-        self.disk_write_if(WriteClass::Large, run, |_| true)
+        self.disk_write_attempt(WriteClass::Large, |_| {
+            let result = run();
+            if result.is_ok() {
+                self.record_disk_write_success(WriteClass::Large);
+            }
+            result
+        })
     }
 
-    pub(in crate::data_layer) fn disk_write_if<T>(
+    pub(in crate::data_layer) fn disk_write_attempt<T>(
         &self,
         class: WriteClass,
-        run: impl FnOnce() -> Result<T, DataError>,
-        wrote: impl FnOnce(&T) -> bool,
+        run: impl FnOnce(&mut DiskWrite<'_>) -> Result<T, DataError>,
     ) -> Result<T, DataError> {
-        self.disk_write_recording_commit(class, |_| run(), wrote)
-    }
-
-    fn disk_write_recording_commit<T>(
-        &self,
-        class: WriteClass,
-        run: impl FnOnce(&mut dyn FnMut()) -> Result<T, DataError>,
-        wrote: impl FnOnce(&T) -> bool,
-    ) -> Result<T, DataError> {
-        let mut attempt = self.begin_disk_write(class)?;
-        let mut committed = false;
-        let result = run(&mut || {
-            self.record_disk_write_success(class);
-            committed = true;
-        });
-        if committed {
-            // Later report or serving errors do not undo a committed write.
-            return result;
-        }
-        if matches!(result, Err(DataError::DiskFull)) {
-            let recoveries = {
-                let mut state = self.disk_retry.0.lock().unwrap();
-                for &affected in class.affected_by_failure() {
-                    state.class_mut(affected).cleanups += 1;
-                }
-                attempt.cleaning = true;
-                state.classes.each_ref().map(|class| class.recovery)
-            };
-            // The failed operation has dropped its handles and session. Do
-            // not wait on another writer or treat a cleanup error as a retry.
-            if let Ok(Some(mut writer)) = self.family.try_write() {
-                writer.reclaim_dead_build_workspaces();
-                let _ = writer.reclaim();
-            }
-            let after = crate::disk_full::volume_space(self.family.dir());
-            let baseline = attempt
-                .sampled
-                .zip(after)
-                .map(|(before, after)| before.min(after.available));
-            let mut state = self.disk_retry.0.lock().unwrap();
-            let now = state.now();
-            // A write that succeeded while cleanup was running is newer
-            // evidence than the error that began this cleanup.
-            for &affected in class.affected_by_failure() {
-                let class_state = state.class_mut(affected);
-                // A failed edit can start a pause for larger writes, but it
-                // must not move their existing retry schedule.
-                if class_state.recovery == recoveries[affected as usize]
-                    && (affected == class || class_state.pause.is_none())
-                {
-                    class_state.failed(baseline, now);
-                }
-            }
-        } else if result.as_ref().is_ok_and(wrote) {
-            self.record_disk_write_success(class);
+        let mut write = self.begin_disk_write(class)?;
+        let result = run(&mut write);
+        // A failed sync is a failure even when serving the visible manifest
+        // worked. Errors after a confirmed commit do not undo that commit.
+        if write.published == Some(PublishSync::DiskFull)
+            || (write.published.is_none() && matches!(result, Err(DataError::DiskFull)))
+        {
+            write.finish_disk_full();
+            return Err(DataError::DiskFull);
         }
         result
     }
@@ -410,10 +431,7 @@ impl Checkout {
             let mut state = self.disk_retry.0.lock().unwrap();
             let class_state = state.class_mut(class);
             class_state.pause = None;
-            if class == WriteClass::Small {
-                // A later failure must not inherit the committed delta's retry.
-                class_state.retrying = None;
-            }
+            class_state.retrying = None;
             class_state.failures = 0;
             class_state.recovery = class_state.recovery.wrapping_add(1);
         }

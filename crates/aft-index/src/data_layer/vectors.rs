@@ -42,7 +42,7 @@ use aft_store::vector::{
     VectorSegment,
 };
 
-use super::checkout::{Checkout, CheckoutView, DataError, WriteClass};
+use super::checkout::{Checkout, CheckoutView, DataError, DiskWrite, WriteClass};
 use super::old_index::OldIndex;
 use crate::semantic_index::{
     chunk_view_file, execute_build_embedding_batch, is_semantic_indexed_extension,
@@ -1764,7 +1764,7 @@ impl VectorPlane {
         // Loading a new snapshot can need a lease file even before the
         // model loads. A failure there must pause the fill as a write would.
         self.checkout
-            .disk_write_if(WriteClass::Large, || self.survey_for_fill(), |_| false)
+            .disk_write_attempt(WriteClass::Large, |_| self.survey_for_fill())
     }
 
     fn survey_for_fill(&self) -> Result<bool, DataError> {
@@ -1840,15 +1840,15 @@ impl VectorPlane {
         wait: bool,
         progress: &mut dyn FnMut(FillProgress),
     ) -> Result<FillReport, DataError> {
-        self.checkout.disk_write_if(
-            WriteClass::Large,
-            || self.fill_rounds_inner(embed, budget, rounds, wait, progress),
-            |report| report.segments_published != 0 || report.merges != 0,
-        )
+        self.checkout
+            .disk_write_attempt(WriteClass::Large, |attempt| {
+                self.fill_rounds_inner(attempt, embed, budget, rounds, wait, progress)
+            })
     }
 
     fn fill_rounds_inner(
         &self,
+        attempt: &mut DiskWrite<'_>,
         embed: &mut dyn FnMut(Vec<String>) -> Result<Vec<Vec<f32>>, String>,
         budget: FillBudget,
         rounds: usize,
@@ -1893,7 +1893,7 @@ impl VectorPlane {
         let mut rounds_run = 0;
         let mut reusable = rounds == 1;
         if rounds > 0 && queue.pending.is_empty() {
-            self.maybe_merge(&mut loaded, None, &mut report)?;
+            self.maybe_merge(attempt, &mut loaded, None, &mut report)?;
             reusable &= report.merges == 0;
         }
         while !queue.pending.is_empty() {
@@ -2168,7 +2168,7 @@ impl VectorPlane {
             let mut stored_at_ms = None;
             if builder.chunk_maps() > 0 || builder.vectors() > 0 {
                 let started = Instant::now();
-                let (base, generation, bytes) = Self::publish(&parts, builder)?;
+                let (base, generation, bytes) = Self::publish(attempt, &parts, builder)?;
                 report.segment_bytes += bytes;
                 stored_at_ms = Some(unix_ms());
                 report.publish_ms += elapsed_ms(started);
@@ -2179,7 +2179,9 @@ impl VectorPlane {
                 reusable &= base == loaded.generation;
                 loaded = self.load()?;
                 reusable &= loaded.generation == generation;
-                self.maybe_merge(&mut loaded, round_lock.as_ref(), &mut report)?;
+                attempt.next_phase()?;
+                self.maybe_merge(attempt, &mut loaded, round_lock.as_ref(), &mut report)?;
+                attempt.next_phase()?;
                 reusable &= report.merges == 0;
             }
             progress(FillProgress {
@@ -2209,6 +2211,7 @@ impl VectorPlane {
 
     fn maybe_merge(
         &self,
+        attempt: &mut DiskWrite<'_>,
         loaded: &mut Arc<Loaded>,
         round_lock: Option<&FillLock>,
         report: &mut FillReport,
@@ -2222,7 +2225,7 @@ impl VectorPlane {
             None
         };
         if round_lock.is_some() || taken.is_some() {
-            match self.merge_segments_inner() {
+            match self.merge_segments_inner(attempt) {
                 Ok(Some(merged)) => {
                     report.merges += 1;
                     report.merged_segments += merged.merged;
@@ -2272,6 +2275,7 @@ impl VectorPlane {
     /// changes no checkout's state. Returns the before and after generations
     /// and the segment's length.
     fn publish(
+        attempt: &mut DiskWrite<'_>,
         parts: &VectorParts<'_>,
         builder: VectorSectionsBuilder,
     ) -> Result<(Generation, Generation, u64), DataError> {
@@ -2284,12 +2288,13 @@ impl VectorPlane {
         #[cfg(test)]
         crate::disk_full::inject_for_test(parts.family.dir(), "vector publish")
             .map_err(store_error)?;
-        let generation = session
-            .publish(&Publication {
+        let generation = attempt.publish(
+            &mut session,
+            &Publication {
                 add_segments: vec![id],
                 ..Publication::default()
-            })
-            .map_err(store_error)?;
+            },
+        )?;
         Ok((
             base,
             generation,
@@ -2306,18 +2311,22 @@ impl VectorPlane {
     ///
     /// # Errors
     ///
-    /// When the store cannot be read or written. Nothing is published then.
+    /// When the store cannot be read or written. If only the final directory
+    /// sync runs out of space, the new generation remains published.
     pub fn merge_segments(&self) -> Result<Option<MergeReport>, DataError> {
-        self.checkout.disk_write_if(
-            WriteClass::Large,
-            || self.merge_segments_inner(),
-            Option::is_some,
-        )
+        self.checkout
+            .disk_write_attempt(WriteClass::Large, |attempt| {
+                self.merge_segments_inner(attempt)
+            })
     }
 
-    fn merge_segments_inner(&self) -> Result<Option<MergeReport>, DataError> {
+    fn merge_segments_inner(
+        &self,
+        attempt: &mut DiskWrite<'_>,
+    ) -> Result<Option<MergeReport>, DataError> {
         let bound = self.checkout.bound_states();
         let merged = merge_vector_segments(
+            attempt,
             &self.checkout.vector_parts(),
             &self.producer.model,
             &bound,
@@ -2408,7 +2417,8 @@ fn merge_now_ms() -> u64 {
 /// # Errors
 ///
 /// When the store cannot be read or written. Nothing is published then.
-pub(crate) fn merge_vector_segments(
+fn merge_vector_segments(
+    attempt: &mut DiskWrite<'_>,
     parts: &VectorParts<'_>,
     model: &ModelIdentity,
     bound: &[CheckoutState],
@@ -2592,13 +2602,14 @@ pub(crate) fn merge_vector_segments(
     builder.write(pending.writer()).map_err(store_error)?;
     let id = session.finish_segment(pending).map_err(store_error)?;
     check_cancelled()?;
-    session
-        .publish(&Publication {
+    attempt.publish(
+        &mut session,
+        &Publication {
             add_segments: vec![id],
             remove_segments: taken.iter().map(|&place| entries[place].id).collect(),
             ..Publication::default()
-        })
-        .map_err(store_error)?;
+        },
+    )?;
     report.segment_bytes = session.base().segment(id).map_or(0, |entry| entry.len);
     // A reader still holding the older generation keeps its files.
     match session.reclaim() {
@@ -2876,6 +2887,46 @@ mod tests {
             .unwrap()
     }
 
+    fn publish_vectors(
+        checkout: &Checkout,
+        vectors: VectorSectionsBuilder,
+    ) -> Result<(), DataError> {
+        checkout.disk_write_attempt(WriteClass::Large, |attempt| {
+            VectorPlane::publish(attempt, &checkout.vector_parts(), vectors).map(|_| ())
+        })
+    }
+
+    #[test]
+    fn disk_full_vector_manifest_sync_stops_after_first_visible_round() {
+        let store = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        project(root.path());
+        let checkout = bind(store.path(), root.path());
+        let plane = VectorPlane::new(Arc::clone(&checkout), producer(), 100);
+        let family = checkout.vector_parts().family;
+        let before = family.newest_generation().unwrap();
+        let _space = crate::disk_full::free_bytes_for_test(store.path(), Some(100));
+        let budget = FillBudget {
+            max_batch: 5,
+            files_per_round: 1,
+        };
+        let mut recorder = Recorder::default();
+        let result = aft_store::family::with_manifest_sync_error_for_test(
+            super::super::checkout::publication_tests::disk_full_sync_error(),
+            || plane.fill_rounds(&mut |texts| recorder.embed(texts), budget, 3, &mut |_| {}),
+        );
+        assert!(matches!(result, Err(DataError::DiskFull)), "{result:?}");
+        assert_eq!(family.newest_generation().unwrap(), before.next());
+        let coverage = plane.coverage(&checkout.view().unwrap()).unwrap();
+        assert_eq!(coverage.files_embedded, 1);
+        assert!(!coverage.complete());
+        assert!(checkout.disk_paused(WriteClass::Large));
+        assert!(matches!(
+            plane.fill_waiting(),
+            Err(DataError::DiskFullWaiting)
+        ));
+    }
+
     #[test]
     fn disk_full_vector_publication_reclaims_and_defers_fills_and_merges_until_growth() {
         let store = tempfile::tempdir().unwrap();
@@ -3053,7 +3104,7 @@ mod tests {
                 vectors
                     .add_vector(TextDigest::of(b"new"), &vector_of("new"))
                     .unwrap();
-                VectorPlane::publish(&checkout.vector_parts(), vectors)?;
+                publish_vectors(&checkout, vectors)?;
                 plane.refresh()?;
                 latest = Some(plane.snapshot(&view)?);
                 Ok(survey)
@@ -3133,7 +3184,7 @@ mod tests {
         external
             .add_vector(TextDigest::of(b"external"), &vector_of("external"))
             .unwrap();
-        VectorPlane::publish(&checkout.vector_parts(), external).unwrap();
+        publish_vectors(&checkout, external).unwrap();
         round();
         assert_eq!(FILL_SURVEYS.with(std::cell::Cell::get), 3);
     }
@@ -3791,7 +3842,6 @@ mod tests {
         let editing_plane = VectorPlane::new(Arc::clone(&editing), producer(), 100);
         let mut merging_plane = VectorPlane::new(Arc::clone(&merging), producer(), 100);
         merging_plane.merge.merge_at = 2;
-        let parts = editing.vector_parts();
 
         // Store the reusable vectors with no map, so published states alone
         // cannot cause the merge to copy them.
@@ -3810,11 +3860,11 @@ mod tests {
             old.add_vector(TextDigest::of(text.as_bytes()), &vector_of(text))
                 .unwrap();
         }
-        VectorPlane::publish(&parts, old).unwrap();
+        publish_vectors(&editing, old).unwrap();
         let mut old = VectorSectionsBuilder::new(producer().model).unwrap();
         old.add_vector(TextDigest::of(b"unreferenced"), &vector_of("unreferenced"))
             .unwrap();
-        VectorPlane::publish(&parts, old).unwrap();
+        publish_vectors(&editing, old).unwrap();
         let old = editing_plane.load().unwrap();
         let latest_old = old
             .open
@@ -3956,10 +4006,18 @@ mod tests {
             grace: Duration::ZERO,
             ..MergeLimits::default()
         };
-        let merged =
-            merge_vector_segments(&first.vector_parts(), producer().model(), &bound, limits)
-                .unwrap()
-                .expect("merged");
+        let merged = first
+            .disk_write_attempt(WriteClass::Large, |attempt| {
+                merge_vector_segments(
+                    attempt,
+                    &first.vector_parts(),
+                    producer().model(),
+                    &bound,
+                    limits,
+                )
+            })
+            .unwrap()
+            .expect("merged");
         assert!(merged.merged >= 2, "{merged:?}");
         assert!(
             merged.dropped_chunk_maps >= 1 && merged.dropped_vectors >= 1,

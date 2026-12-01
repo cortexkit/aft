@@ -3025,11 +3025,13 @@ pub(crate) mod tests {
 
     #[test]
     fn disk_full_delta_commit_reopens_sibling_writes_before_serving() {
+        use super::super::checkout::publication_tests::{hold_delta_commit, watch_writer_wait};
         use std::{process::Command, sync::mpsc};
 
         let sandbox = tempfile::tempdir().unwrap();
         let root = sandbox.path().join("first");
         let sibling_root = sandbox.path().join("sibling");
+        let direct_root = sandbox.path().join("direct");
         let storage = sandbox.path().join("store");
         std::fs::create_dir(&root).unwrap();
         let git = |args: &[&str]| {
@@ -3053,12 +3055,9 @@ pub(crate) mod tests {
             "-m",
             "Initial commit",
         ]);
-        git(&[
-            "worktree",
-            "add",
-            "--detach",
-            sibling_root.to_str().unwrap(),
-        ]);
+        for path in [&sibling_root, &direct_root] {
+            git(&["worktree", "add", "--detach", path.to_str().unwrap()]);
+        }
 
         let open = |path: &Path| {
             let path = std::fs::canonicalize(path).unwrap();
@@ -3088,10 +3087,10 @@ pub(crate) mod tests {
         };
         let first = open(&root);
         let sibling = open(&sibling_root);
-        assert_eq!(
-            first.checkout().family_dir(),
-            sibling.checkout().family_dir()
-        );
+        let direct_checkout = open(&direct_root);
+        for peer in [&sibling, &direct_checkout] {
+            assert_eq!(first.checkout().family_dir(), peer.checkout().family_dir());
+        }
         let edit = |handle: &DataCheckout, name: &str| {
             let file = handle.root().join(format!("src/{name}.rs"));
             std::fs::write(&file, format!("pub fn {name}() {{}}\n")).unwrap();
@@ -3110,14 +3109,14 @@ pub(crate) mod tests {
         assert!(sibling.checkout().disk_paused(WriteClass::Small));
         space.set(Some(100 + (1 << 30)));
 
-        // The first checkout has committed and released the writer, but has
-        // not yet installed that publication in its live state.
+        // The first checkout has committed but still holds the writer. Both
+        // sibling paths must pass admission and wait for that writer.
         let (reached, committed) = mpsc::channel();
         let (resume, held) = mpsc::channel();
         let publisher = std::thread::spawn({
             let checkout = Arc::clone(&first.work.checkout);
             move || {
-                super::super::checkout::publication_tests::hold_delta_commit(reached, held);
+                hold_delta_commit(reached, held);
                 checkout.publish_changes()
             }
         });
@@ -3125,23 +3124,25 @@ pub(crate) mod tests {
         assert_eq!(first.checkout().changed_paths(), 1);
 
         edit(&sibling, "refreshed_edit");
+        let refresh_wait = watch_writer_wait(sibling.root());
         sibling.work.start_refresh(Publish::Always, true);
-        wait_until(|| !sibling.work.refreshing.load(Ordering::Acquire));
-        let refresh_published = sibling.checkout().changed_paths() == 0;
 
-        edit(&sibling, "direct_edit");
-        sibling.checkout().refresh_callgraph().unwrap();
-        let direct = sibling.checkout().publish_changes();
+        edit(&direct_checkout, "direct_edit");
+        direct_checkout.checkout().refresh_callgraph().unwrap();
+        let direct_wait = watch_writer_wait(direct_checkout.root());
+        let direct = std::thread::spawn({
+            let checkout = Arc::clone(&direct_checkout.work.checkout);
+            move || checkout.publish_changes()
+        });
+        refresh_wait.wait();
+        direct_wait.wait();
         assert_eq!(first.checkout().changed_paths(), 1);
-        let large_paused = sibling.checkout().disk_paused(WriteClass::Large);
+        assert!(sibling.checkout().disk_paused(WriteClass::Large));
         resume.send(()).unwrap();
         assert!(publisher.join().unwrap().unwrap().is_some());
-
-        assert!(
-            refresh_published && direct.as_ref().is_ok_and(Option::is_some),
-            "sibling refresh published: {refresh_published}; direct publish: {direct:?}"
-        );
-        assert!(large_paused);
+        assert!(direct.join().unwrap().unwrap().is_some());
+        wait_until(|| !sibling.work.refreshing.load(Ordering::Acquire));
+        assert_eq!(sibling.checkout().changed_paths(), 0);
     }
 
     /// A pool job that panics gives its place back. Before, the worker thread

@@ -128,7 +128,7 @@ fn measure_moved_rust_refresh() {
         };
         eprintln!("MEASURE {name}: refreshing 500 moved Rust files");
         let (result, timing) = timed(|| {
-            checkout.refresh_inner(false, &guard, || {
+            checkout.refresh_inner(None, &guard, || {
                 if reuse {
                     checkout.family_records().unwrap()
                 } else {

@@ -33,8 +33,8 @@ use aft_store::segment::Segment;
 use aft_store::text::{Located, TextCopy, TextLocator, TextSegment};
 
 use super::{
-    checkpoint, elapsed_ms, known_sections, Checkout, DataError, OtherStates, Planes, Published,
-    ReadByOthers, ReadUnit, SharedUnits, WriteClass, COMPACT_AT, READ_AT,
+    checkpoint, elapsed_ms, known_sections, Checkout, DataError, DiskWrite, OtherStates, Planes,
+    Published, ReadByOthers, ReadUnit, SharedUnits, WriteClass, COMPACT_AT, READ_AT,
 };
 
 /// What folding a checkout's segments did.
@@ -179,18 +179,15 @@ impl Checkout {
     /// # Errors
     ///
     /// When the store cannot be written, or a newer build wrote a file it
-    /// names. Nothing is published then, and the publication keeps serving.
+    /// names. If only the final directory sync runs out of space, the new
+    /// generation still serves.
     pub fn fold(&self) -> Result<Folded, DataError> {
-        let result = self.disk_write_if(
-            WriteClass::Large,
-            || self.fold_inner(),
-            |folded| matches!(folded, Folded::Done(_)),
-        );
+        let result = self.disk_write_attempt(WriteClass::Large, |attempt| self.fold_inner(attempt));
         self.note_write_pause("fold", &result);
         result
     }
 
-    fn fold_inner(&self) -> Result<Folded, DataError> {
+    fn fold_inner(&self, attempt: &mut DiskWrite<'_>) -> Result<Folded, DataError> {
         let _alloc_label =
             crate::alloc_trace::scope(crate::alloc_trace::Label::SEGMENT_FOLD, Some(self.root()));
         let started = Instant::now();
@@ -223,6 +220,7 @@ impl Checkout {
             return Ok(Folded::Superseded);
         }
         let (_, mut report) = match self.fold_state(
+            attempt,
             &mut session,
             &snapshot,
             self.checkout,
@@ -251,6 +249,7 @@ impl Checkout {
     /// store cannot give what the fold needs; nothing is published then.
     fn fold_state(
         &self,
+        attempt: &mut DiskWrite<'_>,
         session: &mut WriteSession<'_>,
         snapshot: &Snapshot,
         checkout: CheckoutId,
@@ -308,14 +307,15 @@ impl Checkout {
         };
         // The state stays the one published: it names its units by key,
         // and the new segment holds them under the same keys.
-        session
-            .publish(&Publication {
+        attempt.publish(
+            session,
+            &Publication {
                 add_segments: vec![segment],
                 remove_segments: unneeded.segments,
                 states: Vec::new(),
                 retire_checkouts: unneeded.checkouts,
-            })
-            .map_err(DataError::store)?;
+            },
+        )?;
         report.segment_bytes = session.base().segment(segment).map_or(0, |entry| entry.len);
         // As after a build: a view still reading the older generation holds
         // a lease on it, so its files stay until the view drops.
@@ -350,18 +350,16 @@ impl Checkout {
     /// # Errors
     ///
     /// When the store cannot be read or written, or a newer build wrote a
-    /// file it names. Nothing is published then.
+    /// file it names. If only the final directory sync runs out of space,
+    /// the new generation remains published.
     pub fn fold_other(&self) -> Result<OtherFoldReport, DataError> {
-        let result = self.disk_write_if(
-            WriteClass::Large,
-            || self.fold_other_inner(),
-            |report| report.fold.is_some(),
-        );
+        let result =
+            self.disk_write_attempt(WriteClass::Large, |attempt| self.fold_other_inner(attempt));
         self.note_write_pause("fold_other", &result);
         result
     }
 
-    fn fold_other_inner(&self) -> Result<OtherFoldReport, DataError> {
+    fn fold_other_inner(&self, attempt: &mut DiskWrite<'_>) -> Result<OtherFoldReport, DataError> {
         let _alloc_label =
             crate::alloc_trace::scope(crate::alloc_trace::Label::SEGMENT_FOLD, Some(self.root()));
         let started = Instant::now();
@@ -428,6 +426,7 @@ impl Checkout {
         report.read_segments = read;
         checkpoint()?;
         match self.fold_state(
+            attempt,
             &mut session,
             &snapshot,
             ids[member],
