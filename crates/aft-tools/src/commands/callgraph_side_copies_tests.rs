@@ -669,26 +669,22 @@ fn with_stalled(path: &Path, ask: impl FnOnce() -> Response) -> (bool, Response)
 
 // #1617 counted a stalled check as a denial and recounted when a query saw a
 // refusal its totals lacked. Counts are now checkout-wide and independent of
-// the query: a regular file with one name is judged by its path and never
-// read again while its record is unchanged, and a stalled live check hides
-// its member and marks the answer incomplete without counting it.
+// the query: a regular file with one name is judged by its path, and a
+// stalled live check of any other member hides it and marks the answer
+// incomplete without counting it. (A side copy rescans its files on every
+// call, so whether a static member is read again is tested on the session
+// root.)
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn side_copy_callgraph_stalled_checks_hide_only_dynamic_members() {
     let f = Fixture::new();
     let (public, private) = read_deny_graph(&f.side);
-    let note = f.side.join("README.md");
-    std::fs::write(&note, "a member no reply shows\n").unwrap();
     give_second_name(&private);
     let ctx = f.context();
     assert!(leaked_private(
         "callers",
         &settled(|| callers(&ctx, &public))
     ));
-
-    let (reached, warm) = with_stalled(&note, || callers(&ctx, &public));
-    assert!(!reached, "a warm answer read a static member");
-    assert!(leaked_private("callers", &warm));
 
     let (reached, after) = with_stalled(&private, || callers(&ctx, &public));
     assert!(reached, "the dynamic member was not checked live");

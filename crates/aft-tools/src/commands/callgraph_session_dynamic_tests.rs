@@ -192,9 +192,7 @@ fn session_callgraph_pending_notice_omits_denied_paths() {
             &dispatch,
             None,
             None,
-        ) else {
-            panic!("callgraph is a unary call");
-        };
+        );
         aft_engine::test_bridge::search_misc::watcher::clear_unflushed_paths(&counters);
         result
     };
