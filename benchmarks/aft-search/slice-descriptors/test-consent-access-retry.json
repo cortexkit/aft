@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["consent-test-access-retry"],
+  "note": "Consent tests follow the existing access_retry contract without changing production or search behavior."
+}
