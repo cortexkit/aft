@@ -3998,6 +3998,11 @@ fn nudge_outcome_log_names_real_kind_for_non_code_search_nudges() {
     );
     assert!(!logs[0].contains("code-search"), "{logs:?}");
     assert!(!logs[0].contains("standalone-only"), "{logs:?}");
+    let sent = capture.receiver.try_recv().unwrap();
+    assert_eq!(
+        sent.request["params"]["send_id"],
+        "aft:nudge:aft.repeat_call.identical:notice-call"
+    );
     assert!(
         capture.receiver.try_recv().is_err(),
         "a refused nudge never retries"
