@@ -31,7 +31,7 @@ fn path_with_node_bin(dir: &std::path::Path) -> std::ffi::OsString {
     std::env::join_paths(paths).unwrap()
 }
 
-fn inline_lsp_diagnostics_fixture(
+pub(super) fn inline_lsp_diagnostics_fixture(
     package_name: &str,
     configure_id: &str,
 ) -> (tempfile::TempDir, PathBuf, AftProcess) {

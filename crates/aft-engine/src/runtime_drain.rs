@@ -54,10 +54,24 @@ thread_local! {
     static WATCHER_DRAIN_TEST_NOW: std::cell::Cell<Option<Instant>> = const {
         std::cell::Cell::new(None)
     };
-    static MUTATION_DIRECTORY_READS: std::cell::RefCell<Vec<PathBuf>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
     static MUTATION_WALK_STATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static MUTATION_DIRECTORY_READS: std::cell::RefCell<Option<Vec<PathBuf>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn capture_mutation_directory_reads_for_test<T>(run: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
+    MUTATION_DIRECTORY_READS.with(|reads| {
+        assert!(reads.replace(Some(Vec::new())).is_none());
+        let result = run();
+        (result, reads.take().unwrap())
+    })
 }
 
 fn watcher_drain_now() -> Instant {
@@ -1136,8 +1150,12 @@ fn collect_mutation_paths(
         // Only directories and initially absent roots need discovery at drop.
         // Plain files are refreshed once, without another classification walk.
         if is_directory {
-            #[cfg(test)]
-            MUTATION_DIRECTORY_READS.with(|reads| reads.borrow_mut().push(path.clone()));
+            #[cfg(any(test, feature = "test-support"))]
+            MUTATION_DIRECTORY_READS.with(|reads| {
+                if let Some(reads) = reads.borrow_mut().as_mut() {
+                    reads.push(path.clone());
+                }
+            });
             match std::fs::read_dir(&path) {
                 Ok(entries) => directories.push(entries),
                 Err(_) => return false,
@@ -3382,17 +3400,19 @@ pub(crate) mod tests {
         WATCHER_DRAIN_TEST_NOW
             .with(|now| now.set(Some(watcher_drain_now() + MUTATION_REFRESH_BUDGET)));
         let mut paths = std::collections::BTreeSet::new();
-        MUTATION_DIRECTORY_READS.with(|reads| reads.borrow_mut().clear());
-        assert!(!collect_mutation_paths(
-            &ctx,
-            &[temp.path().to_path_buf()],
-            &mut paths,
-            None,
-            &mut budget
-        ));
+        let (finished, reads) = capture_mutation_directory_reads_for_test(|| {
+            collect_mutation_paths(
+                &ctx,
+                &[temp.path().to_path_buf()],
+                &mut paths,
+                None,
+                &mut budget,
+            )
+        });
+        assert!(!finished);
         assert_eq!(budget.examined, 0);
         assert!(paths.is_empty());
-        MUTATION_DIRECTORY_READS.with(|reads| assert!(reads.borrow().is_empty()));
+        assert!(reads.is_empty());
     }
 
     fn semantic_owner_context(root: &Path) -> Arc<AppContext> {

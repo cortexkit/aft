@@ -77,6 +77,104 @@ fn preview(aft: &mut AftProcess, id: &str, patch_text: &str) -> Value {
 }
 
 #[test]
+fn apply_patch_reports_incomplete_diagnostics_with_zero_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "package.json", "{}\n");
+    write_file(dir.path(), "source.ts", "export const value = 1;\n");
+    let mut aft = configured_aft(dir.path());
+    let response = aft.send(
+        &json!({
+            "id": "apply-diagnostics",
+            "command": "apply_patch",
+            "params": {
+                "patch_text": "*** Begin Patch\n*** Update File: source.ts\n@@\n-export const value = 1;\n+export const value = 2;\n*** End Patch",
+                "diagnostics": true,
+                "wait_ms": 0,
+            },
+        })
+        .to_string(),
+    );
+    assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(response["lsp_complete"], false, "{response:#}");
+    assert_eq!(response["lsp_diagnostics"], json!([]));
+    assert_eq!(
+        response["lsp_status"],
+        "diagnostics unknown (no authoritative response within the diagnostics budget)"
+    );
+}
+
+#[test]
+fn apply_patch_rejects_wide_directory_without_listing_it() {
+    use aft_base::write_intent::{register_listener, tests::Listener, WriteIntentListener};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wide = dir.path().join("wide");
+    for index in 0..128 {
+        write_file(&wide, &format!("file-{index}.txt"), "not a patch target\n");
+    }
+    let ctx = aft::context::AppContext::new(
+        Box::new(aft::parser::TreeSitterProvider::new()),
+        aft::config::Config::default(),
+    );
+    let intents = Arc::default();
+    let listener: Arc<dyn WriteIntentListener> = Arc::new(Listener {
+        root: crate::helpers::canonicalize_like_product(&wide),
+        events: Arc::clone(&intents),
+    });
+    register_listener(&listener);
+    let request = aft::protocol::RawRequest {
+        id: "delete-directory".into(),
+        command: "apply_patch".into(),
+        params: json!({"patch_text": format!("*** Begin Patch\n*** Delete File: {}\n*** End Patch", wide.display())}),
+        lsp_hints: None,
+        session_id: None,
+    };
+    let (response, reads) =
+        aft_engine::runtime_drain::capture_mutation_directory_reads_for_test(|| {
+            aft::commands::apply_patch::handle_apply_patch(&request, &ctx)
+        });
+    assert!(!response.success, "{:#}", response.data);
+    assert_eq!(response.data["failures"][0]["error"], "not a regular file");
+    assert!(
+        reads.is_empty(),
+        "patch listed these directories: {reads:?}"
+    );
+    let intents = intents.lock().unwrap();
+    assert!(
+        intents.is_empty(),
+        "patch asked the index to scan: {intents:?}"
+    );
+}
+
+#[test]
+fn apply_patch_returns_fresh_diagnostics_for_each_final_written_file() {
+    let (dir, first, mut aft) =
+        super::edit_test::inline_lsp_diagnostics_fixture("patch-diag", "cfg-patch-diag");
+    let second = write_file(dir.path(), "second.rs", "fn main() {}\n");
+    let patch = "*** Begin Patch\n*** Update File: main.rs\n@@\n-fn main() { let value = 1; println!(\"{}\", value); }\n+fn main() { let answer = 1; println!(\"{}\", answer); }\n*** Update File: second.rs\n@@\n-fn main() {}\n+fn main() { let _answer = 2; }\n*** End Patch";
+    let response = aft.send(
+        &json!({"id": "patch-diag", "command": "apply_patch", "patch_text": patch, "diagnostics": true})
+            .to_string(),
+    );
+    assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(response["lsp_complete"], true, "{response:#}");
+    let items = response["lsp_diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    for path in [first, second] {
+        let canonical = crate::helpers::canonicalize_like_product(&path);
+        let file = canonical.to_string_lossy();
+        assert!(
+            items.iter().any(|item| item["file"] == file.as_ref()
+                && item["severity"] == "error"
+                && item["message"] == "test diagnostic error"),
+            "{response:#}"
+        );
+    }
+}
+
+#[test]
 fn apply_patch_full_multifile_and_single_undo_reverts_all() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
