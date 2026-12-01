@@ -138,6 +138,18 @@ async fn runon_windows_cancel_without_no_start_proof_stays_unknown() {
 }
 
 #[tokio::test]
+async fn runon_windows_process_outcome_contradicts_no_start() {
+    let records: [fn() -> TerminalRecord; 3] = [
+        || TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 0, 0, 0).with_ran(Ran::None),
+        || TerminalRecord::new(id(), Outcome::WindowsExit { code: 0 }, 0, 0, 0).with_ran(Ran::None),
+        || TerminalRecord::new(id(), Outcome::Signal { signal: 15 }, 0, 0, 0).with_ran(Ran::None),
+    ];
+    for record in records {
+        assert_unacknowledged_platform_cancel(Some(record), BgTaskStatus::FateUnknown, false).await;
+    }
+}
+
+#[tokio::test]
 async fn runon_windows_cancel_without_terminal_stays_unknown() {
     assert_unacknowledged_platform_cancel(None, BgTaskStatus::FateUnknown, false).await;
 }
@@ -166,6 +178,31 @@ async fn runon_windows_start_evidence_keeps_contradictory_terminal_unknown() {
         let registry = registry();
         let task_id = start_windows(&registry, dir.path(), daemon.connection.clone());
         let done = terminal(&registry, &task_id).await;
+        assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
+        assert!(done.output_preview.contains(UNKNOWN), "{done:?}");
+        assert!(!done.output_preview.contains(NEVER_STARTED), "{done:?}");
+    }
+}
+
+#[tokio::test]
+async fn runon_windows_ready_original_start_vetoes_attach_no_start() {
+    for start_seq in [0, 1] {
+        let daemon = windows_cancel_daemon(Script::WindowsCancelCompeting { start_seq }).await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry();
+        source_cancel::platform_proof_test_barriers()
+            .lock()
+            .unwrap()
+            .insert(dir.path().into());
+        let task_id = start_windows(&registry, dir.path(), daemon.connection.clone());
+        let done = terminal(&registry, &task_id).await;
+        assert!(
+            !source_cancel::platform_proof_test_barriers()
+                .lock()
+                .unwrap()
+                .contains(dir.path()),
+            "both subscriptions must be ready before either is observed"
+        );
         assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
         assert!(done.output_preview.contains(UNKNOWN), "{done:?}");
         assert!(!done.output_preview.contains(NEVER_STARTED), "{done:?}");
@@ -233,6 +270,7 @@ async fn assert_owner_pause_settles_with_proof(
     let completions = original.drain_completions_for_session(Some("session"));
     assert_eq!(completions.len(), 1, "{completions:?}");
     assert_eq!(completions[0].task_id, task_id);
+    let queued_preview = completions[0].output_preview.clone();
     let notices = original.take_cancelled_call_notices("session");
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains(&task_id));
@@ -247,6 +285,10 @@ async fn assert_owner_pause_settles_with_proof(
     let completions = replayed.drain_completions_for_session(Some("session"));
     assert_eq!(completions.len(), 1, "{completions:?}");
     assert_eq!(completions[0].task_id, task_id);
+    for preview in [&completions[0].output_preview, &queued_preview] {
+        assert!(preview.contains(NEVER_STARTED), "{preview}");
+        assert!(!preview.contains("ran remotely"), "{preview}");
+    }
     assert!(replayed.take_cancelled_call_notices("session").is_empty());
     assert_eq!(exec_cancels(&daemon).len(), 1);
 }
