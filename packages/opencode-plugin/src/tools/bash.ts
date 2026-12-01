@@ -34,6 +34,7 @@ import { trackBgTask } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
 import { normalizeToolArgSchemas } from "../normalize-schemas.js";
+import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import type { PluginContext } from "../types.js";
 import { trackV2BackgroundTask, v2StopEpoch } from "../v2-session-lifecycle.js";
@@ -346,22 +347,25 @@ async function withPermissionLoop(
       for (const ask of groupBashPermissionAsks(asks)) {
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
         const escalation = ask.kind === "escalation";
+        const request = {
+          permission,
+          patterns: escalation ? [escalationAskText(ask)] : (ask.patterns ?? []),
+          always: escalation ? [] : (ask.always ?? []),
+          metadata: escalation
+            ? {
+                command: ask.command ?? "",
+                cwd: ask.cwd ?? "",
+                grant_id: ask.grant_id ?? "",
+                unsandboxed: true,
+              }
+            : ask.reason
+              ? { reason: ask.reason }
+              : {},
+        };
         await runAsk(
-          runtime.ask({
-            permission,
-            patterns: escalation ? [escalationAskText(ask)] : (ask.patterns ?? []),
-            always: escalation ? [] : (ask.always ?? []),
-            metadata: escalation
-              ? {
-                  command: ask.command ?? "",
-                  cwd: ask.cwd ?? "",
-                  grant_id: ask.grant_id ?? "",
-                  unsandboxed: true,
-                }
-              : ask.reason
-                ? { reason: ask.reason }
-                : {},
-          }),
+          runtime.ask(
+            ask.kind === "bash" && ask.unreadable ? tagUnreadableCommand(request) : request,
+          ),
         );
       }
     },
