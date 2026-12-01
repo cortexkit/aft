@@ -140,6 +140,8 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
             return Ok(false);
         }
     }
+    #[cfg(test)]
+    run_before_insert();
     // Each publish attempt gets a fresh unacknowledged window. An uncertain
     // publish result must not shorten protection for a wake the bus accepted.
     tx.execute(
@@ -284,6 +286,23 @@ pub fn count_pending_awaited_notices(conn: &Connection, now_ms: i64) -> rusqlite
         params![AWAITED_NOTICE_PREFIX, now_ms],
         |row| read_usize(row, 0),
     )
+}
+
+/// Runs between `persist`'s capacity reads and its INSERT, so a test can
+/// commit a write from a second connection inside that window.
+#[cfg(test)]
+type BeforeInsertHook = Box<dyn FnOnce()>;
+#[cfg(test)]
+thread_local! {
+    static BEFORE_INSERT: std::cell::RefCell<Option<BeforeInsertHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_before_insert() {
+    let hook = BEFORE_INSERT.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[cfg(test)]
