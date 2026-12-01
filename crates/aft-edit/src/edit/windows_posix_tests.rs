@@ -304,7 +304,9 @@ fn windows_posix_legacy_failure_keeps_original_name_and_bytes() {
     let missing = dir.path().join("missing.txt");
 
     assert_eq!(
-        move_file(&path, &missing).unwrap_err().raw_os_error(),
+        move_file(&path, &missing, "missing replacement")
+            .unwrap_err()
+            .raw_os_error(),
         Some(ERROR_FILE_NOT_FOUND as i32)
     );
 
@@ -615,6 +617,8 @@ fn windows_posix_unsupported_concurrent_reader_observes_whole_files() {
 }
 
 fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usize, usize) {
+    use std::io::Read;
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("source.txt");
     eprintln!(
@@ -637,17 +641,30 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
             let mut reads = 0;
             ready.wait();
             while !stop.load(Ordering::Acquire) {
-                match std::fs::read(&path) {
+                let result =
+                    File::open(&path)
+                        .map_err(|error| ("open", error))
+                        .and_then(|mut file| {
+                            let mut content = Vec::with_capacity(old.len());
+                            file.read_to_end(&mut content)
+                                .map_err(|error| ("read", error))?;
+                            Ok(content)
+                        });
+                match result {
                     Ok(content) => assert!(
                         content == old || content == new,
                         "reader observed partial or torn contents ({} bytes)",
                         content.len()
                     ),
-                    Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+                    Err((stage, error))
+                        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) =>
+                    {
                         missing += 1;
-                        *missing_codes.entry(error.raw_os_error()).or_insert(0usize) += 1;
+                        *missing_codes
+                            .entry((stage, error.raw_os_error()))
+                            .or_insert(0usize) += 1;
                     }
-                    Err(error) => panic!("reader: {error}"),
+                    Err((stage, error)) => panic!("reader {stage}: {error}"),
                 }
                 reads += 1;
             }
@@ -661,13 +678,13 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
             // Early in-place exits do not call the Windows replacement policy.
             // Clear the previous result so they cannot masquerade as a POSIX rename.
             LAST_METHOD.set(None);
-            with_fault(fault, || atomic_write_source(&path, bytes)).unwrap();
-            assert_eq!(
-                LAST_METHOD.get(),
-                Some(method),
-                "{}",
-                LAST_REASON.with(|r| r.borrow().clone())
-            );
+            LAST_REASON.with(|reason| reason.borrow_mut().clear());
+            let result = with_fault(fault, || atomic_write_source(&path, bytes));
+            LAST_REASON.with(|reason| {
+                let reason = reason.borrow();
+                result.unwrap_or_else(|error| panic!("writer: {error}; {reason}"));
+                assert_eq!(LAST_METHOD.get(), Some(method), "{reason}");
+            });
         }
     });
     stop.store(true, Ordering::Release);
@@ -676,7 +693,12 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
         std::panic::resume_unwind(panic);
     }
     let (reads, missing, missing_codes) = read_result.unwrap();
-    eprintln!("concurrent-reader reads={reads} missing_by_os_code={missing_codes:?}");
+    LAST_REASON.with(|reason| {
+        eprintln!(
+            "concurrent-reader reads={reads} missing_by_stage_and_os_code={missing_codes:?} last_writer_reason={}",
+            reason.borrow(),
+        );
+    });
     assert!(reads > missing, "reader never observed a complete file");
     assert_eq!(std::fs::read(&path).unwrap(), new);
     assert_no_temporary(dir.path());

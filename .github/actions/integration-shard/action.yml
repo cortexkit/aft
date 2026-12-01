@@ -58,7 +58,7 @@ runs:
     - uses: ./.github/actions/download-artifact-retry
       if: runner.environment == 'github-hosted'
       with:
-        name: ${{ inputs.platform }}-nextest-archive
+        name: ${{ inputs.platform == 'windows' && runner.arch == 'ARM64' && 'windows-arm64' || inputs.platform }}-nextest-archive
         path: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}
         # A transfer that passes the artifact digest can still leave a truncated
         # zstd frame on this runner; test the archive and download again if so.

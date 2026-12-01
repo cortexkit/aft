@@ -364,11 +364,15 @@ thread_local! {
 }
 
 fn record(method: Method, reason: &str) {
-    crate::slog_debug!("source_replace method={method:?} reason={reason}");
+    record_with_detail(method, reason, format_args!(""));
+}
+
+fn record_with_detail(method: Method, reason: &str, detail: std::fmt::Arguments<'_>) {
+    crate::slog_debug!("source_replace method={method:?} reason={reason}{detail}");
     #[cfg(test)]
     LAST_METHOD.set(Some(method));
     #[cfg(test)]
-    LAST_REASON.with(|last| last.replace(reason.to_owned()));
+    LAST_REASON.with(|last| last.replace(format!("{reason}{detail}")));
     #[cfg(test)]
     if method != Method::PosixRename {
         FALLBACK_COUNTS
@@ -604,25 +608,18 @@ pub(super) fn replace(destination: &Path, replacement: &Path) -> io::Result<bool
         }
     };
     drop(temp);
-    let replaced = move_file(destination, replacement)?;
-    record(
-        if replaced {
-            Method::MoveFile
-        } else {
-            Method::InPlace
-        },
-        &reason,
-    );
-    Ok(replaced)
+    move_file(destination, replacement, &reason)
 }
 
-fn move_file(destination: &Path, replacement: &Path) -> io::Result<bool> {
+fn move_file(destination: &Path, replacement: &Path, reason: &str) -> io::Result<bool> {
     let (destination_w, replacement_w) = (wide(destination), wide(replacement));
     // Unlike ReplaceFileW with a backup, a same-volume replacement rename does
     // not move the destination away first. Do not enable cross-volume copy/delete.
     // MoveFileExW can refuse even delete-sharing readers, so give short-lived
     // reader handles a bounded opportunity to close before writing in place.
-    for attempt in 0..64 {
+    let mut retries = 0;
+    let mut last_errno = None;
+    let (result, outcome) = loop {
         // SAFETY: both paths are NUL-terminated and outlive the call.
         if unsafe {
             MoveFileExW(
@@ -632,17 +629,18 @@ fn move_file(destination: &Path, replacement: &Path) -> io::Result<bool> {
             )
         } != 0
         {
-            return Ok(true);
+            break (Ok(true), "replaced");
         }
         let error = io::Error::last_os_error();
+        last_errno = error.raw_os_error();
         if matches!(
-            error.raw_os_error().map(|code| code as u32),
+            last_errno.map(|code| code as u32),
             Some(ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER | ERROR_INVALID_FUNCTION)
         ) {
-            return Ok(false);
+            break (Ok(false), "unsupported");
         }
         if !matches!(
-            error.raw_os_error().map(|code| code as u32),
+            last_errno.map(|code| code as u32),
             Some(
                 ERROR_ACCESS_DENIED
                     | ERROR_SHARING_VIOLATION
@@ -650,13 +648,36 @@ fn move_file(destination: &Path, replacement: &Path) -> io::Result<bool> {
                     | ERROR_USER_MAPPED_FILE
             )
         ) {
-            return Err(error);
+            break (Err(error), "failed");
         }
-        if attempt < 63 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        if retries == 63 {
+            break (Ok(false), "retries_exhausted");
         }
+        retries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    match result {
+        Ok(replaced) => {
+            let method = if replaced {
+                Method::MoveFile
+            } else {
+                Method::InPlace
+            };
+            record_with_detail(
+                method,
+                reason,
+                format_args!(
+                    "; MoveFileExW outcome={outcome} last_errno={last_errno:?} retries={retries}"
+                ),
+            );
+        }
+        // A failed replacement used no method, so it is logged but not recorded.
+        Err(_) => crate::slog_debug!(
+            "source_replace failed reason={reason}; MoveFileExW outcome={outcome} \
+             last_errno={last_errno:?} retries={retries}"
+        ),
     }
-    Ok(false)
+    result
 }
 
 #[cfg(test)]
