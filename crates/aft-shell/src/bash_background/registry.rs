@@ -3096,9 +3096,9 @@ impl BgTaskRegistry {
         Ok(())
     }
 
-    /// Reads, updates and rewrites the task's JSON metadata for a caller
-    /// holding `task.state`; the aft.db write is deferred like
-    /// [`Self::persist_task_locked`]'s.
+    /// Updates task JSON under `task.state`, deferring SQLite as in [`Self::persist_task_locked`].
+    /// The scope index relies on the scope being fixed at spawn or replay.
+    /// A scope rewrite must also reindex the task.
     fn update_task_metadata_locked<F>(
         &self,
         task: &BgTask,
