@@ -40,6 +40,7 @@ use user_config::configured_connection_file_from;
 use user_config::{connection_file_from_config_doc, read_user_config_doc};
 
 mod api_rules;
+mod bypass_audit;
 mod captured_dispatch;
 mod enable_gate;
 mod environment_admin;
@@ -68,6 +69,7 @@ mod worker_reads;
 mod workflow_approval;
 
 use api_rules::{api_rule_matches_path, api_tuple, is_api_tuple};
+use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label_bypass_audit};
 use captured_dispatch::run_captured_protected;
 #[cfg(test)]
 use captured_dispatch::{captured_plan, captured_rung_refusal};
@@ -7286,58 +7288,6 @@ fn render_scalar(value: &Value) -> Result<String, RouteOutcome> {
     }
 }
 
-fn append_bypass_audit(
-    paths: &StatePaths,
-    tuple: &str,
-    repository: Option<&str>,
-    now: u64,
-) -> io::Result<()> {
-    append_bypass_audit_record(
-        paths,
-        &json!({
-            "as_of_unix_secs": now,
-            "tuple": tuple,
-            "repository": repository,
-        }),
-    )
-}
-
-/// The operator label row's audit line: the common bypass fields plus the
-/// issue or pull request number and the labels added and removed, so
-/// `gh --status` shows what the operator changed and not just that a bypass
-/// happened.
-fn append_label_bypass_audit(
-    paths: &StatePaths,
-    tuple: &str,
-    repository: Option<&str>,
-    edit: &OperatorLabelEdit,
-    now: u64,
-) -> io::Result<()> {
-    let mut record = json!({
-        "as_of_unix_secs": now,
-        "tuple": tuple,
-        "repository": repository,
-        "labels_added": edit.labels_added,
-        "labels_removed": edit.labels_removed,
-    });
-    record[edit.target.audit_number_field()] = json!(edit.number);
-    append_bypass_audit_record(paths, &record)
-}
-
-fn append_bypass_audit_record(paths: &StatePaths, record: &Value) -> io::Result<()> {
-    crate::private_storage::open_root(&paths.root)?;
-    let mut record = serde_json::to_vec(record).map_err(io::Error::other)?;
-    record.push(b'\n');
-    let mut file = crate::private_storage::options()
-        .create(true)
-        .append(true)
-        .open(&paths.bypass_audit)?;
-    file.write_all(&record)?;
-    // An operator bypass is allowed only after the audit record is durable enough
-    // to survive a process replacement. If this returns an error we do not exec.
-    aft_store::sync::sync_data(&file, &paths.bypass_audit)
-}
-
 #[derive(Serialize)]
 struct SelfReport {
     shim_version: &'static str,
@@ -8375,21 +8325,31 @@ pub(crate) mod tests {
         for timestamp in 0..25 {
             append_bypass_audit(&paths, "issue close", Some("owner/repo"), timestamp).unwrap();
         }
+        let (records, error) = read_bypass_audit(&paths);
+        assert!(error.is_none());
+        let records = records.unwrap();
         let report: Value =
             serde_json::from_str(&render_self_report(&paths, false).unwrap()).unwrap();
         assert_eq!(report["bypass_audit_count"], 25);
-        assert_eq!(
-            report["bypass_audit_recent"],
-            json!((15..25)
-                .map(|timestamp| json!({
-                    "as_of_unix_secs": timestamp,
-                    "tuple": "issue close",
-                    "repository": "owner/repo",
-                }))
-                .collect::<Vec<_>>())
-        );
+        assert_eq!(report["bypass_audit_recent"], json!(records[15..]));
         assert!(report.get("bypass_audit").is_none());
         assert!(report["bypass_audit_error"].is_null());
+    }
+
+    fn write_legacy_bypass_audit(paths: &StatePaths, records: &[Value]) {
+        let mut file = fs::File::create(&paths.bypass_audit).unwrap();
+        for record in records {
+            writeln!(file, "{record}").unwrap();
+        }
+    }
+
+    pub(super) fn audit_action_fields(record: &Value) -> Value {
+        let mut record = record.clone();
+        let fields = record.as_object_mut().unwrap();
+        for key in ["cwd", "parent_pid", "parent_exe"] {
+            fields.remove(key);
+        }
+        record
     }
 
     #[test]
@@ -8408,9 +8368,7 @@ pub(crate) mod tests {
                 })
             })
             .collect::<Vec<_>>();
-        for record in &records {
-            append_bypass_audit_record(&paths, record).unwrap();
-        }
+        write_legacy_bypass_audit(&paths, &records);
         let full_audit = status_audit_requested(&os_args(&["--status", "--audit"]));
         let report: Value =
             serde_json::from_str(&render_self_report(&paths, full_audit).unwrap()).unwrap();
@@ -8429,9 +8387,7 @@ pub(crate) mod tests {
             json!({"as_of_unix_secs": 100, "tuple": "issue edit", "repository": "owner/repo",
                 "issue_number": 42, "labels_added": ["ready"], "labels_removed": ["blocked"]}),
         ];
-        for record in &records {
-            append_bypass_audit_record(&paths, record).unwrap();
-        }
+        write_legacy_bypass_audit(&paths, &records);
         let report: Value =
             serde_json::from_str(&render_self_report(&paths, false).unwrap()).unwrap();
         assert_eq!(report["bypass_audit_count"], 2);
@@ -8968,8 +8924,21 @@ pub(crate) mod tests {
                     assert!(error.is_none());
                     let records = records.unwrap();
                     assert_eq!(records.len(), if force { 2 } else { 1 });
-                    assert_eq!(records.last().unwrap()["tuple"], "run cancel");
-                    assert_eq!(records.last().unwrap()["repository"], "cortexkit/aft");
+                    let record = records.last().unwrap();
+                    assert_eq!(record["tuple"], "run cancel");
+                    assert_eq!(record["repository"], "cortexkit/aft");
+                    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+                    assert_eq!(record["cwd"], cwd.to_string_lossy().as_ref());
+                    #[cfg(target_os = "linux")]
+                    {
+                        let pid = unsafe { libc::getppid() };
+                        let image = fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+                        assert_eq!(record["parent_pid"], pid);
+                        assert_eq!(
+                            record["parent_exe"],
+                            image.file_name().unwrap().to_string_lossy().as_ref()
+                        );
+                    }
                     73
                 },
             );
@@ -12310,16 +12279,18 @@ pub(crate) mod tests {
                 );
                 let (records, error) = read_bypass_audit(&paths);
                 assert!(error.is_none(), "{error:?}");
+                let records = records.expect("audit records");
+                assert_eq!(records.len(), 1);
                 assert_eq!(
-                    records.expect("audit records"),
-                    vec![json!({
+                    audit_action_fields(&records[0]),
+                    json!({
                         "as_of_unix_secs": TEST_NOW,
                         "tuple": "issue edit",
                         "repository": "cortexkit/aft",
                         "issue_number": 42,
                         "labels_added": ["triaged", "p1"],
                         "labels_removed": ["needs-triage"],
-                    })]
+                    })
                 );
                 assert_eq!(delegated_args, args, "upstream gh gets the argv unchanged");
                 delegated.set(delegated.get() + 1);
@@ -12707,16 +12678,18 @@ INHERITED FLAGS
             // Stand-in for upstream gh: the audit line must already be on disk.
             let (records, error) = read_bypass_audit(&paths);
             assert!(error.is_none(), "{error:?}");
+            let records = records.expect("audit records before upstream gh runs");
+            assert_eq!(records.len(), 1);
             assert_eq!(
-                records.expect("audit records before upstream gh runs"),
-                vec![json!({
+                audit_action_fields(&records[0]),
+                json!({
                     "as_of_unix_secs": TEST_NOW,
                     "tuple": "pr edit",
                     "repository": "cortexkit/aft",
                     "pr_number": 9,
                     "labels_added": ["trivial"],
                     "labels_removed": ["needs-design"],
-                })]
+                })
             );
             delegated.set(delegated.get() + 1);
             73
@@ -12929,15 +12902,17 @@ INHERITED FLAGS
             // Stand-in for upstream gh: the audit line must already be on disk.
             let (records, error) = read_bypass_audit(&paths);
             assert!(error.is_none(), "{error:?}");
+            let records = records.expect("audit records before upstream gh runs");
+            assert_eq!(records.len(), 1);
             assert_eq!(
-                records.expect("audit records before upstream gh runs"),
-                vec![json!({
+                audit_action_fields(&records[0]),
+                json!({
                     "as_of_unix_secs": TEST_NOW,
                     "tuple": "label create",
                     "repository": "cortexkit/aft",
                     "label": "design-approved",
                     "color": "0E8A16",
-                })]
+                })
             );
             delegated.set(delegated.get() + 1);
             73
@@ -14155,13 +14130,15 @@ INHERITED FLAGS
         assert_eq!(delegated.get(), 1);
         let (records, error) = read_bypass_audit(&paths);
         assert!(error.is_none());
+        let records = records.expect("operator bypass audit records");
+        assert_eq!(records.len(), 1);
         assert_eq!(
-            records.expect("operator bypass audit records"),
-            vec![json!({
+            audit_action_fields(&records[0]),
+            json!({
                 "as_of_unix_secs": TEST_NOW,
                 "tuple": "repo create",
                 "repository": "cortexkit/common-auth",
-            })]
+            })
         );
     }
 

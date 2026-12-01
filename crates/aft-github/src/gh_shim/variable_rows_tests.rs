@@ -96,8 +96,8 @@ impl Fixture {
         let audit = audit.unwrap();
         let record = audit.last().unwrap();
         assert_eq!(
-            record,
-            &json!({
+            crate::gh_shim::tests::audit_action_fields(record),
+            json!({
                 "as_of_unix_secs": record["as_of_unix_secs"], "tuple": "variable set",
                 "repository": repo, "environment": environment, "variable_name": "REQUIRES_CORE",
             })
