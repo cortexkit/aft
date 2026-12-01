@@ -3175,8 +3175,8 @@ fn subc_bridge_management_surface_is_passive_closed_and_first_party() {
 fn subc_bridge_health_check_returns_root_status_report() {
     run_subc_bridge_test_inner(
         "subc_bridge_health_check_returns_root_status_report",
-        // Exceeds the driver's 30 s wait for an Ok health report, so a report
-        // that never turns Ok fails with its detail instead of the watchdog.
+        // Let the driver's 30 s health poll fail with its last reply before
+        // the watchdog fires.
         Duration::from_secs(60),
         Vec::new,
         drive_health_check_daemon,
@@ -13243,23 +13243,13 @@ async fn drive_health_check_daemon(input: FakeDaemonInput) {
     send_route_bind(&mut stream, 1, 10, &root1).await;
     expect_route_bind_ack(&mut stream, 10).await;
 
-    // Bind acknowledgement follows configure commit, not health publication.
-    // Wait for the actor to release its configure work, then acknowledge an
-    // actual post-bind cache refresh instead of polling a throttled snapshot.
-    //
-    // Even after that barrier, a loaded runner can report Degraded for a
-    // moment: the rollup marks a root busy when one of its state locks is held
-    // while the census reads it, and the health reply itself marks the report
-    // Degraded when the executor scheduler lock is held at that instant. Both
-    // clear on their own, and the test worker only republishes the rollup on
-    // request, so each attempt requests a fresh rollup before asking again.
-    // Any other Degraded cause persists across attempts and still fails here,
-    // with the last report's detail in the message.
+    // Request a fresh rollup after the actor goes idle. Overall health can be
+    // Ok even when lock contention prevents a complete snapshot of the root.
     let root_id = ProjectRootId::from_path(&root1).expect("bound root identity");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut corr = 20;
-    let report = loop {
-        tokio::time::timeout(Duration::from_secs(5), async {
+    let mut last_report = None;
+    let report = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut corr = 20;
+        loop {
             while !executor.actor_is_idle(&root_id) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -13267,17 +13257,27 @@ async fn drive_health_check_daemon(input: FakeDaemonInput) {
                 .request_refresh()
                 .await
                 .expect("rollup published");
-        })
-        .await
-        .expect("post-bind health publication barrier");
-        send_control_request(&mut stream, corr, ModuleControlRequest::HealthCheck {}).await;
-        let report = expect_health_check_report(&mut stream, corr).await;
-        if report.status == subc_protocol::session::HealthStatus::Ok || Instant::now() >= deadline {
-            break report;
+            send_control_request(&mut stream, corr, ModuleControlRequest::HealthCheck {}).await;
+            let report = expect_health_check_report(&mut stream, corr).await;
+            let root_state = report
+                .metrics
+                .as_ref()
+                .and_then(|metrics| metrics.pointer("/roots/0/state"))
+                .and_then(Value::as_str);
+            if report.status == subc_protocol::session::HealthStatus::Ok
+                && root_state == Some("ready")
+            {
+                break report;
+            }
+            last_report = Some(report);
+            corr += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        corr += 1;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("no Ok health.check with a ready root in 30 s; last reply: {last_report:?}")
+    });
     let metrics = report.metrics.clone().expect("health check metrics");
     let work = metrics.get("views_work").expect("production work counters");
     assert_eq!(work["pid"], std::process::id());

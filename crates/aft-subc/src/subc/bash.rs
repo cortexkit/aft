@@ -11,7 +11,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) struct BashWaitCancel {
     pub(super) keepalive: Option<crate::tool_progress::Progress>,
-    pub(super) speech_seed: Option<crate::gh_shim_speech::service::LaunchSeed>,
+    pub(super) speech_seed: Option<super::speech_startup::Launch>,
     pub(super) run_scope: Option<Arc<super::run_scope::RunScope>>,
     pub(super) scope: Option<subc_protocol::scope::ScopeStamp>,
     pub(super) late_results: bool,
@@ -2937,7 +2937,7 @@ pub(super) fn submit_deferred_bash(
                                                                 &remote_source,
                                                             ),
                                                          || {
-                                                              crate::bash_background::registry::with_scope_spawn(task_scope.clone(), || crate::gh_shim_speech::service::with_launch(speech_seed.clone(),&ctx.storage_dir(),|| {
+                                                              crate::bash_background::registry::with_scope_spawn(task_scope.clone(), || super::speech_startup::with_launch(speech_seed.clone(),&ctx.storage_dir(),Some(startup_deadline),|| {
                                                                   let run_dispatch = || {
                                                                       crate::bash_rewrite::with_rewrites_off(run_scoped, || {
                                                                            crate::bash_background::with_call_requester(task_requester, || {

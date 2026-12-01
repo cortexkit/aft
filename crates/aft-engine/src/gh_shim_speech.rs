@@ -23,6 +23,25 @@ pub mod service {
         )
     }
 
+    #[doc(hidden)]
+    pub fn start_opened(
+        startup: &mut OpenedStartup,
+        relay: &Arc<crate::gh_shim_relay::GhRelay>,
+        describe: Describe,
+        generation: String,
+        describe_supported: bool,
+        notice: EndNotice,
+    ) -> Option<Arc<Service>> {
+        startup.publish(
+            relay,
+            describe,
+            generation,
+            describe_supported,
+            crate::gh_shim_ticket::decode_cold_task,
+            notice,
+        )
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn record_service(root: &Path) -> Arc<Service> {
         record_service_with_task_decoder(root, crate::gh_shim_ticket::decode_cold_task)

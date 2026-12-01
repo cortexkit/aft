@@ -92,6 +92,7 @@ async fn scope_watch_end_kills_only_after_confirmation_and_live_rebind_kills_not
         "watch-speech-generation".into(),
         true,
     );
+    let speech = crate::subc::speech_startup::Readiness::from_started_service_for_test(speech);
     let (_handle, mut ended, worker) = start_for_speech(control.clone(), executor, runs, speech);
     turns().await;
     let scope = stamp(0);
@@ -231,6 +232,178 @@ async fn scope_watch_end_kills_only_after_confirmation_and_live_rebind_kills_not
         0
     )
     .is_err());
+    worker.abort();
+    let _ = worker.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_speech_end_failure_recovers_durable_grant_and_held_call_cleanup_after_ready() {
+    use crate::bash_background::BgTaskStatus;
+    use crate::db::{access_grants as grants, call_ledger as ledger};
+    use crate::subc::speech_startup;
+
+    struct RejectEnd(Arc<StdMutex<crate::db::TrackedConnection>>);
+    impl Drop for RejectEnd {
+        fn drop(&mut self) {
+            let _ = self
+                .0
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER IF EXISTS reject_startup_end");
+        }
+    }
+
+    let (dir, root) = test_support::test_root("startup-speech-end-cleanup");
+    let ctx = test_support::test_ctx();
+    ctx.update_config(|config| {
+        config.project_root = Some(root.as_path().into());
+        config.storage_dir = Some(dir.path().into());
+    });
+    let db = Arc::new(StdMutex::new(
+        crate::db::open(&dir.path().join("aft.db")).unwrap(),
+    ));
+    ctx.set_db(db.clone());
+    let executor = Arc::new(Executor::new());
+    assert!(executor.register_actor(root.clone(), ctx.clone()));
+    let (control, pending, mut frames) = control(&["scope.describe", "scope.watch"]);
+    let (startup, speech) = speech_startup::readiness(&control);
+    let runs = Arc::new(run_scope::RunScopes::new(control.clone()));
+    let (describes, mut ended, worker) =
+        start_for_speech(control.clone(), executor, runs, speech.clone());
+    let relay = crate::gh_shim_relay::GhRelay::new(dir.path().join("unused-connection.json"));
+    let (release_open, blocked_open) = std::sync::mpsc::channel::<()>();
+    let _startup_worker = startup
+        .start(
+            dir.path(),
+            &relay,
+            &control,
+            describes.speech_end_notice(),
+            Some(Box::new(move || {
+                let _ = blocked_open.recv();
+            })),
+        )
+        .unwrap();
+
+    let scope = stamp(9901);
+    let task = spawn_scoped(&ctx, &root, &scope, "sleep 30");
+    let watch = request(&mut frames, "scope.watch").await;
+    assert_eq!(snapshot(&pending, &watch), 1);
+    turns().await;
+    let scope_key = grants::ScopeKey::from_stamp(&scope);
+    let ledger_key = ledger::Key {
+        carrier: "direct".into(),
+        call_key: "startup-held".into(),
+    };
+    {
+        let conn = db.lock().unwrap();
+        grants::register_scope(&conn, &scope_key, None, &crate::config::Config::default()).unwrap();
+        grants::insert(
+            &conn,
+            &scope_key,
+            &crate::access_policy::AccessGrant {
+                path: root.as_path().join("grant"),
+                kind: crate::access_policy::GrantKind::File,
+                operation: crate::access_policy::AccessOperation::Read,
+            },
+        )
+        .unwrap();
+        ledger::admit(
+            &conn,
+            &ledger_key,
+            "digest",
+            Some(&ledger::ScopeIdentity {
+                owner: "direct".into(),
+                scope_ref: scope.scope_ref.clone(),
+                scope_epoch: scope.scope_epoch,
+            }),
+            ledger::State::Prepared,
+        )
+        .unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_startup_end BEFORE INSERT ON gh_speech_scope_ends BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;").unwrap();
+    }
+    let fault = RejectEnd(db.clone());
+    assert!(ctx
+        .bash_background()
+        .with_live_scope(&scope, || ())
+        .is_some());
+    push(&pending, &watch, &scope, ScopeWatchEvent::Ended);
+    let query = request(&mut frames, "scope.describe").await;
+    response(
+        &pending,
+        &query,
+        answer(
+            &scope,
+            subc_protocol::scope::ScopeStatus::Ended,
+            scope.scope_epoch,
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // The current-thread monitor fences the scope and queues its confirmed
+        // end in the same turn. Keep the open blocked until the fence is visible.
+        while ctx
+            .bash_background()
+            .with_live_scope(&scope, || ())
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("monitor did not fence the exact scope end while Starting");
+    drop(release_open);
+    let service = tokio::time::timeout(Duration::from_secs(10), speech.service())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let task = ctx
+                .bash_background()
+                .status(
+                    &task,
+                    "watch-session",
+                    Some(root.as_path()),
+                    Some(&ctx.storage_dir()),
+                    0,
+                )
+                .unwrap()
+                .info;
+            if task.status == BgTaskStatus::Killed {
+                assert_eq!(task.status_reason.as_deref(), Some("scope_revoked"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the failed startup write must still kill the shell");
+    assert!(!service.store.scope_ended(&scope).unwrap());
+    assert!(ended.try_recv().is_err());
+    {
+        let conn = db.lock().unwrap();
+        assert_eq!(grants::list(&conn, &scope_key).unwrap().len(), 1);
+        assert_eq!(
+            ledger::get(&conn, &ledger_key).unwrap().unwrap().state,
+            ledger::State::Prepared
+        );
+    }
+
+    drop(fault);
+    let notice = tokio::time::timeout(Duration::from_secs(10), ended.recv())
+        .await
+        .expect("no durable scope cleanup after storage recovered")
+        .unwrap();
+    assert_eq!(notice.stamp, scope);
+    assert!(service.store.scope_ended(&scope).unwrap());
+    {
+        let conn = db.lock().unwrap();
+        assert!(grants::list(&conn, &scope_key).unwrap().is_empty());
+        assert_eq!(
+            ledger::get(&conn, &ledger_key).unwrap().unwrap().state,
+            ledger::State::Settled
+        );
+    }
     worker.abort();
     let _ = worker.await;
 }
@@ -484,7 +657,11 @@ async fn scope_watch_handoff_case(evict_completed: bool) {
             executor.clone(),
             poll_interval(),
             move || work_scopes(watched_executor.clone(), watched_runs.clone()),
-            Some(service.clone()),
+            Some(
+                crate::subc::speech_startup::Readiness::from_started_service_for_test(
+                    service.clone(),
+                ),
+            ),
             Some(runs),
             Some(TestGrantSweep { control, start }),
             None,

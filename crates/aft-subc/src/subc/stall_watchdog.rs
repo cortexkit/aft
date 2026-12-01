@@ -282,6 +282,7 @@ fn write_stderr_line(line: &str) {
 pub(super) struct FrameLoopTestHooks {
     pub(super) metrics: Arc<DispatchPathMetrics>,
     pub(super) config: Option<StallWatchdogConfig>,
+    pub(super) before_speech_open: Option<Box<dyn FnOnce() + Send>>,
     pub(super) before_frame: Arc<dyn Fn() + Send + Sync>,
     pub(super) before_turn_work: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) writer_setup: Option<Arc<dyn Fn(super::WriterSender) + Send + Sync>>,
@@ -1265,6 +1266,14 @@ mod tests {
             before_frame: Arc<dyn Fn() + Send + Sync>,
             before_turn_work: Option<Arc<dyn Fn() + Send + Sync>>,
         ) -> Self {
+            Self::start_with_hooks(before_frame, before_turn_work, None).await
+        }
+
+        async fn start_with_hooks(
+            before_frame: Arc<dyn Fn() + Send + Sync>,
+            before_turn_work: Option<Arc<dyn Fn() + Send + Sync>>,
+            before_speech_open: Option<Box<dyn FnOnce() + Send>>,
+        ) -> Self {
             use super::super::*;
             let storage = tempfile::tempdir().unwrap();
             let path = storage.path().to_path_buf();
@@ -1289,6 +1298,7 @@ mod tests {
             let hooks = FrameLoopTestHooks {
                 metrics: Arc::clone(&metrics),
                 config: Some(config),
+                before_speech_open,
                 before_frame,
                 before_turn_work,
                 writer_setup: None,
@@ -1763,6 +1773,30 @@ mod tests {
             duration_ms >= (TEST_THRESHOLD * 2).as_millis(),
             "must honor the exit bound: {line}"
         );
+    }
+
+    #[tokio::test]
+    async fn first_pong_arrives_while_speech_database_open_is_blocked() {
+        let (entered, wait_for_open) = tokio::sync::oneshot::channel();
+        let (release_open, blocked_open) = mpsc::channel::<()>();
+        let mut fixture = FrameLoopFixture::start_with_hooks(
+            Arc::new(|| {}),
+            None,
+            Some(Box::new(move || {
+                entered.send(()).unwrap();
+                let _ = blocked_open.recv();
+            })),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(30), wait_for_open)
+            .await
+            .expect("speech startup reached the database open")
+            .unwrap();
+
+        fixture.ping(1).await;
+
+        drop(release_open);
+        fixture.finish();
     }
 
     #[tokio::test]

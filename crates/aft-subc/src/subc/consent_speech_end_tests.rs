@@ -241,7 +241,7 @@ async fn audit_failed_speech_end_write_fences_received_approval_before_actor_adm
         end_control.control.clone(),
         f.executor.clone(),
         end_control.runs.clone(),
-        service.clone(),
+        crate::subc::speech_startup::Readiness::from_started_service_for_test(service.clone()),
     );
     describes.goodbye(stamp.clone());
     let request = end_control.next().await;

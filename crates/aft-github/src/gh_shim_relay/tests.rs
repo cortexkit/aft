@@ -57,6 +57,34 @@ fn fabricated_ticket_with_a_typed_head_session_is_refused_before_any_call() {
     assert!(transport.calls().is_empty());
 }
 
+#[test]
+fn cold_speech_requests_can_retry_while_the_speech_service_starts() {
+    let transport = FakeTransport::scoped();
+    let ticket = "0123456789abcdef0123456789abcdef";
+    let storage = tempfile::tempdir().unwrap();
+    let path = storage.path().join("aft.db");
+    drop(crate::db::open(&path).unwrap());
+    let routes = RouteScopes {
+        speech_starting: true,
+        speech_startup_store: Some(path),
+        ..Default::default()
+    };
+    for (op, params) in [
+        (BOT_REQUEST_OPERATION, bot_params(ticket, "cold-write")),
+        (
+            BINDINGS_READ_OPERATION,
+            json!({"ticket": ticket, "purpose": "speech"}),
+        ),
+    ] {
+        let (reply, _) = run_with_scopes(&transport, op, params.clone(), &routes);
+        assert_eq!(reply.data["refusal_code"], "task_gh_authority_unavailable");
+        assert_eq!(reply.data["reason"], "serving_lock_unavailable");
+        let (reply, _) = run(&transport, op, params);
+        assert_eq!(reply.data["refusal_code"], "ticket_unknown");
+    }
+    assert!(transport.calls().is_empty());
+}
+
 /// The ticket alone chooses the session: a typed session in the body is
 /// ignored even when the ticket is real.
 #[test]

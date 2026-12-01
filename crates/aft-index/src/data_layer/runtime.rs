@@ -4060,21 +4060,19 @@ pub(crate) mod tests {
             .unwrap()
             .registration_for_test();
         timer.stop();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Arc::strong_count(&timer) > 1 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            Arc::strong_count(&timer),
-            1,
-            "the callback retained its owner"
-        );
         assert!(!crate::shared_timer::Timer::registered_for_test(
             registration
         ));
-        // Changes after the stop register no deadline.
         timer.changed();
-        assert_eq!(Arc::strong_count(&timer), 1);
+        assert!(timer.timer.lock().unwrap().is_none());
+
+        // The original callback may already be dispatched and upgrade its
+        // weak reference before checking whether the timer has stopped.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Arc::strong_count(&timer) != 1 {
+            assert!(Instant::now() < deadline, "the callback retained its owner");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(fired.load(Ordering::SeqCst), 0);
     }
 }

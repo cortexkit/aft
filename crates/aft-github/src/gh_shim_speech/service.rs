@@ -29,7 +29,8 @@ pub type Describe = Arc<
         > + Send
         + Sync,
 >;
-type EndNotice = Arc<dyn Fn(ScopeStamp) + Send + Sync>;
+#[doc(hidden)]
+pub type EndNotice = Arc<dyn Fn(ScopeStamp) + Send + Sync>;
 
 pub(crate) fn binding_refusal(code: Code, reason: &str, detail: impl Into<String>) -> Refusal {
     let detail = detail.into();
@@ -134,6 +135,16 @@ pub fn register_coauthor_scope(enter: CoauthorScope) {
 
 #[doc(hidden)]
 pub fn with_launch<T>(seed: Option<LaunchSeed>, storage: &Path, run: impl FnOnce() -> T) -> T {
+    let service = seed.as_ref().and_then(|_| lookup(storage));
+    with_launch_service(seed, service, run)
+}
+
+#[doc(hidden)]
+pub fn with_launch_service<T>(
+    seed: Option<LaunchSeed>,
+    service: Option<Arc<Service>>,
+    run: impl FnOnce() -> T,
+) -> T {
     let agent = seed
         .as_ref()
         .and_then(|seed| seed.coauthor_agent.as_deref());
@@ -144,8 +155,9 @@ pub fn with_launch<T>(seed: Option<LaunchSeed>, storage: &Path, run: impl FnOnce
             LAUNCH.with(|slot| *slot.borrow_mut() = self.0.take());
         }
     }
-    let context =
-        seed.and_then(|seed| lookup(storage).map(|service| LaunchContext { seed, service }));
+    let context = seed
+        .zip(service)
+        .map(|(seed, service)| LaunchContext { seed, service });
     let _restore = Restore(LAUNCH.with(|slot| slot.replace(context)));
     run()
 }
@@ -189,9 +201,19 @@ pub struct Service {
     notified: Mutex<HashSet<ScopeKey>>,
 }
 
-static SERVICES: OnceLock<Mutex<HashMap<PathBuf, Arc<Service>>>> = OnceLock::new();
-#[cfg(feature = "test-support")]
+mod startup;
 #[doc(hidden)]
+pub use startup::{OpenedStartup, StartupOwner};
+
+#[derive(Default)]
+struct Registry {
+    services: HashMap<PathBuf, Arc<Service>>,
+    starts: HashMap<PathBuf, std::sync::Weak<StartupOwner>>,
+}
+
+static SERVICES: OnceLock<Mutex<Registry>> = OnceLock::new();
+// The daemon connection holds this guard in production to retire its own
+// service on teardown, so the export must not depend on `test-support`.
 pub use lifecycle::RuntimeGuard;
 mod lifecycle;
 mod revocation;
@@ -238,6 +260,7 @@ pub(crate) fn lookup(root: &Path) -> Option<Arc<Service>> {
         .get()?
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+        .services
         .get(&key(root))
         .cloned()
 }
@@ -263,7 +286,43 @@ pub fn start_with_task_decoder(
     decoder: Option<ColdTaskDecoder>,
 ) -> Arc<Service> {
     let root = key(root);
-    let schema = crate::db::open(&root.join("aft.db"));
+    let mut schema = startup::open_schema(&root);
+    register_managed(
+        &root,
+        &mut schema,
+        Runtime::new(relay, describe, generation, describe_supported),
+        decoder,
+        None,
+        None,
+    )
+    .expect("startup without a connection owner is not fenced")
+}
+
+impl Runtime {
+    fn new(
+        relay: &Arc<GhRelay>,
+        describe: Describe,
+        generation: String,
+        describe_supported: bool,
+    ) -> Self {
+        Self {
+            handle: tokio::runtime::Handle::current(),
+            relay: Arc::downgrade(relay),
+            describe,
+            generation,
+            describe_supported,
+        }
+    }
+}
+
+fn register_managed(
+    root: &Path,
+    schema: &mut Option<crate::db::TrackedConnection>,
+    runtime: Runtime,
+    decoder: Option<ColdTaskDecoder>,
+    notice: Option<EndNotice>,
+    owner: Option<&Arc<StartupOwner>>,
+) -> Option<Arc<Service>> {
     let mut services = SERVICES
         .get_or_init(Default::default)
         .lock()
@@ -271,7 +330,8 @@ pub fn start_with_task_decoder(
     // A live or retired runtime is never reconfigured into its successor.
     // Keeping separate service identities fences late callbacks from the old run.
     let service = services
-        .get(&root)
+        .services
+        .get(root)
         .filter(|service| {
             !service
                 .lifecycle
@@ -280,13 +340,19 @@ pub fn start_with_task_decoder(
                 .managed
         })
         .cloned()
-        .unwrap_or_else(|| new_service(root.clone()));
+        .unwrap_or_else(|| new_service(root.to_path_buf()));
+    if let Some(owner) = owner {
+        owner.publish(&mut services, root, &service)?;
+    } else {
+        services
+            .services
+            .insert(root.to_path_buf(), service.clone());
+    }
     if let Some(decoder) = decoder {
         let _ = service.cold_task_decoder.set(decoder);
     }
-    match schema {
-        Ok(conn) => service.store.keep_schema_connection(conn),
-        Err(error) => log::warn!("speech authority initialization unavailable: {error}"),
+    if let Some(conn) = schema.take() {
+        service.store.keep_schema_connection(conn);
     }
     {
         let mut state = service
@@ -296,17 +362,10 @@ pub fn start_with_task_decoder(
         state.managed = true;
         state.accepting = true;
     }
-    services.insert(root.clone(), service.clone());
     *service
         .runtime
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(Runtime {
-        handle: tokio::runtime::Handle::current(),
-        relay: Arc::downgrade(relay),
-        describe,
-        generation,
-        describe_supported,
-    });
+        .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
     service
         .cache
         .lock()
@@ -322,9 +381,12 @@ pub fn start_with_task_decoder(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
+    if let Some(notice) = notice {
+        service.set_end_notice(notice);
+    }
     service.try_serve();
-    super::start_view::queue_sweep(&root);
-    service
+    super::start_view::queue_sweep(root);
+    Some(service)
 }
 
 impl Service {
@@ -466,26 +528,7 @@ impl Service {
             .insert(key.clone());
         let result = self.store.record_end(&proof);
         if result.is_ok() {
-            self.pending_scopes
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&key);
-            self.committed_scope_ends.send_replace(());
-            if self
-                .notified
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(key.clone())
-            {
-                if let Some(notice) = self
-                    .on_end
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone()
-                {
-                    notice(scope.clone());
-                }
-            }
+            self.complete_persisted_end(scope, &key);
         } else {
             let service = Arc::clone(self);
             let scope = scope.clone();
@@ -495,27 +538,7 @@ impl Service {
                 loop {
                     std::thread::sleep(delay);
                     if service.store.record_end(&proof).is_ok() {
-                        service
-                            .pending_scopes
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .remove(&key);
-                        service.committed_scope_ends.send_replace(());
-                        if service
-                            .notified
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .insert(key.clone())
-                        {
-                            if let Some(notice) = service
-                                .on_end
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .clone()
-                            {
-                                notice(scope);
-                            }
-                        }
+                        service.complete_persisted_end(&scope, &key);
                         break;
                     }
                     delay = (delay * 2).min(Duration::from_secs(5));
@@ -523,6 +546,29 @@ impl Service {
             });
         }
         result
+    }
+
+    fn complete_persisted_end(&self, scope: &ScopeStamp, key: &ScopeKey) {
+        self.pending_scopes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(key);
+        self.committed_scope_ends.send_replace(());
+        if self
+            .notified
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key.clone())
+        {
+            if let Some(notice) = self
+                .on_end
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+            {
+                notice(scope.clone());
+            }
+        }
     }
 }
 
@@ -995,6 +1041,7 @@ pub(crate) fn record_service(root: &Path) -> Arc<Service> {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+        .services
         .entry(root.clone())
         .or_insert_with(|| new_service(root))
         .clone()
@@ -1089,6 +1136,7 @@ pub fn revocation_pending(session: &str, task: &str) -> bool {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+        .services
         .values()
         .any(|service| service.identity_pending(session, task))
 }

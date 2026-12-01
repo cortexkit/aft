@@ -1684,7 +1684,9 @@ fn worker_runs_shell_has_no_bot_identity_to_speak_as() {
     // the Head authority required for bot writes.
     let storage = tempfile::tempdir().unwrap();
     let speech = aft_engine::test_bridge::bash_remote::record_service(storage.path());
-    let scopes = gh_relay_route_scopes(&f.routes, &speech);
+    let generation = speech.generation();
+    let scopes =
+        gh_shim_session::route_scopes_with_speech(&f.routes, Some(speech), false, &generation);
     let stamp = scopes
         .for_session(&effective.session)
         .expect("the worker session has one stamp");

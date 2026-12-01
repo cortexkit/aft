@@ -11,7 +11,47 @@ fn cold_redemption_probe_child() {
     };
     let ticket = std::env::var("AFT_TEST_COLD_TICKET").unwrap();
     let case = std::env::var("AFT_TEST_COLD_CASE").unwrap();
-    let service = aft_engine::test_bridge::bash_remote::record_service(Path::new(&root));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let service = if matches!(
+        case.as_str(),
+        "ready-daemon" | "ready-daemon-without-decoder"
+    ) {
+        use crate::gh_shim_speech::service::{self, OpenedStartup, StartupOwner};
+        let relay = aft_engine::gh_shim_relay::GhRelay::new(
+            Path::new(&root).join("unused-connection.json"),
+        );
+        let mut opened = OpenedStartup::open(Path::new(&root), StartupOwner::new(), || {});
+        let describe: service::Describe =
+            Arc::new(|_| Box::pin(async { panic!("cold redemption must not describe a scope") }));
+        if case == "ready-daemon-without-decoder" {
+            opened
+                .publish(
+                    &relay,
+                    describe,
+                    "ready-daemon".into(),
+                    true,
+                    |_| None,
+                    Arc::new(|_| {}),
+                )
+                .unwrap()
+        } else {
+            service::start_opened(
+                &mut opened,
+                &relay,
+                describe,
+                "ready-daemon".into(),
+                true,
+                Arc::new(|_| {}),
+            )
+            .unwrap()
+        }
+    } else {
+        aft_engine::test_bridge::bash_remote::record_service(Path::new(&root))
+    };
     let store = &service.store;
     let stored = store
         .find_digest(
@@ -41,7 +81,7 @@ fn cold_redemption_probe_child() {
     let mut changed_record = record.clone();
     let seal = changed_record.seal_mut().as_mut().unwrap();
     match case.as_str() {
-        "positive" => {}
+        "positive" | "ready-daemon" | "ready-daemon-without-decoder" => {}
         "sealed-pid" => {
             *seal.child_pid_mut() = u32::MAX;
             metadata["child_pid"] = json!(seal.child_pid());
@@ -162,7 +202,7 @@ fn cold_redemption_probe_child() {
         ],
     )
     .unwrap();
-    if case == "positive" {
+    if matches!(case.as_str(), "positive" | "ready-daemon") {
         let redeemed = result.unwrap();
         assert_eq!(redeemed.launch().as_ref(), Some(record.launch()));
         assert_eq!(redeemed.session_id, record.session_id().as_str());
@@ -217,6 +257,12 @@ async fn cases(cases: &[&str]) {
             "{case}: cold verifier child did not execute"
         );
     }
+}
+
+#[tokio::test]
+async fn ready_daemon_redeems_a_real_saved_background_speech_ticket() {
+    let _lock = crate::test_env::process_env_lock();
+    cases(&["ready-daemon-without-decoder", "ready-daemon"]).await;
 }
 
 #[tokio::test]

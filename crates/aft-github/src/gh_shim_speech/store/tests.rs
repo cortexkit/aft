@@ -914,6 +914,54 @@ fn legacy_enqueue_survives_consumer_loss_as_unknown_and_does_not_enqueue_twice()
     assert!(matches!(second, Err(GateError::AfterSend)));
 }
 
+#[tokio::test]
+async fn starting_speech_preserves_queued_write_outcome_warning() {
+    use crate::gh_shim_relay::{self, GhRelay, RelayCall, RouteScopes, BOT_REQUEST_OPERATION};
+    let (dir, store, record) = fixture();
+    let stored = activate(&store, &record);
+    let ticket = "0123456789abcdef0123456789abcdef";
+    let digest = crate::gh_shim_ticket::speech_digest(ticket).unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE gh_speech_authorities SET ticket_digest=?1 WHERE incarnation=?2",
+            params![digest.as_slice(), record.incarnation],
+        )
+        .unwrap();
+    let params = serde_json::json!({"ticket": ticket, "request_nonce": "during-startup", "request": {"repository":"fixture/test", "action":"comment"}});
+    let payload = blake3::derive_key(
+        "aft-gh-bound-request-v1",
+        &serde_json::to_vec(&params["request"]).unwrap(),
+    );
+    store
+        .prepare_request("during-startup", &record.incarnation, &payload, "fixture")
+        .unwrap();
+    store
+        .final_legacy_gate(
+            &record.incarnation,
+            "during-startup",
+            stored.generation,
+            0,
+            record.policy.as_ref().unwrap(),
+            "forward-a",
+            || Ok(()),
+        )
+        .unwrap();
+    let mut routes = RouteScopes::default();
+    routes.speech_starting = true;
+    let relay = GhRelay::new(dir.path().join("unused-connection.json"));
+    for (path, message) in [
+        (store.path().to_path_buf(), "this GitHub write was already queued and its outcome cannot be confirmed; do not repeat it with a new request key"),
+        (dir.path().join("read-fails.db"), "AFT could not check this GitHub write's prior dispatch state; do not repeat it with a new request key"),
+    ] {
+        routes.speech_startup_store = Some(path);
+        let reply = gh_shim_relay::relay(&relay.transport, RelayCall { operation: BOT_REQUEST_OPERATION, params: &params, first_party: true, route_scopes: &routes }, &|_| {}).await;
+        assert_eq!(reply.data["refusal_code"], "outcome_unknown");
+        assert_eq!(reply.data["message"], message);
+    }
+}
+
 #[test]
 fn legacy_cancel_after_enqueue_keeps_the_unsettled_dispatch_visible() {
     let (dir, store, record) = fixture();
