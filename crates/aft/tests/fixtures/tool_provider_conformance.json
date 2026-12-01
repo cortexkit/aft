@@ -16,9 +16,9 @@
     },
     {
       "name": "cortexkit-role-tool-provider-conformance",
-      "version": "0.15.27",
+      "version": "0.15.28",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "541fd4893f2f594af6ca002033bed599a68cf37a717d9133b4fc2cbf7d988296",
+      "checksum": "0c36674283338d523c94bce0c6634ee5dfcbeb5f68e846bea69cd1ee90f728e9",
       "dependency_kind": "dev"
     },
     {
@@ -195,7 +195,8 @@
             "held_release_runner_restart_unknown_call",
             "held_release_other_scope_unknown_call",
             "held_release_undeclared_route_unknown_call",
-            "held_release_withdraw_completed"
+            "held_release_withdraw_completed",
+            "held_release_after_restart_yield"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -238,7 +239,8 @@
             "scope_stamp",
             "late_results",
             "approval_execution",
-            "call_modes"
+            "call_modes",
+            "held-release/v1"
           ]
         },
         "no_hooks": {
@@ -302,7 +304,8 @@
             "held_release_runner_restart_unknown_call",
             "held_release_other_scope_unknown_call",
             "held_release_undeclared_route_unknown_call",
-            "held_release_withdraw_completed"
+            "held_release_withdraw_completed",
+            "held_release_after_restart_yield"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -348,7 +351,8 @@
             "held_calls",
             "scope_stamp",
             "late_results",
-            "call_modes"
+            "call_modes",
+            "held-release/v1"
           ]
         }
       },
@@ -443,6 +447,7 @@
             "held_release_other_scope_unknown_call",
             "held_release_undeclared_route_unknown_call",
             "held_release_withdraw_completed",
+            "held_release_after_restart_yield",
             "stop_session_body_address_refused",
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
@@ -461,7 +466,8 @@
             "scope_stamp",
             "late_results",
             "approval_execution",
-            "call_modes"
+            "call_modes",
+            "held-release/v1"
           ]
         },
         "no_hooks": {
@@ -554,6 +560,7 @@
             "held_release_other_scope_unknown_call",
             "held_release_undeclared_route_unknown_call",
             "held_release_withdraw_completed",
+            "held_release_after_restart_yield",
             "stop_session_body_address_refused",
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
@@ -571,7 +578,8 @@
             "held_calls",
             "scope_stamp",
             "late_results",
-            "call_modes"
+            "call_modes",
+            "held-release/v1"
           ]
         }
       },
@@ -666,6 +674,7 @@
             "held_release_other_scope_unknown_call",
             "held_release_undeclared_route_unknown_call",
             "held_release_withdraw_completed",
+            "held_release_after_restart_yield",
             "stop_session_body_address_refused",
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
@@ -771,6 +780,7 @@
             "held_release_other_scope_unknown_call",
             "held_release_undeclared_route_unknown_call",
             "held_release_withdraw_completed",
+            "held_release_after_restart_yield",
             "stop_session_body_address_refused",
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",

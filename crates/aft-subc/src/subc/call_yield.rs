@@ -365,12 +365,21 @@ pub(super) fn recorded_watch(
         Some(&finalizer),
         None,
     );
+    recorded_held_result(&result, structured)
+}
+
+/// The ledger form of `result` as the terminal entry of a call that already
+/// sent a held reply: retained in full, then projected for its caller.
+pub(super) fn recorded_held_result(
+    result: &super::ToolCallResult,
+    structured: bool,
+) -> Result<(crate::db::call_ledger::RecordedFrame, Option<Vec<u8>>), String> {
     let mut outgoing = super::build_tool_response_frame(
         subc_protocol::PROTOCOL_VERSION,
         super::route_key(1, 1),
         1,
         super::control_flags(),
-        &result,
+        result,
         super::wire::ToolResponsePolicy::for_retention(),
     )
     .map_err(|e| e.to_string())?;

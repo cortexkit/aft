@@ -283,7 +283,7 @@ mod standalone;
 pub use self::health::SubcTestHealthRollupProbe;
 use aft_engine::bash_background::notice_text as bash_notice_text;
 mod keepalive;
-pub(crate) mod manifest;
+pub mod manifest;
 mod page_collect;
 mod permissions;
 mod persistence;

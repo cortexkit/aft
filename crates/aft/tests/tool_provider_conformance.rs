@@ -3622,6 +3622,12 @@ impl ToolProviderSubject for Subject {
             if cfg!(feature = "test-timing-hooks") {
                 declared.insert(Capability::ApprovalExecution);
             }
+            if aft::subc::manifest::provided_capabilities()
+                .iter()
+                .any(|provided| provided == cortexkit_role_tool_provider::HELD_RELEASE_V1)
+            {
+                declared.insert(Capability::HeldReleaseV1);
+            }
         }
         declared
     }

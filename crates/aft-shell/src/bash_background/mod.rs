@@ -12,6 +12,9 @@ mod gc_cursor;
 mod gc_memo;
 #[doc(hidden)]
 pub mod gh_ticket;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod held_release_hooks;
 mod host;
 pub use host::{SpawnHost, TaskRegistryAccess};
 mod memory_limit;

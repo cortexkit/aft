@@ -565,6 +565,8 @@ pub enum HeldReleaseTarget {
     Bash {
         task_id: String,
         watch_available: bool,
+        /// The held caller may receive the result's structured data.
+        include_structured: bool,
     },
     Watch(String),
     Unsupported,
@@ -621,6 +623,7 @@ fn open_release(
             HeldReleaseTarget::Bash {
                 task_id: task.clone(),
                 watch_available: body["_aft_release_watch_available"] == true,
+                include_structured: body["_aft_include_structured"] == true,
             }
         } else if let Some(task) = body["_aft_restart_watch"]["params"]["task_id"].as_str() {
             HeldReleaseTarget::Watch(task.to_owned())
@@ -3984,3 +3987,7 @@ pub mod tests {
             );
     }
 }
+
+#[cfg(test)]
+#[path = "call_ledger_held_release_tests.rs"]
+mod held_release_tests;

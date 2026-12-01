@@ -236,7 +236,7 @@ aft-db = { path = "../aft-db", version = "0.68.1", features = ["test-support"] }
 aft-parse = { path = "../aft-parse", version = "0.68.1", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
-cortexkit-role-tool-provider-conformance = "=0.15.27"
+cortexkit-role-tool-provider-conformance = "=0.15.28"
 cortexkit-role-tool-provider = { version = "=0.15.24", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.0"

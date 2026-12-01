@@ -6,13 +6,17 @@ impl BgTaskRegistry {
     /// withdrawal use the same ledger transaction boundary as the release.
     pub fn release_held_bash(
         &self,
-        task_id: &str,
         session_id: &str,
         key: &ledger::Key,
         scope: &ledger::ScopeIdentity,
+        target: &ledger::HeldReleaseTarget,
         frame: &ledger::RecordedFrame,
-        watch_available: bool,
+        source: Option<&[u8]>,
     ) -> Result<bool, String> {
+        let ledger::HeldReleaseTarget::Bash { task_id, .. } = target else {
+            return Ok(false);
+        };
+        let task_id = task_id.as_str();
         let task = self
             .task_for_session(task_id, session_id)
             .ok_or("held bash task is unavailable")?;
@@ -33,12 +37,9 @@ impl BgTaskRegistry {
                         &conn,
                         key,
                         scope,
-                        &ledger::HeldReleaseTarget::Bash {
-                            task_id: task_id.to_owned(),
-                            watch_available,
-                        },
+                        target,
                         frame,
-                        None,
+                        source,
                         |tx| {
                             let changed = crate::db::bash_tasks::record_store_write(tx.execute(
                                 "UPDATE bash_tasks SET completion_delivered = 0,
@@ -60,6 +61,8 @@ impl BgTaskRegistry {
                         return Ok(None);
                     }
                 }
+                #[cfg(feature = "test-hooks")]
+                crate::bash_background::held_release_hooks::after_ledger_commit(task_id);
                 // The ledger and task row have already committed. Update the
                 // runtime and disk while the fence excludes older snapshots.
                 let mut state = task

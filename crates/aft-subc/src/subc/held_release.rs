@@ -4,9 +4,7 @@ use super::call_yield::{self, NotYieldable, YieldAnswer};
 use super::{DispatchPathMetrics, RouteIdentity};
 use crate::context::Executor;
 use crate::db::call_ledger::{self as ledger, HeldReleaseTarget};
-use serde_json::json;
 use std::sync::Arc;
-use subc_protocol::FrameType;
 use tokio::sync::oneshot;
 
 pub(super) async fn try_release(
@@ -99,30 +97,34 @@ fn begin(
     };
     match target {
         HeldReleaseTarget::Bash {
-            task_id,
+            ref task_id,
             watch_available,
+            include_structured,
         } => {
-            let text = crate::commands::bash_orchestrate::format_wait_detach_message(
-                &task_id,
-                false,
-                watch_available,
+            let handoff = metrics
+                .held_bash_calls
+                .restart_hold(task_id)
+                .unwrap_or_else(|| {
+                    restarted_target(&registry, task_id, &identity.session, &key, watch_available)
+                });
+            let result = super::bash::background_handoff_result(
+                &handoff,
+                super::bash::person_detach_message(&handoff),
             );
-            let frame = ledger::RecordedFrame {
-                ty: FrameType::Response,
-                body: json!({"content": [{"type":"text", "text":text}]})
-                    .to_string()
-                    .into_bytes(),
-            };
+            let (frame, source) = call_yield::recorded_held_result(&result, include_structured)?;
             let _task_identity =
                 crate::bash_background::task_identity_scope(metadata.launching_identity);
             let released = registry.release_held_bash(
-                &task_id,
                 &identity.session,
                 &key,
                 &scope,
+                &target,
                 &frame,
-                watch_available,
+                source.as_deref(),
             )?;
+            if released {
+                metrics.held_bash_calls.forget_restart_hold(task_id);
+            }
             Ok(answer(released).into())
         }
         HeldReleaseTarget::Watch(_) => {
@@ -166,6 +168,35 @@ fn begin(
     }
 }
 
+/// The detach target of a held call whose live one is gone: AFT restarted
+/// after the hold, so the call's own format context and request ID were lost.
+/// The reply keeps the same wording, deadline note and structured fields.
+fn restarted_target(
+    registry: &crate::bash_background::BgTaskRegistry,
+    task_id: &str,
+    session: &str,
+    key: &ledger::Key,
+    watch_available: bool,
+) -> super::drain::BashDetachTarget {
+    super::drain::BashDetachTarget {
+        run_scoped: false,
+        task_id: task_id.to_owned(),
+        session_id: session.to_owned(),
+        wait_mode: false,
+        worker_session: false,
+        server_completion: false,
+        late_results: true,
+        registry: registry.clone(),
+        reply_cache: registry.drain_reply_cache(task_id, session),
+        request_id: key.call_key.clone(),
+        ver: subc_protocol::PROTOCOL_VERSION,
+        flags: super::control_flags(),
+        format_context: crate::subc_format::FormatContext {
+            bash_watch_available: Some(watch_available),
+            ..Default::default()
+        },
+    }
+}
 fn answer(released: bool) -> YieldAnswer {
     if released {
         YieldAnswer::Accepted

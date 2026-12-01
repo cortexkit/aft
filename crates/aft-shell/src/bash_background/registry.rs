@@ -1363,7 +1363,7 @@ pub struct BashDrainReplyCache(Arc<Mutex<BashDrainReplyState>>);
 
 #[derive(Clone, Default)]
 pub struct BashDrainReplyState {
-    pub(crate) completion_finished_at: Option<u64>,
+    pub completion_finished_at: Option<u64>,
     pub completion_delivered: bool,
     pub(crate) runner_completion_offers: usize,
     pub execution_note: Option<String>,

@@ -1237,6 +1237,23 @@ fn background_handoff_frame(
     corr: u64,
     message: String,
 ) -> Result<WriterFrame, SubcError> {
+    let result = background_handoff_result(target, message);
+    build_tool_response_frame(
+        target.ver,
+        route,
+        corr,
+        target.flags,
+        &result,
+        identity.reply_policy(),
+    )
+}
+
+/// The tool result [`background_handoff_frame`] sends. A held call released
+/// after a runner restart records this same result as its late entry.
+pub(super) fn background_handoff_result(
+    target: &drain::BashDetachTarget,
+    message: String,
+) -> ToolCallResult {
     let cached = target.reply_cache.snapshot();
     let response = Response::success(
         &target.request_id,
@@ -1272,14 +1289,18 @@ fn background_handoff_frame(
     } else {
         response
     };
-    let result = bash_result_from_response(response, &target.format_context);
-    build_tool_response_frame(
-        target.ver,
-        route,
-        corr,
-        target.flags,
-        &result,
-        identity.reply_policy(),
+    bash_result_from_response(response, &target.format_context)
+}
+
+/// The detach text a person's message gets for the held call `target`.
+pub(super) fn person_detach_message(target: &drain::BashDetachTarget) -> String {
+    crate::commands::bash_orchestrate::format_wait_detach_message(
+        &target.task_id,
+        target.worker_session,
+        target
+            .format_context
+            .bash_watch_available
+            .unwrap_or(target.worker_session),
     )
 }
 
@@ -1335,7 +1356,12 @@ pub(super) async fn answer_yielded_bash_call(
         })
         .await;
         let frame = match persisted {
-            Ok(Ok(_)) => frame,
+            Ok(Ok(_)) => {
+                // A person's message may later release this hold through the
+                // ledger; keep what its live handoff reply is built from.
+                metrics.held_bash_calls.remember_restart_hold(target.clone());
+                frame
+            }
             error => {
                 log::warn!("runner restart hold failed: {error:?}");
                 let registry = target.registry.clone();
@@ -1375,14 +1401,7 @@ pub(super) async fn answer_yielded_bash_call(
         identity,
         route,
         corr,
-        crate::commands::bash_orchestrate::format_wait_detach_message(
-            &target.task_id,
-            target.worker_session,
-            target
-                .format_context
-                .bash_watch_available
-                .unwrap_or(target.worker_session),
-        ),
+        person_detach_message(&target),
     )?;
     log::info!(
         "subc attach: handed back bash call {} on route {route} corr={corr} for tool.yield; task {} keeps running in the background",

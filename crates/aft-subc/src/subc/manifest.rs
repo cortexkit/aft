@@ -187,6 +187,15 @@ pub(super) fn build_manifest() -> ModuleManifest {
     build_manifest_for_host(crate::bash_background::powershell_available())
 }
 
+/// The capabilities AFT's manifest declares in `capabilities.provides`, for
+/// harnesses that must state what the module promises before launching it.
+pub fn provided_capabilities() -> Vec<String> {
+    build_manifest()
+        .capabilities
+        .map(|declared| declared.provides)
+        .unwrap_or_default()
+}
+
 /// [`build_manifest`] minus every tool whose canonical name is in `disabled`,
 /// so a consumer that builds its tool surface from the catalog never offers
 /// them. The list
