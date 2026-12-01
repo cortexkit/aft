@@ -246,15 +246,27 @@ fn foreground_bash_exit_wake_survives_refused_observer_arm() {
             )
             .await;
 
-            // Release the child only after the arm was refused, so the read
-            // that follows a refusal finds it running. The observer then waits
-            // for the child to become reapable, for up to 30 s here (1 s in
-            // production) so a loaded runner's slow exit still lands inside it.
+            // Release the child only after the waiter's first status read
+            // after the refused arm has found it running: releasing earlier
+            // lets a slow read see the exit and pass without any wake. The
+            // child is released after 10 s regardless so it cannot hang the
+            // test, which then fails on the missing marker. The observer then
+            // waits for the child to become reapable, for up to 30 s here (1 s
+            // in production) so a loaded runner's slow exit still lands inside.
             assert!(
                 wait_for_probe_file(&probe_dir.join("arm-refused"), Duration::from_secs(10)).await,
                 "the observer arm was never attempted"
             );
+            let read_running = wait_for_probe_file(
+                &probe_dir.join("running-after-refused-arm"),
+                Duration::from_secs(10),
+            )
+            .await;
             std::fs::write(&release, b"").unwrap();
+            assert!(
+                read_running,
+                "no status read after the refused arm reported the child running"
+            );
             assert!(
                 wait_for_probe_file(&finished, Duration::from_secs(10)).await,
                 "the command did not reach exit after release"
