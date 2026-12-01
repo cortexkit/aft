@@ -492,6 +492,37 @@ fn leaked_private(op: &str, response: &Response) -> bool {
     output.contains("private.rs") || output.contains("denied_hop")
 }
 
+fn trace_to_named(ctx: &AppContext, public: &Path, symbol: &str) -> Response {
+    settled(|| {
+        super::trace_to::handle_trace_to(
+            &request("trace_to", json!({"file":public,"symbol":symbol})),
+            ctx,
+        )
+    })
+}
+
+fn trace_between(ctx: &AppContext, public: &Path, target: &str) -> Response {
+    settled(|| {
+        super::trace_to_symbol::handle_trace_to_symbol(
+            &request(
+                "trace_to_symbol",
+                json!({"file":public,"symbol":"entry","toSymbol":target}),
+            ),
+            ctx,
+        )
+    })
+}
+
+fn deny_manifest(ctx: &AppContext, root: &Path) -> PathBuf {
+    let manifest = root.join("Cargo.toml");
+    ctx.update_config(|config| config.sandbox.read_deny.push(manifest.clone()));
+    manifest
+}
+
+fn disable_auto_binaries(manifest: &Path) {
+    std::fs::write(manifest, "[package]\nname = \"demo\"\nautobins = false\n").unwrap();
+}
+
 #[test]
 #[ignore = "session-root callgraph read-deny regression; run explicitly to reproduce"]
 fn session_callgraph_read_deny_excludes_members_and_paths() {
@@ -516,6 +547,18 @@ fn session_callgraph_read_deny_excludes_members_and_paths() {
         .callgraph_has_file("src/private.rs")
     {
         leaks.push("graph membership");
+    }
+    let manifest = deny_manifest(&ctx, &f.main);
+    let before = trace_to_named(&ctx, &public, "visible_caller");
+    disable_auto_binaries(&manifest);
+    let after = trace_to_named(&ctx, &public, "visible_caller");
+    assert!(before.success && after.success, "{before:?} -> {after:?}");
+    if before.data["root_counts"] != after.data["root_counts"] {
+        eprintln!(
+            "denied manifest changes root counts: {} -> {}",
+            before.data["root_counts"], after.data["root_counts"]
+        );
+        leaks.push("denied Cargo.toml root classification");
     }
     assert!(
         leaks.is_empty(),
@@ -639,4 +682,86 @@ fn side_copy_callgraph_does_not_name_pending_session_paths() {
     attach_watcher_query_gap(&mut side, true);
     attach_callgraph_pending_gaps(&mut side, Some(&pending));
     assert_eq!(side.data, before);
+}
+
+#[test]
+fn side_copy_callgraph_denied_count_does_not_reveal_symbol_presence() {
+    let f = Fixture::new();
+    let (public, private) = read_deny_graph(&f.side);
+    let ctx = f.context();
+    ctx.update_config(|config| config.sandbox.read_deny.push(private));
+
+    let lookup = |guess| {
+        let response = trace_between(&ctx, &public, guess);
+        assert!(!response.success, "{response:?}");
+        assert_eq!(
+            response.data["code"], "target_symbol_not_found",
+            "{response:?}"
+        );
+        let mut data = response.data;
+        let message = data["message"].as_str().unwrap().replace(guess, "<guess>");
+        data["message"] = message.into();
+        data
+    };
+    let hidden = lookup("denied_hop");
+    let absent = lookup("no_such_symbol_xyz");
+    assert_eq!(hidden, absent, "only the caller's echoed symbol may differ");
+    assert_eq!(hidden["complete"], false);
+    assert_eq!(hidden["skipped_denied"], 1);
+}
+
+#[test]
+fn side_copy_callgraph_ignores_a_denied_rust_manifest() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.side);
+    let ctx = f.context();
+    let manifest = deny_manifest(&ctx, &f.side);
+
+    let before = trace_to_named(&ctx, &public, "visible_caller");
+    disable_auto_binaries(&manifest);
+    let after = trace_to_named(&ctx, &public, "visible_caller");
+    assert!(before.success && after.success, "{before:?} -> {after:?}");
+    assert_eq!(before.data["paths"], after.data["paths"]);
+    assert_eq!(before.data["paths"][0]["root"], "no_caller_found");
+    assert_eq!(before.data["root_counts"], after.data["root_counts"]);
+}
+
+#[test]
+fn side_copy_callgraph_checks_destination_policy_before_existence() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let denied = f.side.join("src/secret");
+    std::fs::create_dir(&denied).unwrap();
+    std::fs::write(denied.join("present.rs"), "pub fn callee() {}\n").unwrap();
+    ctx.update_config(|config| config.sandbox.read_deny.push(denied));
+
+    for path in ["src/secret/present.rs", "src/secret/absent.rs"] {
+        let refused = trace_to_symbol(&ctx, &f.side.join(SOURCE), Path::new(path));
+        assert!(!refused.success, "{refused:?}");
+        assert_eq!(refused.data["code"], "denied_floor", "{refused:?}");
+    }
+}
+
+#[test]
+fn side_copy_callgraph_denial_does_not_change_trace_depth_completeness() {
+    use crate::subc_format::{format_response_with_context, FormatContext};
+
+    let f = Fixture::new();
+    let (public, private) = read_deny_graph(&f.side);
+    let ctx = f.context();
+    ctx.update_config(|config| config.sandbox.read_deny.push(private));
+    let reply = trace_between(&ctx, &public, "visible_caller");
+    assert!(reply.success, "{reply:?}");
+    assert!(reply.data["path"].is_null(), "{reply:?}");
+    assert_eq!(reply.data["complete"], true, "{reply:?}");
+    assert_eq!(reply.data["skipped_denied"], 1, "{reply:?}");
+
+    let format = FormatContext {
+        callgraph_op: Some("trace_to_symbol".into()),
+        ..FormatContext::default()
+    };
+    assert_eq!(
+        format_response_with_context("callgraph", &reply, &format),
+        "Incomplete: skipped 1 file(s)\n\nNo path (no_path_found)"
+    );
 }
