@@ -131,6 +131,92 @@ fn prop_value(value: &TreeValue) -> Value {
     }
 }
 
+fn patch_failure_sample(name: &str, changes: &str) -> Value {
+    capture(
+        "patch",
+        name,
+        json!({"patchText":format!("*** Begin Patch\n{changes}*** End Patch")}),
+    )
+}
+
+#[test]
+fn patch_failure_page_keeps_each_typed_miss_when_nothing_applies() {
+    let sample = patch_failure_sample(
+        "full-miss",
+        "*** Update File: src/sample.txt\n@@\n-an old exemplar\n+a new example\n\
+         *** Update File: src/second.txt\n@@ absent anchor\n-an old example\n+a new example\n",
+    );
+    assert_eq!(sample["isError"], true);
+    let failures = &sample["detail"]["patchFailures"];
+    assert_eq!(failures[0]["kind"], "expected_lines");
+    assert_eq!(failures[1]["kind"], "context");
+    let page = sample["page"].as_array().unwrap();
+    let texts: Vec<_> = page
+        .iter()
+        .filter_map(|node| node["props"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "Not applied",
+            "sample.txt",
+            "The lines to replace weren’t found.",
+            "second.txt",
+            "The surrounding lines didn’t match.",
+        ]
+    );
+    let diffs: Vec<_> = page
+        .iter()
+        .filter(|node| node["component"] == "Diff")
+        .collect();
+    assert_eq!(diffs.len(), 2);
+    assert_eq!(diffs[0]["props"]["hunks"][0]["title"], "Looked for");
+    assert_eq!(
+        diffs[0]["props"]["hunks"][1]["title"],
+        "Closest text in the file · line 1"
+    );
+    assert_eq!(
+        diffs[1]["props"]["hunks"][0]["lines"][0]["text"],
+        "absent anchor"
+    );
+}
+
+#[test]
+fn patch_failure_page_notifies_readers_when_a_diagnostic_was_clipped() {
+    let sample = patch_failure_sample(
+        "clipped-miss",
+        &format!(
+            "*** Update File: src/sample.txt\n@@\n-an old example\n+a new example\n\
+             *** Update File: src/second.txt\n@@\n-{}\n+a new example\n",
+            "x".repeat(4097),
+        ),
+    );
+    assert_eq!(sample["detail"]["patchFailures"][0]["truncated"], true);
+    assert!(sample["page"].as_array().unwrap().iter().any(|node| {
+        node["component"] == "ToolText"
+            && node["props"]["text"] == "Only part of the diff was kept."
+            && node["props"]["tone"] == "warning"
+    }));
+}
+
+#[test]
+fn patch_failure_page_labels_a_failure_without_a_match_diagnostic() {
+    let sample = patch_failure_sample(
+        "path-only-failure",
+        "*** Update File: src/sample.txt\n@@\n-an old example\n+a new example\n\
+         *** Update File: src\n@@\n-old\n+new\n",
+    );
+    assert_eq!(sample["detail"]["patchFailures"], json!([{"path":"src"}]));
+    let page = sample["page"].as_array().unwrap();
+    let [.., label, status] = page.as_slice() else {
+        panic!("{page:?}")
+    };
+    assert_eq!(status["component"], "ToolText");
+    assert_eq!(status["props"]["text"], "Failed");
+    assert_eq!(status["props"]["tone"], "danger");
+    assert_eq!(label["props"]["text"], "src");
+}
+
 fn samples() -> Vec<Value> {
     let edit =
         |path, old| json!({"path":path,"edits":[{"oldString":old,"newString":"a new example"}]});
