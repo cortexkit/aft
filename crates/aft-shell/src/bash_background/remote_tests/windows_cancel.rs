@@ -245,6 +245,184 @@ async fn runon_windows_original_terminal_does_not_drop_unsent_cancel() {
 }
 
 #[tokio::test]
+async fn runon_windows_record_cancel_matching_ack_clears_debt() {
+    let daemon = windows_unknown_runner(1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let held = HeldRecordCancel::start(dir.path(), daemon.connection.clone()).await;
+    let (_registry, paths) = held.release();
+    daemon.wait_for_requests("exec.cancel", 1).await;
+    remote_worker_exited(&paths.task_id).await;
+    assert_record_cancel(&paths, false);
+    assert_eq!(
+        exec_cancels(&daemon),
+        vec![serde_json::json!({"job_id":id()})]
+    );
+}
+
+#[tokio::test]
+async fn runon_windows_record_cancel_wrong_ack_keeps_debt_through_retry() {
+    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::WindowsCancelRetryAcks,
+        &["exec-remote/v1", "exec-remote-windows/v1"],
+        3,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let held = HeldRecordCancel::start(dir.path(), daemon.connection.clone()).await;
+    let (_registry, paths) = held.release();
+    // Both the original attempt and first retry get the wrong job ID. Hold
+    // the matching receipt until the saved debt has been checked.
+    daemon.wait_for_requests("exec.cancel", 3).await;
+    assert_record_cancel(&paths, true);
+    daemon.completion_gate().notify_one();
+    remote_worker_exited(&paths.task_id).await;
+    assert_record_cancel(&paths, false);
+    assert_eq!(
+        exec_cancels(&daemon),
+        vec![serde_json::json!({"job_id":id()}); 3]
+    );
+}
+
+#[tokio::test]
+async fn runon_windows_record_cancel_survives_restart_through_project_replay() {
+    let daemon = windows_unknown_runner(2).await;
+    let dir = tempfile::tempdir().unwrap();
+    let held = HeldRecordCancel::start(dir.path(), daemon.connection.clone()).await;
+    held.registry.detach();
+    let (_original, paths) = held.stop_worker(dir.path()).await;
+    assert!(exec_cancels(&daemon).is_empty());
+    assert_record_cancel(&paths, true);
+
+    let replayed = registry();
+    replayed.replay_session(dir.path(), "session").unwrap();
+    daemon.wait_for_requests("exec.cancel", 1).await;
+    wait_for("replay must settle the record's debt", || {
+        (!read_task(&paths.json).ok()?.remote?.cancel_pending).then_some(())
+    })
+    .await;
+    assert_record_cancel(&paths, false);
+    assert_eq!(
+        exec_cancels(&daemon),
+        vec![serde_json::json!({"job_id":id()})]
+    );
+    assert_eq!(
+        exec_runs(&daemon).len(),
+        1,
+        "replay must not submit another run"
+    );
+}
+
+#[tokio::test]
+async fn runon_windows_record_cancel_stop_proof_clears_debt_after_reply() {
+    let daemon = windows_unknown_runner(2).await;
+    let dir = tempfile::tempdir().unwrap();
+    let held = HeldRecordCancel::start(dir.path(), daemon.connection.clone()).await;
+    let (registry, paths) = held.stop_worker(dir.path()).await;
+    let db = Arc::new(Mutex::new(
+        crate::db::open(&dir.path().join("aft.db")).unwrap(),
+    ));
+    registry.set_harness(crate::harness::Harness::Runner);
+    registry.set_db_pool(db.clone());
+    let stopping = registry.clone();
+    let task_id = paths.task_id.clone();
+
+    let guard = db.lock().unwrap();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::task::spawn_blocking(move || stopping.kill(&task_id, "session")),
+    )
+    .await;
+    drop(guard);
+    let reply = reply
+        .expect("stop reply must not wait on aft.db")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.info.status, BgTaskStatus::FateUnknown);
+    assert_eq!(
+        reply.remote_cancel.as_deref(),
+        Some("runner confirmed cancellation")
+    );
+    wait_for("the stop's terminal proof must settle record debt", || {
+        (!read_task(&paths.json).ok()?.remote?.cancel_pending).then_some(())
+    })
+    .await;
+    assert_record_cancel(&paths, false);
+    assert_eq!(
+        registry
+            .drain_completions_for_session(Some("session"))
+            .len(),
+        1
+    );
+}
+
+async fn windows_unknown_runner(clients: usize) -> crate::exec_remote::wire_fixture::Daemon {
+    crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        Script::Windows {
+            code: None,
+            acknowledge: false,
+        },
+        &["exec-remote/v1", "exec-remote-windows/v1"],
+        clients,
+    )
+    .await
+}
+
+struct HeldRecordCancel {
+    registry: BgTaskRegistry,
+    paths: TaskPaths,
+    before_write: HeldDrainingGate,
+    before_drain: HeldDrainingGate,
+}
+
+impl HeldRecordCancel {
+    async fn start(root: &Path, connection: PathBuf) -> Self {
+        let registry = registry();
+        let mut before_write = HeldDrainingGate::arm(root, DrainingGate::PlatformCancelBeforeWrite);
+        let mut before_drain = HeldDrainingGate::arm(root, DrainingGate::PlatformCancelBeforeDrain);
+        source_cancel::platform_cancel_early_terminals()
+            .lock()
+            .unwrap()
+            .insert(root.into());
+        let task_id = start_windows(&registry, root, connection);
+        let paths = registry.task(&task_id).unwrap().paths.clone();
+        before_drain.reached().await;
+        before_write.reached().await;
+        assert_record_cancel(&paths, true);
+        Self {
+            registry,
+            paths,
+            before_write,
+            before_drain,
+        }
+    }
+
+    fn release(self) -> (BgTaskRegistry, TaskPaths) {
+        self.before_write.release();
+        self.before_drain.release();
+        (self.registry, self.paths)
+    }
+
+    async fn stop_worker(self, root: &Path) -> (BgTaskRegistry, TaskPaths) {
+        stopped_draining_roots().lock().unwrap().insert(root.into());
+        self.before_drain.release();
+        remote_worker_exited(&self.paths.task_id).await;
+        (self.registry, self.paths)
+    }
+}
+
+fn assert_record_cancel(paths: &TaskPaths, owed: bool) {
+    let saved = read_task(&paths.json).unwrap();
+    assert_eq!(saved.status, BgTaskStatus::FateUnknown);
+    let remote = saved.remote.unwrap();
+    assert_eq!(remote.job_id, Some(id()));
+    assert_eq!(remote.cancel_pending, owed, "record-only cancel debt");
+    assert!(
+        !owed_cancel_marker(paths).unwrap().exists(),
+        "platform mismatch must not write an owed marker"
+    );
+}
+
+#[tokio::test]
 async fn runon_windows_original_proof_does_not_wait_for_cancel_reply() {
     let daemon = windows_cancel_daemon(Script::WindowsCancelOriginal { start_seq: None }).await;
     let dir = tempfile::tempdir().unwrap();

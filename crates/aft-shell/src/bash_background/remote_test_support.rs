@@ -299,6 +299,10 @@ pub enum DrainingGate {
     /// After the startup pass claimed a saved task's owed runner cancel,
     /// before it sends it. Keyed by the pass's storage root.
     OwedCancelClaimed,
+    #[cfg(test)]
+    PlatformCancelBeforeWrite,
+    #[cfg(test)]
+    PlatformCancelBeforeDrain,
 }
 
 pub(super) fn refused_resubmission_roots() -> &'static Mutex<HashSet<PathBuf>> {
