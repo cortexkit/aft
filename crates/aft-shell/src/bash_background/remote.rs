@@ -3525,7 +3525,7 @@ impl BgTaskRegistry {
         let mut hinted: Option<HintedRetry> = None;
         if remote.accepted && !platform_acknowledged(&remote) {
             return self
-                .cancel_unacknowledged_platform(&task, client, None)
+                .cancel_unacknowledged_platform(&task, client, &mut active.platform_cancel, None)
                 .await;
         }
         let stream = active.stream.insert(if resume_submission {
@@ -3775,7 +3775,12 @@ impl BgTaskRegistry {
                 };
                 if accepted && !acknowledged {
                     return self
-                        .cancel_unacknowledged_platform(&task, client, Some(stream))
+                        .cancel_unacknowledged_platform(
+                            &task,
+                            client,
+                            &mut active.platform_cancel,
+                            Some(stream),
+                        )
                         .await;
                 }
                 acknowledged
@@ -4773,18 +4778,6 @@ impl BgTaskRegistry {
                 .map_err(|e| e.to_string())?;
         }
         task.remote_cancel_notify.notify_one();
-        Ok(())
-    }
-
-    pub(super) fn record_owner_pause_remote(
-        &self,
-        task: &Arc<BgTask>,
-        saves: &mut KillStateSave,
-    ) -> Result<(), String> {
-        // The task is marked finished below, before its worker can have sent
-        // the cancellation; the saved record keeps it owed until then.
-        self.record_remote_cancel_with_saves(task, true, saves)?;
-        self.remote_terminal(task, Verdict::Cancelled, None);
         Ok(())
     }
 
