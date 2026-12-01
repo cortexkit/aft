@@ -565,7 +565,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
             if query_for_embedding.is_none() {
                 pattern_incomplete = true;
             } else if semantic.ready().is_some() {
-                // When the parent meaning lane is unavailable, its gap is
+                // When the parent's semantic search is unavailable, its gap is
                 // already named above for the whole ranked answer.
                 gaps.child(
                     child,
