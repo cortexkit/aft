@@ -202,7 +202,6 @@ impl Startup {
                             before_open();
                         }
                     });
-                let store_opened = opened.store_opened();
                 let service = service::start_opened(
                     &mut opened,
                     &relay,
@@ -222,7 +221,7 @@ impl Startup {
                     describe_supported,
                     end_notice,
                 );
-                shared.finish_ends(&mut opened, service, store_opened);
+                shared.finish_ends(&opened, service);
             }) {
             Ok(worker) => Some(worker),
             Err(error) => {

@@ -11,6 +11,7 @@ use std::{
     },
     time::Duration,
 };
+use subc_protocol::scope::ScopeStamp;
 
 static NEXT_START: AtomicU64 = AtomicU64::new(0);
 
@@ -93,13 +94,14 @@ pub(super) fn open_schema(root: &Path) -> Option<crate::db::TrackedConnection> {
 pub struct OpenedStartup {
     root: PathBuf,
     schema: Option<crate::db::TrackedConnection>,
+    store: Option<Store>,
     owner: Arc<StartupOwner>,
 }
 
 impl OpenedStartup {
     #[doc(hidden)]
     pub fn store_opened(&self) -> bool {
-        self.schema.is_some()
+        self.store.is_some()
     }
 
     #[doc(hidden)]
@@ -108,9 +110,11 @@ impl OpenedStartup {
         owner.claim(&root);
         before_open();
         let schema = open_schema(&root);
+        let store = schema.as_ref().map(|_| Store::new(root.join("aft.db")));
         Self {
             root,
             schema,
+            store,
             owner,
         }
     }
@@ -135,20 +139,24 @@ impl OpenedStartup {
         )
     }
 
+    /// Persist the worker's proof without registering a service retry. The
+    /// caller supplies the same scope stamp it used to validate the proof.
     #[doc(hidden)]
     pub fn persist_end(
-        &mut self,
+        &self,
+        scope: &ScopeStamp,
         proof: &ValidatedEnd,
         remaining: Duration,
+        service: Option<&Service>,
     ) -> Result<(), Refusal> {
-        let unavailable = || Refusal::new(Code::AuthorityUnavailable, "storage_busy");
-        let connection = self.schema.as_mut().ok_or_else(unavailable)?;
-        connection
-            .busy_timeout(remaining)
-            .map_err(|_| unavailable())?;
-        connection
-            .pragma_update(None, "synchronous", "FULL")
-            .map_err(|_| unavailable())?;
-        Store::record_end_on(connection, proof)
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "storage_busy"))?;
+        store.record_end_with_budget(proof, remaining)?;
+        if let Some(service) = service {
+            service.complete_persisted_end(scope, proof.key());
+        }
+        Ok(())
     }
 }

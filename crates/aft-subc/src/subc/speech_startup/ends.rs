@@ -5,6 +5,8 @@ use subc_protocol::scope::ScopeStamp;
 use tokio::sync::oneshot;
 
 const HANDOFF_WINDOW: Duration = Duration::from_secs(1);
+const WRITE_BUSY_WAIT: Duration = Duration::from_millis(50);
+const WRITE_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 fn handoff_now() -> Instant {
     #[cfg(test)]
@@ -128,30 +130,25 @@ impl Shared {
 
     pub(super) fn finish_ends(
         &self,
-        opened: &mut service::OpenedStartup,
+        opened: &service::OpenedStartup,
         service: Option<Arc<service::Service>>,
-        store_opened: bool,
     ) {
         let mut ready = service
             .as_ref()
             .map(|service| State::Ready(service.clone(), Some(service.runtime_guard())));
         loop {
-            let (end, budget) = {
+            let end = {
                 // Admitting one more proof and publishing Ready must be
                 // mutually exclusive. Neither lock covers a SQLite call.
                 let mut state = self.state.lock();
                 let mut ends = self.ends.lock();
-                let budget = ends
+                if ends
                     .deadline
-                    .map(|deadline| deadline.saturating_duration_since(handoff_now()));
-                if budget.is_some_and(|budget| budget.is_zero()) {
-                    let report = ends.take_timeout_report();
-                    let expired = std::mem::take(&mut ends.pending);
+                    .is_some_and(|deadline| deadline <= handoff_now())
+                {
                     drop(ends);
                     drop(state);
-                    self.report_timeout(report);
-                    drop(expired);
-                    self.notify();
+                    self.expire_queued_ends();
                     return;
                 }
                 let Some(end) = ends.pending.pop_front() else {
@@ -164,24 +161,66 @@ impl Shared {
                     return;
                 };
                 ends.writing = true;
-                (end, budget)
+                end
             };
             #[cfg(test)]
             self.before_first_end_write();
-            let result = if let (Some(service), true) = (&service, store_opened) {
-                service.record_end(&end.stamp, end.proof.clone())
-            } else {
-                opened.persist_end(&end.proof, budget.unwrap_or(HANDOFF_WINDOW))
+            let Some(result) = self.persist_queued_end(opened, service.as_deref(), &end) else {
+                self.expire_queued_ends();
+                return;
             };
-            #[cfg(test)]
-            self.observe_end_write(&end.stamp, result.is_ok());
-            if let Err(error) = &result {
-                log::warn!("speech scope-end persistence failed scope_ref={:?} scope_epoch={} code={:?} reason={}", end.stamp.scope_ref, end.stamp.scope_epoch, error.code, error.reason);
-            }
             let _ = end.outcome.send(result);
             self.ends.lock().writing = false;
             self.updated.notify_waiters();
         }
+    }
+
+    fn persist_queued_end(
+        &self,
+        opened: &service::OpenedStartup,
+        service: Option<&service::Service>,
+        end: &End,
+    ) -> Option<Result<(), Refusal>> {
+        // Keep this proof at the head until it commits or the handoff expires.
+        // The Ready service's retry thread would outlive the worker's deadline.
+        let mut logged_failure = false;
+        loop {
+            let budget = self.handoff_budget(WRITE_BUSY_WAIT);
+            if budget.is_zero() {
+                return None;
+            }
+            let result = opened.persist_end(&end.stamp, &end.proof, budget, service);
+            #[cfg(test)]
+            self.observe_end_write(&end.stamp, result.is_ok());
+            let Err(error) = &result else {
+                return Some(result);
+            };
+            if !logged_failure {
+                log::warn!("speech scope-end persistence failed scope_ref={:?} scope_epoch={} code={:?} reason={}", end.stamp.scope_ref, end.stamp.scope_epoch, error.code, error.reason);
+                logged_failure = true;
+            }
+            if !opened.store_opened() {
+                return Some(result);
+            }
+            std::thread::sleep(self.handoff_budget(WRITE_RETRY_DELAY));
+        }
+    }
+
+    fn handoff_budget(&self, cap: Duration) -> Duration {
+        self.ends.lock().deadline.map_or(cap, |deadline| {
+            cap.min(deadline.saturating_duration_since(handoff_now()))
+        })
+    }
+
+    fn expire_queued_ends(&self) {
+        let mut ends = self.ends.lock();
+        let report = ends.take_timeout_report();
+        let expired = std::mem::take(&mut ends.pending);
+        ends.writing = false;
+        drop(ends);
+        self.report_timeout(report);
+        drop(expired);
+        self.notify();
     }
 }
 

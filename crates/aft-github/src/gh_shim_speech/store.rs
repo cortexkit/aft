@@ -639,10 +639,17 @@ impl Store {
         Self::record_end_on(&mut *self.connect()?, proof)
     }
 
-    pub(crate) fn record_end_on(
-        conn: &mut rusqlite::Connection,
+    pub(super) fn record_end_with_budget(
+        &self,
         proof: &ValidatedEnd,
+        remaining: Duration,
     ) -> Result<(), Refusal> {
+        let mut connection =
+            self.connect_with(|| rows::connect_with_busy_timeout(&self.path, remaining))?;
+        Self::record_end_on(&mut connection, proof)
+    }
+
+    fn record_end_on(conn: &mut rusqlite::Connection, proof: &ValidatedEnd) -> Result<(), Refusal> {
         let key = proof.key();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)

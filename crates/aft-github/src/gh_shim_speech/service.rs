@@ -528,26 +528,7 @@ impl Service {
             .insert(key.clone());
         let result = self.store.record_end(&proof);
         if result.is_ok() {
-            self.pending_scopes
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&key);
-            self.committed_scope_ends.send_replace(());
-            if self
-                .notified
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(key.clone())
-            {
-                if let Some(notice) = self
-                    .on_end
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone()
-                {
-                    notice(scope.clone());
-                }
-            }
+            self.complete_persisted_end(scope, &key);
         } else {
             let service = Arc::clone(self);
             let scope = scope.clone();
@@ -557,27 +538,7 @@ impl Service {
                 loop {
                     std::thread::sleep(delay);
                     if service.store.record_end(&proof).is_ok() {
-                        service
-                            .pending_scopes
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .remove(&key);
-                        service.committed_scope_ends.send_replace(());
-                        if service
-                            .notified
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .insert(key.clone())
-                        {
-                            if let Some(notice) = service
-                                .on_end
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .clone()
-                            {
-                                notice(scope);
-                            }
-                        }
+                        service.complete_persisted_end(&scope, &key);
                         break;
                     }
                     delay = (delay * 2).min(Duration::from_secs(5));
@@ -585,6 +546,29 @@ impl Service {
             });
         }
         result
+    }
+
+    fn complete_persisted_end(&self, scope: &ScopeStamp, key: &ScopeKey) {
+        self.pending_scopes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(key);
+        self.committed_scope_ends.send_replace(());
+        if self
+            .notified
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key.clone())
+        {
+            if let Some(notice) = self
+                .on_end
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+            {
+                notice(scope.clone());
+            }
+        }
     }
 }
 
