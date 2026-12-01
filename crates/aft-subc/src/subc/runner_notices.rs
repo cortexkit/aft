@@ -652,6 +652,26 @@ fn request(id: String, text: String, completion: bool, worker: bool) -> SendRequ
         .with_delivery_order(&DeliveryOrder::new(modes))
 }
 
+fn with_bash_restart_policy(
+    mut request: SendRequest,
+    address: &Address,
+    scope_kind: Option<ScopeKind>,
+) -> SendRequest {
+    // Broca resumes a run after its own restart only when the send that
+    // started the run asked for it, so a completion notice or reminder that
+    // starts a head or worker turn opts in, as prefrontal's head and worker
+    // sends do. Reader sessions (sidekicks, consult seats) can't run bash, so
+    // they never get these sends. Agent Runner has no such setting and ignores
+    // unknown runner_params keys, so nothing is added there.
+    if address.module == "broca" && matches!(scope_kind, Some(ScopeKind::Head | ScopeKind::Worker))
+    {
+        request
+            .runner_params
+            .insert("on_restart".into(), json!("resume"));
+    }
+    request
+}
+
 fn task_request(
     request: SendRequest,
     task_id: &str,
@@ -2004,7 +2024,9 @@ fn offer(
                         .launching_raw_harness
                         .clone()
                         .unwrap_or_else(|| owner.harness.clone());
-                    let Some(address) = Address::with_scope(&owner, raw, scope.expect("invalid scope was settled")) else {
+                    let scope = scope.expect("invalid scope was settled");
+                    let scope_kind = scope.as_ref().map(|(_, kind)| *kind);
+                    let Some(address) = Address::with_scope(&owner, raw, scope) else {
                         return retry(FailureClass::Address, "task has no runner notice address");
                     };
                     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -2031,6 +2053,7 @@ fn offer(
                         };
                         delivery_order = policy.dedupe;
                         request = task_request(request, &task_id, metadata.started_at, metadata.finished_at, reminder_elapsed_ms, policy);
+                        request = with_bash_restart_policy(request, &address, scope_kind);
                     }
                     let request = if let Some(request) = metadata
                         .runner_completion_notice

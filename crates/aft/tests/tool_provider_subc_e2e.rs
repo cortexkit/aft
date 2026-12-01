@@ -1125,10 +1125,15 @@ async fn runner_notice_real_daemon_recovers_concrete_harnesses_without_model() {
         "each recovered task must send once: {received}"
     );
     let log = std::fs::read_to_string(home.join("runner-transport.log")).unwrap();
-    for (task, module, harness) in [
-        ("bash-00000000000d0011", "broca", "broca"),
-        ("bash-00000000000d0012", "thalamus-harness", "opencode2"),
-        ("bash-00000000000d0013", "thalamus-harness", "pi"),
+    for (task, module, harness, on_restart) in [
+        ("bash-00000000000d0011", "broca", "broca", Some("resume")),
+        (
+            "bash-00000000000d0012",
+            "thalamus-harness",
+            "opencode2",
+            None,
+        ),
+        ("bash-00000000000d0013", "thalamus-harness", "pi", None),
     ] {
         let matching: Vec<_> = records
             .iter()
@@ -1139,32 +1144,29 @@ async fn runner_notice_real_daemon_recovers_concrete_harnesses_without_model() {
         assert_eq!(record["module"], module);
         assert_eq!(record["harness"], harness);
         assert_eq!(record["request"]["method"], "session.send");
-        assert_eq!(
-            record["request"]["params"]["send_id"],
-            format!("aft:bash:{task}")
-        );
-        let keys: std::collections::BTreeSet<_> = record["request"]["params"]
+        let params = &record["request"]["params"];
+        assert_eq!(params["send_id"], format!("aft:bash:{task}"));
+        let keys: std::collections::BTreeSet<_> = params
             .as_object()
             .unwrap()
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(
-            keys,
-            std::collections::BTreeSet::from([
-                "prompt",
-                "send_id",
-                "notice",
-                "delivery",
-                "dedupe_key",
-                "expires_at_ms"
-            ])
-        );
-        assert_eq!(
-            record["request"]["params"]["dedupe_key"],
-            format!("aft:bash-task:{task}")
-        );
-        assert_ordered_completion_expiry(&record["request"]["params"], fixture_started_at);
+        let mut expected_keys = std::collections::BTreeSet::from([
+            "prompt",
+            "send_id",
+            "notice",
+            "delivery",
+            "dedupe_key",
+            "expires_at_ms",
+        ]);
+        if let Some(policy) = on_restart {
+            expected_keys.insert("on_restart");
+            assert_eq!(params["on_restart"], policy, "{task}");
+        }
+        assert_eq!(keys, expected_keys, "{task}");
+        assert_eq!(params["dedupe_key"], format!("aft:bash-task:{task}"));
+        assert_ordered_completion_expiry(params, fixture_started_at);
         let delivered = format!("INFO runner notice aft:bash:{task} delivered to {module} harness={harness} session={task}");
         assert_eq!(
             log.lines().filter(|line| *line == delivered).count(),
