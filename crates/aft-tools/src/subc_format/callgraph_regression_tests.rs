@@ -56,6 +56,36 @@ fn impact(
 }
 
 #[test]
+fn callgraph_formatter_shows_a_count_without_denied_paths() {
+    use crate::protocol::Response;
+    use crate::subc_format::{format_response_with_context, FormatContext};
+    use serde_json::json;
+
+    let ctx = FormatContext {
+        callgraph_op: Some("callers".into()),
+        ..FormatContext::default()
+    };
+    let replies = [
+        Response::success(
+            "cg",
+            json!({"file":"public.rs","symbol":"callee","callers":[],"total_callers":0}),
+        ),
+        Response::error("cg", "target_symbol_not_found", "target symbol not found"),
+    ];
+    for mut reply in replies {
+        let baseline = format_response_with_context("callgraph", &reply, &ctx);
+        reply.data["complete"] = false.into();
+        reply.data["skipped_denied"] = 2.into();
+        let text = format_response_with_context("callgraph", &reply, &ctx);
+        let (notice, body) = text
+            .split_once("\n\n")
+            .expect("count followed by graph reply");
+        assert_eq!(notice, "Incomplete: skipped 2 file(s)");
+        assert!(body.starts_with(&baseline), "{text}");
+    }
+}
+
+#[test]
 fn rust_smart_pointer_fields_reach_callers_and_impact_without_internal_hints() {
     let (_temp, store) = fixture(&[
         ("Cargo.toml", "[package]\nname = \"pointer-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
