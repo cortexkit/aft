@@ -1048,6 +1048,11 @@ fn assert_changed_files_completion_with_git_budget(
             "watcher did not become ready: {probe}"
         );
     }
+    if !exhausted && !memory_stop {
+        // Check the completion frames and diffs without requiring the native
+        // watcher to acknowledge the exit marker within the production budget.
+        aft_engine::bash_changed_files::test_fixture::extend_marker_wait_for_test(project.path());
+    }
     for background in [false, true] {
         let name = if background {
             "background.txt"
