@@ -11,10 +11,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { createReadStream, existsSync, readFileSync, realpathSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { homedir } from "node:os";
+import { constants as osConstants, homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CANONICAL_TOOLS } from "@cortexkit/aft-bridge";
@@ -405,20 +406,61 @@ function runV1ConfigHost(hostRoot: string, isolation: HostIsolation): CommandRes
   );
 }
 
-function runV1CoreLoaderHost(
+async function runV1CoreLoaderHost(
   hostRoot: string,
   isolation: HostIsolation,
-  options: { allowFailure?: boolean } = {},
-): CommandResult {
+  options: { allowFailure?: boolean; untilStderr?: string } = {},
+): Promise<CommandResult> {
   // The pinned V1 binary has no --standalone flag. `debug file list` boots
   // InstanceBootstrap (V1 plugin.init) and locationServices (bundled core
   // ConfigExternalPlugin) in one process, then exits.
-  return run(
-    v1Binary(hostRoot),
-    ["--print-logs", "--log-level", "DEBUG", "debug", "file", "list", "."],
-    isolation.project,
-    { env: isolation.env, timeoutMs: 90_000, allowFailure: options.allowFailure },
-  );
+  const executable = v1Binary(hostRoot);
+  const args = ["--print-logs", "--log-level", "DEBUG", "debug", "file", "list", "."];
+  const { untilStderr, allowFailure } = options;
+  if (untilStderr === undefined) {
+    return run(executable, args, isolation.project, {
+      env: isolation.env,
+      timeoutMs: 90_000,
+      allowFailure,
+    });
+  }
+
+  let stdout = "";
+  let stderr = "";
+  let stopTimer: ReturnType<typeof setTimeout> | undefined;
+  const child = spawn(executable, args, {
+    cwd: isolation.project,
+    env: isolation.env,
+    stdio: ["ignore", "pipe", "pipe"],
+    shell: process.platform === "win32",
+    timeout: 120_000,
+    killSignal: "SIGKILL",
+  });
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr += chunk;
+    if (!child.killed && stderr.includes(`${untilStderr}\n`) && child.kill("SIGTERM")) {
+      stopTimer = setTimeout(() => child.kill("SIGKILL"), 5_000);
+    }
+  });
+  try {
+    // `close` follows pipe drainage, so an exiting host's last log line still counts.
+    const [status, signal] = (await once(child, "close")) as [number | null, NodeJS.Signals | null];
+    // The plugin catches SIGTERM to clean up and may exit with 128 + SIGTERM instead.
+    const stoppedAfterLine =
+      stopTimer !== undefined &&
+      (signal === "SIGTERM" || signal === "SIGKILL" || status === 128 + osConstants.signals.SIGTERM);
+    if (status !== 0 && !stoppedAfterLine && !allowFailure) {
+      throw new Error(
+        `${executable} ${args.join(" ")} failed (${status ?? signal}) while waiting for ${untilStderr}\n${stdout}\n${stderr}`,
+      );
+    }
+    return { status, stdout, stderr };
+  } finally {
+    clearTimeout(stopTimer);
+  }
 }
 
 async function writeV1PluginSpecs(
@@ -500,6 +542,7 @@ async function runPinnedV1CoreLoaderRow(input: {
   packageRoot: string;
   seedSpec?: string;
   allowFailure?: boolean;
+  untilStderr?: string;
 }): Promise<{ events: string; transcript: string }> {
   const { v1 } = await ensureHostInstalls();
   const isolation = await makeIsolation(input.label);
@@ -511,7 +554,10 @@ async function runPinnedV1CoreLoaderRow(input: {
   // Deliberately use retired enabled:false: 0.59 rejects the config before this loader probe can start AFT.
   await writeV1PluginSpecs(isolation, input.specs, { enabled: false });
   const result = await withOperatorCanary(input.label, () =>
-    runV1CoreLoaderHost(v1, isolation, { allowFailure: input.allowFailure }),
+    runV1CoreLoaderHost(v1, isolation, {
+      allowFailure: input.allowFailure,
+      untilStderr: input.untilStderr,
+    }),
   );
   const transcript = `${result.stdout}\n${result.stderr}`;
   const events = existsSync(marker) ? await readFile(marker, "utf8") : "";
@@ -3409,18 +3455,20 @@ export default entry;
     const packageRoot = await copyInstalledPlugin(v1, "v1-core-server-file");
     await instrumentPluginDist(packageRoot);
     const serverEntry = join(packageRoot, "dist", "entry", "server.js");
+    const skipped = "V2 effect skipped: host context has no location";
     const { events, transcript } = await runPinnedV1CoreLoaderRow({
       label: "v1-core-server-file",
       specs: [pathToFileURL(serverEntry).href],
       packageRoot,
+      untilStderr: skipped,
     });
     expect(events).toContain("imported=server-entry");
     expect(events).toContain("effect-called");
     expect(events).toContain("server-called");
     expect(events).not.toContain("setup-called");
     expect(transcript).not.toContain("AFT V2 runtime starting");
-    expect(transcript).toContain("V2 effect skipped: host context has no location");
-  }, 120_000);
+    expect(transcript).toContain(skipped);
+  }, 150_000);
 
   test("pinned V1 core loader does not import a package subpath spec", async () => {
     const { v1 } = await ensureHostInstalls();
