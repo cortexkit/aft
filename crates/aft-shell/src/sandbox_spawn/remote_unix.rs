@@ -547,16 +547,15 @@ mod fixed_target_tests {
         );
         // The runtime and scratch layout open descriptors of their own. Park
         // placeholders on 3 and 4 while they are created so neither lands there.
-        let null = std::fs::File::open("/dev/null").unwrap();
-        let placeholders: Vec<OwnedFd> = [3, 4]
+        // Opens take the lowest free descriptor, and 0-2 are open in the harness.
+        let placeholders: Vec<std::fs::File> = [3, 4]
             .into_iter()
             .map(|target| {
-                let fd = unsafe { libc::dup3(null.as_raw_fd(), target, libc::O_CLOEXEC) };
-                assert_eq!(fd, target, "{}", io::Error::last_os_error());
-                unsafe { OwnedFd::from_raw_fd(fd) }
+                let file = std::fs::File::open("/dev/null").unwrap();
+                assert_eq!(file.as_raw_fd(), target, "placeholder landed elsewhere");
+                file
             })
             .collect();
-        drop(null);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
