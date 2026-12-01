@@ -198,13 +198,6 @@
         }
       },
       {
-        "component": "ToolText",
-        "props": {
-          "text": "Change 1 · No match",
-          "tone": "danger"
-        }
-      },
-      {
         "component": "Diff",
         "props": {
           "hunks": [
@@ -375,11 +368,9 @@
         "props": {
           "hunks": [
             {
+              "oldStart": 1,
+              "newStart": 1,
               "lines": [
-                {
-                  "kind": "plain",
-                  "text": "@@ -1 +1 @@"
-                },
                 {
                   "kind": "delete",
                   "text": "an old example"
@@ -449,11 +440,9 @@
         "props": {
           "hunks": [
             {
+              "oldStart": 1,
+              "newStart": 1,
               "lines": [
-                {
-                  "kind": "plain",
-                  "text": "@@ -1 +1 @@"
-                },
                 {
                   "kind": "delete",
                   "text": "an old example"
@@ -479,11 +468,9 @@
         "props": {
           "hunks": [
             {
+              "oldStart": 1,
+              "newStart": 1,
               "lines": [
-                {
-                  "kind": "plain",
-                  "text": "@@ -1 +1 @@"
-                },
                 {
                   "kind": "delete",
                   "text": "an old example"
@@ -491,6 +478,105 @@
                 {
                   "kind": "add",
                   "text": "a new example"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "name": "patch-separated-hunks",
+    "tool": "patch",
+    "input": {
+      "patchText": "*** Begin Patch\n*** Update File: src/long.txt\n@@\n-an old example\n+a new example\n@@\n-a final example\n+a changed final example\n*** End Patch"
+    },
+    "isError": false,
+    "record": {
+      "outcome": "success",
+      "fileCount": 1,
+      "modifiedCount": 1,
+      "createdCount": 0,
+      "deletedCount": 0,
+      "movedCount": 0,
+      "addedLines": 2,
+      "removedLines": 2,
+      "path": "src/long.txt",
+      "durationMs": 0
+    },
+    "detail": {
+      "schema": "aft/files-detail/1",
+      "revision": 1,
+      "files": [
+        {
+          "change": "modified",
+          "path": "src/long.txt",
+          "diff": "--- a/src/long.txt\n+++ b/src/long.txt\n@@ -1,4 +1,4 @@\n-an old example\n+a new example\n context\n context\n context\n@@ -9,4 +9,4 @@\n context\n context\n context\n-a final example\n+a changed final example\n"
+        }
+      ]
+    },
+    "page": [
+      {
+        "component": "CardHeader",
+        "props": {
+          "title": "Patch",
+          "subtitle": "Applied · 1 change · +2 −2"
+        }
+      },
+      {
+        "component": "Diff",
+        "props": {
+          "hunks": [
+            {
+              "oldStart": 1,
+              "newStart": 1,
+              "lines": [
+                {
+                  "kind": "delete",
+                  "text": "an old example"
+                },
+                {
+                  "kind": "add",
+                  "text": "a new example"
+                },
+                {
+                  "kind": "context",
+                  "text": "context"
+                },
+                {
+                  "kind": "context",
+                  "text": "context"
+                },
+                {
+                  "kind": "context",
+                  "text": "context"
+                }
+              ]
+            },
+            {
+              "oldStart": 9,
+              "newStart": 9,
+              "lines": [
+                {
+                  "kind": "context",
+                  "text": "context"
+                },
+                {
+                  "kind": "context",
+                  "text": "context"
+                },
+                {
+                  "kind": "context",
+                  "text": "context"
+                },
+                {
+                  "kind": "delete",
+                  "text": "a final example"
+                },
+                {
+                  "kind": "add",
+                  "text": "a changed final example"
                 }
               ]
             }
@@ -593,20 +679,21 @@
           "path": "src/sample.txt",
           "diff": "--- a/src/sample.txt\n+++ b/src/sample.txt\n@@ -1 +1 @@\n-an old example\n+a new example\n"
         }
+      ],
+      "patchFailureCount": 1,
+      "patchFailures": [
+        {
+          "path": "src/second.txt",
+          "error": "Failed to find expected lines in src/second.txt:\nan absent example\n\nTried match tiers: exact, trimEnd, trim, indent (tab/space), unicode, reflow (whitespace-normalized).\n\nNearest miss: no similar region found."
+        }
       ]
     },
     "page": [
       {
         "component": "CardHeader",
         "props": {
-          "title": "Patch"
-        }
-      },
-      {
-        "component": "ToolText",
-        "props": {
-          "text": "Partly applied",
-          "tone": "warning"
+          "title": "Patch",
+          "subtitle": "Partly applied · 1 of 2 changes"
         }
       },
       {
@@ -614,11 +701,9 @@
         "props": {
           "hunks": [
             {
+              "oldStart": 1,
+              "newStart": 1,
               "lines": [
-                {
-                  "kind": "plain",
-                  "text": "@@ -1 +1 @@"
-                },
                 {
                   "kind": "delete",
                   "text": "an old example"
@@ -630,6 +715,20 @@
               ]
             }
           ]
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "size": "large",
+          "text": "src/second.txt"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "Failed to find expected lines in src/second.txt:\nan absent example\n\nTried match tiers: exact, trimEnd, trim, indent (tab/space), unicode, reflow (whitespace-normalized).\n\nNearest miss: no similar region found.",
+          "tone": "danger"
         }
       }
     ]
