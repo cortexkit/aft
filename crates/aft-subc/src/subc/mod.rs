@@ -14766,7 +14766,7 @@ mod tests {
         let holder = std::thread::spawn(move || {
             held_ctx.run_if_subc_bound_generation(held_ctx.configure_generation(), || {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(20));
+                let _ = release_rx.recv();
             });
         });
         held_rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -14944,7 +14944,7 @@ mod tests {
         let holder = std::thread::spawn(move || {
             held_actor.hold_locks_for_test(|| {
                 held_tx.send(()).unwrap();
-                let _ = release_rx.recv_timeout(Duration::from_secs(20));
+                let _ = release_rx.recv();
             })
         });
         held_rx.recv_timeout(Duration::from_secs(30)).unwrap();

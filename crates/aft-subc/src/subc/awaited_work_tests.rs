@@ -1267,7 +1267,10 @@ mod bash_background {
         registry.set_db_pool(pool.clone());
         let busy = pool.lock().unwrap();
         let publish = tokio::task::spawn_blocking(move || registry.publish_awaited_for_test(&key));
-        let while_locked = tokio::time::timeout(Duration::from_secs(30), calls.recv())
+        // An observation window, not a wait for an event that must arrive:
+        // the completion path writes through this locked connection before it
+        // sends, so it usually arrives only after `busy` is dropped below.
+        let while_locked = tokio::time::timeout(Duration::from_millis(500), calls.recv())
             .await
             .ok()
             .flatten();
