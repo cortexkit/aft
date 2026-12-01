@@ -321,7 +321,9 @@ impl CodeSearchNotice {
         // the synchronous send's runtime off both callers' runtime stacks.
         let outcome = std::thread::scope(|scope| {
             scope
-                .spawn(|| self.send_once(notice, budget, is_code_search.then_some(&mut attempt)))
+                // Every kind records its send id and probe outcome so the
+                // outcome line can name them; only the log line differs.
+                .spawn(|| self.send_once(notice, budget, Some(&mut attempt)))
                 .join()
         })
         .unwrap_or_else(|_| retry(FailureClass::Runtime, "code-search notice sender panicked"));
