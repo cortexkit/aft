@@ -3,5 +3,5 @@
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": ["harness-goldens"],
-  "note": "GitHub shim cache command classification and dispatch only."
+  "note": "GitHub shim cache delete classification and dispatch only."
 }

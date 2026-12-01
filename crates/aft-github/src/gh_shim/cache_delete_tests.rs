@@ -1,20 +1,19 @@
 use super::super::*;
 use crate::gh_shim::tests::{write_signed_manifest, ScopedTestEnvVar as Env};
 
-const LIST: &[&str] = &["cache", "list"];
 const DELETE: &[&str] = &["cache", "delete", "123"];
 
-fn manifest(version: u64, rows: &[(Tier, &str)]) -> Manifest {
+fn manifest(version: u64, tier: Option<Tier>) -> Manifest {
     let mut manifest = v23_tests::manifest();
     manifest.manifest_version = version;
     manifest.bindings.clear();
-    for (tier, tuple) in rows {
+    if let Some(tier) = tier {
         manifest
             .tiers
-            .entry(*tier)
+            .entry(tier)
             .or_default()
             .push(TupleDecl::Details {
-                tuple: (*tuple).into(),
+                tuple: "cache delete".into(),
                 platform: ["macos", "linux"].map(str::to_string).to_vec(),
                 api_match: None,
                 rationale: None,
@@ -23,53 +22,36 @@ fn manifest(version: u64, rows: &[(Tier, &str)]) -> Manifest {
     manifest
 }
 
-const ROWS: &[(Tier, &str)] = &[
-    (Tier::Mechanical, "cache list"),
-    (Tier::Admin, "cache delete"),
-];
-
 fn argv(raw: &[&str]) -> Vec<OsString> {
     raw.iter().map(OsString::from).collect()
 }
 
 #[test]
-fn cache_rows_require_v32_and_the_correct_declared_tier() {
+fn cache_delete_requires_v32_and_the_correct_declared_tier() {
     for version in [32, 33] {
-        let declared = manifest(version, ROWS);
-        assert!(matches!(
-            classify(&argv(LIST), &declared, "linux"),
-            Classification::Mechanical
-        ));
-        assert!(matches!(
-            classify(&argv(&["cache", "ls"]), &declared, "linux"),
-            Classification::Mechanical
-        ));
+        let declared = manifest(version, Some(Tier::Admin));
         assert!(matches!(
             classify(&argv(DELETE), &declared, "linux"),
             Classification::Admin { tuple } if tuple == "cache delete"
         ));
-        for raw in [LIST, DELETE] {
-            assert!(matches!(
-                classify(&argv(raw), &declared, "windows"),
-                Classification::Unclassified
-            ));
-        }
+        assert!(matches!(
+            classify(&argv(DELETE), &declared, "windows"),
+            Classification::Unclassified
+        ));
     }
-    let wrong = [
-        (Tier::Admin, "cache list"),
-        (Tier::Mechanical, "cache delete"),
-    ];
-    for (version, rows) in [(31, ROWS), (32, &[][..]), (32, &wrong[..])] {
-        let manifest = manifest(version, rows);
-        for raw in [LIST, DELETE] {
-            assert!(
-                matches!(
-                    classify(&argv(raw), &manifest, "linux"),
-                    Classification::Unclassified
-                ),
-                "{raw:?} must be unclassified at v{version} with {rows:?}"
-            );
-        }
+    for (version, tier) in [
+        (31, Some(Tier::Admin)),
+        (32, None),
+        (32, Some(Tier::Mechanical)),
+    ] {
+        let manifest = manifest(version, tier);
+        assert!(
+            matches!(
+                classify(&argv(DELETE), &manifest, "linux"),
+                Classification::Unclassified
+            ),
+            "cache delete must be unclassified at v{version} with {tier:?}"
+        );
     }
 }
 
@@ -82,7 +64,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(version: u64, rows: &[(Tier, &str)]) -> Self {
+    fn new(version: u64, tier: Option<Tier>) -> Self {
         let guard = crate::test_env::gh_shim_state_guard();
         let home = tempfile::tempdir().unwrap();
         let home_path = home.path().to_str().unwrap();
@@ -110,7 +92,7 @@ impl Fixture {
             env.push(Env::set(key, None));
         }
         let paths = StatePaths::from_process();
-        let manifest = manifest(version, rows);
+        let manifest = manifest(version, tier);
         manifest.validate().unwrap();
         write_signed_manifest(&paths, manifest, unix_seconds());
         Self {
@@ -141,77 +123,22 @@ impl Fixture {
 }
 
 #[test]
-fn cache_rows_refuse_until_declared_even_with_operator_bypass() {
-    for (version, rows) in [(31, ROWS), (32, &[][..])] {
-        let fixture = Fixture::new(version, rows);
+fn cache_delete_refuses_until_declared_even_with_operator_bypass() {
+    for (version, tier) in [(31, Some(Tier::Admin)), (32, None)] {
+        let fixture = Fixture::new(version, tier);
         let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
-        for raw in [LIST, DELETE] {
-            fixture.refuses(
-                raw,
-                RefusalCode::Unclassified,
-                "needs a manifest declaration",
-            );
-        }
+        fixture.refuses(
+            DELETE,
+            RefusalCode::Unclassified,
+            "needs a manifest declaration",
+        );
     }
 }
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn cache_list_forwards_reviewed_flags_without_operator_bypass_or_audit() {
-    let fixture = Fixture::new(32, ROWS);
-    let raw = [
-        "cache",
-        "list",
-        "--repo=github.com/Test-Org/Explicit",
-        "-L25",
-        "--key",
-        "build-",
-        "-r",
-        "refs/heads/main",
-        "-S",
-        "size_in_bytes",
-        "-O=asc",
-        "--json",
-        "id,key",
-        "-q",
-        ".[].key",
-        "--template={{.}}",
-    ];
-    assert_eq!(
-        fixture.run(&raw, |forwarded| {
-            assert_eq!(
-                forwarded,
-                [
-                    "cache",
-                    "list",
-                    "--repo",
-                    "github.com/test-org/explicit",
-                    "-L25",
-                    "--key",
-                    "build-",
-                    "-r",
-                    "refs/heads/main",
-                    "-S",
-                    "size_in_bytes",
-                    "-O=asc",
-                    "--json",
-                    "id,key",
-                    "-q",
-                    ".[].key",
-                    "--template={{.}}",
-                ]
-            );
-            23
-        }),
-        (23, Vec::new())
-    );
-    assert!(!fixture.paths.bypass_audit.exists());
-}
-
-#[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cache_delete_requires_operator_and_audits_before_delegating() {
-    let fixture = Fixture::new(32, ROWS);
+    let fixture = Fixture::new(32, Some(Tier::Admin));
     fixture.refuses(
         DELETE,
         RefusalCode::AdminTier,
@@ -221,8 +148,15 @@ fn cache_delete_requires_operator_and_audits_before_delegating() {
     for (args, reviewed, repository) in [
         (DELETE, &["123"][..], "test-org/default"),
         (
-            &["cache", "delete", "linux-build", "-RTest-Org/Explicit"][..],
-            &["linux-build"][..],
+            &[
+                "cache",
+                "delete",
+                "linux-build",
+                "-RTest-Org/Explicit",
+                "-r",
+                "refs/heads/main",
+            ][..],
+            &["linux-build", "-r", "refs/heads/main"][..],
             "test-org/explicit",
         ),
         (
@@ -261,14 +195,12 @@ fn cache_delete_requires_operator_and_audits_before_delegating() {
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn cache_rows_refuse_unreviewed_flags_and_shapes() {
-    let fixture = Fixture::new(32, ROWS);
+fn cache_delete_refuses_unreviewed_flags_and_shapes() {
+    let fixture = Fixture::new(32, Some(Tier::Admin));
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
     for raw in [
-        &["cache", "list", "--hostname=example.com"][..],
-        &["cache", "list", "--limit", "--debug"][..],
-        &["cache", "list", "--all"][..],
-        &["cache", "list", "extra-positional"][..],
+        &["cache", "delete", "123", "--hostname=example.com"][..],
+        &["cache", "delete", "123", "--json=id"][..],
         &["cache", "delete", "123", "--force"][..],
         &["cache", "delete", "123", "-ax"][..],
         &["cache", "delete", "--ref", "--all"][..],
@@ -282,15 +214,30 @@ fn cache_rows_refuse_unreviewed_flags_and_shapes() {
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn cache_rows_refuse_worker_native_access_even_with_operator_bypass() {
-    let fixture = Fixture::new(32, ROWS);
+fn cache_delete_refuses_an_explicit_repository_on_another_host() {
+    let fixture = Fixture::new(32, Some(Tier::Admin));
+    let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
+    fixture.refuses(
+        &[
+            "cache",
+            "delete",
+            "123",
+            "--repo=other.example/test-org/repo",
+        ],
+        RefusalCode::UnboundTarget,
+        "cache commands require a github.com repository",
+    );
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cache_delete_refuses_worker_native_access_even_with_operator_bypass() {
+    let fixture = Fixture::new(32, Some(Tier::Admin));
     let _worker = Env::set("AFT_GH_SHIM_WORKER", Some("1"));
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
-    for raw in [LIST, DELETE] {
-        fixture.refuses(
-            raw,
-            RefusalCode::WorkerNativeGh,
-            native_guard::WORKER_MARKED_REFUSAL,
-        );
-    }
+    fixture.refuses(
+        DELETE,
+        RefusalCode::WorkerNativeGh,
+        native_guard::WORKER_MARKED_REFUSAL,
+    );
 }

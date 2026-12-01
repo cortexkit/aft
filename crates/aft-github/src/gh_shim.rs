@@ -41,7 +41,7 @@ use user_config::{connection_file_from_config_doc, read_user_config_doc};
 
 mod api_rules;
 mod bypass_audit;
-mod cache_rows;
+mod cache_delete;
 mod captured_dispatch;
 mod enable_gate;
 mod environment_admin;
@@ -852,7 +852,7 @@ fn run_with_native(
     }
     let manifest_guard = manifest_guard::ManifestGuard::new(&paths);
     let mut delegate = |args: &[OsString]| native_dispatch(Some(&manifest_guard), args);
-    if let Some(status) = cache_rows::dispatch(args, &paths, &manifest_guard, &mut delegate) {
+    if let Some(status) = cache_delete::dispatch(args, &paths, &manifest_guard, &mut delegate) {
         return status;
     }
     if secret_list::targets(args) {
@@ -4573,8 +4573,8 @@ fn classify(args: &[OsString], manifest: &Manifest, platform: &str) -> Classific
     if let Some(classification) = variable_rows::classify(&tuple, args, manifest, platform) {
         return classification;
     }
-    if let Some(classification) = cache_rows::classify(&tuple, args, manifest, platform) {
-        return classification;
+    if tuple == cache_delete::TUPLE {
+        return cache_delete::classify(args, manifest, platform);
     }
     // Only a signed queue declaration may reinterpret the queue-shaped merge
     // invocation. Direct merges and disabling auto-merge retain their admin row.
