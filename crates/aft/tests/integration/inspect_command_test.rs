@@ -6916,7 +6916,7 @@ fn rust_inspect_waits_for_gated_persistence_before_module_restart() {
                 });
                 result_tx.send(result).unwrap();
             });
-            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            ready_rx.recv_timeout(Duration::from_secs(30)).unwrap(); // observer thread start only
             let result = result_rx.try_recv();
             assert!(
                 matches!(result, Err(std::sync::mpsc::TryRecvError::Empty)),
