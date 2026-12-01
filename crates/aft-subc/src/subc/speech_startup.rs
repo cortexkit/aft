@@ -1,6 +1,7 @@
 use std::{path::Path, sync::Arc, time::Instant};
 
-use tokio::{runtime::Handle, sync::watch};
+use parking_lot::{Condvar, Mutex};
+use tokio::{runtime::Handle, sync::Notify};
 
 use super::readiness;
 use crate::{gh_shim_relay::GhRelay, gh_shim_speech::service};
@@ -11,10 +12,39 @@ enum State {
     Unavailable,
 }
 
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+    updated: Notify,
+}
+
+impl Shared {
+    fn new(state: State) -> Self {
+        Self {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            updated: Notify::new(),
+        }
+    }
+
+    fn notify(&self) {
+        self.changed.notify_all();
+        self.updated.notify_waiters();
+    }
+
+    fn settle_start(&self, settled: State) {
+        let mut current = self.state.lock();
+        if matches!(*current, State::Starting) {
+            *current = settled;
+            drop(current);
+            self.notify();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Readiness {
-    state: watch::Receiver<State>,
-    runtime: Handle,
+    shared: Arc<Shared>,
     generation: Arc<str>,
     #[cfg(test)]
     wait_started: Option<Arc<tokio::sync::Notify>>,
@@ -24,10 +54,8 @@ impl Readiness {
     #[cfg(test)]
     pub(super) fn from_started_service_for_test(service: Arc<service::Service>) -> Self {
         let generation = service.generation().into();
-        let (_, state) = watch::channel(State::Ready(service, None));
         Self {
-            state,
-            runtime: Handle::current(),
+            shared: Arc::new(Shared::new(State::Ready(service, None))),
             generation,
             wait_started: None,
         }
@@ -38,7 +66,7 @@ impl Readiness {
     }
 
     pub(super) fn snapshot(&self) -> (Option<Arc<service::Service>>, bool) {
-        match &*self.state.borrow() {
+        match &*self.shared.state.lock() {
             State::Starting => (None, true),
             State::Ready(service, _) => (Some(service.clone()), false),
             State::Unavailable => (None, false),
@@ -46,21 +74,22 @@ impl Readiness {
     }
 
     pub(super) async fn service(&self) -> Option<Arc<service::Service>> {
-        let mut state = self.state.clone();
-        let settled = state
-            .wait_for(|state| !matches!(state, State::Starting))
-            .await
-            .ok()?;
-        match &*settled {
-            State::Ready(service, _) => Some(service.clone()),
-            _ => None,
+        loop {
+            let update = self.shared.updated.notified();
+            tokio::pin!(update);
+            update.as_mut().enable();
+            let (service, starting) = self.snapshot();
+            if !starting {
+                return service;
+            }
+            update.await;
         }
     }
 
     fn ready_for_launch(&self, launch_deadline: Instant) -> bool {
-        let (ready, starting) = self.snapshot();
-        if !starting {
-            return ready.is_some();
+        let mut state = self.shared.state.lock();
+        if !matches!(*state, State::Starting) {
+            return matches!(*state, State::Ready(..));
         }
         let now = Instant::now();
         let deadline = now + launch_deadline.saturating_duration_since(now) / 2;
@@ -71,17 +100,24 @@ impl Readiness {
         if let Some(wait_started) = &self.wait_started {
             wait_started.notify_one();
         }
-        // The executor's launch thread may wait; the daemon frame loop may not.
-        self.runtime.block_on(async {
-            tokio::time::timeout_at(deadline.into(), self.service())
-                .await
-                .is_ok_and(|ready| ready.is_some() && Instant::now() < deadline)
-        })
+        // The launch worker's deadline must hold even if the frame loop cannot
+        // drive Tokio timers. The other half stays available for process spawn.
+        while matches!(*state, State::Starting) {
+            if self
+                .shared
+                .changed
+                .wait_until(&mut state, deadline)
+                .timed_out()
+            {
+                return false;
+            }
+        }
+        matches!(*state, State::Ready(..)) && Instant::now() < deadline
     }
 }
 
 pub(super) struct Startup {
-    state: watch::Sender<State>,
+    shared: Arc<Shared>,
     retain: bool,
 }
 
@@ -91,7 +127,9 @@ impl Startup {
     }
 
     pub(super) fn retire(&self) {
-        if let State::Ready(_, Some(guard)) = self.state.send_replace(State::Unavailable) {
+        let previous = std::mem::replace(&mut *self.shared.state.lock(), State::Unavailable);
+        self.shared.notify();
+        if let State::Ready(_, Some(guard)) = previous {
             if self.retain {
                 guard.retain_until_process_exit();
             }
@@ -107,17 +145,16 @@ impl Drop for Startup {
 }
 
 pub(super) fn readiness(control: &Arc<readiness::DaemonControl>) -> (Startup, Readiness) {
-    let (state, receiver) = watch::channel(State::Starting);
+    let shared = Arc::new(Shared::new(State::Starting));
     let ready = Readiness {
-        state: receiver,
-        runtime: Handle::current(),
+        shared: shared.clone(),
         generation: format!("{:p}", Arc::as_ptr(control)).into(),
         #[cfg(test)]
         wait_started: None,
     };
     (
         Startup {
-            state,
+            shared,
             retain: false,
         },
         ready,
@@ -133,7 +170,7 @@ impl Startup {
         end_notice: service::EndNotice,
         #[cfg(test)] before_open: Option<Box<dyn FnOnce() + Send>>,
     ) {
-        let state = self.state.clone();
+        let shared = self.shared.clone();
         let storage_dir = storage_dir.to_path_buf();
         let relay = relay.clone();
         let generation = format!("{:p}", Arc::as_ptr(control));
@@ -143,12 +180,12 @@ impl Startup {
         if let Err(error) = std::thread::Builder::new()
             .name("aft-speech-startup".into())
             .spawn(move || {
-                let _completion = CompleteOnExit(&state);
+                let _completion = CompleteOnExit(&shared);
                 #[cfg(test)]
                 if let Some(before_open) = before_open {
                     before_open();
                 }
-                if !matches!(&*state.borrow(), State::Starting) {
+                if !matches!(*shared.state.lock(), State::Starting) {
                     return;
                 }
                 let _entered = runtime.enter();
@@ -172,36 +209,20 @@ impl Startup {
                     end_notice,
                 );
                 let guard = service.runtime_guard();
-                // Drop an unclaimed guard on the worker, not while holding the publication lock.
-                let mut ready = Some(State::Ready(service, Some(guard)));
-                state.send_if_modified(|current| {
-                    if matches!(current, State::Starting) {
-                        *current = ready.take().unwrap();
-                        true
-                    } else {
-                        false
-                    }
-                });
+                shared.settle_start(State::Ready(service, Some(guard)));
             })
         {
             log::warn!("speech authority initialization unavailable: {error}");
-            self.state.send_replace(State::Unavailable);
+            self.shared.settle_start(State::Unavailable);
         }
     }
 }
 
-struct CompleteOnExit<'a>(&'a watch::Sender<State>);
+struct CompleteOnExit<'a>(&'a Shared);
 
 impl Drop for CompleteOnExit<'_> {
     fn drop(&mut self) {
-        self.0.send_if_modified(|state| {
-            if matches!(state, State::Starting) {
-                *state = State::Unavailable;
-                true
-            } else {
-                false
-            }
-        });
+        self.0.settle_start(State::Unavailable);
     }
 }
 
@@ -238,7 +259,7 @@ mod tests {
     use aft_engine::gh_shim_ticket::PendingTicket;
     use std::{path::PathBuf, time::Duration};
     use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
-    use tokio::sync::{mpsc, Notify};
+    use tokio::sync::mpsc;
 
     async fn blocked_start(storage: &Path) -> (Startup, Readiness, std::sync::mpsc::Sender<()>) {
         let (writer, _frames) = mpsc::channel(8);
@@ -277,7 +298,7 @@ mod tests {
         session: &'static str,
         readiness: Readiness,
         launch_window: Duration,
-    ) -> tokio::task::JoinHandle<PendingTicket> {
+    ) -> PendingTicket {
         let stamp = ScopeStamp::new(
             subc_protocol::Principal::Reserved {
                 module_id: "prefrontal".into(),
@@ -300,18 +321,16 @@ mod tests {
             harness: "fixture".into(),
             project_root: storage.to_string_lossy().into_owned(),
         };
-        tokio::task::spawn_blocking(move || {
-            let deadline = Instant::now() + launch_window;
-            with_launch(
-                Some(Launch {
-                    seed,
-                    readiness: Some(readiness),
-                }),
-                &storage,
-                Some(deadline),
-                || PendingTicket::issue(session, &storage.to_string_lossy()),
-            )
-        })
+        let deadline = Instant::now() + launch_window;
+        with_launch(
+            Some(Launch {
+                seed,
+                readiness: Some(readiness),
+            }),
+            &storage,
+            Some(deadline),
+            || PendingTicket::issue(session, &storage.to_string_lossy()),
+        )
     }
 
     #[tokio::test]
@@ -320,12 +339,10 @@ mod tests {
         let (_startup, mut ready, release) = blocked_start(storage.path()).await;
         let waiting = Arc::new(Notify::new());
         ready.wait_started = Some(waiting.clone());
-        let launch = launch(
-            storage.path().into(),
-            "speech-launch-waits",
-            ready,
-            Duration::from_secs(20),
-        );
+        let path = storage.path().into();
+        let launch = tokio::task::spawn_blocking(move || {
+            launch(path, "speech-launch-waits", ready, Duration::from_secs(20))
+        });
 
         tokio::time::timeout(Duration::from_secs(5), waiting.notified())
             .await
@@ -339,17 +356,23 @@ mod tests {
     async fn launch_that_cannot_wait_for_startup_proceeds_without_speech_capture() {
         let storage = tempfile::tempdir().unwrap();
         let (_startup, ready, release) = blocked_start(storage.path()).await;
-        let launch = launch(
-            storage.path().into(),
-            "speech-launch-expires",
-            ready.clone(),
-            Duration::from_millis(200),
-        );
+        let (finished, completion) = std::sync::mpsc::channel();
+        let path = storage.path().into();
+        let launch_ready = ready.clone();
+        let launch_thread = std::thread::spawn(move || {
+            let ticket = launch(
+                path,
+                "speech-launch-expires",
+                launch_ready,
+                Duration::from_millis(200),
+            );
+            let _ = finished.send(ticket);
+        });
 
-        let ticket = tokio::time::timeout(Duration::from_secs(5), launch)
-            .await
-            .unwrap()
-            .unwrap();
+        // Keep the current-thread runtime from driving timers. The launch
+        // deadline still has to expire on the independent launch thread.
+        let ticket = completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        launch_thread.join().unwrap();
         let ticket = ticket.value().unwrap();
         assert!(speech_for_ticket(ticket).is_none());
         drop(release);

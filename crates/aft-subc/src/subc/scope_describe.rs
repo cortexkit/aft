@@ -607,7 +607,7 @@ where
                 }
                 () = &mut grant_sweep => unreachable!("saved grant sweep runs until cancelled"),
                 _ = async { speech.as_ref().unwrap().service().await }, if speech_starting => {}
-                Some(stamp)=observations.recv(), if ready_speech.is_some()=>{
+                Some(stamp)=observations.recv(), if !speech_starting=>{
                     if completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&stamp_key(&stamp)) { continue; }
                     if let Some(service)=&ready_speech { if speech_pending.remove(&stamp_key(&stamp)) || confirmed.insert(stamp_key(&stamp)) {
                         indexed.mark_dirty();
