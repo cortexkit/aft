@@ -171,8 +171,8 @@ fn samples() -> Vec<Value> {
             "edit-no-match",
             edit("src/sample.txt", "an old exemplar"),
             None,
-            Some(("No match · 1 change", "danger")),
-            Some("Diff"),
+            failed,
+            Some("ToolText"),
         ),
         (
             "write",
@@ -275,10 +275,11 @@ fn samples() -> Vec<Value> {
                     .collect();
                 assert_eq!(labels, ["sample.txt", "second.txt"]);
             } else if name == "edit-no-match" {
-                assert_eq!(body.len(), 1, "{body:?}");
-                assert_eq!(body[0]["props"]["hunks"][0]["title"], "Looked for");
+                assert_eq!(body.len(), 2, "{body:?}");
+                assert_eq!(body[1]["component"], "Diff");
+                assert_eq!(body[1]["props"]["hunks"][0]["title"], "Looked for");
                 assert_eq!(
-                    body[0]["props"]["hunks"][1]["title"],
+                    body[1]["props"]["hunks"][1]["title"],
                     "Closest text in the file · line 1"
                 );
             } else if name == "patch-partial" {
@@ -287,7 +288,7 @@ fn samples() -> Vec<Value> {
                 assert_eq!(body[2]["props"]["text"], "second.txt");
                 assert_eq!(
                     body[3]["props"]["text"],
-                    "The lines to replace weren't found."
+                    "The lines to replace weren’t found."
                 );
                 assert!(body[3]["props"].get("tone").is_none());
                 let hunks = &body[4]["props"]["hunks"];
@@ -298,10 +299,11 @@ fn samples() -> Vec<Value> {
                 assert!(hunks[1]["lines"][0]["marks"].is_array());
             }
             let reason = match name {
-                "edit-failed" => Some("The file doesn't exist."),
+                "edit-no-match" => Some("The lines to replace weren’t found."),
+                "edit-failed" => Some("The file doesn’t exist."),
                 "write-failed" => Some("That path is a folder."),
-                "patch-failed" => Some("The patch couldn't be read."),
-                "patch-context-mismatch" => Some("The surrounding lines didn't match."),
+                "patch-failed" => Some("The patch couldn’t be read."),
+                "patch-context-mismatch" => Some("The surrounding lines didn’t match."),
                 _ => None,
             };
             if let Some(reason) = reason {

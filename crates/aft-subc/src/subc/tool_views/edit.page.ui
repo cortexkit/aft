@@ -9,13 +9,14 @@ export const applied = outcome == "success" && reason != "no_match" && !invalidS
 
 <CardHeader title="Edit" subtitle={applied ? "Applied · " + changes + (added != null && removed != null ? " · +" + Text(added) + " −" + Text(removed) : "") : null} />
 
-{reason == "no_match" ? <ToolText text={"No match · " + changes} tone="danger" />
+{reason == "no_match" ? <ToolText text="Failed" tone="danger" />
  : invalidSyntax ? <ToolText text="Invalid syntax" tone="danger" />
  : outcome == "partial" ? <ToolText text="Partly applied" tone="warning" />
  : outcome == "error" ? <ToolText text="Failed" tone="danger" />
  : !applied && view.call.phase == "unanswered" ? <ToolText text="Not run" tone="muted" /> : null}
 
-{outcome == "error" && reason == "file_not_found" ? <ToolText text="The file doesn't exist." /> : null}
+{reason == "no_match" ? <ToolText text="The lines to replace weren’t found." />
+ : outcome == "error" && reason == "file_not_found" ? <ToolText text="The file doesn’t exist." /> : null}
 
 {view.detail.truncated == true ? <ToolText text="Only part of the diff was kept." tone="warning" /> : null}
 
