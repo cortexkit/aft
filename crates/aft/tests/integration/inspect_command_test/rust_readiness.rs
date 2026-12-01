@@ -26,40 +26,47 @@ fn explicit_check_pending(response: &Value) -> bool {
     let Some(gaps) = response["summary"]["diagnostics"]["gaps"].as_array() else {
         return false;
     };
-    // A top-level gap (for example stat_verification_incomplete) is a separate
-    // failure that a later complete reply must not hide.
-    if response["gaps"]
-        .as_array()
-        .is_some_and(|top| !top.is_empty())
-    {
-        return false;
-    }
     let running = |gap: &Value| {
         gap["kind"] == "checking_producer"
             && gap["producer"] == "rust"
             && gap["reason"] == "cargo check running for aft_inspect; retry"
     };
+    // A pending check can also leave the file without a current report. Any
+    // other gap must fail the test without retrying.
+    let allowed = |gap: &Value| {
+        running(gap)
+            || (gap["kind"] == "uncovered_file"
+                && gap["cause"]["producer"] == "rust"
+                && gap["cause"]["reason"]
+                    == "no diagnostics for the current file content arrived in time; retry aft_inspect")
+    };
+    // The reply also copies each diagnostics gap to the top-level `gaps`, tagged
+    // with its category. Any other top-level gap (for example
+    // stat_verification_incomplete) is a separate failure a later reply must not hide.
+    let top_level_allowed = response["gaps"].as_array().is_none_or(|top| {
+        top.iter()
+            .all(|gap| gap["categories"] == json!(["diagnostics"]) && allowed(gap))
+    });
     response["complete"] == false
         && gaps.iter().any(running)
-        && gaps.iter().all(|gap| {
-            // A pending check can also leave the file without a current report.
-            // Any other gap must fail the test without retrying.
-            running(gap)
-                || (gap["kind"] == "uncovered_file"
-                    && gap["cause"]["producer"] == "rust"
-                    && gap["cause"]["reason"]
-                        == "no diagnostics for the current file content arrived in time; retry aft_inspect")
-        })
+        && gaps.iter().all(allowed)
+        && top_level_allowed
 }
 
 #[test]
 fn only_the_named_cargo_delay_is_retried() {
     let running = json!({"kind": "checking_producer", "producer": "rust",
         "reason": "cargo check running for aft_inspect; retry"});
-    let pending = json!({"complete": false, "summary": {"diagnostics": {"gaps": [running]}}});
+    let mut copied = running.clone();
+    copied["categories"] = json!(["diagnostics"]);
+    let pending = json!({"complete": false, "gaps": [copied],
+        "summary": {"diagnostics": {"gaps": [running]}}});
     assert!(explicit_check_pending(&pending));
     let mut both = pending.clone();
-    both["gaps"] = json!([{"kind": "stat_verification_incomplete"}]);
+    both["gaps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind": "stat_verification_incomplete"}));
     assert!(!explicit_check_pending(&both));
 }
 
