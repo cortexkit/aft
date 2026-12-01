@@ -13,7 +13,7 @@
 //!
 //! 1. Every refusal rule below is evidenced by at least one vendored refused
 //!    vector, and `contract_vectors_judge_to_their_pinned_outcomes` runs all
-//!    159 vendored request vectors through `judge` and demands the exact
+//!    162 vendored request vectors through `judge` and demands the exact
 //!    pinned outcome. A rule that drifts from Plexus fails that test.
 //! 2. Where the files determine a rule's data, the test recomputes it from the
 //!    files: the closed-shape field lists must equal the key sets of the
@@ -449,10 +449,7 @@ pub fn judge(request: &Value) -> Result<&'static str, String> {
             }
         }
     }
-    // `map` lines 376-410: the target numbers. A number that is not a number
-    // refuses as unmapped on the speech and `pr ready` kinds — the facade
-    // cannot tell which issue or pull request is meant — but as a forbidden
-    // number field on the closed nested kinds, whose target shape is fixed.
+    // Non-numeric thread selectors are forbidden fields, not unknown actions.
     if let Some(number) = request
         .pointer("/target/number")
         .or_else(|| object.get("number"))
@@ -460,12 +457,12 @@ pub fn judge(request: &Value) -> Result<&'static str, String> {
         number
             .as_u64()
             .or_else(|| number.as_str()?.parse().ok())
-            .ok_or("request_kind_unmapped")?;
+            .ok_or_else(|| forbidden("number"))?;
     }
     if let Some(id) = request.pointer("/target/comment_id") {
         id.as_u64()
             .or_else(|| id.as_str()?.parse().ok())
-            .ok_or("request_kind_unmapped")?;
+            .ok_or_else(|| forbidden("comment_id"))?;
     }
     // A thread id is carried through unchecked (`map` lines 402-404); the
     // closed kinds already required a non-empty string above.
@@ -815,7 +812,7 @@ fn discriminant(request: &Value) -> (Option<String>, Option<String>, bool) {
 }
 
 /// Every vendored request vector through the stand-in judge, demanding the
-/// exact pinned outcome for all 159: every accepted request accepted, every
+/// exact pinned outcome for all 162: every accepted request accepted, every
 /// refused request refused with its exact code (the field name is part of the code).
 /// This pins the stand-in to Plexus's exact decisions: when the shim's
 /// pre-signing round trip ran against a stand-in that accepted the
@@ -828,8 +825,8 @@ fn contract_vectors_judge_to_their_pinned_outcomes() {
     let vectors = load_vectors();
     assert_eq!(
         vectors.len(),
-        159,
-        "the vendored contract holds 159 request vectors"
+        162,
+        "the vendored contract holds 162 request vectors"
     );
     let mut accepted_kinds = BTreeSet::new();
     for vector in &vectors {
