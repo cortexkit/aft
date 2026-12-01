@@ -220,6 +220,31 @@ async fn runon_windows_cancel_without_terminal_stays_unknown() {
 }
 
 #[tokio::test]
+async fn runon_windows_original_terminal_does_not_drop_unsent_cancel() {
+    let daemon = windows_daemon(Some(0), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry();
+    source_cancel::platform_cancel_early_terminals()
+        .lock()
+        .unwrap()
+        .insert(dir.path().into());
+    let task_id = start_windows(&registry, dir.path(), daemon.connection.clone());
+    let done = tokio::time::timeout(Duration::from_secs(3), terminal(&registry, &task_id))
+        .await
+        .expect("the ready original terminal must settle the task without waiting for cancel");
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
+    assert!(done.output_preview.contains(UNKNOWN), "{done:?}");
+    remote_worker_exited(&task_id).await;
+    let cancels = exec_cancels(&daemon);
+    assert_eq!(
+        cancels.len(),
+        1,
+        "the early terminal must not drop exec.cancel"
+    );
+    assert_eq!(cancels[0]["params"]["job_id"], id().to_string());
+}
+
+#[tokio::test]
 async fn runon_windows_original_proof_does_not_wait_for_cancel_reply() {
     let daemon = windows_cancel_daemon(Script::WindowsCancelOriginal { start_seq: None }).await;
     let dir = tempfile::tempdir().unwrap();
