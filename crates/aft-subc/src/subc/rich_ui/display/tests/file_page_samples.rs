@@ -59,7 +59,7 @@ fn capture(tool: &str, name: &str, input: Value) -> Value {
                 "record"
             }
             DisplayKind::Detail => "detail",
-            DisplayKind::Completion => panic!("{name}: expected an immediate response"),
+            kind => panic!("{name}: unexpected publication kind {kind:?}"),
         };
         assert!(sample.get(field).is_none(), "{name}: duplicate {field}");
         sample[field] = publication.body;
