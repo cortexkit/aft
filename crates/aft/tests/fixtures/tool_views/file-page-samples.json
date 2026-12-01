@@ -119,6 +119,12 @@
           "text": "Failed",
           "tone": "danger"
         }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "The file doesn't exist."
+        }
       }
     ]
   },
@@ -302,6 +308,12 @@
       "durationMs": 0,
       "reason": "io_error"
     },
+    "detail": {
+      "schema": "aft/files-detail/1",
+      "revision": 1,
+      "files": [],
+      "failureKind": "write_directory"
+    },
     "page": [
       {
         "component": "CardHeader",
@@ -314,6 +326,12 @@
         "props": {
           "text": "Failed",
           "tone": "danger"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "That path is a folder."
         }
       },
       {
@@ -602,6 +620,12 @@
       "durationMs": 0,
       "reason": "invalid_request"
     },
+    "detail": {
+      "schema": "aft/files-detail/1",
+      "revision": 1,
+      "files": [],
+      "failureKind": "patch_parse"
+    },
     "page": [
       {
         "component": "CardHeader",
@@ -614,6 +638,12 @@
         "props": {
           "text": "Not applied",
           "tone": "danger"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "The patch couldn't be read."
         }
       }
     ]
@@ -635,6 +665,12 @@
       "durationMs": 0,
       "reason": "apply_patch_failed"
     },
+    "detail": {
+      "schema": "aft/files-detail/1",
+      "revision": 1,
+      "files": [],
+      "failureKind": "patch_mismatch"
+    },
     "page": [
       {
         "component": "CardHeader",
@@ -648,6 +684,12 @@
           "text": "Not applied",
           "tone": "danger"
         }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "The surrounding lines didn't match."
+        }
       }
     ]
   },
@@ -655,7 +697,7 @@
     "name": "patch-partial",
     "tool": "patch",
     "input": {
-      "patchText": "*** Begin Patch\n*** Update File: src/sample.txt\n@@\n-an old example\n+a new example\n*** Update File: src/second.txt\n@@\n-an absent example\n+a new example\n*** End Patch"
+      "patchText": "*** Begin Patch\n*** Update File: src/sample.txt\n@@\n-an old example\n+a new example\n*** Update File: src/second.txt\n@@\n-an old exemplar\n+a new example\n*** End Patch"
     },
     "isError": false,
     "record": {
@@ -681,10 +723,43 @@
         }
       ],
       "patchFailureCount": 1,
+      "patchFileCount": 2,
       "patchFailures": [
         {
-          "path": "src/second.txt",
-          "error": "Failed to find expected lines in src/second.txt:\nan absent example\n\nTried match tiers: exact, trimEnd, trim, indent (tab/space), unicode, reflow (whitespace-normalized).\n\nNearest miss: no similar region found."
+          "kind": "expected_lines",
+          "hunks": [
+            {
+              "title": "Looked for",
+              "lines": [
+                {
+                  "kind": "plain",
+                  "text": "an old exemplar",
+                  "marks": [
+                    {
+                      "start": 9,
+                      "end": 15
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "title": "Closest text in the file · line 1",
+              "lines": [
+                {
+                  "kind": "plain",
+                  "text": "an old example",
+                  "marks": [
+                    {
+                      "start": 9,
+                      "end": 14
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "path": "src/second.txt"
         }
       ]
     },
@@ -694,6 +769,13 @@
         "props": {
           "title": "Patch",
           "subtitle": "Partly applied · 1 of 2 changes"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "size": "large",
+          "text": "sample.txt"
         }
       },
       {
@@ -721,14 +803,50 @@
         "component": "ToolText",
         "props": {
           "size": "large",
-          "text": "src/second.txt"
+          "text": "second.txt"
         }
       },
       {
         "component": "ToolText",
         "props": {
-          "text": "Failed to find expected lines in src/second.txt:\nan absent example\n\nTried match tiers: exact, trimEnd, trim, indent (tab/space), unicode, reflow (whitespace-normalized).\n\nNearest miss: no similar region found.",
-          "tone": "danger"
+          "text": "The lines to replace weren't found."
+        }
+      },
+      {
+        "component": "Diff",
+        "props": {
+          "hunks": [
+            {
+              "lines": [
+                {
+                  "kind": "plain",
+                  "marks": [
+                    {
+                      "end": 15,
+                      "start": 9
+                    }
+                  ],
+                  "text": "an old exemplar"
+                }
+              ],
+              "title": "Looked for"
+            },
+            {
+              "lines": [
+                {
+                  "kind": "plain",
+                  "marks": [
+                    {
+                      "end": 14,
+                      "start": 9
+                    }
+                  ],
+                  "text": "an old example"
+                }
+              ],
+              "title": "Closest text in the file · line 1"
+            }
+          ]
         }
       }
     ]
