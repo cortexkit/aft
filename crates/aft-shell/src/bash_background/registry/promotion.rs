@@ -33,14 +33,8 @@ impl BgTaskRegistry {
             with_task_db_fence(session_id, task_id, || {
                 {
                     let conn = pool.lock().map_err(|_| "db mutex poisoned".to_owned())?;
-                    let released = ledger::release_held(
-                        &conn,
-                        key,
-                        scope,
-                        target,
-                        frame,
-                        source,
-                        |tx| {
+                    let released =
+                        ledger::release_held(&conn, key, scope, target, frame, source, |tx| {
                             let changed = crate::db::bash_tasks::record_store_write(tx.execute(
                                 "UPDATE bash_tasks SET completion_delivered = 0,
                                     metadata = json_set(metadata,
@@ -54,9 +48,8 @@ impl BgTaskRegistry {
                             } else {
                                 Err(rusqlite::Error::QueryReturnedNoRows)
                             }
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
+                        })
+                        .map_err(|e| e.to_string())?;
                     if !released {
                         return Ok(None);
                     }

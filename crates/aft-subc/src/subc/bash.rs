@@ -1359,7 +1359,9 @@ pub(super) async fn answer_yielded_bash_call(
             Ok(Ok(_)) => {
                 // A person's message may later release this hold through the
                 // ledger; keep what its live handoff reply is built from.
-                metrics.held_bash_calls.remember_restart_hold(target.clone());
+                metrics
+                    .held_bash_calls
+                    .remember_restart_hold(target.clone());
                 frame
             }
             error => {

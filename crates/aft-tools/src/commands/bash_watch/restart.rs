@@ -63,7 +63,9 @@ pub(super) fn offer_release(signal: &YieldSignal, response: &Response) -> bool {
         state.held = None;
         state.wait = None;
     } else {
-        signal.requested.store(false, std::sync::atomic::Ordering::SeqCst);
+        signal
+            .requested
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
     released
 }
@@ -457,10 +459,7 @@ mod tests {
         };
 
         // The release cannot reach the database.
-        assert!(request_watch_release(
-            &signal,
-            Box::new(|_, _, _, _| false)
-        ));
+        assert!(request_watch_release(&signal, Box::new(|_, _, _, _| false)));
         observe_watch_release(&signal);
         assert!(release_observed(&signal));
         assert!(!offer_release(&signal, &interim));
@@ -497,10 +496,7 @@ mod tests {
         assert_still_waiting(&signal);
 
         // A release that commits ends the watch.
-        assert!(request_watch_release(
-            &signal,
-            Box::new(|_, _, _, _| true)
-        ));
+        assert!(request_watch_release(&signal, Box::new(|_, _, _, _| true)));
         observe_watch_release(&signal);
         assert!(offer_release(&signal, &interim));
         let state = signal.restart.lock().unwrap();

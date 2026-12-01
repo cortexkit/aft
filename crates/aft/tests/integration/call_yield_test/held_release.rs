@@ -1,5 +1,7 @@
 use super::*;
 
+mod ordering;
+
 const RELEASE_CONSUMER: [&str; 4] = [
     "tool-result/v1",
     "held-reply/v1",
