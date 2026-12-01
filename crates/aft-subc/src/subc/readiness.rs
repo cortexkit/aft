@@ -543,6 +543,7 @@ impl Drop for PendingGuard<'_> {
 pub(super) struct DaemonControl {
     pub(super) writer: WriterSender,
     pub(super) metrics: Arc<DispatchPathMetrics>,
+    pub(super) speech: std::sync::OnceLock<super::speech_startup::Readiness>,
     negotiated_ver: u8,
     advertised_ops: Vec<String>,
     /// The provider roles from the HELLO manifest. `catalog.update` replaces
@@ -611,6 +612,7 @@ impl DaemonControl {
         Self {
             writer,
             metrics,
+            speech: std::sync::OnceLock::new(),
             negotiated_ver,
             advertised_ops,
             provides: parking_lot::RwLock::new(provides),

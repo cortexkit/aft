@@ -128,7 +128,7 @@ pub(super) fn start_for_speech(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
     run_scopes: Arc<super::run_scope::RunScopes>,
-    speech: Arc<crate::gh_shim_speech::service::Service>,
+    speech: super::speech_startup::Readiness,
 ) -> (
     ScopeDescribes,
     mpsc::UnboundedReceiver<EndedScope>,
@@ -149,6 +149,13 @@ pub(super) fn start_for_speech(
     )
 }
 impl ScopeDescribes {
+    pub(super) fn speech_end_notice(&self) -> crate::gh_shim_speech::service::EndNotice {
+        let sender = self.observed.clone();
+        Arc::new(move |stamp| {
+            let _ = sender.send(stamp);
+        })
+    }
+
     pub(super) fn routes(&self, routes: &HashMap<RouteChannel, RouteIdentity>) {
         self.routed
             .lock()
@@ -273,7 +280,7 @@ fn start_with_scope_source_impl<F, Fut>(
     executor: Arc<Executor>,
     interval: Duration,
     scope_source: F,
-    speech: Option<Arc<crate::gh_shim_speech::service::Service>>,
+    speech: Option<super::speech_startup::Readiness>,
     run_scopes: Option<Arc<super::run_scope::RunScopes>>,
     #[cfg(test)] test_grant_sweep: Option<TestGrantSweep>,
     #[cfg(test)] unnotified_source: Option<Notify>,
@@ -306,12 +313,6 @@ where
         #[cfg(test)]
         completed: completed.clone(),
     };
-    if let Some(service) = &speech {
-        let sender = handle.observed.clone();
-        service.set_end_notice(Arc::new(move |stamp| {
-            let _ = sender.send(stamp);
-        }));
-    }
     let worker = tokio::spawn(async move {
         let (coverage, covered) = tokio::sync::watch::channel(scope_watch::Coverage::default());
         let sweep_control = control.clone();
@@ -337,6 +338,7 @@ where
         let mut verification_keys = HashSet::new();
         let mut confirmed = HashSet::new();
         let mut speech_pending = HashSet::new();
+        let mut speech_ends_during_startup = Vec::new();
         let mut cleanup_keys = HashSet::new();
         let mut continuity_holds = HashSet::new();
         let mut next_poll: HashMap<_, tokio::time::Instant> = HashMap::new();
@@ -501,14 +503,14 @@ where
                 // Persisted grants and held rows have only owner/ref/epoch,
                 // not a full speech authority stamp. Their ordinary cleanup
                 // still requires the daemon's definitive describe answer.
-                let speech = speech.clone();
+                let ready_speech = speech.as_ref().and_then(|speech| speech.snapshot().0);
+                let generation = speech
+                    .as_ref()
+                    .map(|speech| speech.generation().to_owned())
+                    .unwrap_or_default();
                 let task_group = group.clone();
                 let job = inflight.spawn(async move {
                     let sent = std::time::Instant::now();
-                    let generation = speech
-                        .as_ref()
-                        .map(|service| service.generation())
-                        .unwrap_or_default();
                     let reply = control.describe(&stamp).await;
                     for (_, stamp, full) in &task_group {
                         control
@@ -517,7 +519,7 @@ where
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .record(&stamp, reply.as_ref().ok(), Instant::now());
-                        if let Some(service) = speech.as_ref().filter(|_| *full) {
+                        if let Some(service) = ready_speech.as_ref().filter(|_| *full) {
                             service.remember_probe(
                                 &stamp,
                                 &generation,
@@ -565,6 +567,31 @@ where
                 .deadline()
                 .map_or(wake_at, |due| due.min(wake_at));
             let wake_at = refresh.at.map_or(wake_at, |due| due.min(wake_at));
+            let (ready_speech, speech_starting) = speech
+                .as_ref()
+                .map_or((None, false), |speech| speech.snapshot());
+            // Ordinary scope cleanup runs during startup. When the daemon
+            // confirms a specific speech scope ended, persist that proof before
+            // cleaning up the scope's calls in the call ledger.
+            if !speech_starting {
+                for (key, stamp, proof) in speech_ends_during_startup.drain(..) {
+                    if let Some(service) = &ready_speech {
+                        persist_speech_end(service, &stamp, proof, &control.metrics, &executor)
+                            .await;
+                    } else {
+                        speech_pending.remove(&key);
+                        cleanup_keys.insert(key.clone());
+                        let (executor, metrics, notices) =
+                            (executor.clone(), control.metrics.clone(), ended.clone());
+                        fanout.spawn(async move {
+                            (
+                                key,
+                                finish_confirmed_end(executor, stamp, metrics, notices).await,
+                            )
+                        });
+                    }
+                }
+            }
             tokio::select! {
                 () = &mut changed => { refresh.changed(); }
                 Some(event) = watches.receiver.recv() => {
@@ -575,9 +602,10 @@ where
                     }
                 }
                 () = &mut grant_sweep => unreachable!("saved grant sweep runs until cancelled"),
-                Some(stamp)=observations.recv()=>{
+                _ = async { speech.as_ref().unwrap().service().await }, if speech_starting => {}
+                Some(stamp)=observations.recv(), if ready_speech.is_some()=>{
                     if completed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&stamp_key(&stamp)) { continue; }
-                    if let Some(service)=&speech { if speech_pending.remove(&stamp_key(&stamp)) || confirmed.insert(stamp_key(&stamp)) {
+                    if let Some(service)=&ready_speech { if speech_pending.remove(&stamp_key(&stamp)) || confirmed.insert(stamp_key(&stamp)) {
                         indexed.mark_dirty();
                         let key = stamp_key(&stamp);
                         cleanup_keys.insert(key.clone());
@@ -704,10 +732,10 @@ where
                             }).await;
                             }
                         }
-                        let strict_end = speech.as_ref().filter(|_| full_stamp && ends).and_then(|service| {
+                        let strict_end = speech.as_ref().filter(|_| full_stamp && ends && (ready_speech.is_some() || speech_starting)).and_then(|speech| {
                             let role=if stamp.attributes.run_id.is_some(){crate::gh_shim_speech::ScopeRole::Run}else{crate::gh_shim_speech::ScopeRole::Authority};
-                            reply.as_ref().ok().and_then(|reply| match crate::gh_shim_speech::scope::validate_scope_identity(&stamp,role,reply,&service.generation(),&generation,crate::db::call_ledger::now_ms() as u64) {
-                                Ok(crate::gh_shim_speech::scope::Answer::Ended(proof)) => Some((service.clone(), proof)),
+                            reply.as_ref().ok().and_then(|reply| match crate::gh_shim_speech::scope::validate_scope_identity(&stamp,role,reply,speech.generation(),&generation,crate::db::call_ledger::now_ms() as u64) {
+                                Ok(crate::gh_shim_speech::scope::Answer::Ended(proof)) => Some(proof),
                                 _ => None,
                             })
                         });
@@ -740,12 +768,12 @@ where
                         // cleanup ordering. If a ref moved to a newer live
                         // epoch, its old stamp cannot mint that proof; a later
                         // definitive ref end still closes its ordinary state.
-                        if let Some((service, proof)) = strict_end {
-                                if let Err(error)=service.record_end(&stamp,proof){
-                                    log::warn!("speech scope-end persistence failed scope_ref={:?} scope_epoch={} code={:?} reason={}", stamp.scope_ref, stamp.scope_epoch, error.code, error.reason);
-                                    control.metrics.scope_descriptions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cleanup_result(&stamp, false);
-                                    kill_only(executor.clone(),&stamp).await;
-                                }
+                         if let Some(proof) = strict_end {
+                             if let Some(service) = &ready_speech {
+                                 persist_speech_end(service, &stamp, proof, &control.metrics, &executor).await;
+                             } else {
+                                 speech_ends_during_startup.push((key.clone(), stamp.clone(), proof));
+                             }
                         }
                         if retry.contains_key(&key) { watches.fallback(&key, interval); }
                         pending.remove(&key);
@@ -1732,6 +1760,30 @@ mod tests {
         tokio::time::advance(COMPLETED_END_TTL).await;
         assert!(!completed.contains(&key(1)));
         assert!(completed.0.is_empty());
+    }
+}
+
+async fn persist_speech_end(
+    service: &Arc<crate::gh_shim_speech::service::Service>,
+    stamp: &ScopeStamp,
+    proof: crate::gh_shim_speech::scope::ValidatedEnd,
+    metrics: &DispatchPathMetrics,
+    executor: &Arc<Executor>,
+) {
+    if let Err(error) = service.record_end(stamp, proof) {
+        log::warn!(
+            "speech scope-end persistence failed scope_ref={:?} scope_epoch={} code={:?} reason={}",
+            stamp.scope_ref,
+            stamp.scope_epoch,
+            error.code,
+            error.reason
+        );
+        metrics
+            .scope_descriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cleanup_result(stamp, false);
+        kill_only(executor.clone(), stamp).await;
     }
 }
 

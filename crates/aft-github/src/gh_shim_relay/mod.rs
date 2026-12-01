@@ -239,6 +239,7 @@ pub struct RouteScopes {
         Option<ScopeStamp>,
     )>,
     pub speech: Option<Arc<crate::gh_shim_speech::service::Service>>,
+    pub speech_starting: bool,
 }
 
 impl RouteScopes {
@@ -453,6 +454,19 @@ async fn relay_inner<T: RelayTransport>(
                 speech.background.load(std::sync::atomic::Ordering::SeqCst)
                     && speech.stored.load(std::sync::atomic::Ordering::SeqCst)
             });
+        let cold_operation = call.operation == BOT_REQUEST_OPERATION
+            || (call.operation == BINDINGS_READ_OPERATION
+                && params.get("purpose").and_then(Value::as_str) == Some("speech"));
+        if call.route_scopes.speech_starting
+            && cold_operation
+            && (memory_ticket.is_none()
+                || (call.operation == BOT_REQUEST_OPERATION && durable_background))
+        {
+            break 'reply RelayReply::task_refused(crate::gh_shim_speech::Refusal::new(
+                crate::gh_shim_speech::Code::AuthorityUnavailable,
+                "serving_lock_unavailable",
+            ));
+        }
         if call.operation == BOT_REQUEST_OPERATION
             && (memory_ticket.is_none() || durable_background)
         {
@@ -479,9 +493,6 @@ async fn relay_inner<T: RelayTransport>(
         // Keep a previously queued write outcome-unknown before admitting a
         // retry. A stored ticket digest alone never authorizes a write.
         if memory_ticket.is_none() {
-            let cold_operation = call.operation == BOT_REQUEST_OPERATION
-                || (call.operation == BINDINGS_READ_OPERATION
-                    && params.get("purpose").and_then(Value::as_str) == Some("speech"));
             let recognized = match (
                 cold_operation,
                 call.route_scopes.speech.as_ref(),

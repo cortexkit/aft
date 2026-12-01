@@ -4672,23 +4672,25 @@ where
         })
     });
     let gh_relay = crate::gh_shim_relay::GhRelay::new(connection_file_path.to_path_buf());
-    let speech = speech_startup::start(
-        storage_dir,
-        &gh_relay,
-        &control,
-        #[cfg(test)]
-        watchdog_test
-            .as_mut()
-            .and_then(|hooks| hooks.before_speech_open.take()),
-    );
-    let speech_runtime = speech.runtime_guard();
+    let (mut speech_runtime, speech) = speech_startup::readiness(&control);
+    control.speech.get_or_init(|| speech.clone());
     let (scope_describes, mut scopes_ended_rx, mut scope_describe_task) =
         scope_describe::start_for_speech(
             control.clone(),
             executor.clone(),
             run_scopes.clone(),
-            Arc::clone(&speech),
+            speech.clone(),
         );
+    speech_runtime.start(
+        storage_dir,
+        &gh_relay,
+        &control,
+        scope_describes.speech_end_notice(),
+        #[cfg(test)]
+        watchdog_test
+            .as_mut()
+            .and_then(|hooks| hooks.before_speech_open.take()),
+    );
     let (run_ready_tx, mut run_ready_rx) = mpsc::unbounded_channel();
     let readiness_task = readiness::spawn(control.clone(), spawn_role, hello_at, session.clone());
 
@@ -5203,7 +5205,7 @@ where
             event = remote_calls.next() => remote_calls.advance(event, &root_channels, &routes),
             Some(query) = worker_read_scopes.recv() => {
                 dispatch_path_metrics.mark_frame_loop_step("gh_relay_route_scopes", "", 0);
-                let scopes = gh_relay_route_scopes(&routes,&speech);
+                let scopes = gh_shim_session::route_scopes(&routes, &speech);
                 let _ = query.reply.send(scopes.for_session(&query.session).cloned());
             }
             _ = shutdown.notified() => {
@@ -5676,7 +5678,7 @@ where
                                 &gh_relay,
                                 &dispatch_path_metrics,
                                 true,
-                                gh_relay_route_scopes(&routes,&speech),
+                                gh_shim_session::route_scopes(&routes, &speech),
                                 &gh_relay_requests,
                                 module_drain.is_active(),
                             );
@@ -8772,33 +8774,6 @@ fn gh_relay_operation(frame: &Frame) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The scope stamps of every bound tool route, for the gh shim relay. The shim
-/// opens its own unscoped management route, so the scope a bot write may act
-/// under is the one stamped on the tool route of the session that launched the
-/// command; the relay finds that route by the session its ticket names.
-fn gh_relay_route_scopes(
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    speech: &Arc<crate::gh_shim_speech::service::Service>,
-) -> crate::gh_shim_relay::RouteScopes {
-    let mut scopes = crate::gh_shim_relay::RouteScopes::default();
-    scopes.speech = Some(Arc::clone(speech));
-    for (channel, identity) in routes {
-        scopes.push(&identity.session, identity.scope.clone());
-        scopes.push_origin(
-            crate::gh_shim_speech::model::RouteOrigin {
-                run_nonce: crate::gh_shim_speech::service::run_nonce()
-                    .unwrap_or_default()
-                    .into(),
-                connection_generation: speech.generation(),
-                channel: u32::from(channel.channel),
-                epoch: u64::from(channel.epoch),
-            },
-            identity.scope.clone(),
-        );
-    }
-    scopes
-}
-
 mod gh_relay_wait;
 
 /// Run the relay off-loop, retaining ownership of its terminal frame even when
@@ -9533,7 +9508,7 @@ pub(super) static PLAIN_RUN_IO_BUDGET_FOR_TEST: std::sync::LazyLock<
 #[derive(Clone)]
 struct PlainToolRun {
     progress: Option<crate::tool_progress::Progress>,
-    speech_seed: Option<crate::gh_shim_speech::service::LaunchSeed>,
+    speech_seed: Option<speech_startup::Launch>,
     bare_name: String,
     arguments: Value,
     format_context: crate::subc_format::FormatContext,
@@ -9703,9 +9678,10 @@ impl PlainToolRun {
                             access_grants::alfonso_worker(&identity_for_run),
                         )
                     });
-                    crate::gh_shim_speech::service::with_launch(
+                    speech_startup::with_launch(
                         speech_seed.clone(),
                         &ctx.storage_dir(),
+                        None,
                         || {
                             crate::sandbox_spawn::ToolLaunchPolicy::with_current(
                                 tool_policy,

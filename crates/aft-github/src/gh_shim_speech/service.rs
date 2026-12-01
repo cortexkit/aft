@@ -29,7 +29,8 @@ pub type Describe = Arc<
         > + Send
         + Sync,
 >;
-type EndNotice = Arc<dyn Fn(ScopeStamp) + Send + Sync>;
+#[doc(hidden)]
+pub type EndNotice = Arc<dyn Fn(ScopeStamp) + Send + Sync>;
 
 pub(crate) fn binding_refusal(code: Code, reason: &str, detail: impl Into<String>) -> Refusal {
     let detail = detail.into();
@@ -134,6 +135,16 @@ pub fn register_coauthor_scope(enter: CoauthorScope) {
 
 #[doc(hidden)]
 pub fn with_launch<T>(seed: Option<LaunchSeed>, storage: &Path, run: impl FnOnce() -> T) -> T {
+    let service = seed.as_ref().and_then(|_| lookup(storage));
+    with_launch_service(seed, service, run)
+}
+
+#[doc(hidden)]
+pub fn with_launch_service<T>(
+    seed: Option<LaunchSeed>,
+    service: Option<Arc<Service>>,
+    run: impl FnOnce() -> T,
+) -> T {
     let agent = seed
         .as_ref()
         .and_then(|seed| seed.coauthor_agent.as_deref());
@@ -144,8 +155,9 @@ pub fn with_launch<T>(seed: Option<LaunchSeed>, storage: &Path, run: impl FnOnce
             LAUNCH.with(|slot| *slot.borrow_mut() = self.0.take());
         }
     }
-    let context =
-        seed.and_then(|seed| lookup(storage).map(|service| LaunchContext { seed, service }));
+    let context = seed
+        .zip(service)
+        .map(|(seed, service)| LaunchContext { seed, service });
     let _restore = Restore(LAUNCH.with(|slot| slot.replace(context)));
     run()
 }
@@ -262,6 +274,46 @@ pub fn start_with_task_decoder(
     describe_supported: bool,
     decoder: Option<ColdTaskDecoder>,
 ) -> Arc<Service> {
+    start_managed(
+        root,
+        relay,
+        describe,
+        generation,
+        describe_supported,
+        decoder,
+        None,
+    )
+}
+
+#[doc(hidden)]
+pub fn start_with_end_notice(
+    root: &Path,
+    relay: &Arc<GhRelay>,
+    describe: Describe,
+    generation: String,
+    describe_supported: bool,
+    notice: EndNotice,
+) -> Arc<Service> {
+    start_managed(
+        root,
+        relay,
+        describe,
+        generation,
+        describe_supported,
+        None,
+        Some(notice),
+    )
+}
+
+fn start_managed(
+    root: &Path,
+    relay: &Arc<GhRelay>,
+    describe: Describe,
+    generation: String,
+    describe_supported: bool,
+    decoder: Option<ColdTaskDecoder>,
+    notice: Option<EndNotice>,
+) -> Arc<Service> {
     let root = key(root);
     let schema = crate::db::open(&root.join("aft.db"));
     let mut services = SERVICES
@@ -322,6 +374,9 @@ pub fn start_with_task_decoder(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
+    if let Some(notice) = notice {
+        service.set_end_notice(notice);
+    }
     service.try_serve();
     super::start_view::queue_sweep(&root);
     service

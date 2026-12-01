@@ -3,6 +3,42 @@
 use super::*;
 use crate::gh_shim::{manifest_sync, trust_root};
 
+pub(super) fn route_scopes(
+    routes: &HashMap<RouteChannel, RouteIdentity>,
+    speech: &speech_startup::Readiness,
+) -> crate::gh_shim_relay::RouteScopes {
+    let (service, starting) = speech.snapshot();
+    route_scopes_with_speech(routes, service, starting, speech.generation())
+}
+
+/// The relay's own management route is unscoped. Only the tool route stamped
+/// for the session that launched a command can supply that command's scope.
+pub(super) fn route_scopes_with_speech(
+    routes: &HashMap<RouteChannel, RouteIdentity>,
+    speech: Option<Arc<crate::gh_shim_speech::service::Service>>,
+    starting: bool,
+    generation: &str,
+) -> crate::gh_shim_relay::RouteScopes {
+    let mut scopes = crate::gh_shim_relay::RouteScopes::default();
+    scopes.speech = speech;
+    scopes.speech_starting = starting;
+    for (channel, identity) in routes {
+        scopes.push(&identity.session, identity.scope.clone());
+        scopes.push_origin(
+            crate::gh_shim_speech::model::RouteOrigin {
+                run_nonce: crate::gh_shim_speech::service::run_nonce()
+                    .unwrap_or_default()
+                    .into(),
+                connection_generation: generation.into(),
+                channel: u32::from(channel.channel),
+                epoch: u64::from(channel.epoch),
+            },
+            identity.scope.clone(),
+        );
+    }
+    scopes
+}
+
 pub(super) fn with_refresh_worker(
     a0: A0Egress,
     connection_file: &Path,
@@ -32,7 +68,7 @@ pub(super) fn speech_launch_seed(
     route: RouteChannel,
     control: Option<&Arc<readiness::DaemonControl>>,
     routes: &HashMap<RouteChannel, RouteIdentity>,
-) -> Option<crate::gh_shim_speech::service::LaunchSeed> {
+) -> Option<super::speech_startup::Launch> {
     use crate::gh_shim_speech::model::{LaunchAuthority, RouteOrigin};
     let lifecycle = identity.scope.clone()?;
     let worker_parent = identity.run_owner.as_ref().and_then(|owner| {
@@ -83,12 +119,15 @@ pub(super) fn speech_launch_seed(
     } else {
         LaunchAuthority::classic(lifecycle.clone(), origin(route))
     };
-    Some(crate::gh_shim_speech::service::LaunchSeed {
-        launch,
-        lifecycle: Some(lifecycle),
-        coauthor_agent,
-        session: identity.session.clone(),
-        harness: identity.harness.clone(),
-        project_root: identity.project_root.display().to_string(),
+    Some(super::speech_startup::Launch {
+        seed: crate::gh_shim_speech::service::LaunchSeed {
+            launch,
+            lifecycle: Some(lifecycle),
+            coauthor_agent,
+            session: identity.session.clone(),
+            harness: identity.harness.clone(),
+            project_root: identity.project_root.display().to_string(),
+        },
+        readiness: control.and_then(|control| control.speech.get().cloned()),
     })
 }
