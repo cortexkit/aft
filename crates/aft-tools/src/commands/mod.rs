@@ -152,6 +152,8 @@ mod storage_floor_tests;
 mod store_diet_tests;
 
 #[cfg(test)]
+mod callgraph_session_fence_tests;
+#[cfg(test)]
 mod callgraph_side_copies_tests;
 pub(crate) mod data_callgraph;
 pub(crate) mod data_search;
