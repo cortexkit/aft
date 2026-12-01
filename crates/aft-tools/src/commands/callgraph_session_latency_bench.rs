@@ -91,10 +91,11 @@ fn session_callgraph_warm_latency() {
     let settled = |op: &str, params: &Value| {
         let started = Instant::now();
         loop {
+            let call = Instant::now();
             let response = ask(op, params.clone());
             if response.data["code"] != "callgraph_building" {
                 assert!(response.success, "{response:?}");
-                return response;
+                return (response, call.elapsed());
             }
             assert!(started.elapsed() < Duration::from_secs(1800), "never built");
             std::thread::sleep(Duration::from_millis(5));
@@ -102,8 +103,11 @@ fn session_callgraph_warm_latency() {
     };
 
     let started = Instant::now();
-    settled(queries[0].1, &queries[0].2);
-    eprintln!("cold build and first answer: {:?}", started.elapsed());
+    let (_, answer) = settled(queries[0].1, &queries[0].2);
+    eprintln!(
+        "cold build and first answer: {:?} (the answering call: {answer:?})",
+        started.elapsed()
+    );
 
     let denied = root.join("crates/aft-tools/src/commands/glob.rs");
     let edited = root.join("crates/aft-tools/src/commands/trace_data.rs");
