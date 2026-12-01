@@ -220,8 +220,12 @@ fn pending_provider_grant_does_not_keep_its_context_alive() {
     let weak = Arc::downgrade(ctx.escalation_grants());
     drop(ctx);
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while weak.upgrade().is_some() && Instant::now() < deadline {
+    // The last strong reference can drop on the expiry timer's thread, and
+    // the weak count reads empty before that thread finishes the owner's
+    // drop, which removes the scratch folder. Wait for both; a slow runner
+    // only delays them.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while (weak.upgrade().is_some() || scratch.exists()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
