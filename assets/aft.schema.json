@@ -115,7 +115,7 @@
       ]
     },
     "formatter": {
-      "description": "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go'). nixfmt is valid only under the 'nix' key.",
+      "description": "Choose a formatter for each language, instead of AFT's default.",
       "type": "object",
       "additionalProperties": {
         "type": "string",
@@ -162,7 +162,7 @@
       }
     },
     "checker": {
-      "description": "Per-language type checker overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go').",
+      "description": "Choose a type checker for each language, instead of AFT's default.",
       "type": "object",
       "additionalProperties": {
         "type": "string",
@@ -565,7 +565,7 @@
           "maximum": 4294967295
         },
         "disclaim_privacy": {
-          "description": "Stop agent shell commands from using privacy access that this machine's operating system gave the app.",
+          "description": "On macOS, stop agent shell commands from using the privacy access that macOS gave the app; other systems ignore this setting.",
           "type": "boolean",
           "default": false
         },
@@ -581,7 +581,7 @@
           }
         },
         "runon_env": {
-          "description": "Choose which of your shell environment variables also go to commands on the remote build server.",
+          "description": "Choose which variables set in bash.env also go to commands on the remote build server.",
           "type": "array",
           "items": {
             "type": "string"
@@ -790,7 +790,7 @@
           "type": "string"
         },
         "timeout_ms": {
-          "description": "Wait up to this many milliseconds for each embedding request while AFT builds the index.",
+          "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0
@@ -826,7 +826,7 @@
       }
     },
     "search": {
-      "description": "aft_search settings.",
+      "description": "Settings for AFT's code search.",
       "type": "object",
       "properties": {
         "rerank": {
@@ -1031,7 +1031,7 @@
             ]
           },
           "formatter": {
-            "description": "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go'). nixfmt is valid only under the 'nix' key.",
+            "description": "Choose a formatter for each language, instead of AFT's default.",
             "type": "object",
             "additionalProperties": {
               "type": "string",
@@ -1078,7 +1078,7 @@
             }
           },
           "checker": {
-            "description": "Per-language type checker overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go').",
+            "description": "Choose a type checker for each language, instead of AFT's default.",
             "type": "object",
             "additionalProperties": {
               "type": "string",
@@ -1481,7 +1481,7 @@
                 "maximum": 4294967295
               },
               "disclaim_privacy": {
-                "description": "Stop agent shell commands from using privacy access that this machine's operating system gave the app.",
+                "description": "On macOS, stop agent shell commands from using the privacy access that macOS gave the app; other systems ignore this setting.",
                 "type": "boolean",
                 "default": false
               },
@@ -1497,7 +1497,7 @@
                 }
               },
               "runon_env": {
-                "description": "Choose which of your shell environment variables also go to commands on the remote build server.",
+                "description": "Choose which variables set in bash.env also go to commands on the remote build server.",
                 "type": "array",
                 "items": {
                   "type": "string"
@@ -1706,7 +1706,7 @@
                 "type": "string"
               },
               "timeout_ms": {
-                "description": "Wait up to this many milliseconds for each embedding request while AFT builds the index.",
+                "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
                 "type": "integer",
                 "format": "uint64",
                 "minimum": 0
@@ -1742,7 +1742,7 @@
             }
           },
           "search": {
-            "description": "aft_search settings.",
+            "description": "Settings for AFT's code search.",
             "type": "object",
             "properties": {
               "rerank": {

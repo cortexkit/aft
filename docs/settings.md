@@ -42,6 +42,14 @@ Maximum seconds an external formatter is allowed to run before AFT kills it and 
 
 Maximum time in seconds for an external type checker to run. The default is 30 seconds.
 
+## formatter
+
+Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go'). nixfmt is valid only under the 'nix' key.
+
+## checker
+
+Per-language type checker overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go').
+
 ## configure_warnings_delivery
 
 How missing formatter/checker/LSP binary warnings are shown after configure. 'toast' (default) uses a 10s TUI or HTTP toast without adding session chat messages. 'log' writes to the plugin log only. 'chat' uses legacy ignored user messages in the session transcript. Warnings for formatters/checkers are only emitted when format_on_edit is true or a per-language formatter is set; checker warnings require validate_on_edit 'syntax' or 'full' or an explicit checker. There is no top-level 'formatters' key — use format_on_edit, formatter, and checker instead.
@@ -164,7 +172,7 @@ Absolute deployed or development AFT binary used by the managed gh entry. Defaul
 
 ## git.co_author
 
-Git co-author attribution for AFT-spawned agent children: 'off', 'auto', or an explicit 'Name <email>' identity. User and project tiers are accepted with project precedence.
+Git co-author attribution for AFT-spawned agent children: 'off', 'auto', or an explicit `'Name <email>'` identity. User and project tiers are accepted with project precedence.
 
 ## pi.tool_presentation
 

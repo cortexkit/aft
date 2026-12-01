@@ -215,7 +215,7 @@ fn declare(
 
 fn leaf_description<'a>(path: &str, parent: &'a str) -> &'a str {
     match path {
-        "$schema" => "Editor schema URL.",
+        "$schema" => "Link to the schema that lets editors check and complete this file.",
         "shell.env_provider.kind" => "`mise` (runs `mise env --json`), `direnv` (runs `direnv export json`; not supported on Windows) or `custom`.",
         "shell.env_provider.timeout_ms" => "Stop the environment loader after this many milliseconds.",
         "sandbox.profile.worker" => "Stamped Alfonso workers use `worker`; heads, unstamped routes, standalone invocations and default sessions use `head`.",

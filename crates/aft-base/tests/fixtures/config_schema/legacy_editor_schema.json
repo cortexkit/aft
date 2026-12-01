@@ -85,7 +85,7 @@
           "none"
         ]
       },
-      "description": "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go')."
+      "description": "Choose a formatter for each language, instead of AFT's default."
     },
     "checker": {
       "type": "object",
@@ -103,7 +103,7 @@
           "none"
         ]
       },
-      "description": "Per-language type checker overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go')."
+      "description": "Choose a type checker for each language, instead of AFT's default."
     },
     "configure_warnings_delivery": {
       "type": "string",
@@ -495,7 +495,7 @@
             "disclaim_privacy": {
               "type": "boolean",
               "default": false,
-              "description": "Stop agent shell commands from using privacy access that this machine's operating system gave the app."
+              "description": "On macOS, stop agent shell commands from using the privacy access that macOS gave the app; other systems ignore this setting."
             },
             "long_running_reminder_enabled": {
               "type": "boolean",
@@ -532,7 +532,7 @@
                 "type": "string",
                 "minLength": 1
               },
-              "description": "Choose which of your shell environment variables also go to commands on the remote build server."
+              "description": "Choose which variables set in bash.env also go to commands on the remote build server."
             }
           },
           "additionalProperties": false
@@ -718,7 +718,7 @@
           "type": "integer",
           "minimum": 1,
           "default": 25000,
-          "description": "Wait up to this many milliseconds for each embedding request while AFT builds the index."
+          "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches."
         },
         "query_timeout_ms": {
           "type": "integer",
@@ -802,7 +802,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "aft_search settings."
+      "description": "Settings for AFT's code search."
     },
     "bridge": {
       "type": "object",
@@ -1001,7 +1001,7 @@
                 "none"
               ]
             },
-            "description": "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go')."
+            "description": "Choose a formatter for each language, instead of AFT's default."
           },
           "checker": {
             "type": "object",
@@ -1019,7 +1019,7 @@
                 "none"
               ]
             },
-            "description": "Per-language type checker overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go')."
+            "description": "Choose a type checker for each language, instead of AFT's default."
           },
           "configure_warnings_delivery": {
             "type": "string",
@@ -1411,7 +1411,7 @@
                   "disclaim_privacy": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Stop agent shell commands from using privacy access that this machine's operating system gave the app."
+                    "description": "On macOS, stop agent shell commands from using the privacy access that macOS gave the app; other systems ignore this setting."
                   },
                   "long_running_reminder_enabled": {
                     "type": "boolean",
@@ -1448,7 +1448,7 @@
                       "type": "string",
                       "minLength": 1
                     },
-                    "description": "Choose which of your shell environment variables also go to commands on the remote build server."
+                    "description": "Choose which variables set in bash.env also go to commands on the remote build server."
                   }
                 },
                 "additionalProperties": false
@@ -1634,7 +1634,7 @@
                 "type": "integer",
                 "minimum": 1,
                 "default": 25000,
-                "description": "Wait up to this many milliseconds for each embedding request while AFT builds the index."
+                "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches."
               },
               "query_timeout_ms": {
                 "type": "integer",
@@ -1718,7 +1718,7 @@
               }
             },
             "additionalProperties": false,
-            "description": "aft_search settings."
+            "description": "Settings for AFT's code search."
           },
           "bridge": {
             "type": "object",

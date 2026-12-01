@@ -150,14 +150,10 @@ pub struct RawAftConfig {
         description = "Auto-validate after edits: 'syntax' (tree-sitter parse check) or 'full' (also runs type checker)."
     )]
     pub validate_on_edit: Option<RawValidateOnEdit>,
-    #[schemars(
-        description = "Per-language formatter overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go'). nixfmt is valid only under the 'nix' key."
-    )]
+    #[schemars(description = "Choose a formatter for each language, instead of AFT's default.")]
     #[schemars(schema_with = "formatter_map_schema")]
     pub formatter: Option<HashMap<String, RawFormatter>>,
-    #[schemars(
-        description = "Per-language type checker overrides keyed by language (e.g. 'typescript', 'python', 'rust', 'go')."
-    )]
+    #[schemars(description = "Choose a type checker for each language, instead of AFT's default.")]
     pub checker: Option<HashMap<String, RawChecker>>,
     #[schemars(
         description = "Choose how AFT tells you that a formatter, type checker or language server is missing."
@@ -218,7 +214,7 @@ pub struct RawAftConfig {
         description = "External semantic backend configuration for embedding and retrieval."
     )]
     pub semantic: Option<RawSemantic>,
-    #[schemars(description = "aft_search settings.")]
+    #[schemars(description = "Settings for AFT's code search.")]
     pub search: Option<RawSearch>,
     #[schemars(
         description = "In OpenCode, update the AFT plugin automatically when a newer version is published."
@@ -420,7 +416,7 @@ pub struct RawSemantic {
     /// scale above it using measured per-item latency.
     #[serde(default, deserialize_with = "deserialize_opt_positive_u64")]
     #[schemars(
-        description = "Wait up to this many milliseconds for each embedding request while AFT builds the index."
+        description = "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches."
     )]
     pub timeout_ms: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_opt_positive_u64")]
@@ -684,7 +680,7 @@ pub struct RawBashFeatures {
     )]
     pub memory_limit_mib: Option<u64>,
     #[schemars(
-        description = "Stop agent shell commands from using privacy access that this machine's operating system gave the app."
+        description = "On macOS, stop agent shell commands from using the privacy access that macOS gave the app; other systems ignore this setting."
     )]
     pub disclaim_privacy: Option<bool>,
     #[schemars(
@@ -701,7 +697,7 @@ pub struct RawBashFeatures {
     pub project_env: Option<BTreeMap<String, String>>,
     /// User-only: `bash.env` names that are also sent to a `runon` job.
     #[schemars(
-        description = "Choose which of your shell environment variables also go to commands on the remote build server."
+        description = "Choose which variables set in bash.env also go to commands on the remote build server."
     )]
     pub runon_env: Option<Vec<String>>,
 }
