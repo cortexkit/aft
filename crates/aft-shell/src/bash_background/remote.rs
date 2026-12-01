@@ -47,7 +47,7 @@ pub(super) use terminal_proof::{
 #[cfg(unix)]
 pub(crate) use worker::remote_report;
 #[cfg(unix)]
-use worker::{resubmit, run_diagnosed, terminal_outcome, RemoteFinish};
+use worker::{remote_unknown_outcome, resubmit, run_diagnosed, terminal_outcome, RemoteFinish};
 
 pub(crate) trait RemoteOomKillText {
     fn message(&self) -> String;
@@ -525,41 +525,6 @@ fn remote_execution_note(remote: &RemoteTask) -> String {
     note
 }
 
-/// Only an offline remote job is safe to repeat without checking outside effects.
-/// Local fallback has its own warnings and never uses this advice.
-///
-/// The runner has no operation an agent can call to fetch a job AFT stopped
-/// following, so the advice names the job and how to stop it or wait for its
-/// run timeout before rerunning.
-#[cfg(unix)]
-fn remote_unknown_outcome(
-    job_id: Option<Uuid>,
-    granted_network: bool,
-    run_timeout_ms: Option<u64>,
-) -> String {
-    let mut text = "remote outcome unknown".to_owned();
-    if let Some(job_id) = job_id {
-        text.push_str(&format!(" (job {job_id})"));
-    }
-    if granted_network {
-        text.push_str("; the job may have had outside effects through outbound network access, so check before rerunning");
-    } else {
-        text.push_str(
-            "; the remote job could not affect this machine or the network, so rerunning is safe",
-        );
-    }
-    if let Some(job_id) = job_id {
-        let limit = run_timeout_ms.map_or_else(
-            || "until it ends".to_owned(),
-            |ms| format!("for up to its run timeout of {}", retry_duration(ms)),
-        );
-        text.push_str(&format!(
-            "; job {job_id} may still be running on {RUNNER_ID} and holding this workspace {limit}, and AFT can no longer fetch its result: a rerun in this workspace waits behind it and can be refused with queue_wait_exceeded, so wait for it to end or cancel it with bash_kill, then rerun"
-        ));
-    }
-    text
-}
-
 /// This machine's operating system as a reader names it, for the header of a
 /// run that fell back to it.
 #[cfg(unix)]
@@ -662,6 +627,15 @@ impl ReattachBudget {
     /// can come many minutes after the task first started. A record without a
     /// resubmission time counts from the task's start.
     fn until_job_end(metadata: &PersistedTask) -> (Duration, Option<Duration>, Duration) {
+        let (job_end_ms, recorded_timeout, run_timeout) = Self::job_end(metadata);
+        (
+            Duration::from_millis(job_end_ms.saturating_sub(unix_millis())),
+            recorded_timeout,
+            run_timeout,
+        )
+    }
+
+    fn job_end(metadata: &PersistedTask) -> (u64, Option<Duration>, Duration) {
         // A remote task records the run timeout AFT sent with the job: the
         // caller's `timeout`, or the 30-minute background default when the
         // call named none. A record without one predates that; assume the
@@ -677,11 +651,7 @@ impl ReattachBudget {
         let job_end_ms = submitted_at
             .saturating_add(duration_ms(recovery_queue_wait_allowance(run_timeout)))
             .saturating_add(duration_ms(run_timeout));
-        (
-            Duration::from_millis(job_end_ms.saturating_sub(unix_millis())),
-            recorded_timeout,
-            run_timeout,
-        )
+        (job_end_ms, recorded_timeout, run_timeout)
     }
 
     /// The job was submitted again after a draining refusal. Its limits now
@@ -4591,7 +4561,17 @@ impl BgTaskRegistry {
         // this point only after recovery was unavailable or exhausted.
         let finish = finish.into();
         let refused = matches!(&finish, RemoteFinish::Runner(Verdict::RunLocally { .. }));
-        let unknown = matches!(&finish, RemoteFinish::Runner(Verdict::OutcomeUnknown));
+        let unknown = matches!(
+            &finish,
+            RemoteFinish::Runner(Verdict::OutcomeUnknown) | RemoteFinish::PlatformMismatch { .. }
+        );
+        let record_cancel_owed = matches!(
+            &finish,
+            RemoteFinish::PlatformMismatch {
+                cancel_owed: true,
+                ..
+            }
+        );
         let kill_unconfirmed = matches!(&finish, RemoteFinish::KillUnconfirmed(_));
         let cancel_owed = kill_unconfirmed || matches!(&finish, RemoteFinish::AdmissionUnconfirmed);
         let (session_id, job_id, status_label, late_proof) = {
@@ -4725,13 +4705,18 @@ impl BgTaskRegistry {
                     .job_id
                     .or_else(|| remote.terminal.as_ref().map(|record| record.job_id))
             });
-            task.mark_terminal_now();
+            if !record_cancel_owed {
+                task.mark_terminal_now();
+            }
             if self
                 .persist_task_locked(task, &state.metadata, &mut db)
                 .is_ok()
                 && settled_owner_pause
             {
                 remove_owed_cancel_marker(&task.paths);
+            }
+            if record_cancel_owed {
+                task.mark_terminal_now();
             }
             task.publish_runon_launch_state(&state);
             task.kill_settled.notify_all();

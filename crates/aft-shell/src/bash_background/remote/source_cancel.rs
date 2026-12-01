@@ -2,6 +2,8 @@ use super::*;
 use crate::bash_background::buffer::{running_disk_limit_bytes, OUTPUT_LIMIT_REASON};
 use std::cell::Cell;
 
+const PLATFORM_MISMATCH_NOTE: &str = "remote outcome unknown: Windows platform was not acknowledged; cancel requested; result not trusted";
+
 impl TaskSink {
     pub(super) fn drop_output_over_limit(
         &mut self,
@@ -119,7 +121,7 @@ impl BgTaskRegistry {
         &self,
         task: &Arc<BgTask>,
         client: &ExecRemoteClient,
-        platform_cancel: &mut Option<tokio::task::JoinHandle<()>>,
+        platform_cancel: &mut Option<tokio::task::JoinHandle<Option<Uuid>>>,
         stream: Option<&mut exec::RemoteStream>,
     ) -> Result<(), String> {
         let resume = task.state.lock().ok().and_then(|state| {
@@ -143,6 +145,8 @@ impl BgTaskRegistry {
         });
         if let Some((point, observed)) = resume {
             let observed = Cell::new(observed);
+            let cancel_acknowledged = Cell::new(false);
+            let job_id = point.job_id;
             #[cfg(test)]
             let observation_barrier =
                 task.state.lock().is_ok_and(|state| {
@@ -174,7 +178,6 @@ impl BgTaskRegistry {
                 // queued but not written. Keep the cancel alive independently
                 // of which subscription supplies the result.
                 let cancel_client = client.clone();
-                let job_id = point.job_id;
                 #[cfg(test)]
                 let cancel_root = task
                     .state
@@ -182,7 +185,7 @@ impl BgTaskRegistry {
                     .ok()
                     .and_then(|state| state.metadata.project_root.clone());
                 *platform_cancel = Some(tokio::spawn(async move {
-                    let _ = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, async {
+                    let result = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, async {
                         #[cfg(test)]
                         if let Some(root) = cancel_root.as_deref() {
                             seams::draining_gate(
@@ -191,13 +194,14 @@ impl BgTaskRegistry {
                             )
                             .await;
                         }
-                        cancel_client.cancel_job(job_id).await
+                        matching_cancel_ack(&cancel_client, job_id).await
                     })
                     .await;
+                    matches!(result, Ok(Ok(()))).then_some(job_id)
                 }));
                 let cancel_and_attach = async {
                     if let Some(cancel) = platform_cancel.as_mut() {
-                        let _ = cancel.await;
+                        cancel_acknowledged.set(cancel.await.ok().flatten().is_some());
                     }
                     *platform_cancel = None;
                     let mut stream = client.attach(point).await?;
@@ -231,6 +235,9 @@ impl BgTaskRegistry {
             .await
             .ok()
             .flatten();
+            let runner_ended = proof
+                .as_ref()
+                .is_some_and(terminal_proof::has_terminal_proof);
             // Only a refusal or a pre-dispatch cancellation supports no start.
             // Unknown or expired history says nothing about whether a process
             // ran. A kill describes a process that existed, and a sequence
@@ -255,8 +262,20 @@ impl BgTaskRegistry {
                 );
                 return Ok(());
             }
+            if !self.finish_owner_pause_cancel(task, Err(PLATFORM_MISMATCH_NOTE.into())) {
+                self.remote_terminal_with_note(
+                    task,
+                    RemoteFinish::PlatformMismatch {
+                        job_id,
+                        cancel_owed: !runner_ended && !cancel_acknowledged.get(),
+                    },
+                    Some(PLATFORM_MISMATCH_NOTE.into()),
+                    None,
+                );
+            }
+            return Ok(());
         }
-        Err("remote outcome unknown: Windows platform was not acknowledged; cancel requested; result not trusted".into())
+        Err(PLATFORM_MISMATCH_NOTE.into())
     }
 
     #[cfg(test)]
@@ -348,27 +367,57 @@ impl BgTaskRegistry {
             // The job may still be running after AFT marked its fate unknown.
             // Probe without replacing the saved outcome with a cancel receipt.
             let bound = remote_kill_settle_bound().min(ReattachBudget::until_job_end(&metadata).0);
-            let result = std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        let runtime = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|error| error.to_string())?;
-                        runtime.block_on(async {
-                            tokio::time::timeout(bound, cancel_unknown_remote(&metadata, job_id))
-                                .await
-                                .map_err(|_| "runner confirmation timed out".to_string())?
-                        })
-                    })
-                    .join()
-            })
-            .unwrap_or_else(|_| Err("runner cancellation probe stopped".into()));
+            let owes_cancel = terminal_proof::record_cancel_job(&metadata) == Some(job_id);
+            let (send_probe, receive_probe) = std::sync::mpsc::sync_channel(1);
+            let (reply_built, wait_for_reply) = std::sync::mpsc::sync_channel(1);
+            let registry = self.clone();
+            let settling = Arc::clone(task);
+            let probe = std::thread::Builder::new()
+                .name("aft-remote-stop-probe".into())
+                .spawn(move || {
+                    let runtime = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => runtime,
+                        Err(error) => {
+                            let _ = send_probe.send(Err(error.to_string()));
+                            return;
+                        }
+                    };
+                    let result = runtime.block_on(async {
+                        tokio::time::timeout(bound, cancel_unknown_remote(&metadata, job_id))
+                            .await
+                            .map_err(|_| "runner confirmation timed out".to_string())?
+                    });
+                    let ended = result.as_ref().is_ok_and(|(_, ended)| *ended);
+                    if send_probe.send(result).is_ok()
+                        && owes_cancel
+                        && ended
+                        && wait_for_reply.recv().is_ok()
+                    {
+                        // Persistence can wait for aft.db. Keep the probe's runtime
+                        // alive for settlement, not for the stop reply.
+                        let _ = runtime.block_on(async {
+                            tokio::task::spawn_blocking(move || {
+                                terminal_proof::settle_record_cancel(&registry, &settling, job_id);
+                            })
+                            .await
+                        });
+                    }
+                });
+            let result = match probe {
+                Ok(_) => receive_probe
+                    .recv()
+                    .unwrap_or_else(|_| Err("runner cancellation probe stopped".into())),
+                Err(error) => Err(error.to_string()),
+            };
             let mut snapshot = self.snapshot_with_terminal_cache(task, 8 * 1024);
-            snapshot.remote_cancel = Some(result.unwrap_or_else(|error| {
+            snapshot.remote_cancel = Some(result.map(|(note, _)| note).unwrap_or_else(|error| {
                 format!("remote cancellation unconfirmed; outcome is still unknown: {error}")
             }));
             snapshot.kill_state_warning = saves.into_warning();
+            let _ = reply_built.send(());
             return Ok(snapshot);
         }
         let Some(reply_reserved) =
@@ -453,7 +502,10 @@ pub(in crate::bash_background) fn unknown_remote_cancel_job(
         .or_else(|| remote.terminal.as_ref().map(|terminal| terminal.job_id))
 }
 
-async fn cancel_unknown_remote(metadata: &PersistedTask, job_id: Uuid) -> Result<String, String> {
+async fn cancel_unknown_remote(
+    metadata: &PersistedTask,
+    job_id: Uuid,
+) -> Result<(String, bool), String> {
     let remote = metadata
         .remote
         .as_ref()
@@ -486,7 +538,7 @@ async fn cancel_unknown_remote(metadata: &PersistedTask, job_id: Uuid) -> Result
     )
     .await
     .map_err(|error| error.to_string())?;
-    Ok(match exec::grade(&terminal) {
+    let note = match exec::grade(&terminal) {
         Verdict::Cancelled | Verdict::CancelKilled => "runner confirmed cancellation",
         Verdict::Exited { .. }
         | Verdict::Signalled { .. }
@@ -494,8 +546,22 @@ async fn cancel_unknown_remote(metadata: &PersistedTask, job_id: Uuid) -> Result
         | Verdict::RunLocally { .. } => "runner reports job already ended",
         _ if terminal.execution_ended() => "runner reports job already ended",
         _ => "remote cancellation requested; outcome is still unknown",
+    };
+    Ok((note.into(), terminal_proof::has_terminal_proof(&terminal)))
+}
+
+pub(super) async fn matching_cancel_ack(
+    client: &ExecRemoteClient,
+    job_id: Uuid,
+) -> Result<(), exec::Error> {
+    let reply = client.cancel_job(job_id).await?;
+    if reply.job_id != job_id {
+        return Err(exec::Error::Protocol(format!(
+            "exec.cancel acknowledged job {}, expected {job_id}",
+            reply.job_id
+        )));
     }
-    .into())
+    Ok(())
 }
 
 async fn attach_cancel_terminal(
