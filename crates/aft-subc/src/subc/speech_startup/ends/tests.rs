@@ -17,6 +17,10 @@ struct BlockedWrite {
 }
 
 async fn block_after_registration(after_write: Hook<Attempt>) -> BlockedWrite {
+    start_with_write_conflict(after_write, "BEGIN IMMEDIATE").await
+}
+
+async fn start_with_write_conflict(after_write: Hook<Attempt>, conflict_sql: &str) -> BlockedWrite {
     let storage = tempfile::tempdir().unwrap();
     let (startup, ready, release_open, worker) = blocked_start(storage.path()).await;
     let first = queue_end(&ready, "first-end");
@@ -46,7 +50,7 @@ async fn block_after_registration(after_write: Hook<Attempt>) -> BlockedWrite {
         "startup must own the serving lease before the write conflict"
     );
     let connection = crate::db::open(&storage.path().join("aft.db")).unwrap();
-    connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+    connection.execute_batch(conflict_sql).unwrap();
     drop(release_attempt);
     BlockedWrite {
         startup,
@@ -96,6 +100,76 @@ async fn registered_startup_retries_the_failed_head_before_attempting_the_next_p
     assert_eq!(attempts.try_recv().unwrap(), ("second-end".into(), true));
     fixture.first.await.unwrap().unwrap();
     fixture.second.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn registered_startup_reports_a_nonbusy_failure_and_reaches_ready() {
+    let (sent, mut attempts) = async_mpsc::unbounded_channel();
+    let fixture = start_with_write_conflict(
+        Arc::new(move |attempt| {
+            let _ = sent.send(attempt);
+        }),
+        "CREATE TRIGGER reject_startup_end BEFORE INSERT ON gh_speech_scope_ends
+         WHEN NEW.scope_ref = 'first-end' BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+    )
+    .await;
+
+    assert_eq!(
+        next_attempt(&mut attempts).await,
+        ("first-end".into(), false)
+    );
+    assert_eq!(
+        next_attempt(&mut attempts).await,
+        ("second-end".into(), true),
+        "a permanent write failure must not be retried"
+    );
+    finish_worker(fixture.worker).await;
+    assert_eq!(
+        fixture.first.await.unwrap().unwrap_err().reason,
+        "snapshot_invalid"
+    );
+    fixture.second.await.unwrap().unwrap();
+    assert!(fixture.ready.service().await.is_some());
+    assert!(attempts.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn registered_startup_reports_busy_budget_exhaustion_and_reaches_ready() {
+    let (sent, mut attempts) = async_mpsc::unbounded_channel();
+    let (release_failed, wait_to_retry) = mpsc::channel::<()>();
+    let wait_to_retry = parking_lot::Mutex::new(Some(wait_to_retry));
+    let fixture = block_after_registration(Arc::new(move |attempt| {
+        let wait = wait_to_retry.lock().take();
+        let _ = sent.send(attempt);
+        if let Some(wait) = wait {
+            let _ = wait.recv();
+        }
+    }))
+    .await;
+    assert_eq!(
+        next_attempt(&mut attempts).await,
+        ("first-end".into(), false)
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    fixture.connection.execute_batch("ROLLBACK").unwrap();
+    drop(release_failed);
+
+    assert_eq!(
+        next_attempt(&mut attempts).await,
+        ("second-end".into(), true),
+        "a busy proof must not be retried after its five-second budget"
+    );
+    finish_worker(fixture.worker).await;
+    assert_eq!(
+        fixture.first.await.unwrap().unwrap_err().reason,
+        "storage_busy"
+    );
+    fixture.second.await.unwrap().unwrap();
+    assert!(fixture.ready.service().await.is_some());
+    assert!(attempts.try_recv().is_err());
 }
 
 #[tokio::test]
