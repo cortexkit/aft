@@ -822,3 +822,84 @@ fn side_copy_callgraph_denial_does_not_change_trace_depth_completeness() {
         "Incomplete: skipped 1 file(s)\n\nNo path (no_path_found)"
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn side_copy_callgraph_recounts_when_a_warm_member_fails_its_live_check() {
+    use crate::bounded_io::{finish_response, stall_running_helper, with_budget, Budget};
+
+    for already_denied in [0, 1] {
+        let f = Fixture::new();
+        let (public, caller) = read_deny_graph(&f.side);
+        let ctx = f.context();
+        if already_denied != 0 {
+            let note = f.side.join("README.md");
+            std::fs::write(&note, "not part of the call graph\n").unwrap();
+            ctx.update_config(|config| config.sandbox.read_deny.push(note));
+        }
+        let before = settled(|| callers(&ctx, &public));
+        assert!(leaked_private("callers", &before));
+        assert_eq!(
+            before.data["skipped_denied"].as_u64().unwrap_or(0),
+            already_denied
+        );
+
+        let stall = stall_running_helper(&caller);
+        let budget = Budget::after(Duration::from_secs(10))
+            .with_path_access_budget(&caller, Duration::from_secs(1));
+        let after = with_budget(Some(budget), || finish_response(callers(&ctx, &public)));
+        stall
+            .reached
+            .try_recv()
+            .expect("live caller check reached the stalled lane");
+        assert_caller(&after, "visible_caller");
+        assert!(!leaked_private("callers", &after));
+        assert_eq!(after.data["complete"], false, "{after:?}");
+        assert_eq!(
+            after.data["skipped_denied"],
+            already_denied + 1,
+            "{after:?}"
+        );
+        assert_eq!(
+            after.data["scanned_files"],
+            before.data["scanned_files"].as_u64().unwrap() - 1
+        );
+
+        drop(stall);
+        let retried = callers(&ctx, &public);
+        assert!(leaked_private("callers", &retried));
+        assert_eq!(
+            retried.data["skipped_denied"],
+            before.data["skipped_denied"]
+        );
+        assert_eq!(retried.data["scanned_files"], before.data["scanned_files"]);
+    }
+}
+
+#[test]
+fn side_copy_callgraph_trace_stays_incomplete_for_readable_parse_gaps() {
+    let f = Fixture::new();
+    let (public, private) = read_deny_graph(&f.side);
+    let broken = f.side.join("src/invalid_trace_source.rs");
+    std::fs::write(
+        &broken,
+        b"// invalid UTF-8: \xff\npub fn invalid_source() {}\n",
+    )
+    .unwrap();
+    let ctx = f.context();
+    ctx.update_config(|config| config.sandbox.read_deny.push(private));
+
+    let reply = trace_between(&ctx, &public, "visible_caller");
+    assert!(reply.success, "{reply:?}");
+    assert!(reply.data["path"].is_null(), "{reply:?}");
+    assert_eq!(reply.data["reason"], "no_path_found");
+    assert_eq!(reply.data["skipped_denied"], 1, "{reply:?}");
+    assert_eq!(reply.data["skipped_parses"], 1, "{reply:?}");
+    assert!(
+        reply.data["gaps"]
+            .to_string()
+            .contains("invalid_trace_source.rs"),
+        "{reply:?}"
+    );
+    assert_eq!(reply.data["complete"], false, "{reply:?}");
+}
