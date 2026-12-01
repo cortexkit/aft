@@ -675,7 +675,25 @@
       "schema": "aft/files-detail/1",
       "revision": 1,
       "files": [],
-      "failureKind": "patch_mismatch"
+      "patchFailureCount": 1,
+      "patchFileCount": 1,
+      "patchFailures": [
+        {
+          "kind": "expected_lines",
+          "hunks": [
+            {
+              "title": "Looked for",
+              "lines": [
+                {
+                  "kind": "plain",
+                  "text": "an absent example"
+                }
+              ]
+            }
+          ],
+          "path": "src/second.txt"
+        }
+      ]
     },
     "page": [
       {
@@ -694,7 +712,30 @@
       {
         "component": "ToolText",
         "props": {
-          "text": "The surrounding lines didn’t match."
+          "size": "large",
+          "text": "second.txt"
+        }
+      },
+      {
+        "component": "ToolText",
+        "props": {
+          "text": "The lines to replace weren’t found."
+        }
+      },
+      {
+        "component": "Diff",
+        "props": {
+          "hunks": [
+            {
+              "lines": [
+                {
+                  "kind": "plain",
+                  "text": "an absent example"
+                }
+              ],
+              "title": "Looked for"
+            }
+          ]
         }
       }
     ]
