@@ -299,3 +299,44 @@ fn session_callgraph_edge_cases_match_the_unfenced_answer() {
     );
     assert_replies_match_unfenced(&f, &public, &ctx);
 }
+
+/// How long this repository's session graph takes to build and answer its
+/// first `callers` call with the read fence switched off, to tell the
+/// build's own time from the fence's. Run explicitly:
+/// `cargo test --profile ci-storm -p aft-tools --lib -- --ignored --nocapture
+/// session_callgraph_cold_build_without_fence`.
+#[test]
+#[ignore = "latency measurement over the whole repository; run explicitly"]
+fn session_callgraph_cold_build_without_fence() {
+    let root = crate::path_identity::canonicalize_normalized(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    );
+    let storage = tempfile::tempdir().unwrap();
+    let config = crate::config::Config {
+        project_root: Some(root.clone()),
+        storage_dir: Some(storage.path().to_path_buf()),
+        ..crate::config::Config::default()
+    };
+    let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    ctx.set_canonical_cache_root(root.clone());
+    let target = root.join("crates/aft-engine/src/context.rs");
+    let ask = || {
+        super::callers::handle_callers(
+            &request(
+                "callers",
+                json!({"file": target, "symbol": "validate_search_path"}),
+            ),
+            &ctx,
+        )
+    };
+    let started = std::time::Instant::now();
+    without_read_fence(|| {
+        while ask().data["code"] == "callgraph_building" {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    eprintln!("COLD without fence: {:?}", started.elapsed());
+    let fenced = std::time::Instant::now();
+    ask();
+    eprintln!("COLD first fenced answer after: {:?}", fenced.elapsed());
+}
