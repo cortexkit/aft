@@ -1778,7 +1778,7 @@ mod tests {
     #[tokio::test]
     async fn first_pong_arrives_while_speech_database_open_is_blocked() {
         let (entered, wait_for_open) = tokio::sync::oneshot::channel();
-        let (release_open, blocked_open) = mpsc::channel();
+        let (release_open, blocked_open) = mpsc::channel::<()>();
         let mut fixture = FrameLoopFixture::start_with_hooks(
             Arc::new(|| {}),
             None,
