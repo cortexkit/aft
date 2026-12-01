@@ -91,23 +91,30 @@ struct Invocation<'a> {
 
 impl<'a> Invocation<'a> {
     fn parse(args: &'a [OsString]) -> Option<Self> {
-        let [cache, subcommand, rest @ ..] = args else {
-            return None;
-        };
-        if cache != "cache" || subcommand != "delete" {
+        let (_, subcommand, cache_index) = command_head(args)?;
+        if args[cache_index] != "cache" || subcommand.as_deref() != Some("delete") {
             return None;
         }
         let mut parsed = Self::default();
-        let mut args = rest.iter();
+        let mut args = args.iter().enumerate();
+        // Only the repository flag is allowed before the command words are complete.
+        let mut before_delete = true;
         let (mut identifier, mut all, mut succeed_on_empty) = (false, false, false);
-        while let Some(raw) = args.next() {
+        while let Some((index, raw)) = args.next() {
+            if index == cache_index {
+                continue;
+            }
             let arg = raw.to_str()?;
-            match arg {
-                "--all" | "-a" if !all => all = true,
-                "--succeed-on-no-caches" if !succeed_on_empty => {
+            match (before_delete, arg) {
+                (true, "delete") if index > cache_index => {
+                    before_delete = false;
+                    continue;
+                }
+                (false, "--all" | "-a") if !all => all = true,
+                (false, "--succeed-on-no-caches") if !succeed_on_empty => {
                     succeed_on_empty = true;
                 }
-                arg if !arg.starts_with('-') => {
+                (false, arg) if !arg.starts_with('-') => {
                     if identifier || arg.is_empty() {
                         return None;
                     }
@@ -115,13 +122,14 @@ impl<'a> Invocation<'a> {
                 }
                 _ => {
                     let (flag, inline) = flag_value(arg)?;
-                    if !matches!(flag, "--repo" | "-R" | "--ref" | "-r") {
+                    let is_repo = matches!(flag, "--repo" | "-R");
+                    if !(is_repo || !before_delete && matches!(flag, "--ref" | "-r")) {
                         return None;
                     }
                     let (supplied, next) = match inline {
                         Some(value) => (value, None),
                         None => {
-                            let next = args.next()?;
+                            let (_, next) = args.next()?;
                             let value = next.to_str()?;
                             // Do not swallow a second flag as a missing value.
                             if value.starts_with('-') {
@@ -133,7 +141,7 @@ impl<'a> Invocation<'a> {
                     if supplied.is_empty() {
                         return None;
                     }
-                    if matches!(flag, "--repo" | "-R") {
+                    if is_repo {
                         if parsed.repo.replace(supplied).is_some() {
                             return None;
                         }
