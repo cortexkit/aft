@@ -8743,6 +8743,17 @@ mod tests {
         ));
         let executor = Executor::new();
         assert!(executor.register_actor(root, ctx));
+        // Actor registration wakes the scheduler even with no jobs. Let that
+        // wake finish before a test relies on an uncontended scheduler probe.
+        let dispatch_loop = executor.dispatch_loop_liveness();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while dispatch_loop.has_pending_work() {
+            assert!(
+                Instant::now() < deadline,
+                "the scheduler did not finish processing actor registration"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let cache = HealthRollupCache::new();
         cache.clock_ms.store(1_000, Ordering::Relaxed);
         let app = crate::test_app();
