@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "kind": "harness",
+  "targeted_mechanism": "none",
+  "fixtures": ["harness-goldens"],
+  "slices": ["post-edit-diagnostics-budget"],
+  "note": "Enforce the post-edit diagnostics wait budget without changing search ranking."
+}

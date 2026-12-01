@@ -16,11 +16,11 @@
     "reason": "Split daemon orchestration by area pending; AFT crate split lane."
   },
   "crates/aft-engine/src/context.rs": {
-    "lines": 10930,
+    "lines": 10750,
     "reason": "Split workspace context responsibilities pending; AFT crate split lane."
   },
   "crates/aft-inspect/src/lsp/manager.rs": {
-    "lines": 9557,
+    "lines": 9517,
     "reason": "Split language-server lifecycle and requests pending; AFT crate split lane."
   },
   "crates/aft-shell/src/sandbox_spawn.rs": {

@@ -1,4 +1,35 @@
-impl aft_edit::edit::ports::PostWriteDiagnostics for crate::lsp::manager::PostEditWaitOutcome {
+use super::{diagnostics::StoredDiagnostic, roots::ServerKey};
+use crate::alert_state::AcceptedDiagnosticSnapshot;
+
+/// Fresh diagnostics and any gaps in the result of a post-edit wait.
+/// Pre-edit cached entries and reports without a current-content proof are never included.
+#[derive(Debug, Clone, Default)]
+pub struct PostEditWaitOutcome {
+    /// Accepted results per producer and document version, including snapshots
+    /// that authoritatively found the edited document clean.
+    pub accepted_snapshots: Vec<AcceptedDiagnosticSnapshot>,
+    /// Authoritative diagnostics flattened for the legacy response body.
+    pub diagnostics: Vec<StoredDiagnostic>,
+    /// Servers we expected to publish but didn't before the deadline.
+    pub pending_servers: Vec<ServerKey>,
+    /// Pending producers proven silent, not merely warming or unreachable.
+    pub unresponsive_servers: Vec<ServerKey>,
+    /// Servers whose process exited between notification and deadline.
+    pub exited_servers: Vec<ServerKey>,
+    /// Server selection did not finish in time, so no server names are known.
+    pub server_selection_pending: bool,
+}
+
+impl PostEditWaitOutcome {
+    /// True if selection finished and every expected server reported a fresh result.
+    pub fn complete(&self) -> bool {
+        !self.server_selection_pending
+            && self.pending_servers.is_empty()
+            && self.exited_servers.is_empty()
+    }
+}
+
+impl aft_edit::edit::ports::PostWriteDiagnostics for PostEditWaitOutcome {
     fn append_to(&self, result: &mut serde_json::Value) {
         let outcome = self;
         result["lsp_diagnostics"] = serde_json::json!(outcome
@@ -21,12 +52,14 @@ impl aft_edit::edit::ports::PostWriteDiagnostics for crate::lsp::manager::PostEd
 
         result["lsp_complete"] = serde_json::Value::Bool(outcome.complete());
 
-        if !outcome.pending_servers.is_empty() {
+        if outcome.server_selection_pending || !outcome.pending_servers.is_empty() {
             result["lsp_status"] = serde_json::json!(if outcome.unresponsive_servers.is_empty() {
                 "diagnostics unknown (no authoritative response within the diagnostics budget)"
             } else {
                 "diagnostics unknown (server not responding)"
             });
+        }
+        if !outcome.pending_servers.is_empty() {
             result["lsp_pending_servers"] = serde_json::json!(outcome
                 .pending_servers
                 .iter()
@@ -51,6 +84,27 @@ mod tests {
     use crate::lsp::roots::ServerKey;
     use aft_edit::edit::WriteResult;
     use std::sync::Arc;
+
+    #[test]
+    fn pending_server_selection_reuses_unknown_status_without_inventing_server_names() {
+        let outcome = PostEditWaitOutcome {
+            server_selection_pending: true,
+            ..Default::default()
+        };
+        let write =
+            WriteResult::for_append(None, None, None, false, None, Some(Arc::new(outcome)), None);
+        let mut reply = serde_json::json!({});
+        write.append_lsp_diagnostics_to(&mut reply);
+        assert_eq!(
+            reply,
+            serde_json::json!({
+                "rolled_back": false,
+                "lsp_diagnostics": [],
+                "lsp_complete": false,
+                "lsp_status": "diagnostics unknown (no authoritative response within the diagnostics budget)",
+            })
+        );
+    }
 
     #[test]
     fn populated_edit_diagnostics_keep_the_existing_wire_shape() {

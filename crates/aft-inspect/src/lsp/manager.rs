@@ -12,6 +12,7 @@ use lsp_types::{
     DidSaveTextDocumentParams, FileChangeType, FileEvent, TextDocumentIdentifier, TextDocumentItem,
 };
 
+pub use super::edit_diagnostics::PostEditWaitOutcome;
 use super::event_ingress::{EventIngress, EventReceiver, EVENT_CAP};
 use super::typescript_temp::typescript_server_temp_dir;
 use crate::alert_state::AcceptedDiagnosticSnapshot;
@@ -455,39 +456,6 @@ impl EnsureServerOutcomes {
     }
 }
 
-/// Outcome of a post-edit diagnostics wait. Reports the per-server status
-/// alongside the fresh diagnostics, so the response layer can build an
-/// honest tri-state payload (`success: true` + `complete: bool` + named
-/// gap fields per `crates/aft/src/protocol.rs`).
-///
-/// `diagnostics` only contains entries from servers that proved freshness.
-/// `accepted_snapshots` preserves that same result per producer and document
-/// version so alert consumers never infer a partition from flattened output.
-/// Pre-edit cached entries and reports without a current-content proof are never included.
-#[derive(Debug, Clone, Default)]
-pub struct PostEditWaitOutcome {
-    /// Complete, per-producer accepted snapshots. This includes a snapshot
-    /// with an empty diagnostics list when a live server authoritatively found
-    /// the edited document clean; pending, exited, warming, and uncertified
-    /// producers do not appear here.
-    pub accepted_snapshots: Vec<AcceptedDiagnosticSnapshot>,
-    /// Authoritative diagnostics flattened only for the legacy response body.
-    /// Consumers that preserve producer partitions must use
-    /// `accepted_snapshots` instead.
-    pub diagnostics: Vec<StoredDiagnostic>,
-    /// Servers we expected to publish but didn't before the deadline.
-    /// Reported to the agent via `pending_lsp_servers` so they understand
-    /// the result is partial.
-    pub pending_servers: Vec<ServerKey>,
-    /// Pending producers proven silent by the client, not merely warming,
-    /// unversioned, or unreachable because the manager was busy.
-    pub unresponsive_servers: Vec<ServerKey>,
-    /// Servers whose process exited between notification and deadline.
-    /// Reported separately so the agent knows the gap is unrecoverable
-    /// without a server restart, not "wait longer."
-    pub exited_servers: Vec<ServerKey>,
-}
-
 /// Pre-edit freshness snapshot for one server/file pair.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PreEditSnapshot {
@@ -516,14 +484,6 @@ pub fn post_edit_entry_is_fresh(
         // Advancing a store epoch while draining a queued publication cannot
         // substitute for a reader-ordered content proof.
         None => false,
-    }
-}
-
-impl PostEditWaitOutcome {
-    /// True if every expected server reported a fresh result. False means
-    /// the agent should treat the diagnostics as a partial picture.
-    pub fn complete(&self) -> bool {
-        self.pending_servers.is_empty() && self.exited_servers.is_empty()
     }
 }
 
@@ -4615,8 +4575,8 @@ impl LspManager {
             accepted_snapshots,
             diagnostics,
             pending_servers,
-            unresponsive_servers: Vec::new(),
             exited_servers: exited,
+            ..Default::default()
         }
     }
 

@@ -1,0 +1,217 @@
+use super::{assert_config_write_lock_not_held, pinned_config_for, AppContext};
+use crate::config::Config;
+use crate::lsp::manager::{self, DiagnosticsActivityGuard, LspManager, PostEditWaitOutcome};
+use crate::lsp::pending_changes::{queue_lsp_change, PendingLspChangeSlot};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+struct RunningCollector(Arc<AtomicBool>);
+
+impl Drop for RunningCollector {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct PostEditConfig {
+    pinned: Option<Arc<Config>>,
+    published: Arc<RwLock<Arc<Config>>>,
+}
+
+impl PostEditConfig {
+    fn capture(ctx: &AppContext) -> Self {
+        assert_config_write_lock_not_held();
+        // Request pins are thread-local. Preserve the request's snapshot, but
+        // don't take the publication lock on the caller's thread.
+        Self {
+            pinned: pinned_config_for(ctx.config_pin_key()),
+            published: Arc::clone(&ctx.config),
+        }
+    }
+
+    fn read(self) -> Arc<Config> {
+        self.pinned.unwrap_or_else(|| {
+            Arc::clone(
+                &self
+                    .published
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        })
+    }
+}
+
+fn selection_pending() -> PostEditWaitOutcome {
+    PostEditWaitOutcome {
+        server_selection_pending: true,
+        ..Default::default()
+    }
+}
+
+impl AppContext {
+    /// Notify matching LSP servers of the edit and wait, within `timeout`, for
+    /// diagnostics proved fresh against the version sent to each server.
+    pub fn lsp_notify_and_collect_diagnostics(
+        &self,
+        file_path: &Path,
+        content: &str,
+        timeout: Duration,
+    ) -> PostEditWaitOutcome {
+        let deadline = Instant::now() + timeout.min(Duration::from_secs(10));
+        if timeout.is_zero()
+            || self
+                .lsp_post_edit_worker_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            let config = self.config();
+            let pending = PostEditWaitOutcome {
+                pending_servers: manager::expected_server_keys_for_file(file_path, &config),
+                ..Default::default()
+            };
+            if !pending.pending_servers.is_empty() {
+                queue_lsp_change(
+                    &self.lsp_manager,
+                    &self.lsp_pending_change_slot,
+                    config,
+                    |pending| pending.queue_document(file_path, !timeout.is_zero()),
+                );
+            }
+            return pending;
+        }
+
+        let running = RunningCollector(Arc::clone(&self.lsp_post_edit_worker_running));
+        let activity = Arc::clone(&self.lsp_diagnostics_activity);
+        let config = PostEditConfig::capture(self);
+        let manager = Arc::clone(&self.lsp_manager);
+        let slot = Arc::clone(&self.lsp_pending_change_slot);
+        let file_path = file_path.to_path_buf();
+        let content = content.to_owned();
+        #[cfg(test)]
+        let before_selection = super::post_edit_diagnostics_tests::take_before_server_selection();
+        let (pending_tx, pending_rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if let Err(err) = std::thread::Builder::new()
+            .name("aft-lsp-post-edit".into())
+            .spawn(move || {
+                let _activity = DiagnosticsActivityGuard::begin(&activity);
+                let config = config.read();
+                #[cfg(test)]
+                if let Some(before_selection) = before_selection {
+                    before_selection();
+                }
+                let pending_servers = manager::expected_server_keys_for_file(&file_path, &config);
+                let selected_in_time = Instant::now() < deadline;
+                let outcome = if pending_servers.is_empty() {
+                    PostEditWaitOutcome::default()
+                } else {
+                    let pending = PostEditWaitOutcome {
+                        pending_servers,
+                        ..Default::default()
+                    };
+                    if selected_in_time {
+                        let _ = pending_tx.try_send(pending.clone());
+                    }
+                    collect(&manager, &slot, config, &file_path, &content, deadline)
+                        .unwrap_or(pending)
+                };
+                // A sequential caller must not mistake the completed collector
+                // for an overlapping edit.
+                drop(running);
+                if Instant::now() < deadline {
+                    let _ = tx.try_send(outcome);
+                }
+            })
+        {
+            crate::slog_warn!("could not start post-edit diagnostics collector: {err}");
+            return selection_pending();
+        }
+        rx.recv_deadline(deadline).unwrap_or_else(|_| {
+            pending_rx
+                .try_recv()
+                .unwrap_or_else(|_| selection_pending())
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn lsp_post_edit_worker_running_for_test(&self) -> bool {
+        self.lsp_post_edit_worker_running.load(Ordering::Acquire)
+    }
+}
+
+fn collect(
+    manager: &Arc<parking_lot::Mutex<LspManager>>,
+    slot: &PendingLspChangeSlot,
+    config: Arc<Config>,
+    file_path: &Path,
+    content: &str,
+    deadline: Instant,
+) -> Option<PostEditWaitOutcome> {
+    let locked = if Instant::now() < deadline {
+        manager::start_servers_for_file_unlocked(|| manager.lock(), file_path, &config);
+        manager.try_lock_until(deadline)
+    } else {
+        None
+    };
+    if locked.is_none() || Instant::now() >= deadline {
+        drop(locked);
+        // A newer edit may be on disk when the manager frees up. The backlog
+        // reads the current contents rather than sending the captured edit late.
+        queue_lsp_change(manager, slot, config, |pending| {
+            pending.queue_document(file_path, true)
+        });
+        return None;
+    }
+    let mut lsp = locked.expect("manager lock acquired before deadline");
+
+    // Drain queued publishes and capture epochs before sending the edit so
+    // late pre-edit diagnostics cannot be mistaken for a fresh result.
+    lsp.drain_events();
+    let pre_snapshot = lsp.snapshot_pre_edit_state(file_path);
+    let expected_versions = match lsp.notify_file_changed_versioned(file_path, content, &config) {
+        Ok(versions) => versions,
+        Err(err) => {
+            crate::slog_warn!("sync error for {}: {err}", file_path.display());
+            let pending_servers = manager::expected_server_keys_for_file(file_path, &config);
+            let unresponsive_servers = pending_servers
+                .iter()
+                .filter(|key| lsp.producer_failure(key) == Some("server not responding"))
+                .cloned()
+                .collect();
+            return Some(PostEditWaitOutcome {
+                pending_servers,
+                unresponsive_servers,
+                ..Default::default()
+            });
+        }
+    };
+    if expected_versions.is_empty() {
+        return Some(PostEditWaitOutcome::default());
+    }
+
+    // A server that pulls diagnostics may not publish at all. Release the
+    // manager while waiting for the pull; the freshness wait rechecks the store.
+    drop(lsp);
+    if let Err(err) = manager::pull_file_diagnostics_unlocked(
+        || manager.lock(),
+        file_path,
+        &config,
+        Some(deadline.saturating_duration_since(Instant::now())),
+    ) {
+        crate::slog_warn!(
+            "post-edit LSP diagnostic pull failed for {}: {err}",
+            file_path.display()
+        );
+    }
+    Some(
+        crate::lsp::fresh_wait::wait_for_post_edit_diagnostics_unlocked(
+            || manager.lock(),
+            file_path,
+            &expected_versions,
+            &pre_snapshot,
+            deadline,
+        ),
+    )
+}

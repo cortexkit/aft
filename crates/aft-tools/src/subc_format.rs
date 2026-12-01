@@ -1652,15 +1652,18 @@ fn append_lsp_error_lines(output: &mut String, data: &Value, trailing_newline: b
 
 fn append_lsp_server_notes(output: &mut String, data: &Value) {
     let pending = string_array(data.get("lsp_pending_servers"));
+    let status = data.get("lsp_status").and_then(Value::as_str);
     if !pending.is_empty() {
-        let status = data
-            .get("lsp_status")
-            .and_then(Value::as_str)
-            .unwrap_or("Diagnostics are incomplete for this call");
+        let status = status.unwrap_or("Diagnostics are incomplete for this call");
         output.push_str(&format!(
             "\n\nNote: LSP server(s) did not respond in time: {}. {}; wait for the LSP update and use the next normal aft_inspect, not repeated polling.",
             pending.join(", "), status
         ));
+    } else if data.get("lsp_complete").and_then(Value::as_bool) == Some(false) {
+        if let Some(status) = status {
+            output.push_str("\n\n");
+            output.push_str(status);
+        }
     }
     let exited = string_array(data.get("lsp_exited_servers"));
     if !exited.is_empty() {
@@ -1753,6 +1756,20 @@ mod edit_diagnostics_tests {
             output.contains("diagnostics unknown (server not responding)"),
             "{output}"
         );
+    }
+
+    #[test]
+    fn pending_lsp_selection_renders_only_the_existing_unknown_status() {
+        let status = "diagnostics unknown (no authoritative response within the diagnostics budget)";
+        let data = serde_json::json!({
+            "replacements": 1,
+            "lsp_complete": false,
+            "lsp_diagnostics": [],
+            "lsp_status": status,
+        });
+        let output = super::format_edit_response(&data);
+        assert!(output.ends_with(&format!("\n\n{status}")), "{output}");
+        assert!(!output.contains("LSP server(s)"), "{output}");
     }
 }
 
