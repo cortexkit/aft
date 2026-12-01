@@ -103,3 +103,45 @@ fn display_read_cache_writable_open_sweeps_only_one_expired_page() {
         .unwrap();
     assert_eq!(remaining, MAX_RECORDS - SWEEP_LIMIT);
 }
+
+/// Another connection commits between `persist`'s first read and its INSERT.
+/// In WAL mode a DEFERRED transaction then fails with SQLITE_BUSY_SNAPSHOT at
+/// the INSERT, without waiting, and the display record is lost. `persist` must
+/// hold the write lock from its first statement so the other writer waits
+/// instead, and the record is stored.
+#[test]
+fn display_read_store_persist_survives_a_concurrent_writer_between_read_and_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let conn = crate::db::open(&path).unwrap();
+    let other = Connection::open(&path).unwrap();
+    // Without a wait the other writer reports at once whether the lock is held.
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let seen = outcome.clone();
+    BEFORE_INSERT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let result = other.execute(
+                "INSERT INTO display_records(record_id,pull_bytes,announced_at_ms) VALUES ('other',x'00',0)",
+                [],
+            );
+            *seen.borrow_mut() = Some((result, other));
+        }));
+    });
+    assert!(persist(&conn, "mine", b"bytes", 0).unwrap());
+    assert_eq!(read(&conn, "mine", 0).unwrap(), Some(b"bytes".to_vec()));
+    let (result, other) = outcome.borrow_mut().take().expect("the hook ran");
+    match result {
+        Err(rusqlite::Error::SqliteFailure(error, _)) => {
+            assert_eq!(error.code, rusqlite::ErrorCode::DatabaseBusy)
+        }
+        other => panic!("the concurrent write should wait for persist: {other:?}"),
+    }
+    // Once persist commits, the other writer proceeds normally.
+    other
+        .execute(
+            "INSERT INTO display_records(record_id,pull_bytes,announced_at_ms) VALUES ('other',x'00',0)",
+            [],
+        )
+        .unwrap();
+}
