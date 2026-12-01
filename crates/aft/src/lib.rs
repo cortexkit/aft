@@ -15,7 +15,7 @@ pub use aft_base::config_fix;
 pub use aft_base::config_resolve;
 pub use aft_base::config_sources;
 pub use aft_base::developer_tools;
-pub use aft_base::disk_floor;
+pub use aft_base::disk_full;
 pub use aft_base::effective_path;
 #[doc(hidden)]
 pub use aft_base::environment;

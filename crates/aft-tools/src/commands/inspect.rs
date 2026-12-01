@@ -1218,7 +1218,7 @@ fn handle_inspect_payload(
     } else {
         ctx.lsp().runtime_notes()
     };
-    append_inspect_runtime_notes(&mut payload, &runtime_notes);
+    entry::append_inspect_notes(&mut payload, ctx, &runtime_notes);
     Response::success(&req.id, payload)
 }
 

@@ -568,8 +568,7 @@ static CHILD_LOAD_FAILURES: std::sync::LazyLock<Mutex<HashMap<PathBuf, ChildLoad
 
 #[derive(Default)]
 struct ChildLoadFailures {
-    disk_reserve:
-        std::collections::BTreeMap<String, crate::view_storage_reserve::DiskReserveCondition>,
+    disk_full: std::collections::BTreeMap<String, crate::view_disk_full::DiskFullCondition>,
     /// Keyed `parent_<plane>:<cause>`, like a context's own view load counts.
     by_cause: std::collections::BTreeMap<String, u64>,
     total: u64,
@@ -588,13 +587,13 @@ fn record_child_failure(
     child: &str,
     plane: &'static str,
     error: &str,
-    reserve: Option<crate::view_storage_reserve::DiskReserveCondition>,
+    reserve: Option<crate::view_disk_full::DiskFullCondition>,
 ) {
     if let Some(reserve) = reserve {
         lock(&CHILD_LOAD_FAILURES)
             .entry(root.to_path_buf())
             .or_default()
-            .disk_reserve
+            .disk_full
             .insert(child_reserve_key(child, plane), reserve);
         return;
     }
@@ -815,8 +814,7 @@ impl ParentSession {
         plane: &'static str,
         error: &str,
     ) -> String {
-        let reserve =
-            crate::view_storage_reserve::DiskReserveCondition::observed(&self.storage, error);
+        let reserve = crate::view_disk_full::DiskFullCondition::observed(error);
         let message = reserve
             .as_ref()
             .map_or_else(|| error.to_string(), |reserve| reserve.message.clone());

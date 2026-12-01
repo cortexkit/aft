@@ -1147,6 +1147,44 @@ fn apply_migration_v21(conn: &Connection) -> rusqlite::Result<()> {
 #[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub mod tests {
     use super::*;
+
+    #[cfg(test)]
+    #[test]
+    fn disk_full_aft_db_keeps_reading_and_accepts_writes_after_space_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let conn = open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE full_probe (payload BLOB NOT NULL);\
+             INSERT INTO full_probe VALUES (x'61');",
+        )
+        .unwrap();
+        let pages: u32 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        conn.pragma_update(None, "max_page_count", pages).unwrap();
+        let insert = "INSERT INTO full_probe VALUES (zeroblob(1048576))";
+        let error = conn.execute(insert, []).unwrap_err();
+        assert!(aft_base::disk_full::is_disk_full(&error), "{error:?}");
+        let old: Vec<u8> = conn
+            .query_row("SELECT payload FROM full_probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(old, b"a");
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        conn.pragma_update(None, "max_page_count", pages + 1024)
+            .unwrap();
+        conn.execute(insert, []).unwrap();
+        drop(conn);
+        let reopened = open(&path).unwrap();
+        let count: u32 = reopened
+            .query_row("SELECT count(*) FROM full_probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
     #[cfg(test)]
     #[test]
     fn schema_twenty_one_upgrade_adds_speech_authority_without_a_gap() {

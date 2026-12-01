@@ -67,7 +67,11 @@ impl Checkout {
     pub fn status_view(&self) -> (CheckoutStatus, Option<CheckoutView>) {
         let live = self.live.read().expect("no panics while holding it");
         let view = self.view_from_live(&live);
-        let status = self.status_from_view(view.as_ref(), live.building, live.failure.is_some());
+        let status = self.status_from_view(
+            view.as_ref(),
+            live.building,
+            self.effective_failure(live.failure.clone()).is_some(),
+        );
         (status, view)
     }
 
@@ -79,8 +83,9 @@ impl Checkout {
             return (self.status_from_view(None, true, false), None, None);
         };
         let view = self.view_from_live(&live);
-        let status = self.status_from_view(view.as_ref(), live.building, live.failure.is_some());
-        (status, view, live.failure.clone())
+        let failure = self.effective_failure(live.failure.clone());
+        let status = self.status_from_view(view.as_ref(), live.building, failure.is_some());
+        (status, view, failure)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -134,14 +139,16 @@ impl Checkout {
     /// The last failed build or call-graph refresh, until one succeeds.
     #[must_use]
     pub fn last_failure(&self) -> Option<Failure> {
-        self.live
+        let local = self
+            .live
             .read()
             .expect("no panics while holding it")
             .failure
-            .clone()
+            .clone();
+        self.effective_failure(local)
     }
 
     pub(crate) fn try_last_failure(&self) -> Option<Failure> {
-        self.live.try_read().ok()?.failure.clone()
+        self.effective_failure(self.live.try_read().ok()?.failure.clone())
     }
 }

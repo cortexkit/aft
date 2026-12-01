@@ -300,4 +300,4 @@ fn inspect(req: &RawRequest, ctx: &AppContext, session: &ParentSession) -> Respo
 }
 
 #[cfg(test)]
-mod disk_reserve_tests {}
+mod disk_full_tests {}
