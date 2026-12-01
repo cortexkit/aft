@@ -282,4 +282,49 @@ fn session_callgraph_fast_path_probe() {
         root.display(),
         ctx.read_policy_may_refuse_under("probe", &root)
     );
+    // What the fast path costs each request: the policy decision, and the
+    // view's name that keys the per-view member scan.
+    let started = std::time::Instant::now();
+    for _ in 0..200 {
+        std::hint::black_box(ctx.read_policy_may_refuse_under("probe", &root));
+    }
+    eprintln!(
+        "FAST PATH PROBE policy decision: {:?} each",
+        started.elapsed() / 200
+    );
+    let started = std::time::Instant::now();
+    for _ in 0..200 {
+        std::hint::black_box(ctx.access_policy("probe").is_ok());
+    }
+    eprintln!(
+        "FAST PATH PROBE policy build: {:?} each",
+        started.elapsed() / 200
+    );
+    let target = root.join("crates/aft-tools/src/commands/data_callgraph/scope.rs");
+    let ask = || {
+        super::callers::handle_callers(
+            &request(
+                "callers",
+                json!({"file": target, "symbol": "read_for_search"}),
+            ),
+            &ctx,
+        )
+    };
+    while ask().data["code"] == "callgraph_building" {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let view = ctx.data_checkout().unwrap().view().unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..200 {
+        std::hint::black_box(format!(
+            "{}:{}:{}",
+            view.root().display(),
+            view.text_generation(),
+            view.parse_gaps_identity()
+        ));
+    }
+    eprintln!(
+        "FAST PATH PROBE view name: {:?} each",
+        started.elapsed() / 200
+    );
 }
