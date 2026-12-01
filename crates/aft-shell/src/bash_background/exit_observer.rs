@@ -19,7 +19,19 @@ pub(crate) fn observe_foreground_exit(
     pid: u32,
     wake: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<ForegroundExitObserver> {
-    let monitor = ProcessExit::open(pid)?;
+    // Darwin refuses to arm (ESRCH) once the child has begun exiting, while
+    // waitpid still reports it running until it becomes a zombie. Simulate
+    // that refusal for a child that has not exited yet; only the result of
+    // opening is replaced, so handling of the refusal below stays real.
+    #[cfg(all(unix, feature = "test-hooks"))]
+    let opened = match std::env::var_os("AFT_TEST_BASH_EXIT_ARM_REFUSED_DIR") {
+        Some(dir) => std::fs::write(std::path::Path::new(&dir).join("arm-refused"), b"")
+            .and(Err(std::io::Error::from_raw_os_error(libc::ESRCH))),
+        None => ProcessExit::open(pid),
+    };
+    #[cfg(not(all(unix, feature = "test-hooks")))]
+    let opened = ProcessExit::open(pid);
+    let monitor = opened?;
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopping = cancelled.clone();
     #[cfg(all(unix, feature = "test-hooks"))]
