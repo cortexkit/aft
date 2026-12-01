@@ -138,8 +138,22 @@ impl BgTaskRegistry {
             let (release_reads, mut original_ready) = tokio::sync::watch::channel(false);
             #[cfg(test)]
             let mut attach_ready = original_ready.clone();
+            #[cfg(test)]
+            let queue_original_terminal = task.state.lock().is_ok_and(|state| {
+                state.metadata.project_root.as_ref().is_some_and(|root| {
+                    platform_cancel_early_terminals()
+                        .lock()
+                        .unwrap()
+                        .remove(root)
+                })
+            });
             // This proof wait does not block the executor or extend the foreground deadline.
             let proof = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, async {
+                #[cfg(test)]
+                if queue_original_terminal {
+                    // The fixture sends the run terminal before replying to status.
+                    client.status().await.ok()?;
+                }
                 let cancel = client.cancel_job(point.job_id);
                 tokio::pin!(cancel);
                 // Start the cancel even if the original stream already has its terminal.
@@ -368,6 +382,14 @@ impl BgTaskRegistry {
 
 #[cfg(test)]
 pub(super) fn platform_proof_test_barriers() -> &'static Mutex<std::collections::HashSet<PathBuf>> {
+    static ROOTS: std::sync::OnceLock<Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    ROOTS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+pub(super) fn platform_cancel_early_terminals() -> &'static Mutex<std::collections::HashSet<PathBuf>>
+{
     static ROOTS: std::sync::OnceLock<Mutex<std::collections::HashSet<PathBuf>>> =
         std::sync::OnceLock::new();
     ROOTS.get_or_init(Default::default)
