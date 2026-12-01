@@ -539,7 +539,11 @@ impl Checkout {
     /// the new segment already). The changes recorded since stay laid over
     /// it; each is pending in the call graph again, since what the last
     /// refresh resolved was laid over the old publication's segments.
-    fn serve_folded(&self, snapshot: Snapshot, started: &Arc<Published>) -> Result<(), DataError> {
+    pub(super) fn serve_folded(
+        &self,
+        snapshot: Snapshot,
+        started: &Arc<Published>,
+    ) -> Result<(), DataError> {
         self.touch_memory();
         let folded = Arc::new(
             self.open_published(snapshot)?

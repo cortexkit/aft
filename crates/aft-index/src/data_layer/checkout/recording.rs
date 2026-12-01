@@ -18,7 +18,7 @@ impl Checkout {
 
     fn adopt_publication(&self, only_newer: bool) -> Result<bool, DataError> {
         // A recording waits, so none lands between the scan and the swap.
-        let _order = self.recording.lock().expect("no panics while holding it");
+        let recording = self.recording.lock().expect("no panics while holding it");
         if only_newer {
             let served = self
                 .live
@@ -38,12 +38,27 @@ impl Checkout {
             }
         }
         let snapshot = self.family.snapshot().map_err(DataError::store)?;
-        if only_newer
-            && !self.needs_adoption(
-                &self.live.read().expect("no panics while holding it"),
-                &snapshot,
-            )
-        {
+        let same_state = {
+            let live = self.live.read().expect("no panics while holding it");
+            if only_newer && !self.needs_adoption(&live, &snapshot) {
+                return Ok(false);
+            }
+            live.published
+                .as_ref()
+                .filter(|current| {
+                    let before = current._snapshot.manifest();
+                    before.generation() < snapshot.generation()
+                        && before.checkout(self.checkout)
+                            == snapshot.manifest().checkout(self.checkout)
+                })
+                .cloned()
+        };
+        if let Some(current) = same_state {
+            // The new segments do not publish any of our changes. Keep the
+            // overlay, including forced rereads that a stat scan cannot find.
+            drop(recording);
+            self.serve_folded(snapshot, &current)?;
+            self.notify_readiness_change();
             return Ok(false);
         }
         let Some(published) = self.open_published(snapshot)? else {

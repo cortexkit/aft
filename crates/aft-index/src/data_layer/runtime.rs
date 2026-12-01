@@ -1017,9 +1017,16 @@ impl Work {
                 );
                 self.after_publish(&report);
             }
-            Ok(None) => self
-                .publish_waiting_for_space
-                .store(false, Ordering::Release),
+            Ok(None) => {
+                self.publish_waiting_for_space
+                    .store(false, Ordering::Release);
+                // Adoption can send edits back through graph resolution.
+                // Keep this attempt's publish policy for when they are ready.
+                if pending(&self.checkout) {
+                    let mut requested = self.publish_requested.lock();
+                    *requested = (*requested).max(publish);
+                }
+            }
             Err(DataError::Cancelled) => {}
             Err(DataError::DiskFullWaiting) => {
                 self.defer_full_publication();
@@ -3021,6 +3028,65 @@ pub(crate) mod tests {
         assert_eq!(fixture.publications(), 2);
         assert!(!work.checkout.disk_paused(WriteClass::Small));
         assert!(work.checkout.disk_paused(WriteClass::Large));
+    }
+
+    #[test]
+    fn disk_full_delta_retry_publishes_pending_edit_after_vector_generation() {
+        use aft_store::family::{Publication, PublishSync};
+        use aft_store::vector::{ModelIdentity, TextDigest, VectorSectionsBuilder};
+
+        let settle = Duration::from_secs(3);
+        let fixture = PublicationFixture::new(settle, Duration::from_secs(60));
+        let work = &fixture.handle.work;
+        work.settle.use_manual_clock_for_test();
+        fixture.handle.quiet.use_manual_clock_for_test();
+        fixture.add("pending", 1);
+        fixture.refresh();
+        let space = crate::disk_full::free_bytes_for_test(fixture.storage(), Some(100));
+        let full = crate::disk_full::fail_write_for_test(fixture.storage(), "publish");
+        assert!(!work.maybe_publish(Publish::Always, true));
+        drop(full);
+        assert!(work.checkout.disk_paused(WriteClass::Small));
+        assert_eq!(work.checkout.changed_paths(), 1);
+
+        // Publishing semantic vectors adds a segment without changing any checkout state.
+        let family = work.checkout.vector_parts().family;
+        let vector_generation = {
+            let mut writer = family.try_write().unwrap().unwrap();
+            let mut vectors = VectorSectionsBuilder::new(ModelIdentity {
+                name: "retry-fixture".into(),
+                revision: "1".into(),
+                dimensions: 2,
+                normalized: false,
+                text_template: 1,
+                chunk_template: 1,
+            })
+            .unwrap();
+            vectors
+                .add_vector(TextDigest::of(b"fixture"), &[1.0, 0.0])
+                .unwrap();
+            let mut pending = writer.create_segment().unwrap();
+            vectors.write(pending.writer()).unwrap();
+            let segment = writer.finish_segment(pending).unwrap();
+            let outcome = writer
+                .publish(&Publication {
+                    add_segments: vec![segment],
+                    ..Publication::default()
+                })
+                .unwrap();
+            assert_eq!(outcome.sync, PublishSync::Synced);
+            outcome.generation
+        };
+
+        space.set(Some(100 + (1 << 30)));
+        work.settle.advance_for_test(settle);
+        wait_until(|| work.checkout.changed_paths() == 0);
+        assert_eq!(
+            family.newest_generation().unwrap(),
+            vector_generation.next()
+        );
+        let view = fixture.handle.view().unwrap();
+        assert!(view.state().get(b"src/pending0.rs").is_some());
     }
 
     #[test]
