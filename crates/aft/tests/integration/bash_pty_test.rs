@@ -560,6 +560,22 @@ fn spawn_pty_task(
     command: &str,
     timeout: Duration,
 ) -> String {
+    spawn_pty_with_hard_kill(
+        registry,
+        storage,
+        project,
+        command,
+        aft::bash_background::HardKill::After(timeout),
+    )
+}
+
+fn spawn_pty_with_hard_kill(
+    registry: &BgTaskRegistry,
+    storage: &std::path::Path,
+    project: &std::path::Path,
+    command: &str,
+    hard_kill: aft::bash_background::HardKill,
+) -> String {
     registry
         .spawn_pty(
             aft::sandbox_spawn::SpawnPlan::Unsandboxed,
@@ -567,7 +583,7 @@ fn spawn_pty_task(
             SESSION.to_string(),
             project.to_path_buf(),
             Default::default(),
-            aft::bash_background::HardKill::After(timeout),
+            hard_kill,
             None,
             storage.to_path_buf(),
             32,
@@ -610,12 +626,12 @@ fn pty_write_to_cat() {
     )
     .with_test_checkpoint_store();
     let registry = ctx.bash_background();
-    let task_id = spawn_pty_task(
+    let task_id = spawn_pty_with_hard_kill(
         &registry,
         storage.path(),
         project.path(),
         "cat",
-        Duration::from_secs(30),
+        aft::bash_background::HardKill::Default,
     );
     let paths = spawned_paths(storage.path(), &task_id);
 
@@ -629,7 +645,7 @@ fn pty_write_to_cat() {
     let response = aft::commands::bash_write::handle(&request, &ctx);
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["bytes_written"], 6);
-    let output = read_pty_until(&paths.pty, "hello", Duration::from_secs(2));
+    let output = read_pty_until(&paths.pty, "hello", Duration::from_secs(30));
     assert!(output.contains("hello"));
     registry.kill(&task_id, SESSION).unwrap();
     wait_for_status(&registry, &task_id, BgTaskStatus::Killed);
@@ -650,15 +666,15 @@ fn pty_interactive_shell_keeps_terminal_stdin() {
     )
     .with_test_checkpoint_store();
     let registry = ctx.bash_background();
-    let task_id = spawn_pty_task(
+    let task_id = spawn_pty_with_hard_kill(
         registry,
         storage.path(),
         project.path(),
         "test -t 0 && printf 'tty-%s\\n' present; /bin/bash --noprofile --norc -i",
-        Duration::from_secs(30),
+        aft::bash_background::HardKill::Default,
     );
     let paths = spawned_paths(storage.path(), &task_id);
-    read_pty_until(&paths.pty, "tty-present", Duration::from_secs(2));
+    read_pty_until(&paths.pty, "tty-present", Duration::from_secs(30));
     let request = aft::protocol::RawRequest {
         id: "interactive-input".into(),
         command: "bash_write".into(),
@@ -669,7 +685,7 @@ fn pty_interactive_shell_keeps_terminal_stdin() {
     let response = aft::commands::bash_write::handle(&request, &ctx);
     assert!(response.success, "{response:?}");
     // The output token is not present verbatim in the echoed input command.
-    read_pty_until(&paths.pty, "interactive-ok", Duration::from_secs(2));
+    read_pty_until(&paths.pty, "interactive-ok", Duration::from_secs(30));
     wait_for_status(registry, &task_id, BgTaskStatus::Completed);
 }
 

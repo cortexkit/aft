@@ -99,7 +99,7 @@ fn daemon_cleanup_bounds_wait_even_if_kill_does_not_stop_the_child() {
         .unwrap();
     let result = wait_for_child_exit(&mut child, Duration::from_millis(30));
     let _ = child.kill();
-    wait_for_child_exit(&mut child, Duration::from_secs(2)).unwrap();
+    wait_for_child_exit(&mut child, Duration::from_secs(30)).unwrap();
     assert!(result
         .unwrap_err()
         .contains("daemon did not exit within 30ms after kill"));

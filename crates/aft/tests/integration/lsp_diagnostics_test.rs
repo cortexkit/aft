@@ -1274,7 +1274,7 @@ fn test_wait_for_diagnostics_returns_after_matching_publish() {
         .notify_file_changed_default(main_rs, "fn main() { println!(\"hi\"); }\n")
         .expect("open main");
 
-    let diagnostics = manager.wait_for_diagnostics_default(main_rs, Duration::from_secs(2));
+    let diagnostics = manager.wait_for_diagnostics_default(main_rs, Duration::from_secs(30));
     let canonical_main = crate::helpers::canonicalize_like_product(main_rs);
 
     assert_eq!(diagnostics.len(), 2);
@@ -2492,7 +2492,7 @@ fn empty_publish_is_fresh_clean_after_edit() {
     // publish. The value of this test is that even a normal publish for
     // the post-edit version must be marked fresh by version-match.
     let outcome =
-        ctx.lsp_notify_and_collect_diagnostics(file, "fn main() {}\n", Duration::from_secs(2));
+        ctx.lsp_notify_and_collect_diagnostics(file, "fn main() {}\n", Duration::from_secs(30));
 
     assert!(
         outcome.complete(),

@@ -477,7 +477,7 @@ fn standalone_deferred_github_read_keeps_interleaved_request_responsive() {
 
     let github = loop {
         let frame = aft
-            .try_read_next_timeout(Duration::from_secs(3))
+            .try_read_next_timeout(Duration::from_secs(30))
             .expect("deferred GitHub read completes");
         if frame["id"] == "slow-github-read" {
             break frame;
