@@ -423,7 +423,13 @@ fn retention_does_not_warn_per_attempt_while_another_process_holds_the_write_loc
         },
     );
     let log = contended.finish();
-    let warnings = warn_lines(&log, "retention");
+    // The lock-budget warning reports how long retention's own pass held the
+    // lock once it got it, which a slow runner can exceed. This test is about
+    // warnings repeated for each attempt while another process holds the lock.
+    let warnings: Vec<_> = warn_lines(&log, "retention")
+        .into_iter()
+        .filter(|line| !line.contains("retention lock budget exceeded"))
+        .collect();
     assert!(
         warnings.is_empty(),
         "retention warned under contention: {warnings:#?}"
