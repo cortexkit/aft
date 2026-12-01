@@ -90,7 +90,8 @@ fn held_release_entry_is_the_live_person_handoff_reply() {
         let mut inbox = Inbox::default();
         wait_for_ledger(stream, &mut inbox, 1, 900).await;
 
-        // The same call handed back live by a person's message.
+        // A bash wait handed back live by a person's message: the reply the
+        // held release below must match.
         let live_key = unique("live-handoff");
         let live_release = root.join("live-handoff.release");
         call(stream, 1, 50, "bash", &live_key,
@@ -369,12 +370,23 @@ fn confirmed_scope_end_inside_the_release_window_keeps_one_entry() {
         send_yield(stream, 2, 300, &key).await;
         wait_for_pause(arrived).await;
 
-        // The held call's route closes and the daemon confirms the scope ended.
-        send_frame(
-            stream,
-            Frame::build(FrameType::Goodbye, control_flags(), 1, 1, 250, Vec::new()).unwrap(),
-        )
-        .await;
+        // Every route in the call's scope closes and the daemon confirms the
+        // scope ended.
+        for channel in [1, 2] {
+            send_frame(
+                stream,
+                Frame::build(
+                    FrameType::Goodbye,
+                    control_flags(),
+                    channel,
+                    1,
+                    250,
+                    Vec::new(),
+                )
+                .unwrap(),
+            )
+            .await;
+        }
         let describe = inbox
             .take(stream, Duration::from_secs(10), "scope.describe", |frame| {
                 frame.header.ty == FrameType::Request

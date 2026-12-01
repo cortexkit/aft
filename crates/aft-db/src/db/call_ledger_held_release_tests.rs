@@ -34,7 +34,7 @@ fn bash_target() -> HeldReleaseTarget {
 
 fn set_frame(conn: &Connection, call: &Key, body: &Value) {
     conn.execute(
-        "UPDATE call_ledger SET frame_body=?3 WHERE carrier=?1 AND call_key=?2",
+        "UPDATE call_ledger SET frame_type='Response',frame_body=?3 WHERE carrier=?1 AND call_key=?2",
         params![call.carrier, call.call_key, body.to_string().into_bytes()],
     )
     .unwrap();
