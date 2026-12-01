@@ -5,14 +5,15 @@ use crate::alert_state::AcceptedDiagnosticSnapshot;
 /// Pre-edit cached entries and reports without a current-content proof are never included.
 #[derive(Debug, Clone, Default)]
 pub struct PostEditWaitOutcome {
-    /// Accepted results per producer and document version, including snapshots
-    /// that authoritatively found the edited document clean.
+    /// Accepted results per language server (or other diagnostics source) and
+    /// document version, including snapshots that authoritatively found the
+    /// edited document clean.
     pub accepted_snapshots: Vec<AcceptedDiagnosticSnapshot>,
     /// Authoritative diagnostics flattened for the legacy response body.
     pub diagnostics: Vec<StoredDiagnostic>,
     /// Servers we expected to publish but didn't before the deadline.
     pub pending_servers: Vec<ServerKey>,
-    /// Pending producers proven silent, not merely warming or unreachable.
+    /// Pending servers proven silent, not merely warming up or unreachable.
     pub unresponsive_servers: Vec<ServerKey>,
     /// Servers whose process exited between notification and deadline.
     pub exited_servers: Vec<ServerKey>,
