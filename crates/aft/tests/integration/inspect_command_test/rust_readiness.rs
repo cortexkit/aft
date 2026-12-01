@@ -26,6 +26,14 @@ fn explicit_check_pending(response: &Value) -> bool {
     let Some(gaps) = response["summary"]["diagnostics"]["gaps"].as_array() else {
         return false;
     };
+    // A top-level gap (for example stat_verification_incomplete) is a separate
+    // failure that a later complete reply must not hide.
+    if response["gaps"]
+        .as_array()
+        .is_some_and(|top| !top.is_empty())
+    {
+        return false;
+    }
     let running = |gap: &Value| {
         gap["kind"] == "checking_producer"
             && gap["producer"] == "rust"
@@ -42,6 +50,17 @@ fn explicit_check_pending(response: &Value) -> bool {
                     && gap["cause"]["reason"]
                         == "no diagnostics for the current file content arrived in time; retry aft_inspect")
         })
+}
+
+#[test]
+fn only_the_named_cargo_delay_is_retried() {
+    let running = json!({"kind": "checking_producer", "producer": "rust",
+        "reason": "cargo check running for aft_inspect; retry"});
+    let pending = json!({"complete": false, "summary": {"diagnostics": {"gaps": [running]}}});
+    assert!(explicit_check_pending(&pending));
+    let mut both = pending.clone();
+    both["gaps"] = json!([{"kind": "stat_verification_incomplete"}]);
+    assert!(!explicit_check_pending(&both));
 }
 
 /// An analyzer that drops its first check must report unknown at the deadline.
