@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["runner_notices", "notice_template_vectors_match_samples"],
+  "note": "Changes restart handling for Broca notice sends, not search behavior."
+}
