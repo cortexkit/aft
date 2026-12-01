@@ -1495,7 +1495,8 @@ fn apply_patch(
     let lsp = if patch_wants_diagnostics(params) {
         // A surviving importer's diagnostics must see files added or removed
         // by the patch before the server analyzes the importer's new text.
-        drop(mutation.take());
+        // Assigning None drops the mutation guard and releases it now.
+        *mutation = None;
         patch_diagnostics(ctx, params, &applied)
     } else {
         None
