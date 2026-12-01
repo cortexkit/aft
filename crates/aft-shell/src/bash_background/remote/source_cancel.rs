@@ -1,5 +1,6 @@
 use super::*;
 use crate::bash_background::buffer::{running_disk_limit_bytes, OUTPUT_LIMIT_REASON};
+use std::cell::Cell;
 
 impl TaskSink {
     pub(super) fn drop_output_over_limit(
@@ -75,48 +76,68 @@ pub(super) fn with_output_limit_reason(
 }
 
 impl BgTaskRegistry {
+    /// A retry worker that stops without resubmitting must settle any owner
+    /// pause still waiting for its reported cancellation outcome.
+    pub(super) fn settle_owner_pause_without_resubmit(&self, task: &Arc<BgTask>) {
+        let unsettled = task.state.lock().is_ok_and(|state| {
+            state
+                .metadata
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.owner_pause_cancel.is_none())
+        });
+        if unsettled {
+            self.finish_owner_pause_cancel(task, Ok(()));
+        }
+    }
+
     pub(super) async fn cancel_unacknowledged_platform(
         &self,
         task: &Arc<BgTask>,
         client: &ExecRemoteClient,
         stream: Option<&mut exec::RemoteStream>,
     ) -> Result<(), String> {
-        let point = task.state.lock().ok().and_then(|state| {
+        let resume = task.state.lock().ok().and_then(|state| {
             let remote = state.metadata.remote.as_ref()?;
-            Some(ResumePoint {
+            let point = ResumePoint {
                 job_id: remote.job_id?,
                 last_seq: remote.last_seq,
                 gap_recovery: None,
                 last_output_seq: remote.last_output_seq(),
-            })
+            };
+            let observed = remote.started.is_some()
+                || remote.output_received
+                || remote.stdout_len != 0
+                || remote.stderr_len != 0
+                || remote.unknown_len != 0
+                || remote
+                    .gap_recovery
+                    .as_ref()
+                    .is_some_and(exec::GapRecovery::observed_execution);
+            Some((point, observed))
         });
-        if let Some(point) = point {
-            let job_id = point.job_id;
-            let mut proof = None;
-            let _ = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, async {
-                let (cancel_replied, wait_for_reply) = tokio::sync::oneshot::channel();
-                let cancel = async {
-                    let _ = client.cancel_job(job_id).await;
-                    let _ = cancel_replied.send(());
+        if let Some((point, observed)) = resume {
+            let observed = Cell::new(observed);
+            let proof = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, async {
+                let cancel_and_attach = async {
+                    let _ = client.cancel_job(point.job_id).await;
+                    attach_cancel_terminal(client, point, Some(&observed)).await
                 };
-                let observe = async {
-                    let attach = async {
-                        wait_for_reply.await.ok()?;
-                        attach_cancel_terminal(client, point).await.ok()
-                    };
-                    // A terminal can arrive on the original stream before the
-                    // cancel reply. Do not copy back output or files from it.
-                    proof = tokio::select! {
-                        biased;
-                        Some(record) = async { read_cancel_terminal(stream?).await.ok() } => Some(record),
-                        Some(record) = attach => Some(record),
-                        else => None,
-                    };
-                };
-                tokio::join!(cancel, observe);
+                // Poll the cancel request first. Its reply is not proof, and a
+                // terminal on the original stream can arrive before it.
+                tokio::select! {
+                    biased;
+                    Ok(record) = cancel_and_attach => Some(record),
+                    Some(record) = async { read_cancel_terminal(stream?, Some(&observed)).await.ok() } => Some(record),
+                    else => None,
+                }
             })
-            .await;
-            if let Some(record) = proof.filter(|record| record.ran == Some(Ran::None)) {
+            .await
+            .ok()
+            .flatten();
+            if let Some(record) =
+                proof.filter(|record| !observed.get() && record.ran == Some(Ran::None))
+            {
                 self.remote_terminal_with_note(
                     task,
                     RemoteFinish::NeverStarted(record),
@@ -337,6 +358,7 @@ async fn cancel_unknown_remote(metadata: &PersistedTask, job_id: Uuid) -> Result
             gap_recovery: None,
             last_output_seq: remote.last_output_seq(),
         },
+        None,
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -355,15 +377,20 @@ async fn cancel_unknown_remote(metadata: &PersistedTask, job_id: Uuid) -> Result
 async fn attach_cancel_terminal(
     client: &ExecRemoteClient,
     point: ResumePoint,
+    observed: Option<&Cell<bool>>,
 ) -> Result<TerminalRecord, exec::Error> {
     let mut stream = client.attach(point).await?;
-    read_cancel_terminal(&mut stream).await
+    read_cancel_terminal(&mut stream, observed).await
 }
 
 async fn read_cancel_terminal(
     stream: &mut exec::RemoteStream,
+    observed: Option<&Cell<bool>>,
 ) -> Result<TerminalRecord, exec::Error> {
-    let mut probe = CancelProbe::default();
+    let mut probe = CancelProbe {
+        terminal: None,
+        observed,
+    };
     loop {
         let progress = stream.next(&mut probe).await;
         if let Some(terminal) = probe.terminal.take() {
@@ -380,6 +407,17 @@ pub(super) fn request_cancel(remote: &mut RemoteTask, paths: &TaskPaths, owed: b
         write_owed_cancel_marker(paths);
         remote.cancel_pending = true;
     }
+}
+
+pub(super) fn record_owner_pause_receipt(remote: &mut RemoteTask, result: Result<(), String>) {
+    // A failed cancel stays owed for replay, unless there is no addressable job.
+    if result.is_ok() || remote.job_id.is_none() {
+        remote.cancel_pending = false;
+    }
+    remote.owner_pause_cancel = Some(match result {
+        Ok(()) => "sent".into(),
+        Err(error) => format!("failed: {error}"),
+    });
 }
 
 const REMOTE_PLACEMENT_CANCEL_WAIT: Duration = Duration::from_secs(2 * 60);
@@ -498,14 +536,19 @@ pub(super) async fn wait_runner_deadline(_root: Option<&Path>, deadline_ms: u64,
 }
 
 /// Collect runner terminal proof without writing task artifacts.
-#[derive(Default)]
-pub(super) struct CancelProbe {
-    pub(super) terminal: Option<TerminalRecord>,
+struct CancelProbe<'a> {
+    terminal: Option<TerminalRecord>,
+    observed: Option<&'a Cell<bool>>,
 }
 
-impl OutputSink for CancelProbe {
+impl OutputSink for CancelProbe<'_> {
     fn accepted(&mut self, _: &Accepted) -> io::Result<()> {
         Ok(())
+    }
+    fn observed_execution(&mut self) {
+        if let Some(observed) = self.observed {
+            observed.set(true);
+        }
     }
     fn output(&mut self, _: u64, _: OutputStream, _: &[u8]) -> io::Result<()> {
         Ok(())

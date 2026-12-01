@@ -4594,12 +4594,16 @@ impl BgTaskRegistry {
             let Ok(mut state) = task.state.lock() else {
                 return;
             };
-            let late_proof = terminal_proof::awaiting_proof(&state.metadata)
-                && terminal_proof::saved_proof(&state.metadata).is_some();
-            if state.metadata.is_terminal() && !late_proof {
+            let Some(worker::RemoteTaskOutcome {
+                status,
+                code,
+                mut reason,
+                late_proof,
+                settled_owner_pause,
+            }) = finish.outcome(error, &mut state.metadata)
+            else {
                 return;
-            }
-            let (status, code, mut reason) = finish.outcome(error, &mut state.metadata);
+            };
             if let Some(remote) = state.metadata.remote.as_mut() {
                 runon_capture::store_warning(task, remote);
                 if cancel_owed {
@@ -4685,7 +4689,9 @@ impl BgTaskRegistry {
             }
             let status_label = format!("{status:?}");
             let was_delivered = state.metadata.completion_delivered;
-            state.metadata.mark_terminal(status, code, reason.clone());
+            if !(settled_owner_pause && late_proof) {
+                state.metadata.mark_terminal(status, code, reason.clone());
+            }
             if late_proof {
                 state.invalidate_terminal_preview();
                 state.metadata.completion_delivered = was_delivered;
@@ -4708,7 +4714,13 @@ impl BgTaskRegistry {
                     .or_else(|| remote.terminal.as_ref().map(|record| record.job_id))
             });
             task.mark_terminal_now();
-            let _ = self.persist_task_locked(task, &state.metadata, &mut db);
+            if self
+                .persist_task_locked(task, &state.metadata, &mut db)
+                .is_ok()
+                && settled_owner_pause
+            {
+                remove_owed_cancel_marker(&task.paths);
+            }
             task.publish_runon_launch_state(&state);
             task.kill_settled.notify_all();
             (session_id, job_id, status_label, late_proof)
@@ -4778,23 +4790,6 @@ impl BgTaskRegistry {
         }
     }
 
-    /// A draining-retry worker that stops without resubmitting is the last
-    /// thing that can record an owner pause's cancellation outcome, which
-    /// `bash.kill_scope` waits for. Record it as sent unless the worker
-    /// recorded one already; a task that was not paused is left alone.
-    fn settle_owner_pause_without_resubmit(&self, task: &Arc<BgTask>) {
-        let unsettled = task.state.lock().is_ok_and(|state| {
-            state
-                .metadata
-                .remote
-                .as_ref()
-                .is_some_and(|remote| remote.owner_pause_cancel.is_none())
-        });
-        if unsettled {
-            self.finish_owner_pause_cancel(task, Ok(()));
-        }
-    }
-
     // A pause ends AFT's local task even if the runner cannot be reached. Store
     // the remote cancellation result separately so the owner can see failures
     // without reporting the expected local stop as a command failure.
@@ -4809,16 +4804,7 @@ impl BgTaskRegistry {
             }
             let terminal = state.metadata.is_terminal();
             if let Some(remote) = state.metadata.remote.as_mut() {
-                // A failed cancel stays owed, so a replay after a restart
-                // tries again, unless no runner job id is known: then no
-                // later worker could reach the job either.
-                if result.is_ok() || remote.job_id.is_none() {
-                    remote.cancel_pending = false;
-                }
-                remote.owner_pause_cancel = Some(match result {
-                    Ok(()) => "sent".into(),
-                    Err(error) => format!("failed: {error}"),
-                });
+                source_cancel::record_owner_pause_receipt(remote, result);
             }
             let saved = self.persist_task_locked(task, &state.metadata, &mut db);
             let still_owed = state

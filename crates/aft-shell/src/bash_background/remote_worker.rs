@@ -114,13 +114,33 @@ pub(super) enum RemoteFinish {
     KillUnconfirmed(source_cancel::KillDeadline),
 }
 
+pub(super) struct RemoteTaskOutcome {
+    pub(super) status: BgTaskStatus,
+    pub(super) code: Option<i64>,
+    pub(super) reason: Option<String>,
+    pub(super) late_proof: bool,
+    pub(super) settled_owner_pause: bool,
+}
+
 impl RemoteFinish {
     pub(super) fn outcome(
         self,
         error: Option<String>,
         metadata: &mut PersistedTask,
-    ) -> (BgTaskStatus, Option<i64>, Option<String>) {
-        match self {
+    ) -> Option<RemoteTaskOutcome> {
+        // Pausing the task's scope can already have ended the task locally.
+        // Save runner proof and settle the owed cancel without publishing
+        // another completion or replacing the pause reason.
+        let settled_owner_pause = matches!(&self, Self::NeverStarted(_))
+            && metadata.status_reason.as_deref() == Some(super::super::OWNER_PAUSED_REASON);
+        let late_proof = metadata.is_terminal()
+            && (settled_owner_pause
+                || (terminal_proof::awaiting_proof(metadata)
+                    && terminal_proof::saved_proof(metadata).is_some()));
+        if metadata.is_terminal() && !late_proof {
+            return None;
+        }
+        let (mut status, code, reason) = match self {
             Self::Runner(verdict) => terminal_outcome(verdict, error),
             Self::NeverStarted(record) => {
                 let cancelled = matches!(record.outcome, Outcome::Cancelled);
@@ -150,7 +170,20 @@ impl RemoteFinish {
                 None,
                 Some(deadline.unconfirmed_note().into()),
             ),
+        };
+        if settled_owner_pause {
+            if let Some(remote) = metadata.remote.as_mut() {
+                source_cancel::record_owner_pause_receipt(remote, Ok(()));
+            }
+            status = BgTaskStatus::Killed;
         }
+        Some(RemoteTaskOutcome {
+            status,
+            code,
+            reason,
+            late_proof,
+            settled_owner_pause,
+        })
     }
 }
 
@@ -302,7 +335,12 @@ pub(super) fn run(
             .state
             .lock()
             .ok()
-            .and_then(|state| state.metadata.remote.as_ref()?.point())
+            .and_then(|state| {
+                let remote = state.metadata.remote.as_ref()?;
+                platform_acknowledged(remote)
+                    .then(|| remote.point())
+                    .flatten()
+            })
             .filter(|point| point.gap_recovery.is_some());
         let verdict = point
             .map(|point| {
