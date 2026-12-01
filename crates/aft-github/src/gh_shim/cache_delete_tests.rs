@@ -195,6 +195,55 @@ fn cache_delete_requires_operator_and_audits_before_delegating() {
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cache_delete_audits_one_repository_and_refuses_two_in_any_position() {
+    let fixture = Fixture::new(32, Some(Tier::Admin));
+    let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
+    let repo = "Test-Org/Explicit";
+    let accepted = [
+        &["cache", "delete", "123", "-R", repo][..],
+        &["-R", repo, "cache", "delete", "123"][..],
+        &["cache", "-R", repo, "delete", "123"][..],
+        &["--repo", repo, "cache", "delete", "123"][..],
+        &["cache", "--repo=Test-Org/Explicit", "delete", "123"][..],
+        &["-RTest-Org/Explicit", "cache", "delete", "123"][..],
+    ];
+    for args in accepted {
+        let duplicate = [args, &["--repo=test-org/other"]].concat();
+        fixture.refuses(
+            &duplicate,
+            RefusalCode::UnsupportedFlag,
+            super::ALLOWED_FLAGS,
+        );
+    }
+    for (index, args) in accepted.into_iter().enumerate() {
+        assert_eq!(
+            fixture.run(args, |forwarded| {
+                assert_eq!(
+                    forwarded,
+                    [
+                        "cache",
+                        "delete",
+                        "--repo",
+                        "github.com/test-org/explicit",
+                        "123"
+                    ]
+                );
+                let (audit, error) = read_bypass_audit(&fixture.paths);
+                assert!(error.is_none(), "{error:?}");
+                let audit = audit.unwrap();
+                assert_eq!(audit.len(), index + 1);
+                assert_eq!(audit[index]["tuple"], "cache delete");
+                assert_eq!(audit[index]["repository"], "test-org/explicit");
+                23
+            }),
+            (23, Vec::new()),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cache_delete_refuses_unreviewed_flags_and_shapes() {
     let fixture = Fixture::new(32, Some(Tier::Admin));
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
@@ -204,6 +253,8 @@ fn cache_delete_refuses_unreviewed_flags_and_shapes() {
         &["cache", "delete", "123", "--force"][..],
         &["cache", "delete", "123", "-ax"][..],
         &["cache", "delete", "--ref", "--all"][..],
+        &["cache", "--ref=refs/heads/main", "delete", "123"][..],
+        &["--all", "cache", "delete"][..],
         &["cache", "delete", "123", "456"][..],
         &["cache", "delete", "123", "--all"][..],
         &["cache", "delete"][..],
