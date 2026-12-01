@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use super::{demand, HealthStatus};
+use super::{demand, HealthDiagnosticRollup, HealthStatus};
 
 pub(super) const EXECUTOR_SCHEDULER_CONTENTION_DETAIL: &str =
     "executor scheduler state could not be snapshotted without contention";
@@ -22,21 +22,39 @@ pub(super) fn scheduler_contention_degraded(snapshot_age_ms: Option<u64>) -> boo
     snapshot_age_ms.is_none_or(contention_is_degraded)
 }
 
-pub(super) fn delivery_warning(
+pub(super) fn report_detail(
+    indexing_detail: Option<String>,
+    rollup: &HealthDiagnosticRollup,
     gap_health: &serde_json::Value,
-    watch_gap_unresolved: bool,
     scheduler_busy: bool,
-) -> Option<String> {
-    if watch_gap_unresolved {
-        Some(format!(
+) -> (Option<String>, bool) {
+    let watch_gap_unresolved = gap_health["status"] != "ok";
+    let watch_warning = watch_gap_unresolved.then(|| {
+        format!(
             "watch delivery is degraded: {}",
             gap_health["reason"].as_str().unwrap_or("retry_overflow")
-        ))
-    } else if scheduler_busy {
-        Some(EXECUTOR_SCHEDULER_CONTENTION_DETAIL.to_string())
+        )
+    });
+    let warning = if scheduler_busy && rollup.busy_roots > 0 {
+        let roots = root_contention_detail(rollup.busy_roots);
+        let contention = format!("{roots}; {EXECUTOR_SCHEDULER_CONTENTION_DETAIL}");
+        Some(match watch_warning {
+            Some(watch) => format!("{watch}; {contention}"),
+            None => contention,
+        })
     } else {
-        None
-    }
+        watch_warning
+            .or_else(|| scheduler_busy.then(|| EXECUTOR_SCHEDULER_CONTENTION_DETAIL.to_string()))
+            .or_else(|| rollup.detail.clone())
+    };
+    let detail = match (indexing_detail, warning) {
+        (Some(indexing), Some(warning)) if !warning.contains("warming background indexes") => {
+            Some(format!("{indexing}; {warning}"))
+        }
+        (Some(indexing), _) => Some(indexing),
+        (None, warning) => warning,
+    };
+    (detail, watch_gap_unresolved)
 }
 
 #[derive(Default)]
@@ -92,9 +110,7 @@ pub(super) fn root_health_rollup_state(
             HealthStatus::Ok
         };
     let detail = if busy_roots > 0 {
-        Some(format!(
-            "{busy_roots} root actor(s) could not be snapshotted without contention"
-        ))
+        Some(root_contention_detail(busy_roots))
     } else if standing_refusals > 0 {
         Some(format!(
             "{standing_refusals} standing root(s) refused current resolved-path identity"
@@ -109,4 +125,8 @@ pub(super) fn root_health_rollup_state(
         None
     };
     (status, detail)
+}
+
+fn root_contention_detail(busy_roots: usize) -> String {
+    format!("{busy_roots} root actor(s) could not be snapshotted without contention")
 }

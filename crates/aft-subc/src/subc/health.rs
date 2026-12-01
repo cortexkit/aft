@@ -2758,6 +2758,7 @@ fn protected_health_field(field: &str) -> bool {
 struct HealthDiagnosticRollup {
     status: HealthStatus,
     detail: Option<String>,
+    busy_roots: usize,
     generated_at_ms: Option<u64>,
     /// Publication number of this census; 0 for the placeholder served before
     /// the first one.
@@ -2828,6 +2829,7 @@ impl HealthDiagnosticRollup {
         Self {
             status: HealthStatus::Degraded,
             detail: Some("health diagnostic snapshot is being refreshed".to_string()),
+            busy_roots: 0,
             generated_at_ms: None,
             generation: 0,
             stale_reason: Some("not_yet_sampled"),
@@ -4265,6 +4267,8 @@ fn build_health_diagnostic_rollup(
         cache,
         executor,
         shared_app,
+        // The scheduler lock protects the actor list. A missed census skips
+        // root observations until the next refresh that can snapshot the list.
         executor.try_actor_entries()?,
     ))
 }
@@ -4878,6 +4882,7 @@ fn build_health_diagnostic_rollup_from_actors(
     HealthDiagnosticRollup {
         status,
         detail,
+        busy_roots,
         generated_at_ms: None,
         generation: 0,
         stale_reason: None,
@@ -5288,16 +5293,8 @@ fn assemble_health_report(
     metrics.insert("headline".to_string(), json!(headline));
 
     let gap_health = dispatch_path_metrics.watch_delivery.health();
-    let watch_gap_unresolved = gap_health["status"] != "ok";
-    let warning = contention::delivery_warning(&gap_health, watch_gap_unresolved, scheduler_busy)
-        .or_else(|| rollup.detail.clone());
-    let detail = match (indexing_detail, warning) {
-        (Some(indexing), Some(warning)) if !warning.contains("warming background indexes") => {
-            Some(format!("{indexing}; {warning}"))
-        }
-        (Some(indexing), _) => Some(indexing),
-        (None, warning) => warning,
-    };
+    let (detail, watch_gap_unresolved) =
+        contention::report_detail(indexing_detail, &rollup, &gap_health, scheduler_busy);
     let mut report = HealthReport {
         status: if scheduler_degraded || watch_gap_unresolved {
             HealthStatus::Degraded
@@ -8746,6 +8743,17 @@ mod tests {
         ));
         let executor = Executor::new();
         assert!(executor.register_actor(root, ctx));
+        // Actor registration wakes the scheduler even with no jobs. Let that
+        // wake finish before a test relies on an uncontended scheduler probe.
+        let dispatch_loop = executor.dispatch_loop_liveness();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while dispatch_loop.has_pending_work() {
+            assert!(
+                Instant::now() < deadline,
+                "the scheduler did not finish processing actor registration"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let cache = HealthRollupCache::new();
         cache.clock_ms.store(1_000, Ordering::Relaxed);
         let app = crate::test_app();
@@ -8853,6 +8861,43 @@ mod tests {
         assert_eq!(metrics["stale"], false);
         assert_eq!(metrics["stale_reason"], Value::Null);
         assert_eq!(metrics["age_ms"], 0);
+    }
+
+    #[test]
+    fn health_reports_root_and_executor_contention_together() {
+        let (_dir, executor, cache, app) = contended_health_fixture();
+        let ctx = Arc::clone(&executor.actor_entries()[0].1);
+        let dispatch = DispatchPathMetrics::new();
+        let threshold_ms = SNAPSHOT_CONTENTION_DEGRADED_AFTER.as_millis() as u64;
+        let both_details = format!(
+            "1 root actor(s) could not be snapshotted without contention; {EXECUTOR_SCHEDULER_CONTENTION_DETAIL}"
+        );
+
+        for (now_ms, expected_status) in [
+            (1_000 + threshold_ms - 1, HealthStatus::Ok),
+            (1_000 + threshold_ms, HealthStatus::Degraded),
+        ] {
+            cache.clock_ms.store(now_ms, Ordering::Relaxed);
+            ctx.hold_health_snapshot_lock_for_test(|| {
+                cache.refresh_for_test(&executor, &app);
+                let report = health_report_while_scheduler_locked(&executor, || {
+                    build_health_report(&cache, &executor, &HashMap::new(), &dispatch, &app)
+                });
+                assert_eq!(report.status, expected_status, "{report:?}");
+                assert!(
+                    report
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.contains(&both_details)),
+                    "{:?}",
+                    report.detail
+                );
+                let metrics = report.metrics.unwrap();
+                assert_eq!(metrics["generated_at_ms"], now_ms);
+                assert_eq!(metrics["stale_reason"], "executor_contended");
+                assert_eq!(metrics["age_ms"], 0);
+            });
+        }
     }
 
     #[test]
