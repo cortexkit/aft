@@ -3546,6 +3546,28 @@ fn rust_check_barrier_retries_the_last_saved_package_without_workspace_checks() 
     assert!(has_rustc_row(&retried), "{retried:#}");
 }
 
+fn wait_for_first_flycheck_end(
+    ctx: &AppContext,
+    file: &std::path::Path,
+    trace: &aft::lsp::CompletedRustCheckTrace,
+) -> Instant {
+    let watchdog = Duration::from_secs(120);
+    let deadline = Instant::now() + watchdog;
+    let config = ctx.config();
+    ctx.lsp().ensure_server_for_file(file, &config);
+    loop {
+        ctx.lsp().drain_events();
+        if let Some(ended) = trace.first_matched_flycheck_end() {
+            return ended;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no matched startup flycheck end within {watchdog:?}\nRust check timeline:\n{trace}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Wait until a check newer than `previous` has settled: it ended and its
 /// status reply arrived (see `test_support::completed_rust_check_ordinal`).
 fn wait_for_settled_rust_check(
@@ -3609,14 +3631,26 @@ fn lsp_diagnostics_reports_cargo_check_after_an_aft_write_with_real_rust_analyze
     assert!(generated.status.success(), "{generated:?}");
     let ctx = configured_rust_context(&root);
     enable_automatic_rust_checks(&ctx);
+    let started = Instant::now();
     let trace = aft::lsp::CompletedRustCheckTrace::start(&root);
+    let check_end = wait_for_first_flycheck_end(&ctx, &user, &trace);
+    eprintln!(
+        "rust-analyzer startup to first matched flycheck end: {:.3}s",
+        check_end.duration_since(started).as_secs_f64()
+    );
 
+    // Keep the diagnostics deadline independent of startup, but still require a
+    // usable analyzerStatus reply and the settle interval for complete diagnostics.
     let clean = poll_lsp_diagnostics(&ctx, &user, Duration::from_secs(60), |response| {
         response["complete"] == true
     });
     assert_eq!(
         clean["complete"], true,
         "control: no complete diagnostics before the write: {clean:#}\nRust check timeline:\n{trace}"
+    );
+    eprintln!(
+        "first matched flycheck end to complete control diagnostics: {:.3}s",
+        check_end.elapsed().as_secs_f64()
     );
     assert_eq!(
         error_lines_for(&clean),

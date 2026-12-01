@@ -1999,17 +1999,13 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
         let mut manager = manager.lock();
         manager.override_binary(ServerKind::Rust, fake_server_path());
         manager.set_retry_clock(clock);
-        // A test-sized handshake budget; the fake server ignores the first
-        // `initialize` it ever sees and answers every later one at once.
+        // Force the first attempt to time out without relying on the child
+        // writing a one-shot marker before the handshake budget expires.
         manager.set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "300");
-        manager.set_extra_env(
-            "AFT_FAKE_LSP_INIT_NO_REPLY_ONCE",
-            &temp.path().join("init-stalled").display().to_string(),
-        );
-        manager.set_extra_env("AFT_FAKE_LSP_PID_DIR", &pid_dir.display().to_string());
+        manager.set_extra_env("AFT_FAKE_LSP_INIT_NO_REPLY", "1");
     }
-    // The request deadline is far beyond the handshake budget, so the
-    // failure is the server's handshake timeout, not the caller giving up.
+    // Wait for the startup outcome. The caller's watchdog outlasts even
+    // the normal 30-second initialize budget.
     let start = || {
         let walk = walk_applicable_area(root, Some(std::slice::from_ref(&file)), &config, None)
             .expect("walk source");
@@ -2021,7 +2017,7 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
             &snapshot,
             &key,
             &config,
-            Instant::now() + Duration::from_secs(10),
+            Instant::now() + Duration::from_secs(35),
         );
         (key, outcome)
     };
@@ -2030,7 +2026,26 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
     assert!(first.successful.is_empty(), "first start: {first:?}");
     assert_eq!(first.failures.len(), 1, "first start: {first:?}");
     assert_eq!(first.deadline_exceeded, None, "first start: {first:?}");
-    assert_eq!(fake_server_spawns(&pid_dir), 1);
+    let first_reason = first.failures[0].reason();
+    assert!(
+        first_reason.starts_with("transient failure, will retry after 30s: "),
+        "first reason: {first_reason}"
+    );
+    assert!(
+        first_reason.contains("timed out waiting for 'initialize' response"),
+        "first reason: {first_reason}"
+    );
+
+    {
+        let mut manager = manager.lock();
+        // Let subsequent children answer initialize under the normal handshake
+        // budget. The short timeout was only for provoking the first failure.
+        manager.set_extra_env("AFT_FAKE_LSP_INIT_NO_REPLY", "0");
+        manager.set_extra_env("AFT_TEST_LSP_INITIALIZE_TIMEOUT_MS", "0");
+        // Only count later spawns: the first child may be killed before it
+        // gets a chance to write its PID file.
+        manager.set_extra_env("AFT_FAKE_LSP_PID_DIR", &pid_dir.display().to_string());
+    }
 
     // Inside the backoff window the cached failure is replayed: no spawn.
     offset.fetch_add(29_000, Ordering::SeqCst);
@@ -2039,8 +2054,13 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
     assert_eq!(inside_window.failures.len(), 1, "{inside_window:?}");
     assert_eq!(
         fake_server_spawns(&pid_dir),
-        1,
+        0,
         "a request inside the backoff window must not spawn the server"
+    );
+    let replayed_reason = inside_window.failures[0].reason();
+    assert!(
+        replayed_reason.starts_with("transient failure, will retry after 1s: "),
+        "replayed reason: {replayed_reason}"
     );
 
     // Once the window has passed, the next request starts the server again,
@@ -2049,8 +2069,8 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
     let (_, after_window) = start();
     assert_eq!(
         fake_server_spawns(&pid_dir),
-        2,
-        "expected a second spawn once the backoff window passed: {after_window:?}"
+        1,
+        "expected a fresh spawn once the backoff window passed: {after_window:?}"
     );
     assert_eq!(
         after_window.successful,
@@ -2059,21 +2079,6 @@ fn transient_handshake_timeout_is_retried_after_backoff_window() {
     );
     assert_eq!(manager.lock().active_server_keys(), vec![key]);
 
-    // The gap text says the failure is transient and when the next attempt is.
-    let first_reason = first.failures[0].reason();
-    assert!(
-        first_reason.starts_with("transient failure, will retry after 30s: "),
-        "first reason: {first_reason}"
-    );
-    assert!(
-        first_reason.contains("timeout"),
-        "first reason: {first_reason}"
-    );
-    let replayed_reason = inside_window.failures[0].reason();
-    assert!(
-        replayed_reason.starts_with("transient failure, will retry after 1s: "),
-        "replayed reason: {replayed_reason}"
-    );
     manager.lock().shutdown_all();
 }
 

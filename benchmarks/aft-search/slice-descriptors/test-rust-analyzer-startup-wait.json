@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Test-only: wait for the real rust-analyzer startup check before testing diagnostics completeness, and require the installed analyzer in integration shards. No ranking input changes."
+}

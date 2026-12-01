@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -16,6 +16,7 @@ static TRACES: LazyLock<Mutex<HashMap<PathBuf, Arc<Timeline>>>> =
 struct Timeline {
     started: Instant,
     events: Mutex<VecDeque<String>>,
+    first_matched_flycheck_end: OnceLock<Instant>,
     begin_gate: Option<(
         crossbeam_channel::Sender<()>,
         crossbeam_channel::Receiver<()>,
@@ -23,7 +24,6 @@ struct Timeline {
 }
 
 /// Records progress and persistence for a test checkout until the guard drops.
-/// The integration test renders the timeline only if its record wait fails.
 #[doc(hidden)]
 pub struct CompletedRustCheckTrace {
     root: PathBuf,
@@ -33,6 +33,12 @@ pub struct CompletedRustCheckTrace {
 impl CompletedRustCheckTrace {
     pub fn start(root: &Path) -> Self {
         Self::start_with_begin_gate(root, false)
+    }
+
+    /// When the manager first matched a flycheck END to its BEGIN, regardless
+    /// of whether rust-analyzer then gave a usable `analyzerStatus` reply.
+    pub fn first_matched_flycheck_end(&self) -> Option<Instant> {
+        self.timeline.first_matched_flycheck_end.get().copied()
     }
 
     /// Make a fake server's first BEGIN reach the reader before the caller
@@ -47,6 +53,7 @@ impl CompletedRustCheckTrace {
         let timeline = Arc::new(Timeline {
             started: Instant::now(),
             events: Mutex::new(VecDeque::new()),
+            first_matched_flycheck_end: OnceLock::new(),
             begin_gate: gate_begin.then(|| crossbeam_channel::bounded(1)),
         });
         let mut traces = TRACES.lock();
@@ -83,6 +90,12 @@ pub(crate) fn check_begin_read(root: &Path) {
         if let Some((begin, _)) = &timeline.begin_gate {
             let _ = begin.try_send(());
         }
+    }
+}
+
+pub(crate) fn matched_flycheck_end(root: &Path) {
+    if let Some(timeline) = TRACES.lock().get(root) {
+        let _ = timeline.first_matched_flycheck_end.set(Instant::now());
     }
 }
 
