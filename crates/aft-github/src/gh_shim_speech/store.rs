@@ -642,7 +642,7 @@ impl Store {
     pub(super) fn record_end_with_budget(
         &self,
         proof: &ValidatedEnd,
-        remaining: Duration,
+        remaining: std::time::Duration,
     ) -> Result<(), Refusal> {
         let mut connection =
             self.connect_with(|| rows::connect_with_busy_timeout(&self.path, remaining))?;
