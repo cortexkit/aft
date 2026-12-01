@@ -108,8 +108,13 @@ fn render_found_nearest_miss(lines: &[&str], pattern: &[&str], nearest: NearestM
     rendered
 }
 
-fn render_nearest_miss(lines: &[&str], pattern: &[&str], file_size_bytes: usize) -> String {
-    match find_nearest_miss(lines, pattern, file_size_bytes) {
+fn render_nearest_miss(
+    lines: &[&str],
+    pattern: &[&str],
+    file_size_bytes: usize,
+    nearest: NearestMissSearch,
+) -> String {
+    match nearest {
         NearestMissSearch::Found(nearest) => render_found_nearest_miss(lines, pattern, nearest),
         NearestMissSearch::NoSimilarRegion => "Nearest miss: no similar region found.".to_owned(),
         NearestMissSearch::SkippedLargeFile => format!(
@@ -119,11 +124,31 @@ fn render_nearest_miss(lines: &[&str], pattern: &[&str], file_size_bytes: usize)
     }
 }
 
+#[doc(hidden)]
+pub enum PatchMiss<'a> {
+    Context(&'a str),
+    ExpectedLines {
+        expected: &'a [String],
+        nearest: Option<(usize, &'a [&'a str])>,
+    },
+}
+
 /// Apply parsed update chunks to original file content, returning the patched text or an error string.
 pub fn apply_update_chunks(
     original_content: &str,
     file_path: &str,
     chunks: &[UpdateFileChunk],
+) -> Result<String, String> {
+    apply_update_chunks_reporting(original_content, file_path, chunks, |_| {})
+}
+
+/// Report the structured miss to the caller without changing the tool's error text.
+#[doc(hidden)]
+pub fn apply_update_chunks_reporting(
+    original_content: &str,
+    file_path: &str,
+    chunks: &[UpdateFileChunk],
+    mut report_miss: impl FnMut(PatchMiss<'_>),
 ) -> Result<String, String> {
     let line_ending = LineEnding::dominant(original_content).as_str();
     // Remember at split time whether the file ended with a newline. The join below
@@ -159,6 +184,7 @@ pub fn apply_update_chunks(
                 seek_sequence_tiered_checked(&line_refs, &context_pattern, line_index, false)
                     .map_err(ambiguous)?
             else {
+                report_miss(PatchMiss::Context(context));
                 return Err(format!("Failed to find context '{context}' in {file_path}"));
             };
             line_index = context_match.found + context_match.line_count;
@@ -234,8 +260,22 @@ pub fn apply_update_chunks(
                     .is_some();
 
             let pattern_refs: Vec<&str> = pattern.iter().map(String::as_str).collect();
+            let nearest = find_nearest_miss(&line_refs, &pattern_refs, original_content.len());
+            report_miss(PatchMiss::ExpectedLines {
+                expected: &chunk.old_lines,
+                nearest: match nearest {
+                    NearestMissSearch::Found(candidate) => Some((
+                        candidate.start + 1,
+                        &line_refs[candidate.start
+                            ..candidate
+                                .end
+                                .min(candidate.start + NEAREST_MISS_RENDER_LINES)],
+                    )),
+                    _ => None,
+                },
+            });
             let nearest_miss =
-                render_nearest_miss(&line_refs, &pattern_refs, original_content.len());
+                render_nearest_miss(&line_refs, &pattern_refs, original_content.len(), nearest);
             let tried_tiers =
                 "exact, trimEnd, trim, indent (tab/space), unicode, reflow (whitespace-normalized)";
             let already_applied_hint = if already_applied {

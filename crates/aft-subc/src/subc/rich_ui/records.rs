@@ -98,7 +98,15 @@ pub(crate) fn cut_detail(mut body: Value, limit: usize) -> Option<Value> {
                 .and_then(Vec::pop)
             {
                 omitted_items += 1;
-                omitted_bytes += failure["path"].as_str()?.len() + failure["error"].as_str()?.len();
+                omitted_bytes += failure["path"].as_str()?.len();
+                omitted_bytes += failure["hunks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|hunk| hunk["lines"].as_array().into_iter().flatten())
+                    .filter_map(|line| line["text"].as_str())
+                    .map(str::len)
+                    .sum::<usize>();
                 body["omittedItems"] = json!(omitted_items);
                 body["omittedBytes"] = json!(omitted_bytes);
                 continue;
@@ -233,17 +241,18 @@ mod tests {
     }
 
     #[test]
-    fn files_cut_keeps_the_total_when_a_patch_failure_reason_is_omitted() {
+    fn files_cut_keeps_the_total_when_patch_failure_details_are_omitted() {
         let body = json!({
             "schema":"aft/files-detail/1", "revision":1, "files":[],
             "patchFailureCount":2,
-            "patchFailures":[{"path":"one.txt","error":"missing"},{"path":"two.txt","error":"x".repeat(1000)}],
+            "patchFailures":[{"path":"one.txt","kind":"expected_lines"},
+                {"path":"two.txt","hunks":[{"lines":[{"text":"x".repeat(1000)}]}]}],
         });
         let cut = cut_detail(body, 300).unwrap();
         assert_eq!(cut["patchFailureCount"], 2);
         assert_eq!(
             cut["patchFailures"],
-            json!([{"path":"one.txt","error":"missing"}])
+            json!([{"path":"one.txt","kind":"expected_lines"}])
         );
         assert_eq!(cut["truncated"], true);
         assert_eq!(cut["omittedItems"], 1);
