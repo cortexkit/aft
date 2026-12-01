@@ -327,6 +327,17 @@ mod tests {
         (startup, ready, release, worker)
     }
 
+    async fn finish_worker(worker: std::thread::JoinHandle<()>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !worker.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("speech startup worker finished after releasing its database gate");
+        worker.join().unwrap();
+    }
+
     fn launch(
         storage: PathBuf,
         session: &'static str,
@@ -434,7 +445,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        successor_worker.join().unwrap();
+        finish_worker(successor_worker).await;
         let before = launch(
             storage.path().into(),
             "before-stale-startup",
@@ -444,7 +455,7 @@ mod tests {
         assert!(speech_for_ticket(before.value().unwrap()).is_some());
 
         drop(release_stale);
-        stale_worker.join().unwrap();
+        finish_worker(stale_worker).await;
 
         let after = launch(
             storage.path().into(),
@@ -466,7 +477,7 @@ mod tests {
             scope::{validate_scope_identity, Answer},
             ScopeRole,
         };
-        use subc_protocol::control::ModuleControlResponseToModule;
+        use subc_protocol::session::ModuleControlResponseToModule;
         let stamp = ScopeStamp::new(
             subc_protocol::Principal::Reserved {
                 module_id: "prefrontal".into(),
@@ -552,7 +563,7 @@ mod tests {
         drop(release);
         finished.await;
         persisted.await.unwrap().unwrap();
-        worker.join().unwrap();
+        finish_worker(worker).await;
         assert!(crate::gh_shim_speech::test_bridge::lookup(storage.path()).is_none());
         let conn = crate::db::open(&path).unwrap();
         let count: i64 = conn
@@ -563,5 +574,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn retired_startup_drops_unpersisted_ends_after_handoff_deadline() {
+        let storage = tempfile::tempdir().unwrap();
+        let (startup, ready, release, worker) = blocked_start(storage.path()).await;
+        let mut persisted = queue_end(&ready, "too-late-end");
+        startup.handoff_startup();
+        tokio::time::timeout(Duration::from_secs(5), startup.wait_for_handoff())
+            .await
+            .expect("handoff cannot wait indefinitely for a blocked database open");
+        assert!(matches!(
+            persisted.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        drop(release);
+        finish_worker(worker).await;
+        assert!(
+            persisted.await.is_err(),
+            "finished after the handoff deadline, so the proof must not have been written"
+        );
     }
 }

@@ -16,21 +16,39 @@ fn cold_redemption_probe_child() {
         .build()
         .unwrap();
     let _runtime = runtime.enter();
-    let service = if case == "ready-daemon" {
+    let service = if matches!(
+        case.as_str(),
+        "ready-daemon" | "ready-daemon-without-decoder"
+    ) {
         use crate::gh_shim_speech::service::{self, OpenedStartup, StartupOwner};
         let relay = aft_engine::gh_shim_relay::GhRelay::new(
             Path::new(&root).join("unused-connection.json"),
         );
         let mut opened = OpenedStartup::open(Path::new(&root), StartupOwner::new(), || {});
-        service::start_opened(
-            &mut opened,
-            &relay,
-            Arc::new(|_| Box::pin(async { panic!("cold redemption must not describe a scope") })),
-            "ready-daemon".into(),
-            true,
-            Arc::new(|_| {}),
-        )
-        .unwrap()
+        let describe: service::Describe =
+            Arc::new(|_| Box::pin(async { panic!("cold redemption must not describe a scope") }));
+        if case == "ready-daemon-without-decoder" {
+            opened
+                .publish(
+                    &relay,
+                    describe,
+                    "ready-daemon".into(),
+                    true,
+                    |_| None,
+                    Arc::new(|_| {}),
+                )
+                .unwrap()
+        } else {
+            service::start_opened(
+                &mut opened,
+                &relay,
+                describe,
+                "ready-daemon".into(),
+                true,
+                Arc::new(|_| {}),
+            )
+            .unwrap()
+        }
     } else {
         aft_engine::test_bridge::bash_remote::record_service(Path::new(&root))
     };
@@ -63,7 +81,7 @@ fn cold_redemption_probe_child() {
     let mut changed_record = record.clone();
     let seal = changed_record.seal_mut().as_mut().unwrap();
     match case.as_str() {
-        "positive" | "ready-daemon" => {}
+        "positive" | "ready-daemon" | "ready-daemon-without-decoder" => {}
         "sealed-pid" => {
             *seal.child_pid_mut() = u32::MAX;
             metadata["child_pid"] = json!(seal.child_pid());
@@ -244,7 +262,7 @@ async fn cases(cases: &[&str]) {
 #[tokio::test]
 async fn ready_daemon_redeems_a_real_saved_background_speech_ticket() {
     let _lock = crate::test_env::process_env_lock();
-    cases(&["ready-daemon"]).await;
+    cases(&["ready-daemon-without-decoder", "ready-daemon"]).await;
 }
 
 #[tokio::test]

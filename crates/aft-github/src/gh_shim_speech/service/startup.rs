@@ -146,6 +146,9 @@ impl OpenedStartup {
         connection
             .busy_timeout(remaining)
             .map_err(|_| unavailable())?;
+        connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map_err(|_| unavailable())?;
         Store::record_end_on(connection, proof)
     }
 }

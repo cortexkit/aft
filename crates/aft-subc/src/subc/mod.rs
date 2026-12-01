@@ -5886,9 +5886,9 @@ where
                                 let until = drain::draining_window_end(deadline_ms);
                                 // Opening the window is what detaches foreground
                                 // bash waits: each checks it on its next poll.
-                                  scope_describe_task.abort();
-                                  speech_runtime.handoff_startup();
-                                   module_drain.begin(until);
+                                 scope_describe_task.abort();
+                                 speech_runtime.handoff_startup();
+                                  module_drain.begin(until);
                                   root_quiesce::settle_goodbye_quiesces(tokio::time::Instant::now(), true, &mut live_roots, &pending_binds, &mut root_channels, &executor);
                                  gh_relay_requests.drain();
                                 drain_progress = Some(drain::DrainProgress {
