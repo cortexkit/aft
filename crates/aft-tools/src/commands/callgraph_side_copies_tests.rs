@@ -60,7 +60,7 @@ impl Fixture {
     }
 }
 
-fn git(root: &Path, args: &[&str]) {
+pub(super) fn git(root: &Path, args: &[&str]) {
     let output = crate::git_probe::command()
         .current_dir(root)
         .args([

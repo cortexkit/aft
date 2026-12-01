@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::callgraph_store::CallGraphStoreError;
 use crate::context::AppContext;
-use crate::data_layer::checkout::CheckoutView;
+use crate::data_layer::checkout::{CheckoutView, DataError};
 use crate::data_layer::query::{SliceReader, SliceSource};
 use crate::data_layer::runtime::{DataCheckout, Fresh};
 use crate::protocol::Response;
@@ -84,14 +84,23 @@ fn access_side_copy(
             config.project_root.as_deref().unwrap_or(root),
         )
     })?;
-    if already_open {
-        if let Err(reason) = checkout.checkout().rescan() {
-            return Ok(Access::Failed(CallGraphStoreError::Unavailable(format!(
-                "the call graph is unavailable: {reason}"
-            ))));
-        }
+    if let Err(reason) = refresh_side_copy(&checkout, already_open) {
+        return Ok(Access::Failed(CallGraphStoreError::Unavailable(format!(
+            "the call graph is unavailable: {reason}"
+        ))));
     }
     Ok(fresh_graph(&checkout))
+}
+
+fn refresh_side_copy(checkout: &DataCheckout, already_open: bool) -> Result<(), DataError> {
+    if already_open {
+        checkout.checkout().rescan()?;
+    }
+    // A grammar download does not change file stamps. Recheck files skipped
+    // for a missing parser now; no background thread refreshes this checkout.
+    #[cfg(feature = "wasm-grammars")]
+    checkout.checkout().retry_grammar_gaps()?;
+    Ok(())
 }
 
 /// Whether the call graph in `view` covers `file`, a path inside the
@@ -135,7 +144,7 @@ fn relative(root: &Path, file: &Path) -> Option<String> {
 ///
 /// The refusal to send: the call graph is building, off or failed, or a
 /// file is not in it.
-pub(crate) fn ops_graph(
+pub(super) fn ops_graph(
     req_id: &str,
     operation: &str,
     ctx: &AppContext,
