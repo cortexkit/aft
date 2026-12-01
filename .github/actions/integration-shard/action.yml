@@ -64,8 +64,8 @@ runs:
         # zstd frame on this runner; test the archive and download again if so.
         verify-zstd: ${{ inputs.platform }}-nextest.tar.zst
 
-    - name: Require the real Linux rust-analyzer
-      if: inputs.platform == 'linux'
+    - name: Require the installed rust-analyzer
+      if: inputs.platform == 'linux' || inputs.platform == 'macos' || inputs.platform == 'windows'
       shell: bash
       run: echo "AFT_TEST_REQUIRE_RUST_ANALYZER=1" >> "$GITHUB_ENV"
 
