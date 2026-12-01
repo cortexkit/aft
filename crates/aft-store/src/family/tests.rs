@@ -385,7 +385,7 @@ fn a_manifest_or_horizon_still_being_written_is_skipped_like_a_torn_one() {
     let mut manifest =
         crate::fs::create_new_private(&family.layout.manifest(Generation::new(2))).unwrap();
     manifest.write_all(b"half a manifest").unwrap();
-    let mut horizon = crate::fs::create_new_private(&family.layout.horizon(1)).unwrap();
+    let mut horizon = crate::fs::create_new_private(&family.layout.horizon(2)).unwrap();
     horizon.write_all(b"half").unwrap();
 
     let snapshot = family.snapshot().unwrap();
@@ -561,6 +561,225 @@ fn publication_refuses_what_the_session_did_not_stage() {
             Err(FamilyError::Misuse(_))
         ));
     }
+}
+
+#[test]
+fn manifest_crash_before_install_keeps_old_publication_and_sweeps_temp() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    publish(&family, b"base", b"base state");
+    let mut session = family.try_write().unwrap().unwrap();
+    // The temp is created, written and synced, including its directory entry.
+    // The next step, installing it at the public name, is interrupted.
+    crate::fault::fail_after(4);
+    let result = session.publish(&Publication::default());
+    drop(session);
+    crate::fault::disarm();
+    assert!(result.unwrap_err().to_string().contains("crash at rename"));
+    assert!(!family.layout.manifest(Generation::new(2)).exists());
+    let snapshot = family.snapshot().unwrap();
+    assert_eq!(snapshot.generation(), Generation::new(1));
+    assert_eq!(read_section(&snapshot), b"base");
+    let tmp = family.layout.tmp_dir();
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1);
+    drop(family.try_write().unwrap().unwrap());
+    assert_eq!(std::fs::read_dir(tmp).unwrap().count(), 0);
+}
+
+#[test]
+fn disk_full_during_manifest_install_removes_all_unpublished_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    publish(&family, b"base", b"base state");
+    let mut session = family.try_write().unwrap().unwrap();
+    let id = segment(&mut session, b"next").unwrap();
+    let state = session
+        .write_state(checkout("main"), b"next state")
+        .unwrap();
+    // Let the staged segment move into place, then fail the manifest rename.
+    crate::fault::disk_full_at("rename", 1);
+    let error = session
+        .publish(&Publication {
+            add_segments: vec![id],
+            states: vec![state],
+            ..Publication::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, FamilyError::Io { source, .. } if source.kind() == std::io::ErrorKind::StorageFull)
+    );
+    drop(session);
+    assert!(!family.layout.segment(id).exists());
+    assert!(!family.layout.state(state.checkout, state.number).exists());
+    assert!(!family.layout.manifest(Generation::new(2)).exists());
+    assert_eq!(
+        std::fs::read_dir(family.layout.tmp_dir()).unwrap().count(),
+        0
+    );
+    assert_eq!(read_section(&family.snapshot().unwrap()), b"base");
+    assert_eq!(
+        publish(&family, b"retry", b"retry state"),
+        Generation::new(2)
+    );
+    assert_eq!(read_section(&family.snapshot().unwrap()), b"retry");
+}
+
+#[test]
+fn disk_full_reclaim_uses_a_spare_horizon_after_failed_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    publish(&family, b"old", b"old state");
+    let old = family.snapshot().unwrap().manifest().segments()[0].id;
+    publish(&family, b"new", b"new state");
+    assert!(family.layout.segment(old).exists());
+    let mut session = family.try_write().unwrap().unwrap();
+    let staged = segment(&mut session, b"failed").unwrap();
+    crate::fault::disk_full_at("rename", 1);
+    assert!(
+        session
+            .publish(&Publication {
+                add_segments: vec![staged],
+                ..Publication::default()
+            })
+            .is_err()
+    );
+    drop(session);
+    let mut session = family.try_write().unwrap().unwrap();
+    crate::fault::disk_full_at("create", 0);
+    let result = session.reclaim();
+    crate::fault::disarm_disk_full();
+    assert_eq!(result.unwrap().removed_segments, 1);
+    assert!(!family.layout.segment(old).exists());
+    assert_eq!(read_section(&family.snapshot().unwrap()), b"new");
+}
+
+#[test]
+fn blank_spare_horizon_uses_the_existing_invalid_record_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    let generation = publish(&family, b"base", b"state");
+    for _ in 0..3 {
+        let mut session = family.try_write().unwrap().unwrap();
+        session.reclaim().unwrap();
+        drop(session);
+        let horizons = super::numbered_desc(family.dir(), super::HORIZON_PREFIX).unwrap();
+        assert_eq!(horizons.len(), 2, "one valid record and one spare");
+        let (number, spare) = &horizons[0];
+        assert!(matches!(
+            super::read_horizon(spare, family.id(), *number),
+            Err(RecordError::Invalid("no record magic"))
+        ));
+        assert_eq!(family.newest_horizon().unwrap().unwrap().1, generation);
+        let snapshot = family.snapshot().unwrap();
+        assert_eq!(snapshot.generation(), generation);
+        assert_eq!(snapshot.skipped_manifests(), 0);
+        assert_eq!(read_section(&snapshot), b"base");
+    }
+}
+
+#[test]
+fn disk_full_horizon_overwrite_retries_once_after_unfenced_cleanup() {
+    for failures in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let family = open(dir.path());
+        publish(&family, b"old", b"old state");
+        let old = family.snapshot().unwrap().manifest().segments()[0].id;
+        let generation = publish(&family, b"new", b"new state");
+        let mut session = family.try_write().unwrap().unwrap();
+        let pending = session.create_segment().unwrap();
+        let active = family.layout.tmp_segment(pending.id());
+        let leftover = family.layout.tmp_dir().join("manifest-crashed");
+        std::fs::write(&leftover, b"unpublished").unwrap();
+        crate::fault::disk_full_times("write", failures);
+        let report = session.reclaim().unwrap();
+        assert!(
+            !leftover.exists(),
+            "unfenced scraps are removed before retry"
+        );
+        assert!(
+            active.exists(),
+            "the current session's staged file is not a leftover"
+        );
+        if failures == 1 {
+            assert_eq!(report.outcome, ReclaimOutcome::Complete);
+            assert!(!family.layout.segment(old).exists());
+        } else {
+            assert_eq!(report.outcome, ReclaimOutcome::WaitingForSpace);
+            assert!(family.layout.segment(old).exists());
+        }
+        assert_eq!(family.snapshot().unwrap().generation(), generation);
+    }
+}
+
+#[test]
+fn disk_full_or_unreadable_spare_preparation_does_not_refuse_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    crate::fault::disk_full_at("create", 0);
+    drop(family.try_write().unwrap().unwrap());
+    let spare = family.layout.horizon(1);
+    assert!(!spare.exists());
+    drop(family.try_write().unwrap().unwrap());
+    assert!(
+        spare.exists(),
+        "a later session provisions the missing spare"
+    );
+
+    std::fs::remove_file(&spare).unwrap();
+    record::write(
+        &spare,
+        record::Kind::Horizon,
+        FamilyId::from_digest(Digest128::of(b"wrong family")),
+        1,
+        &0u64.to_le_bytes(),
+    )
+    .unwrap();
+    let mut session = family.try_write().unwrap().unwrap();
+    assert!(
+        session.reclaim().is_err(),
+        "an unsafe horizon still prevents reclamation"
+    );
+}
+
+#[test]
+fn disk_full_sync_after_install_is_reported_as_published() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    publish(&family, b"base", b"base state");
+    let old = family.snapshot().unwrap().manifest().segments()[0].id;
+    let mut session = family.try_write().unwrap().unwrap();
+    let id = segment(&mut session, b"next").unwrap();
+    let state = session.write_state(checkout("main"), b"next").unwrap();
+    crate::fault::disk_full_at("sync_dir", 2);
+    let generation = session
+        .publish(&Publication {
+            add_segments: vec![id],
+            remove_segments: vec![old],
+            states: vec![state],
+            ..Publication::default()
+        })
+        .unwrap();
+    assert_eq!(family.snapshot().unwrap().generation(), generation);
+    crate::fault::disk_full_at("sync_dir", 0);
+    assert!(
+        session.reclaim().is_err(),
+        "reclamation cannot pass a failed durability barrier"
+    );
+    assert!(family.layout.segment(old).exists());
+    assert_eq!(session.reclaim().unwrap().removed_segments, 1);
+    assert!(!family.layout.segment(old).exists());
+}
+
+#[test]
+fn an_undeletable_leftover_manifest_does_not_block_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = open(dir.path());
+    let leftover = family.layout.tmp_dir().join("manifest");
+    // remove_file cannot remove a directory, even when tests run as root.
+    std::fs::create_dir(&leftover).unwrap();
+    assert_eq!(publish(&family, b"new", b"state"), Generation::new(1));
+    assert_eq!(read_section(&family.snapshot().unwrap()), b"new");
+    assert!(leftover.exists());
 }
 
 /// Crashes a writer at every file step in turn and checks, after each, that

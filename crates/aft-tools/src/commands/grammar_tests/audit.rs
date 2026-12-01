@@ -1023,7 +1023,8 @@ fn publication_retry() {
     replace_polled(&f.dir, "clock", "30000");
     publication.wait_entered();
     assert_eq!(f.registry.request_count(), 2);
-    let low = aft_base::disk_floor::set_free_space_for_test(&f.storage, 1 << 30, 1 << 40);
+    let space = aft_base::disk_full::free_bytes_for_test(&f.storage, Some(100));
+    let low = aft_base::disk_full::fail_write_for_test(&f.storage, "publish");
     drop(publication);
     runtime.wait_for_memory_profile_idle_for_test();
     assert!(runtime.checkout().has_unpublished_grammar_changes());
@@ -1036,6 +1037,7 @@ fn publication_retry() {
         .iter()
         .any(|path| path == "source.luau"));
     drop(low);
+    space.set(Some(100 + (1 << 30)));
     // Observe only: neither view() nor has_unpublished_grammar_changes() starts
     // refresh work. The failed publication must have armed its own retry.
     until(
@@ -1130,8 +1132,9 @@ fn todos_during_publication(deferred: bool) {
     replace_polled(&f.dir, "transport", &f.wasm);
     replace_polled(&f.dir, "clock", "30000");
     publication.wait_entered();
+    let _space = aft_base::disk_full::free_bytes_for_test(&f.storage, Some(100));
     let publication = if deferred {
-        let low = aft_base::disk_floor::set_free_space_for_test(&f.storage, 1 << 30, 1 << 40);
+        let low = aft_base::disk_full::fail_write_for_test(&f.storage, "publish");
         drop(publication);
         runtime.wait_for_memory_profile_idle_for_test();
         (None, Some(low))

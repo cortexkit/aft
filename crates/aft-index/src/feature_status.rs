@@ -123,8 +123,8 @@ pub mod cause {
     pub const STORAGE_REQUIRES_NEWER_READER: &str = crate::persisted_format::CODE;
 }
 
-/// Observed state of one index plane: the effective state plus, only when
-/// unavailable or safety-disabled, the named cause.
+/// Observed state of one index plane and its named cause, if any. A disk
+/// pause can coexist with a ready older publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexObservation {
     pub effective: IndexEffective,
@@ -166,8 +166,7 @@ impl IndexObservation {
 
     #[doc(hidden)]
     pub fn disk_paused(&self) -> bool {
-        self.unavailable_reason.as_deref()
-            == Some(crate::data_layer::surfaces::reason::DISK_RESERVE)
+        self.unavailable_reason.as_deref() == Some(crate::data_layer::surfaces::reason::DISK_FULL)
     }
 
     #[doc(hidden)]
@@ -180,7 +179,7 @@ impl IndexObservation {
     #[doc(hidden)]
     pub fn readiness_label(&self) -> String {
         match self.effective {
-            IndexEffective::Unavailable if self.disk_paused() => "paused (low disk space)".into(),
+            _ if self.disk_paused() => "paused (disk full)".into(),
             IndexEffective::Unavailable
                 if self.unavailable_reason.as_deref() == Some(cause::SEMANTIC_NOT_OPENED) =>
             {
@@ -199,14 +198,17 @@ impl IndexObservation {
     }
 
     /// The `{status, reason}` object consumers embed in their responses. In
-    /// consumer payloads `reason` carries the unavailable or safety-disabled
-    /// cause; the setup plan's derivation reason is a
-    /// separate field that consumers do not expose.
+    /// Consumer payloads report the observed cause, including a write pause
+    /// while an older index serves. They do not explain how the index was configured.
     pub fn consumer_json(&self) -> Value {
-        json!({
+        let mut json = json!({
             "status": self.effective.as_str(),
             "reason": self.unavailable_reason,
-        })
+        });
+        if self.disk_paused() {
+            json["error"] = json!(crate::view_disk_full::MESSAGE);
+        }
+        json
     }
 }
 
@@ -337,16 +339,24 @@ fn observe_trigram(ctx: &dyn IndexHost) -> IndexObservation {
 fn observe_store_plane(
     plane: Option<crate::data_layer::surfaces::PlaneReport>,
 ) -> IndexObservation {
-    use crate::data_layer::surfaces::{reason::DISK_RESERVE, PlaneReport, BUILDING, READY};
+    use crate::data_layer::surfaces::{reason::DISK_FULL, PlaneReport, BUILDING, READY};
     match plane {
+        Some(PlaneReport {
+            status: READY,
+            reason: Some(DISK_FULL),
+            ..
+        }) => IndexObservation {
+            effective: IndexEffective::Ready,
+            unavailable_reason: Some(DISK_FULL.into()),
+        },
         Some(PlaneReport { status: READY, .. }) => IndexObservation::ready(),
         Some(PlaneReport {
             status: BUILDING, ..
         }) => IndexObservation::building(),
         Some(PlaneReport {
-            reason: Some(DISK_RESERVE),
+            reason: Some(DISK_FULL),
             ..
-        }) => IndexObservation::unavailable(DISK_RESERVE),
+        }) => IndexObservation::unavailable(DISK_FULL),
         _ => IndexObservation::unavailable(cause::RUNTIME_NOT_OBSERVED),
     }
 }
@@ -356,11 +366,20 @@ fn observe_semantic(ctx: &dyn IndexHost) -> IndexObservation {
     // it serves (a partial answer says so itself), and otherwise as its fill
     // stands, whatever today's index status reads.
     if let Some(data) = crate::data_layer::meaning_query::DataSemantic::probe(ctx) {
-        return match data.status() {
-            SemanticIndexStatus::Failed(message)
-                if crate::view_storage_reserve::is_message(&message) =>
+        if let crate::data_layer::meaning_query::DataSemantic::Serving(meaning) = &data {
+            if meaning
+                .failure()
+                .is_some_and(crate::view_disk_full::is_message)
             {
-                IndexObservation::unavailable(crate::data_layer::surfaces::reason::DISK_RESERVE)
+                return IndexObservation {
+                    effective: IndexEffective::Ready,
+                    unavailable_reason: Some(crate::data_layer::surfaces::reason::DISK_FULL.into()),
+                };
+            }
+        }
+        return match data.status() {
+            SemanticIndexStatus::Failed(message) if crate::view_disk_full::is_message(&message) => {
+                IndexObservation::unavailable(crate::data_layer::surfaces::reason::DISK_FULL)
             }
             SemanticIndexStatus::Failed(message) => {
                 IndexObservation::unavailable(semantic_failure_cause(ctx, &message))
@@ -401,8 +420,20 @@ fn observe_semantic(ctx: &dyn IndexHost) -> IndexObservation {
 
 #[doc(hidden)]
 pub fn disk_pause_detail(ctx: &dyn IndexHost) -> Option<String> {
-    let failure = crate::data_layer::surfaces::report(ctx)?.failure?;
-    crate::view_storage_reserve::is_message(&failure.error).then_some(failure.error)
+    let report = crate::data_layer::surfaces::report(ctx)?;
+    if report.text.reason == Some(crate::data_layer::surfaces::reason::DISK_FULL)
+        || report.callgraph.reason == Some(crate::data_layer::surfaces::reason::DISK_FULL)
+    {
+        return Some(crate::view_disk_full::MESSAGE.into());
+    }
+    let meaning = crate::data_layer::meaning_query::DataSemantic::probe(ctx)?;
+    match meaning {
+        crate::data_layer::meaning_query::DataSemantic::Serving(meaning) => meaning
+            .failure()
+            .filter(|error| crate::view_disk_full::is_message(error))
+            .map(str::to_owned),
+        _ => None,
+    }
 }
 
 /// Classify a failed semantic build into a named cause.

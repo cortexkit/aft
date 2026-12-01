@@ -522,6 +522,36 @@ fn ephemeral_fixed_runs_skip_manifests_and_check_space_at_run_writes() {
 }
 
 #[test]
+fn disk_full_spill_keeps_the_cause_after_becoming_unusable() {
+    let root = tempfile::tempdir().unwrap();
+    let mut sorter = Sorter::ephemeral_fixed_keys(root.path(), config(16 * 1024), 25).unwrap();
+    let full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let check = full.clone();
+    sorter
+        .set_write_guard(WriteGuard::new(move || {
+            if check.load(std::sync::atomic::Ordering::Relaxed) {
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            } else {
+                Ok(())
+            }
+        }))
+        .unwrap();
+    full.store(true, std::sync::atomic::Ordering::Relaxed);
+    let first = (0..1000)
+        .find_map(|_| sorter.push(&[0; 25], &[]).err())
+        .unwrap();
+    for error in [
+        first,
+        sorter.push(&[0; 25], &[]).unwrap_err(),
+        sorter.finish().unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, Error::Io(error) if error.kind() == std::io::ErrorKind::StorageFull)
+        );
+    }
+}
+
+#[test]
 fn run_source_ranges_survive_compaction_and_resume() {
     let root = tempfile::tempdir().unwrap();
     let config = config(16 * 1024);

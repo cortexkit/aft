@@ -409,7 +409,7 @@ pub fn run(
     threads: usize,
     check_every: usize,
     out: &mut dyn std::io::Write,
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize), Box<dyn std::error::Error>> {
     let reader = std::io::BufReader::new(flate2::read::GzDecoder::new(
         std::fs::File::open(pack).map_err(|error| error.to_string())?,
     ));

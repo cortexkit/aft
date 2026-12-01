@@ -769,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn streamed_output_refuses_disk_floor_and_keeps_its_folder_on_error() {
+    fn streamed_output_leaves_cleanup_to_its_owner_on_disk_full() {
         use crate::family::Family;
         use crate::spill::{Config, WriteGuard};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -781,19 +781,18 @@ mod tests {
         let check = low.clone();
         let guard = WriteGuard::new(move || {
             if check.load(Ordering::Relaxed) {
-                Err(std::io::Error::other("disk floor"))
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
             } else {
                 Ok(())
             }
         });
         let mut spill = GraphSectionsSpill::new(workspace, Config::new(1 << 20), guard).unwrap();
         low.store(true, Ordering::Relaxed);
+        let error = spill
+            .add(key(1), PackedFragment::new(b"data", b"slice", []))
+            .unwrap_err();
         assert!(
-            spill
-                .add(key(1), PackedFragment::new(b"data", b"slice", []))
-                .unwrap_err()
-                .to_string()
-                .contains("disk floor")
+            matches!(error, crate::spill::Error::Io(error) if error.kind() == std::io::ErrorKind::StorageFull)
         );
         assert!(
             !scratch.join("fragments-00000000000000000000.bin").exists(),
@@ -802,7 +801,7 @@ mod tests {
         drop(spill);
         assert!(
             scratch.exists(),
-            "a disk-floor pause leaves the build's work for the workspace's owner to delete"
+            "the workspace's owner is responsible for deleting scratch files"
         );
     }
 

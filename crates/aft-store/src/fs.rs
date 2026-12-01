@@ -50,12 +50,18 @@ pub(crate) fn open_read(path: &Path) -> io::Result<File> {
 pub(crate) fn write_new_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fault::point("create")?;
     let mut file = create_new_private(path)?;
-    fault::point("write")?;
-    file.write_all(bytes)?;
-    fault::point("sync")?;
-    crate::sync::sync_all(&file, path)?;
+    let result = (|| {
+        fault::point("write")?;
+        file.write_all(bytes)?;
+        fault::point("sync")?;
+        crate::sync::sync_all(&file, path)?;
+        sync_parent(path)
+    })();
     drop(file);
-    sync_parent(path)
+    if result.is_err() {
+        let _ = remove_file(path);
+    }
+    result
 }
 
 /// Reads a whole stored file of at most `limit` bytes, with the same sharing
@@ -84,6 +90,13 @@ pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
 /// Every name the store renames to is new, so the rename never replaces a
 /// file. That keeps it correct on volumes without atomic rename-over.
 pub(crate) fn rename_new_durable(from: &Path, to: &Path) -> io::Result<()> {
+    rename_new(from, to)?;
+    sync_parent(to)
+}
+
+/// Installs a file atomically without syncing the parent. The name is new,
+/// so a plain rename is enough: there is nothing to replace on Windows.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     if to.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -91,8 +104,7 @@ pub(crate) fn rename_new_durable(from: &Path, to: &Path) -> io::Result<()> {
         ));
     }
     fault::point("rename")?;
-    std::fs::rename(from, to)?;
-    sync_parent(to)
+    std::fs::rename(from, to)
 }
 
 /// Flushes the directory holding `path`, so a file created, renamed or

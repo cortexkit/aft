@@ -119,6 +119,10 @@ disable requires editing the base list):
 
 ## Storage Root Environment Override
 
+AFT does not reserve a minimum amount of free disk space for index writes. You manage the available space on the storage or cache volume. If a cold build, meaning fill, or fold runs out of space or exceeds a filesystem quota, AFT pauses those large writes for that repository and its worktrees. Edit publications can still run. If an edit publication fails for lack of space, AFT pauses both kinds of writes. The last complete index stays available, but it may not include the newest changes.
+
+AFT can retry a paused write once free space grows by at least 1% of the volume's capacity, up to 1 GiB. It measures that growth from the smaller of the free space before the failed attempt and after cleanup. Without that much growth, a paused write becomes eligible to retry after 30 minutes. If free space cannot be measured, it retries with increasing delays from five seconds up to 30 minutes. A successful write clears the pause for its kind of work.
+
 On Unix, AFT storage is owner-only (0700 directories and executables, 0600 files), and existing loose storage directories are tightened when opened without walking their contents.
 
 For a missing checkout folder, index retention uses a one-day age window from the last bind when the persisted binding verifies a linked Git worktree, and seven days for main checkouts or older/unknown bindings; reader, pin, lease and mount protections still apply.
