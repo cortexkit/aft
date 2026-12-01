@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use crate::db::remote_exec::PolicyKey;
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[doc(hidden)]
 pub struct UnrestoredGrant {
     pub(crate) path: PathBuf,

@@ -14,6 +14,13 @@ pub const UNRESOLVED_CALL_SITE_COUNT_LIMIT: usize = 1_000;
 
 pub trait CallGraphRead {
     fn project_root(&self) -> &Path;
+    /// Whether auxiliary source reads also need this graph's request policy.
+    fn restricts_paths(&self) -> bool {
+        false
+    }
+    fn admits_auxiliary_path(&self, _absolute: &Path) -> bool {
+        true
+    }
     fn project_key(&self) -> &str;
     fn sqlite_path(&self) -> &Path;
     fn is_current(&self) -> bool;

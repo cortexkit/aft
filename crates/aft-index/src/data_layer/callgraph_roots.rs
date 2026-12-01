@@ -27,7 +27,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::callgraph_store::StoreNode;
+use crate::callgraph_store::{CallGraphRead, StoreNode};
 use crate::file_kind::is_test_file;
 use crate::parser::LangId;
 
@@ -162,16 +162,28 @@ pub fn tag(kind: &str, attribute: Option<&str>) -> Option<String> {
 /// targets from libraries, and keeps the answer for the rest of the reply.
 pub(crate) struct Roots<'a> {
     project_root: &'a Path,
+    scoped_reader: Option<&'a dyn CallGraphRead>,
     /// Per package directory, the root files of its program targets.
     rust_programs: HashMap<PathBuf, BTreeSet<PathBuf>>,
+    absent_manifests: BTreeSet<PathBuf>,
 }
 
 impl<'a> Roots<'a> {
     pub(crate) fn new(project_root: &'a Path) -> Self {
         Self {
             project_root,
+            scoped_reader: None,
             rust_programs: HashMap::new(),
+            absent_manifests: BTreeSet::new(),
         }
+    }
+
+    pub(crate) fn for_read(reader: &'a impl CallGraphRead) -> Self {
+        let mut roots = Self::new(reader.project_root());
+        if reader.restricts_paths() {
+            roots.scoped_reader = Some(reader);
+        }
+        roots
     }
 
     /// The kind of `node` as a root. `caller_is_test` is the test fact the
@@ -199,6 +211,9 @@ impl<'a> Roots<'a> {
     /// target Cargo builds into a program.
     fn is_rust_program_root(&mut self, file: &str) -> bool {
         let path = normalize(&self.project_root.join(file));
+        if let Some(reader) = self.scoped_reader {
+            return self.is_scoped_rust_program_root(reader, &path);
+        }
         let Some(package) = owning_manifest_dir(&normalize(self.project_root), &path) else {
             return false;
         };
@@ -206,6 +221,42 @@ impl<'a> Roots<'a> {
             .entry(package)
             .or_insert_with_key(|package| rust_program_roots(package))
             .contains(&path)
+    }
+
+    fn is_scoped_rust_program_root(&mut self, reader: &dyn CallGraphRead, file: &Path) -> bool {
+        let root = normalize(self.project_root);
+        for directory in file
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(&root))
+        {
+            if let Some(roots) = self.rust_programs.get(directory) {
+                return roots.contains(file);
+            }
+            if self.absent_manifests.contains(directory) {
+                continue;
+            }
+            let manifest = directory.join("Cargo.toml");
+            let text = reader
+                .admits_auxiliary_path(&manifest)
+                .then(|| {
+                    aft_base::bounded_io::with_private_read_diagnostics(|| {
+                        aft_base::bounded_io::read_to_string(&manifest).ok()
+                    })
+                })
+                .flatten();
+            // A denied manifest is treated as absent, including when a
+            // readable enclosing package has its own manifest.
+            let Some(text) = text else {
+                self.absent_manifests.insert(directory.to_path_buf());
+                continue;
+            };
+            let roots = rust_program_roots_from_text(directory, &text);
+            let contains = roots.contains(file);
+            self.rust_programs.insert(directory.to_path_buf(), roots);
+            return contains;
+        }
+        false
     }
 }
 
@@ -250,11 +301,15 @@ fn owning_manifest_dir(project_root: &Path, file: &Path) -> Option<PathBuf> {
 /// `[package]`.
 #[doc(hidden)]
 pub fn rust_program_roots(directory: &Path) -> BTreeSet<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(directory.join("Cargo.toml")) else {
+        return BTreeSet::new();
+    };
+    rust_program_roots_from_text(directory, &text)
+}
+
+fn rust_program_roots_from_text(directory: &Path, text: &str) -> BTreeSet<PathBuf> {
     let mut roots = BTreeSet::new();
-    let Some(manifest) = std::fs::read_to_string(directory.join("Cargo.toml"))
-        .ok()
-        .and_then(|text| text.parse::<toml::Value>().ok())
-    else {
+    let Ok(manifest) = text.parse::<toml::Value>() else {
         return roots;
     };
     let Some(package) = manifest.get("package").filter(|package| package.is_table()) else {

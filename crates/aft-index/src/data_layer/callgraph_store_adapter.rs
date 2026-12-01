@@ -1276,7 +1276,7 @@ fn impact_result_with_budget(
     // callers were fetched is a root when the only ones are itself; one at
     // the depth limit has only a count of its callers, which cannot tell
     // calls to itself apart, so it is a root when that count is zero.
-    let mut roots = Roots::new(store.project_root());
+    let mut roots = Roots::for_read(store);
     let mut root_kinds: HashMap<(String, String), Option<RootKind>> = HashMap::new();
     let mut root_tally = RootTally::default();
     for site in &visible_sites {
@@ -1500,7 +1500,7 @@ fn trace_to_result_with_budget(
 ) -> StoreAdapterResult<(StoreTraceToResult, usize)> {
     let target = resolve_symbol_query(store, file, symbol)?;
     let effective_max = if max_depth == 0 { 10 } else { max_depth };
-    let mut roots = Roots::new(store.project_root());
+    let mut roots = Roots::for_read(store);
     let mut root_tally = RootTally::default();
 
     let initial = vec![TraceElem {

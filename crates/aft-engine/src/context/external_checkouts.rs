@@ -1,3 +1,5 @@
+#![doc(hidden)]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +14,69 @@ use crate::parent_search::external::ExternalSearch;
 
 type SideCheckoutSlot<T> = Arc<Mutex<Option<(FamilyId, Arc<T>)>>>;
 type SideCheckouts<T> = HashMap<PathBuf, SideCheckoutSlot<T>>;
-pub(super) type SideCallgraphs = SideCheckouts<DataCheckout>;
+pub(super) type SideCallgraphs = SideCheckouts<SideCallgraph>;
+
+#[derive(Clone, Copy, Default)]
+pub struct SideReadCounts {
+    pub denied_members: usize,
+    pub admitted_graph_members: usize,
+}
+
+pub struct SideCallgraph {
+    pub checkout: Arc<DataCheckout>,
+    read_counts: Mutex<Option<(ReadCountKey, SideReadCounts)>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ReadCountKey {
+    view: String,
+    policy: crate::access_policy::AccessPolicy,
+    route: crate::access_policy::AskRoute,
+    scope: Option<crate::db::access_grants::ScopeKey>,
+    unrestored: Vec<super::launch_grants::UnrestoredGrant>,
+    session: String,
+    force_restrict: bool,
+    missing_plugin_route: bool,
+}
+
+impl SideCallgraph {
+    /// Cache counts for the checkout view and the request's read policy. Each
+    /// request still checks whether it may show the individual files it finds.
+    pub fn read_counts(
+        &self,
+        ctx: &AppContext,
+        req_id: &str,
+        session: &str,
+        view: String,
+        compute: impl FnOnce() -> (SideReadCounts, bool),
+    ) -> SideReadCounts {
+        let (Ok(policy), Ok(unrestored)) = (
+            ctx.access_policy(req_id),
+            ctx.unrestored_launch_grants(req_id),
+        ) else {
+            return compute().0;
+        };
+        let key = ReadCountKey {
+            view,
+            policy,
+            route: crate::access_policy::current_ask_route(),
+            scope: crate::access_policy::current_scope(),
+            unrestored,
+            session: session.to_owned(),
+            force_restrict: ctx.request_force_restrict(req_id),
+            missing_plugin_route: ctx.missing_plugin_route(),
+        };
+        let mut cached = self.read_counts.lock();
+        if let Some((cached_key, counts)) = &*cached {
+            if *cached_key == key {
+                return *counts;
+            }
+        }
+        let (counts, stable) = compute();
+        *cached = stable.then_some((key, counts));
+        counts
+    }
+}
 
 fn open_in_slot<T>(
     checkouts: &Mutex<SideCheckouts<T>>,
@@ -70,10 +134,15 @@ impl AppContext {
     pub fn side_copy_callgraph(
         &self,
         family: &SideCopyFamily,
-    ) -> Result<(Arc<DataCheckout>, bool), DataError> {
+    ) -> Result<(Arc<SideCallgraph>, bool), DataError> {
         open_in_slot(&self.side_callgraphs, family.root(), family.id(), || {
             let executor = self.callgraph_executor.lock().clone();
-            DataCheckout::open_callgraph_side_copy(&self.storage_dir(), executor, family)
+            let checkout =
+                DataCheckout::open_callgraph_side_copy(&self.storage_dir(), executor, family)?;
+            Ok(Arc::new(SideCallgraph {
+                checkout,
+                read_counts: Mutex::default(),
+            }))
         })
     }
 

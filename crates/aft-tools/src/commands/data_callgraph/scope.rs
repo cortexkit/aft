@@ -85,8 +85,12 @@ pub(in crate::commands) fn validate_side_destination(
     ctx: &AppContext,
     path: &Path,
     source: &SideCopyFamily,
+    missing: impl FnOnce() -> Response,
 ) -> Result<PathBuf, Response> {
     let path = read_for_search(req, ctx, path)?;
+    if !path.exists() {
+        return Err(missing());
+    }
     let Some((canonical, _)) = git_location(&path)
         .map_err(|error| probe_error(&req.id, error))?
         .filter(|(file, root)| root == source.root() && file.starts_with(root))

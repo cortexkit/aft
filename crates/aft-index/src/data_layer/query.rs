@@ -302,6 +302,9 @@ pub trait SliceSource: aft_store::heap::HeapBytes {
     fn files_of_language(&self, language: &str) -> BTreeSet<String>;
     /// Every file, in path order.
     fn files(&self) -> Vec<String>;
+    fn indexed_file_count(&self) -> usize {
+        self.files().len()
+    }
 }
 
 impl<T: SliceSource + ?Sized> SliceSource for Arc<T> {
@@ -328,6 +331,9 @@ impl<T: SliceSource + ?Sized> SliceSource for Arc<T> {
     }
     fn files(&self) -> Vec<String> {
         (**self).files()
+    }
+    fn indexed_file_count(&self) -> usize {
+        (**self).indexed_file_count()
     }
 }
 
@@ -1102,6 +1108,15 @@ fn unused(operation: &str) -> CallGraphStoreError {
 }
 
 impl<S: SliceSource> CallGraphRead for SliceReader<S> {
+    fn restricts_paths(&self) -> bool {
+        self.source.restricts_paths()
+    }
+
+    fn admits_auxiliary_path(&self, absolute: &Path) -> bool {
+        absolute
+            .to_str()
+            .is_some_and(|path| self.source.admits_file(path))
+    }
     fn project_root(&self) -> &Path {
         &self.project_root
     }
@@ -1145,7 +1160,7 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
     }
 
     fn indexed_file_count(&self) -> Result<usize> {
-        Ok(self.source.files().len())
+        Ok(self.source.indexed_file_count())
     }
 
     fn node_for(&self, file_rel: &Path, symbol: &str) -> Result<StoreNode> {

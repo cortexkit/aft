@@ -585,7 +585,9 @@ fn side_copy_callgraph_read_deny_filters_cached_results_and_marks_partial() {
             eprintln!("{op}: {}", response.data);
             leaks.push(op);
         }
-        if response.data["complete"] != false || response.data["skipped_denied"] != 1 {
+        if response.data["complete"] != (op == "trace_to_symbol")
+            || response.data["skipped_denied"] != 1
+        {
             undisclosed.push(op);
         }
         if op == "callers" {
@@ -645,6 +647,9 @@ fn side_copy_callgraph_read_deny_does_not_name_a_stalled_candidate() {
         "callers",
         &settled(|| callers(&ctx, &public))
     ));
+    // Invalidate the cached count without denying this candidate; the
+    // next checkout-wide check must encounter the temporary I/O failure.
+    ctx.update_config(|config| config.sandbox.read_deny.push(f.side.join("other")));
     let stall = stall_running_helper(&private);
     let budget = Budget::after(Duration::from_secs(10))
         .with_path_access_budget(&private, Duration::from_secs(1));
@@ -657,6 +662,10 @@ fn side_copy_callgraph_read_deny_does_not_name_a_stalled_candidate() {
     assert_eq!(after.data["complete"], false, "{after:?}");
     assert_eq!(after.data["skipped_denied"], 1, "{after:?}");
     assert!(!leaked_private("callers", &after));
+    drop(stall);
+    let retried = callers(&ctx, &public);
+    assert!(leaked_private("callers", &retried));
+    assert!(retried.data.get("skipped_denied").is_none(), "{retried:?}");
 }
 
 #[test]
@@ -724,6 +733,54 @@ fn side_copy_callgraph_ignores_a_denied_rust_manifest() {
     assert_eq!(before.data["paths"], after.data["paths"]);
     assert_eq!(before.data["paths"][0]["root"], "no_caller_found");
     assert_eq!(before.data["root_counts"], after.data["root_counts"]);
+    assert_eq!(before.data["skipped_denied"], 1);
+    assert_eq!(after.data["skipped_denied"], 1);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn side_copy_callgraph_reuses_counts_until_policy_or_view_changes() {
+    use crate::bounded_io::{stall_running_helper, with_budget, Budget};
+
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.side);
+    let docs = f.side.join("guide");
+    std::fs::create_dir(&docs).unwrap();
+    let first = docs.join("readme.md");
+    std::fs::write(&first, "first guide\n").unwrap();
+    let ctx = f.context();
+    let query = || {
+        settled(|| {
+            super::call_tree::handle_call_tree(
+                &request(
+                    "call_tree",
+                    json!({"file":public,"symbol":"visible_caller"}),
+                ),
+                &ctx,
+            )
+        })
+    };
+    assert!(query().data.get("skipped_denied").is_none());
+
+    ctx.update_config(|config| config.sandbox.read_deny.push(docs.clone()));
+    let denied = query();
+    assert!(denied.success, "{denied:?}");
+    assert_eq!(denied.data["skipped_denied"], 1, "{denied:?}");
+
+    let stall = stall_running_helper(&first);
+    let budget = Budget::after(Duration::from_secs(10))
+        .with_path_access_budget(&first, Duration::from_secs(1));
+    let cached = with_budget(Some(budget), query);
+    assert_eq!(cached.data, denied.data);
+    assert!(matches!(
+        stall.reached.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    drop(stall);
+
+    std::fs::write(docs.join("examples.md"), "another guide\n").unwrap();
+    let changed = query();
+    assert_eq!(changed.data["skipped_denied"], 2, "{changed:?}");
 }
 
 #[test]

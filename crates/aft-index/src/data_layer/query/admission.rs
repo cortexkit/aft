@@ -1,4 +1,5 @@
 use super::{BTreeSet, FileSlice, SliceReader, SliceSource};
+use std::cell::Cell;
 use std::sync::Arc;
 
 /// A request's path admission over an otherwise unchanged graph publication.
@@ -6,6 +7,7 @@ use std::sync::Arc;
 pub struct AdmittedSlices<S, F> {
     inner: S,
     admit: Option<F>,
+    admitted_count: Cell<Option<usize>>,
 }
 
 impl<S: SliceSource> SliceReader<S> {
@@ -18,10 +20,19 @@ impl<S: SliceSource> SliceReader<S> {
             AdmittedSlices {
                 inner: self.source,
                 admit,
+                admitted_count: Cell::new(None),
             },
             self.project_root,
             self.project_key,
         )
+    }
+}
+
+impl<S, F> SliceReader<AdmittedSlices<S, F>> {
+    /// Use the already computed aggregate for this checkout view and policy.
+    #[doc(hidden)]
+    pub fn set_admitted_file_count(&self, count: usize) {
+        self.source.admitted_count.set(Some(count));
     }
 }
 
@@ -72,5 +83,15 @@ impl<S: SliceSource, F: Fn(&str) -> bool> SliceSource for AdmittedSlices<S, F> {
                 .filter(|path| self.admits_file(path))
                 .collect()
         }
+    }
+
+    fn indexed_file_count(&self) -> usize {
+        self.admitted_count.get().unwrap_or_else(|| {
+            if self.admit.is_none() {
+                self.inner.indexed_file_count()
+            } else {
+                self.files().len()
+            }
+        })
     }
 }

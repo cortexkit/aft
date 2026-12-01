@@ -68,15 +68,18 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     let to_file_arg = req.params.get("toFile").and_then(|v| v.as_str());
     let to_file_path = if let Some(to_file) = to_file_arg {
         let requested_path = resolve_request_path(query_root, to_file);
-        if !requested_path.exists() {
-            return Response::error(
+        let missing = || {
+            Response::error(
                 &req.id,
                 "to_file_not_found",
                 format!("trace_to_symbol: toPath not found: {}", to_file),
-            );
-        }
+            )
+        };
         let validated = match side {
-            Some(family) => scope::validate_side_destination(req, ctx, &requested_path, family),
+            Some(family) => {
+                scope::validate_side_destination(req, ctx, &requested_path, family, missing)
+            }
+            None if !requested_path.exists() => Err(missing()),
             None => scope::validate_local(req, ctx, Path::new(to_file)),
         };
         match validated {

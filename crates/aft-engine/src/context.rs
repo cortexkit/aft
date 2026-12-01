@@ -203,7 +203,7 @@ mod cache_recovery;
 mod edit_diagnostics;
 #[path = "context_executor.rs"]
 mod executor_adapter;
-mod external_checkouts;
+pub mod external_checkouts;
 #[path = "context_index_host.rs"]
 mod index_host;
 

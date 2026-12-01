@@ -499,7 +499,7 @@ pub enum HeadPolicy {
     NotHeld,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FloorRule {
     CredentialPath,
     CortexkitModuleData,
@@ -558,7 +558,7 @@ impl FloorRule {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyFloor {
     pub path: PathBuf,
     pub rule: FloorRule,
@@ -572,7 +572,7 @@ enum FloorView {
 
 pub(crate) use crate::error::aft_storage_denial_message;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessPolicy {
     pub roots: Vec<PathBuf>,
     pub mode: ApprovalMode,
