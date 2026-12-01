@@ -87,8 +87,8 @@ pub(super) async fn make_hold(
 }
 
 pub(super) fn held_release_call(subject: &Subject) -> Option<CallSpec> {
-    // The head has a session notice path; workers cannot release their held
-    // calls and the reader has no shell tool.
+    // Only the head can make this call: workers cannot release their held
+    // calls, and the reader has no shell tool.
     if subject.preset.is_some_and(|preset| preset != "head") {
         return None;
     }

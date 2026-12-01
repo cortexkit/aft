@@ -7374,11 +7374,11 @@ impl BgTaskRegistry {
             if let Some((harness, pool)) =
                 self.db_harness_and_pool_for_session(&metadata.session_id)
             {
-                let harness = metadata.harness.as_deref().unwrap_or(&harness);
+                let harness = metadata.harness.clone().unwrap_or(harness);
                 let lookup = match pool.lock() {
                     Ok(conn) => crate::db::bash_tasks::get_bash_task(
                         &conn,
-                        harness,
+                        &harness,
                         &metadata.session_id,
                         &metadata.task_id,
                     )
@@ -7398,7 +7398,7 @@ impl BgTaskRegistry {
                                         pool.lock().map_err(|_| "db mutex poisoned".to_string())?;
                                     crate::db::bash_tasks::checkpoint_bash_task_acknowledgement(
                                         &conn,
-                                        harness,
+                                        &harness,
                                         &metadata.session_id,
                                         &metadata.task_id,
                                     )
