@@ -104,12 +104,12 @@ async fn runon_windows_cancelled_before_start_after_restore() {
 
 #[tokio::test]
 async fn runon_windows_cancel_without_no_start_proof_stays_unknown() {
-    assert_unacknowledged_platform_cancel(
-        Some(|| TerminalRecord::new(id(), Outcome::Cancelled, 0, 0, 0).with_ran(Ran::Remote)),
-        BgTaskStatus::FateUnknown,
-        false,
-    )
-    .await;
+    let remote: fn() -> TerminalRecord =
+        || TerminalRecord::new(id(), Outcome::Cancelled, 0, 0, 0).with_ran(Ran::Remote);
+    let missing: fn() -> TerminalRecord = || TerminalRecord::new(id(), Outcome::Cancelled, 0, 0, 0);
+    for record in [remote, missing] {
+        assert_unacknowledged_platform_cancel(Some(record), BgTaskStatus::FateUnknown, false).await;
+    }
 }
 
 #[tokio::test]

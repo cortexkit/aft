@@ -75,6 +75,60 @@ pub(super) fn with_output_limit_reason(
 }
 
 impl BgTaskRegistry {
+    pub(super) async fn cancel_unacknowledged_platform(
+        &self,
+        task: &Arc<BgTask>,
+        client: &ExecRemoteClient,
+        stream: Option<&mut exec::RemoteStream>,
+    ) -> Result<(), String> {
+        let point = task.state.lock().ok().and_then(|state| {
+            let remote = state.metadata.remote.as_ref()?;
+            Some(ResumePoint {
+                job_id: remote.job_id?,
+                last_seq: remote.last_seq,
+                gap_recovery: None,
+                last_output_seq: remote.last_output_seq(),
+            })
+        });
+        if let Some(point) = point {
+            let job_id = point.job_id;
+            let mut proof = None;
+            let _ = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, async {
+                let (cancel_replied, wait_for_reply) = tokio::sync::oneshot::channel();
+                let cancel = async {
+                    let _ = client.cancel_job(job_id).await;
+                    let _ = cancel_replied.send(());
+                };
+                let observe = async {
+                    let attach = async {
+                        wait_for_reply.await.ok()?;
+                        attach_cancel_terminal(client, point).await.ok()
+                    };
+                    // A terminal can arrive on the original stream before the
+                    // cancel reply. Do not copy back output or files from it.
+                    proof = tokio::select! {
+                        biased;
+                        Some(record) = async { read_cancel_terminal(stream?).await.ok() } => Some(record),
+                        Some(record) = attach => Some(record),
+                        else => None,
+                    };
+                };
+                tokio::join!(cancel, observe);
+            })
+            .await;
+            if let Some(record) = proof.filter(|record| record.ran == Some(Ran::None)) {
+                self.remote_terminal_with_note(
+                    task,
+                    RemoteFinish::NeverStarted(record),
+                    None,
+                    None,
+                );
+                return Ok(());
+            }
+        }
+        Err("remote outcome unknown: Windows platform was not acknowledged; cancel requested; result not trusted".into())
+    }
+
     #[cfg(test)]
     pub(super) fn record_remote_cancel(&self, task: &Arc<BgTask>) -> Result<bool, String> {
         self.record_remote_cancel_owed(task, false)
@@ -275,31 +329,47 @@ async fn cancel_unknown_remote(metadata: &PersistedTask, job_id: Uuid) -> Result
         .map_err(|error| error.to_string())?;
     // A cancel reply only acknowledges intent. Do not reuse a terminal record
     // from gap recovery: the attach after cancellation must observe a new result.
-    let mut stream = client
-        .attach(ResumePoint {
+    let terminal = attach_cancel_terminal(
+        &client,
+        ResumePoint {
             job_id,
             last_seq: remote.last_seq,
             gap_recovery: None,
             last_output_seq: remote.last_output_seq(),
-        })
-        .await
-        .map_err(|error| error.to_string())?;
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(match exec::grade(&terminal) {
+        Verdict::Cancelled | Verdict::CancelKilled => "runner confirmed cancellation",
+        Verdict::Exited { .. }
+        | Verdict::Signalled { .. }
+        | Verdict::DeadlineKilled
+        | Verdict::RunLocally { .. } => "runner reports job already ended",
+        _ if terminal.execution_ended() => "runner reports job already ended",
+        _ => "remote cancellation requested; outcome is still unknown",
+    }
+    .into())
+}
+
+async fn attach_cancel_terminal(
+    client: &ExecRemoteClient,
+    point: ResumePoint,
+) -> Result<TerminalRecord, exec::Error> {
+    let mut stream = client.attach(point).await?;
+    read_cancel_terminal(&mut stream).await
+}
+
+async fn read_cancel_terminal(
+    stream: &mut exec::RemoteStream,
+) -> Result<TerminalRecord, exec::Error> {
     let mut probe = CancelProbe::default();
     loop {
         let progress = stream.next(&mut probe).await;
-        if let Some(terminal) = probe.terminal.as_ref() {
-            return Ok(match exec::grade(terminal) {
-                Verdict::Cancelled | Verdict::CancelKilled => "runner confirmed cancellation",
-                Verdict::Exited { .. }
-                | Verdict::Signalled { .. }
-                | Verdict::DeadlineKilled
-                | Verdict::RunLocally { .. } => "runner reports job already ended",
-                _ if terminal.execution_ended() => "runner reports job already ended",
-                _ => "remote cancellation requested; outcome is still unknown",
-            }
-            .into());
+        if let Some(terminal) = probe.terminal.take() {
+            return Ok(terminal);
         }
-        progress.map_err(|error| error.to_string())?;
+        progress?;
     }
 }
 
