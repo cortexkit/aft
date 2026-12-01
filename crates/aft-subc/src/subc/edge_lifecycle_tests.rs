@@ -22,6 +22,9 @@ impl Daemon {
         assert!(executor.register_actor(ProjectRootId::from_path(root).unwrap(), ctx.clone()));
         let (socket, module) = tokio::io::duplex(128 * 1024);
         let root = root.to_owned();
+        // The pre-registered actor keeps its fixture storage on bind. Startup
+        // recovery must open that same database, not replace the App's handle.
+        let storage = ctx.storage_dir();
         let app = ctx.app().clone();
         let startup_ctx = manage_settings.then(|| ctx.clone());
         let workers = executor.clone();
@@ -44,7 +47,7 @@ impl Daemon {
                     false,
                     MAX_FRAME_BODY_LEN as usize,
                     None,
-                    &root.join("storage"),
+                    &storage,
                     startup_ctx,
                     QuiescedLsp::ReapInBackground,
                     None,
