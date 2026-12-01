@@ -20966,10 +20966,14 @@ mod tests {
                 let acked = acked_at[index].filter(|_| !checked_ready[index])?;
                 let root = &roots[index];
                 // Observe the state without triggering a retry from tool admission.
+                let probe_started = Instant::now();
                 let ready = !root.ctx.database_runtime_initializing()
                     && !root.ctx.database_runtime_failed()
                     && root.ctx.db().is_some();
-                Some((acked, Instant::now(), ready))
+                // A pending probe cannot establish that the root was still pending
+                // if the test thread was descheduled before taking the timestamp.
+                let observed_at = if ready { Instant::now() } else { probe_started };
+                Some((acked, observed_at, ready))
             });
             let opens =
                 aft_engine::test_bridge::display_data::database_open::recorded_opens_for_test();
@@ -20977,12 +20981,12 @@ mod tests {
                 let Some((acked, observed_at, ready)) = observation else {
                     continue;
                 };
-                let waited = observed_at - acked;
-                let unaccounted = unaccounted_database_wait(
+                let (waited, unaccounted) = measure_database_wait(
                     &opens,
                     &roots[index].canonical_root,
                     acked,
                     observed_at,
+                    ready,
                 );
                 let failure = if unaccounted >= UNACCOUNTED_WAIT_BOUND {
                     Some(format!("idle wait exceeded {UNACCOUNTED_WAIT_BOUND:?}"))
@@ -21030,21 +21034,35 @@ mod tests {
         );
     }
 
-    /// How much of a root's wait from `from` to `to` had no database open
-    /// running that it could be waiting on: neither an open on the dedicated
-    /// database-open thread (which runs every root's open, one at a time, so
-    /// a root queued there waits while other roots' opens run) nor the root's
-    /// own open on any thread. A root whose open only its configure tail runs,
-    /// or whose dispatch waits for something else, accumulates this time;
-    /// a root that is merely queued behind slow opens on a loaded machine does
-    /// not.
-    fn unaccounted_database_wait(
+    /// Return the total wait and the part that no database open accounts for.
+    /// A root can be waiting on its own open or on any other open ahead of it
+    /// on the dedicated thread, which runs one open at a time.
+    fn measure_database_wait(
         opens: &[aft_engine::test_bridge::display_data::database_open::RecordedOpen],
         root: &Path,
         from: Instant,
-        to: Instant,
-    ) -> Duration {
+        observed_at: Instant,
+        ready: bool,
+    ) -> (Duration, Duration) {
+        use crate::database_open::DatabaseOpenOutcome;
         use aft_engine::test_bridge::display_data::RecordedOpenTestExt as _;
+        // A delayed poll does not keep an already-published database waiting.
+        // If publication beat the recording of its finish, the in-progress
+        // entry still credits that open through the observation below.
+        let to = if ready {
+            opens
+                .iter()
+                .filter(|open| {
+                    open.root() == root
+                        && matches!(open.outcome(), Some(DatabaseOpenOutcome::Ready))
+                })
+                .filter_map(|open| open.finished_at())
+                .filter(|finished| *finished >= from)
+                .min()
+                .map_or(observed_at, |finished| finished.min(observed_at))
+        } else {
+            observed_at
+        };
         let mut busy = opens
             .iter()
             .filter(|open| {
@@ -21067,7 +21085,43 @@ mod tests {
                 cursor = end;
             }
         }
-        to.saturating_duration_since(from).saturating_sub(covered)
+        let waited = to.saturating_duration_since(from);
+        (waited, waited.saturating_sub(covered))
+    }
+
+    #[test]
+    fn restart_storm_ignores_a_stalled_poll_after_database_completion() {
+        use crate::database_open::{run_staged_open, DatabaseOpenOutcome, DatabaseOpenRunner};
+        use aft_engine::test_bridge::display_data::{
+            database_open::recorded_opens_for_test, RecordedOpenTestExt as _,
+        };
+
+        let _git_env = crate::test_env::hermetic_git_env_guard();
+        let executor = Executor::new();
+        let fixture = ConfiguredRoot::unconfigured(&executor);
+        let bind = fixture.submit_bind(&executor, fixture.bind_request(0, "opencode"));
+        assert!(bind.blocking_recv().unwrap().success);
+        fixture.ctx.mark_subc_bound();
+        run_staged_open(&fixture.ctx, DatabaseOpenRunner::ConfigureTail, true);
+        assert!(fixture.ctx.db().is_some());
+
+        let mut opens = recorded_opens_for_test();
+        opens.retain(|open| open.root() == &fixture.canonical_root);
+        let [open] = opens.as_slice() else {
+            panic!("expected one recorded open: {opens:?}");
+        };
+        assert_eq!(open.outcome(), &Some(DatabaseOpenOutcome::Ready));
+        let finished_at = open.finished_at().unwrap();
+        // Model a short dispatch wait and a poll stalled after completion,
+        // without relying on the runner to schedule either delay.
+        let dispatch_wait = Duration::from_millis(100);
+        let acked = open.started_at() - dispatch_wait;
+        let delayed_poll = finished_at + Duration::from_secs(2);
+        assert_eq!(
+            measure_database_wait(&opens, &fixture.canonical_root, acked, delayed_poll, true),
+            (finished_at - acked, dispatch_wait),
+            "only the pre-open gap should count as idle wait"
+        );
     }
 
     /// Every recorded open of the storm's roots relative to that root's bind
