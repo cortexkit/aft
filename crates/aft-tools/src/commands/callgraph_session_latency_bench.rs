@@ -118,10 +118,10 @@ fn session_callgraph_warm_latency() {
             let reply = ask(op, params.clone());
             let first = first.elapsed();
             assert!(reply.success, "{label}: {reply:?}");
-            for _ in 0..3 {
+            for _ in 0..10 {
                 ask(op, params.clone());
             }
-            let mut samples = (0..30)
+            let mut samples = (0..200)
                 .map(|_| {
                     let started = Instant::now();
                     std::hint::black_box(ask(op, params.clone()));
