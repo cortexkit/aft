@@ -22,11 +22,23 @@ pub(crate) fn observe_foreground_exit(
     let monitor = ProcessExit::open(pid)?;
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopping = cancelled.clone();
+    #[cfg(all(unix, feature = "test-hooks"))]
+    let early_exit = std::env::var_os("AFT_TEST_BASH_EARLY_EXIT_DIR");
     std::thread::Builder::new()
         .name("aft-foreground-exit".into())
         .spawn(move || {
             while !stopping.load(std::sync::atomic::Ordering::Acquire) {
-                match monitor.wait(Duration::from_millis(100)) {
+                // Darwin can report NOTE_EXIT before the child can be reaped.
+                // Substitute that first ready result without reaping the child.
+                #[cfg(all(unix, feature = "test-hooks"))]
+                let result = match &early_exit {
+                    Some(dir) => std::fs::write(std::path::Path::new(dir).join("notified"), b"")
+                        .map(|()| true),
+                    None => monitor.wait(Duration::from_millis(100)),
+                };
+                #[cfg(not(all(unix, feature = "test-hooks")))]
+                let result = monitor.wait(Duration::from_millis(100));
+                match result {
                     Ok(false) => continue,
                     Ok(true) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,

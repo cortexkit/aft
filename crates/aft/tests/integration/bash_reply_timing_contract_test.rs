@@ -149,6 +149,70 @@ fn foreground_bash_exit_wakes_without_observation_ticks() {
 }
 
 #[test]
+#[ignore = "reproduces a lost foreground wake when exit readiness precedes reapability"]
+fn foreground_bash_early_exit_wake_survives_pending_reap() {
+    let probe = tempfile::tempdir().unwrap();
+    let probe_dir = probe.path();
+    run_subc_with_env(
+        &[
+            ("AFT_TEST_BASH_EXIT_POLL_MS", "60000"),
+            ("AFT_TEST_BASH_WATCHDOG_INTERVAL_MS", "60000"),
+            ("AFT_TEST_BASH_EARLY_EXIT_DIR", probe_dir.to_str().unwrap()),
+        ],
+        |mut h| async move {
+            let release = h.project.path().join("release-child");
+            let finished = h.project.path().join("command-finished");
+            let command = format!(
+                "for ((i = 0; i < 300; i++)); do test -f {release} && break; sleep 0.1; done; \
+                 test -f {release} || exit 99; printf final-output; : > {finished}; exit 7",
+                release = shell_quote(&release),
+                finished = shell_quote(&finished),
+            );
+            let corr = 1903;
+            send_tool_call(
+                &mut h.stream,
+                corr,
+                "bash",
+                json!({"command": command, "wait": true}),
+            )
+            .await;
+
+            assert!(
+                wait_for_probe_file(&probe_dir.join("notified"), Duration::from_secs(10)).await,
+                "the observer did not report synthetic exit readiness"
+            );
+            // Hold the child until the early wake has actually produced a pending
+            // read. Release it anyway if the waiter instead waits for reaping.
+            let pending =
+                wait_for_probe_file(&probe_dir.join("not-reapable"), Duration::from_secs(5)).await;
+            eprintln!("early exit wake injected; post-wake status still running: {pending}");
+            std::fs::write(&release, b"").unwrap();
+            assert!(
+                wait_for_probe_file(&finished, Duration::from_secs(10)).await,
+                "the command did not reach exit after release"
+            );
+            eprintln!("command reached exit; waiting for its reply with both ticks delayed");
+            let reply = read_tool_response(&mut h.stream, corr, Duration::from_secs(10)).await;
+            let result = tool_response_json(&reply);
+            assert_eq!(result["status"], "failed", "{}", frame_body(&reply));
+            assert_eq!(result["exit_code"], 7, "{}", frame_body(&reply));
+            assert!(tool_response_text(&reply).contains("final-output"));
+            h
+        },
+    );
+}
+
+async fn wait_for_probe_file(path: &Path, limit: Duration) -> bool {
+    tokio::time::timeout(limit, async {
+        while !path.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[test]
 #[ignore = "foreground latency measurement; run explicitly with --ignored --nocapture"]
 fn foreground_bash_exit_latency_measurement() {
     run_subc(|mut h| async move {
