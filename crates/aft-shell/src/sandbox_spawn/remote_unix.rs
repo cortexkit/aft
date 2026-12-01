@@ -168,6 +168,15 @@ impl Start {
     #[doc(hidden)]
     pub fn start(self, timeout: Duration) -> Result<Running, String> {
         let result = (|| -> io::Result<Running> {
+            // The hook below remaps the failure socket onto descriptor 3. Take the
+            // fixed-target reservation first, so std's spawn-error channel cannot
+            // sit on 3 and be closed by that remap in the child.
+            native::reserve_fixed_child_fd_targets().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("reserve fixed child descriptor targets: {error}"),
+                )
+            })?;
             let (reader, writer) = UnixStream::pair()?;
             reader.set_nonblocking(true)?;
             let failure = tokio::net::UnixStream::from_std(reader)?;
@@ -503,5 +512,80 @@ mod session_walk_tests {
             !clean.unwrap(),
             "a session with a running process was taken as clean"
         );
+    }
+}
+
+#[cfg(test)]
+mod fixed_target_tests {
+    use super::*;
+
+    /// `Start::start` remaps its failure socket onto descriptor 3 in a
+    /// `pre_exec` hook, so it must take the process-wide fixed-target
+    /// reservation before it builds the command; otherwise std's spawn-error
+    /// channel can sit on 3 and be closed by the remap in the child.
+    ///
+    /// The collision itself cannot be forced here: `start` holds its failure
+    /// socket pair across the spawn, and std opens the stdio descriptors before
+    /// the channel, so with a stable descriptor table both claim 3 first. Only
+    /// another thread freeing 3 inside `Command::spawn` lets the channel reach
+    /// it. This test therefore checks the reservation call: starting from a
+    /// process where 3 and 4 are free and unreserved, one `start` must leave
+    /// both reserved, and an exec failure must still surface as a spawn error.
+    #[test]
+    fn remote_start_reserves_fixed_child_fd_targets_before_spawning() {
+        let name = format!(
+            "{}::remote_start_reserves_fixed_child_fd_targets_before_spawning",
+            module_path!().split_once("::").unwrap().1
+        );
+        if !crate::sandbox_spawn::tests::isolated_descriptor_test(&name) {
+            return;
+        }
+        let is_free = |fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1;
+        assert!(
+            is_free(3) && is_free(4),
+            "fds 3 and 4 must start free so an unreserved start leaves them free"
+        );
+        // The runtime and scratch layout open descriptors of their own. Park
+        // placeholders on 3 and 4 while they are created so neither lands there.
+        // Opens take the lowest free descriptor, and 0-2 are open in the harness.
+        let placeholders: Vec<std::fs::File> = [3, 4]
+            .into_iter()
+            .map(|target| {
+                let file = std::fs::File::open("/dev/null").unwrap();
+                assert_eq!(file.as_raw_fd(), target, "placeholder landed elsewhere");
+                file
+            })
+            .collect();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let scratch = Scratch(native::create_provider_temp_layout().unwrap());
+        drop(placeholders);
+        assert!(
+            is_free(3) && is_free(4),
+            "placeholders did not release 3 and 4"
+        );
+        assert!(native::reserved_fixed_child_fd_targets_for_test().is_empty());
+
+        let _runtime = runtime.enter();
+        let start = Start {
+            launcher: PathBuf::from("/nonexistent/aft-remote-launcher-test"),
+            scratch,
+            workdir: PathBuf::from("/"),
+            shell: PathBuf::from("/bin/bash"),
+            command: "true".into(),
+            profile: "{}".into(),
+            path: "/usr/bin".into(),
+        };
+        let error = match start.start(Duration::from_secs(5)) {
+            Ok(_) => panic!("a missing launcher must fail to spawn"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("No such file or directory"),
+            "exec failure must surface as a spawn error: {error}"
+        );
+        assert_eq!(native::reserved_fixed_child_fd_targets_for_test(), [3, 4]);
     }
 }
