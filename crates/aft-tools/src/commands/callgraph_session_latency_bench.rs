@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::path_identity::canonicalize_normalized;
-use crate::protocol::{RawRequest, Response};
+use crate::protocol::RawRequest;
 
 fn request(op: &str, params: Value) -> RawRequest {
     RawRequest {

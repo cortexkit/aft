@@ -137,9 +137,9 @@ fn session_callgraph_checks_files_when_a_member_is_a_symbolic_link() {
     std::fs::write(&outside, "pub fn elsewhere() {}\n").unwrap();
     std::os::unix::fs::symlink(&outside, f.main.join("src/linked.rs")).unwrap();
     let ctx = f.context();
-    // A link can resolve outside the checkout, so the members are checked
-    // one by one even though no rule names a file inside it; this link's
-    // target is outside the project root.
+    // No rule names a file inside the checkout, but the link resolves to a
+    // denied file outside it, so members are checked one by one.
+    ctx.update_config(|config| config.sandbox.read_deny.push(outside.clone()));
     let reply = settled(|| callers(&ctx, &public));
     assert_eq!(reply.data["skipped_denied"], 1, "{reply:?}");
 }
