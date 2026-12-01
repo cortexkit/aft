@@ -233,6 +233,27 @@ fn changed_diagnostics() -> Value {
     ])
 }
 
+fn patch_importer_diagnostics(
+    enabled: bool,
+    uri: &Value,
+    dependency_deleted: bool,
+) -> Option<Value> {
+    (enabled && uri.as_str().is_some_and(|uri| uri.ends_with("/a.ts"))).then(|| {
+        if dependency_deleted {
+            json!([{
+                "range": {
+                    "start": {"line": 0, "character": 22},
+                    "end": {"line": 0, "character": 27}
+                },
+                "severity": 1,
+                "message": "Cannot find module './b'."
+            }])
+        } else {
+            json!([])
+        }
+    })
+}
+
 fn write_flycheck_progress(writer: &mut impl Write, kind: &str) -> io::Result<()> {
     let mut value = json!({ "kind": kind });
     if kind == "begin" {
@@ -604,6 +625,8 @@ pub(crate) fn main() -> io::Result<()> {
     // finishes and its final status is sent; `None` when no reload runs.
     let mut reload_finishes_at: Option<std::time::Instant> = None;
     let mut should_register_watched_files = false;
+    let patch_import_delete = std::env::var_os("AFT_FAKE_LSP_PATCH_IMPORT_DELETE").is_some();
+    let mut patch_dependency_deleted = false;
     // The workspace root from `initialize`, for modes that read project files.
     let mut workspace_root: Option<std::path::PathBuf> = None;
     // Whether the last cargo_lock-mode workspace load saw a stale lockfile.
@@ -1742,6 +1765,15 @@ pub(crate) fn main() -> io::Result<()> {
                     }
                 }
                 "workspace/didChangeWatchedFiles" => {
+                    if patch_import_delete {
+                        patch_dependency_deleted |= params
+                            .as_ref()
+                            .and_then(|params| params["changes"].as_array())
+                            .is_some_and(|changes| changes.iter().any(|change| {
+                                change["type"] == 3
+                                    && change["uri"].as_str().is_some_and(|uri| uri.ends_with("/b.ts"))
+                            }));
+                    }
                     if dynamic_pull && diagnostic_registered {
                         if std::env::var_os("AFT_FAKE_LSP_UNREGISTER_DIAGNOSTICS").is_some() {
                             write_request(&mut writer, 22_002, "client/unregisterCapability", json!({"unregisterations":[{"id":"fake-python-diagnostics","method":"textDocument/diagnostic"}]}))?;
@@ -1866,7 +1898,9 @@ pub(crate) fn main() -> io::Result<()> {
                         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                     }
                     if push_diagnostics_enabled() {
-                        let mut diagnostics = opened_diagnostics();
+                        let mut diagnostics = patch_importer_diagnostics(
+                            patch_import_delete, &uri, patch_dependency_deleted,
+                        ).unwrap_or_else(opened_diagnostics);
                         if held_check.is_none()
                             && uri.as_str().is_some_and(|uri| check_errors.contains(uri))
                         {
@@ -2003,7 +2037,9 @@ pub(crate) fn main() -> io::Result<()> {
                         version.clone(),
                     )?;
                     if push_diagnostics_enabled() {
-                        let mut diagnostics = changed_diagnostics();
+                        let mut diagnostics = patch_importer_diagnostics(
+                            patch_import_delete, &uri, patch_dependency_deleted,
+                        ).unwrap_or_else(changed_diagnostics);
                         if uri.as_str().is_some_and(|uri| check_errors.contains(uri)) {
                             diagnostics
                                 .as_array_mut()

@@ -102,3 +102,62 @@ fn lsp_patch_diagnostics_preserve_notifications_for_a_deleted_file() {
     assert_eq!(ordinary, (1, vec![3]));
     assert_eq!(deleted_path_notifications(true), ordinary);
 }
+
+#[test]
+fn lsp_patch_diagnostics_see_deleted_import_before_collecting_the_importer() {
+    let (_temp, root, files) = typescript_workspace_with_files(&["a.ts", "b.ts"]);
+    let importer = &files[0];
+    let dependency = &files[1];
+    let before = "import { value } from './b';\nexport const answer = value;\n";
+    fs::write(importer, before).unwrap();
+
+    let ctx = AppContext::new(
+        Box::new(TreeSitterProvider::new()),
+        crate::context_storage::isolate(Config {
+            project_root: Some(root),
+            format_on_edit: false,
+            ..Config::default()
+        }),
+    )
+    .with_test_checkpoint_store();
+    {
+        let mut lsp = ctx.lsp();
+        lsp.override_binary(ServerKind::TypeScript(None), fake_server_path());
+        lsp.set_extra_env(
+            "AFT_FAKE_LSP_WATCHED_GLOBS",
+            r#"[{"globPattern":"**/*.ts"}]"#,
+        );
+        lsp.set_extra_env("AFT_FAKE_LSP_PATCH_IMPORT_DELETE", "1");
+    }
+    let before = ctx.lsp_notify_and_collect_diagnostics(importer, before, Duration::from_secs(10));
+    assert!(
+        before.complete() && before.diagnostics.is_empty(),
+        "{before:?}"
+    );
+
+    let request = RawRequest {
+        id: "delete-import-and-edit-importer".into(),
+        command: "apply_patch".into(),
+        params: serde_json::json!({
+            "diagnostics": true,
+            "wait_ms": 10_000,
+            "patch_text": format!("*** Begin Patch\n*** Delete File: {}\n*** Update File: {}\n@@\n-export const answer = value;\n+export const answer = value + 1;\n*** End Patch", dependency.display(), importer.display()),
+        }),
+        lsp_hints: None,
+        session_id: None,
+    };
+    let response = aft::commands::apply_patch::handle_apply_patch(&request, &ctx);
+    assert!(response.success, "{:#}", response.data);
+    assert_eq!(response.data["lsp_complete"], true, "{:#}", response.data);
+    let diagnostics = response.data["lsp_diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic["message"] == "Cannot find module './b'."
+                && diagnostic["file"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("a.ts"))
+        }),
+        "the server did not see the delete before the importer edit: {:#}",
+        response.data
+    );
+}
