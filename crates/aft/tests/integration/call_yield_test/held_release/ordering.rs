@@ -351,7 +351,9 @@ fn held_release_under_another_carrier_is_unknown_call() {
 #[test]
 fn confirmed_scope_end_inside_the_release_window_keeps_one_entry() {
     run_claimed_release_test("held-release-scope-end", |input| async move {
-        let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
+        let (mut daemon, _) =
+            open_fake_daemon_session_with_ops(input, &[subc_protocol::scope::SCOPE_DESCRIBE_OP])
+                .await;
         let root = daemon.root1.clone();
         write_config(&root);
         let stream = &mut daemon.stream;
@@ -402,9 +404,17 @@ fn confirmed_scope_end_inside_the_release_window_keeps_one_entry() {
                 0,
                 0,
                 describe.header.corr,
-                json!({"op":"scope.describe","status":"ended","scope_epoch":1,"owner_synced":true,"owner_configured":true,"daemon_incarnation":"daemon-a"})
-                    .to_string()
-                    .into_bytes(),
+                serde_json::to_vec(
+                    &subc_protocol::session::ModuleControlResponseToModule::ScopeDescribe {
+                        status: subc_protocol::scope::ScopeStatus::Ended,
+                        scope_epoch: Some(1),
+                        daemon_incarnation: "daemon-a".into(),
+                        owner_synced: true,
+                        owner_configured: true,
+                        scope: None,
+                    },
+                )
+                .unwrap(),
             )
             .unwrap(),
         )
