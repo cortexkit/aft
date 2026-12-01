@@ -29,6 +29,13 @@ pub struct GapRecovery {
     pending: BTreeMap<u64, Pending>,
 }
 
+#[cfg(unix)]
+impl GapRecovery {
+    pub(crate) fn observed_execution(&self) -> bool {
+        self.pending.values().any(Pending::indicates_execution)
+    }
+}
+
 // The original terminal starts recovery; three attaches without cursor progress
 // are enough to establish missing output without discarding a transient gap.
 const MAX_GAP_REATTACHES: u8 = 3;
@@ -84,6 +91,8 @@ pub trait OutputSink {
     /// Display-only pre-acceptance status, with no durable cursor or timer effect.
     fn admission_progress(&mut self, _progress: &types::Progress) {}
     fn accepted(&mut self, accepted: &Accepted) -> io::Result<()>;
+    /// A start or nonempty output was seen, even if a gap delays its delivery.
+    fn observed_execution(&mut self) {}
     fn started(&mut self, started: &Started) -> io::Result<()> {
         self.unknown_output(started.seq, &[])
     }
@@ -160,6 +169,14 @@ enum Pending {
 }
 
 impl Pending {
+    fn indicates_execution(&self) -> bool {
+        match self {
+            Self::Started(_) => true,
+            Self::Output(output) => !output.bytes.0.is_empty(),
+            _ => false,
+        }
+    }
+
     fn buffer_bytes(&self) -> usize {
         // Charge map/enum overhead too, so zero-byte records cannot bypass the
         // budget. Metadata is charged conservatively without building JSON.
@@ -518,7 +535,11 @@ impl StreamConsumer {
         record: Pending,
         sink: &mut S,
     ) -> Result<(), Error> {
-        if seq < self.next_seq()? {
+        let next = self.next_seq()?;
+        if record.indicates_execution() {
+            sink.observed_execution();
+        }
+        if seq < next {
             return Ok(());
         }
         let restore = match (self.pending.get(&seq), &record) {

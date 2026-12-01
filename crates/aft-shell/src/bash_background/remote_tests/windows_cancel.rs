@@ -20,17 +20,33 @@ fn refused() -> TerminalRecord {
     .with_ran(Ran::None)
 }
 
+async fn windows_cancel_daemon(script: Script) -> crate::exec_remote::wire_fixture::Daemon {
+    crate::exec_remote::wire_fixture::daemon_with_capabilities(
+        script,
+        &["exec-remote/v1", "exec-remote-windows/v1"],
+        1,
+    )
+    .await
+}
+
+fn start_windows(registry: &BgTaskRegistry, dir: &Path, connection: PathBuf) -> String {
+    let mut launch = launch(connection);
+    launch.explicit_runon = true;
+    launch.requested_platform = Some(Platform::Windows);
+    start_with_launch(
+        registry,
+        dir,
+        launch,
+        crate::bash_background::HardKill::After(Duration::from_secs(30)),
+    )
+}
+
 async fn assert_unacknowledged_platform_cancel(
     record: Option<fn() -> TerminalRecord>,
     expected: BgTaskStatus,
     restored: bool,
 ) {
-    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
-        Script::WindowsCancelTerminal(record),
-        &["exec-remote/v1", "exec-remote-windows/v1"],
-        1,
-    )
-    .await;
+    let daemon = windows_cancel_daemon(Script::WindowsCancelTerminal(record)).await;
     let dir = tempfile::tempdir().unwrap();
     let registry = registry();
     let task_id = if restored {
@@ -46,18 +62,27 @@ async fn assert_unacknowledged_platform_cancel(
         registry.replay_session(dir.path(), "session").unwrap();
         task_id
     } else {
-        let mut launch = launch(daemon.connection.clone());
-        launch.explicit_runon = true;
-        launch.requested_platform = Some(Platform::Windows);
-        start_with_launch(
-            &registry,
-            dir.path(),
-            launch,
-            crate::bash_background::HardKill::After(Duration::from_secs(30)),
-        )
+        start_windows(&registry, dir.path(), daemon.connection.clone())
     };
 
-    let done = terminal(&registry, &task_id).await;
+    let done = if record.is_none() {
+        wait_for("cancel receipt must lead to an attach", || {
+            daemon
+                .log()
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, body)| body["method"] == "exec.attach")
+                .then_some(())
+        })
+        .await;
+        // Allow scheduling slack beyond the five-second proof window.
+        tokio::time::timeout(Duration::from_secs(7), terminal(&registry, &task_id))
+            .await
+            .expect("a cancel receipt with stalled streams must not extend the proof deadline")
+    } else {
+        terminal(&registry, &task_id).await
+    };
     assert_eq!(done.info.status, expected, "{done:?}");
     assert_eq!(done.exit_code, None, "{done:?}");
     if expected == BgTaskStatus::FateUnknown {
@@ -115,4 +140,123 @@ async fn runon_windows_cancel_without_no_start_proof_stays_unknown() {
 #[tokio::test]
 async fn runon_windows_cancel_without_terminal_stays_unknown() {
     assert_unacknowledged_platform_cancel(None, BgTaskStatus::FateUnknown, false).await;
+}
+
+#[tokio::test]
+async fn runon_windows_original_proof_does_not_wait_for_cancel_reply() {
+    let daemon = windows_cancel_daemon(Script::WindowsCancelOriginal { start_seq: None }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry();
+    let task_id = start_windows(&registry, dir.path(), daemon.connection.clone());
+    let done = tokio::time::timeout(Duration::from_secs(3), terminal(&registry, &task_id))
+        .await
+        .expect("the original stream supplies proof while the cancel reply is held open");
+    assert_eq!(done.info.status, BgTaskStatus::Killed, "{done:?}");
+    assert!(done.output_preview.contains(NEVER_STARTED), "{done:?}");
+}
+
+#[tokio::test]
+async fn runon_windows_start_evidence_keeps_contradictory_terminal_unknown() {
+    for seq in [0, 1] {
+        let daemon = windows_cancel_daemon(Script::WindowsCancelOriginal {
+            start_seq: Some(seq),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = registry();
+        let task_id = start_windows(&registry, dir.path(), daemon.connection.clone());
+        let done = terminal(&registry, &task_id).await;
+        assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
+        assert!(done.output_preview.contains(UNKNOWN), "{done:?}");
+        assert!(!done.output_preview.contains(NEVER_STARTED), "{done:?}");
+    }
+}
+
+async fn assert_owner_pause_settles_with_proof(
+    record: fn() -> TerminalRecord,
+    scope_stops_first: bool,
+) {
+    let daemon = windows_cancel_daemon(Script::WindowsCancelGatedAttach(record)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let original = registry();
+    let scope = owner_scope("windows-no-start");
+    let task_id = crate::bash_background::registry::with_scope_spawn(Some(scope.clone()), || {
+        start_windows(&original, dir.path(), daemon.connection.clone())
+    });
+    daemon.wait_for_requests("exec.attach", 1).await;
+    let members = original.begin_scope_pause(&scope).unwrap();
+    assert!(members.contains(&task_id));
+    let paths = original.task(&task_id).unwrap().paths.clone();
+    let marker = owed_cancel_marker(&paths).unwrap();
+    assert!(marker.exists());
+
+    let stopped = scope_stops_first.then(|| original.pause_scope(&scope, true, &members).unwrap());
+    if scope_stops_first {
+        assert_paused(&original, &task_id);
+    }
+    let before_proof = read_task(&paths.json).unwrap().remote.unwrap();
+    assert!(before_proof.cancel_pending);
+    assert!(before_proof.owner_pause_cancel.is_none());
+    assert!(
+        before_proof.terminal.is_none(),
+        "the cancel receipt is not proof"
+    );
+    daemon.completion_gate().notify_one();
+
+    let receipt = tokio::task::spawn_blocking({
+        let original = original.clone();
+        let task_id = task_id.clone();
+        move || {
+            original.wait_owner_pause_cancel(
+                &task_id,
+                "session",
+                Instant::now() + Duration::from_secs(3),
+            )
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt.cancel, "sent");
+    assert_eq!(receipt.job_id.as_deref(), Some(id().to_string().as_str()));
+    remote_worker_exited(&task_id).await;
+    let stopped = stopped.unwrap_or_else(|| original.pause_scope(&scope, true, &members).unwrap());
+    assert_eq!(stopped.killed.len(), 1);
+    assert_eq!(stopped.killed[0].task_id, task_id);
+    assert_paused(&original, &task_id);
+
+    let saved = read_task(&paths.json).unwrap();
+    let remote = saved.remote.unwrap();
+    assert_eq!(remote.terminal, Some(record()));
+    assert_eq!(remote.owner_pause_cancel.as_deref(), Some("sent"));
+    assert!(!remote.cancel_pending);
+    assert!(!marker.exists());
+    let completions = original.drain_completions_for_session(Some("session"));
+    assert_eq!(completions.len(), 1, "{completions:?}");
+    assert_eq!(completions[0].task_id, task_id);
+    let notices = original.take_cancelled_call_notices("session");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains(&task_id));
+    assert!(original.take_cancelled_call_notices("session").is_empty());
+    original.detach();
+
+    let replayed = registry();
+    replayed.replay_session(dir.path(), "session").unwrap();
+    assert_paused(&replayed, &task_id);
+    let done = terminal(&replayed, &task_id).await;
+    assert!(done.output_preview.contains(NEVER_STARTED), "{done:?}");
+    let completions = replayed.drain_completions_for_session(Some("session"));
+    assert_eq!(completions.len(), 1, "{completions:?}");
+    assert_eq!(completions[0].task_id, task_id);
+    assert!(replayed.take_cancelled_call_notices("session").is_empty());
+    assert_eq!(exec_cancels(&daemon).len(), 1);
+}
+
+#[tokio::test]
+async fn runon_windows_owner_pause_stops_locally_before_proof() {
+    assert_owner_pause_settles_with_proof(cancelled, true).await;
+}
+
+#[tokio::test]
+async fn runon_windows_refusal_proof_settles_owner_pause_before_stop_pass() {
+    assert_owner_pause_settles_with_proof(refused, false).await;
 }
