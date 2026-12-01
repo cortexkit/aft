@@ -1,0 +1,392 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::config::Config;
+use crate::context::AppContext;
+use crate::path_identity::canonicalize_normalized;
+use crate::protocol::{RawRequest, Response};
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    main: PathBuf,
+    side: PathBuf,
+    storage: PathBuf,
+}
+
+const SOURCE: &str = "src/main.rs";
+const TARGET: &str = "src/util.rs";
+
+impl Fixture {
+    fn new() -> Self {
+        Self::in_dir(tempfile::tempdir().unwrap())
+    }
+
+    fn in_dir(dir: tempfile::TempDir) -> Self {
+        let base = canonicalize_normalized(dir.path());
+        let main = base.join("main");
+        let side = base.join("side");
+        init_repo(&main, "main_caller");
+        git(
+            &main,
+            &["worktree", "add", "--quiet", "--detach", "../side"],
+        );
+        write_caller(&side, "side_caller");
+        Self {
+            _dir: dir,
+            main,
+            side,
+            storage: base.join("store"),
+        }
+    }
+
+    fn context(&self) -> AppContext {
+        let config = Config {
+            project_root: Some(self.main.clone()),
+            storage_dir: Some(self.storage.clone()),
+            ..Config::default()
+        };
+        let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+        ctx.set_canonical_cache_root(self.main.clone());
+        ctx
+    }
+
+    fn live_side(&self) -> Option<Arc<crate::data_layer::runtime::DataCheckout>> {
+        aft_engine::data_layer::bound_checkouts::bound_checkout_roots()
+            .into_iter()
+            .find_map(|(root, checkout)| (root == self.side).then_some(checkout))
+    }
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let output = crate::git_probe::command()
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=AFT Tests",
+            "-c",
+            "user.email=aft-tests@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+}
+
+fn init_repo(root: &Path, caller: &str) {
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    std::fs::write(
+        root.join(TARGET),
+        "pub fn callee(value: u32) -> u32 { let copied = value; copied }\n",
+    )
+    .unwrap();
+    write_caller(root, caller);
+    git(root, &["init", "--quiet"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "--quiet", "-m", caller]);
+}
+
+fn write_caller(root: &Path, caller: &str) {
+    std::fs::write(
+        root.join(SOURCE),
+        format!("mod util;\nfn main() {{ {caller}(); }}\nfn {caller}() {{ util::callee(1); }}\n"),
+    )
+    .unwrap();
+}
+
+fn request(op: &str, params: Value) -> RawRequest {
+    RawRequest {
+        id: "side-copy-callgraph".into(),
+        command: op.into(),
+        session_id: Some("side-copy-session".into()),
+        lsp_hints: None,
+        params,
+    }
+}
+
+fn callers(ctx: &AppContext, path: &Path) -> Response {
+    super::callers::handle_callers(
+        &request("callers", json!({"file":path,"symbol":"callee"})),
+        ctx,
+    )
+}
+
+fn settled(ask: impl Fn() -> Response) -> Response {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let response = ask();
+        if response.data["code"] != "callgraph_building" {
+            return response;
+        }
+        assert!(Instant::now() < deadline, "{response:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn assert_caller(response: &Response, name: &str) {
+    assert!(response.success, "{response:?}");
+    assert_eq!(response.data["total_callers"], 1, "{response:?}");
+    assert!(response.data.to_string().contains(name), "{response:?}");
+}
+
+fn assert_outside(response: &Response, path: &Path, project_root: &Path) {
+    assert!(!response.success, "{response:?}");
+    assert_eq!(
+        response.data["code"], "path_outside_project_root",
+        "{response:?}"
+    );
+    assert_eq!(
+        response.data["message"],
+        format!("Callgraph target is not indexed: path is outside project_root. Got: {} (project_root: {}); use grep or aft_search with pattern to find references", path.display(), project_root.display())
+    );
+}
+
+#[test]
+fn side_copies_same_family_answers_and_unrelated_keeps_refusal() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let unrelated = f.side.with_file_name("unrelated");
+    init_repo(&unrelated, "unrelated_caller");
+    let outside_file = unrelated.join(TARGET);
+    assert_outside(&callers(&ctx, &outside_file), &outside_file, &f.main);
+
+    // Warm the family from the main checkout before timing a small side-copy difference.
+    assert_caller(
+        &settled(|| callers(&ctx, &f.main.join(TARGET))),
+        "main_caller",
+    );
+    let target = f.side.join(TARGET);
+    let started = Instant::now();
+    let first = callers(&ctx, &target);
+    eprintln!(
+        "side-copy first call: {:?} (success: {})",
+        started.elapsed(),
+        first.success
+    );
+    let answer = if first.data["code"] == "callgraph_building" {
+        settled(|| callers(&ctx, &target))
+    } else {
+        first
+    };
+    eprintln!("side-copy first answer: {:?}", started.elapsed());
+    assert_caller(&answer, "side_caller");
+    assert!(
+        !answer.data.to_string().contains("main_caller"),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn side_copies_rescan_sees_edit_on_next_call() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let target = f.side.join(TARGET);
+    assert_caller(&settled(|| callers(&ctx, &target)), "side_caller");
+    write_caller(&f.side, "different_caller_after_edit");
+    assert_caller(&callers(&ctx, &target), "different_caller_after_edit");
+}
+
+#[test]
+fn side_copies_session_root_is_unchanged() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let absolute = settled(|| callers(&ctx, &f.main.join(TARGET)));
+    assert_caller(&absolute, "main_caller");
+    let relative = callers(&ctx, Path::new(TARGET));
+    assert_eq!(relative.data, absolute.data);
+    assert!(f.live_side().is_none());
+}
+
+#[test]
+fn side_copies_exact_file_approval_does_not_authorize_checkout_root() {
+    use crate::access_policy::{
+        ask_route_guard, plugin, AccessGrant, AccessOperation, AskRoute, GrantKind,
+    };
+
+    let f = Fixture::in_dir(tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap());
+    let ctx = f.context();
+    let target = f.side.join(TARGET);
+    let owner = Arc::new(());
+    let _route = ask_route_guard(Some(AskRoute::Plugin {
+        scope: plugin::Scope::new(&owner, "side-copy-session"),
+        once: vec![AccessGrant {
+            path: target.clone(),
+            kind: GrantKind::File,
+            operation: AccessOperation::Read,
+        }],
+    }));
+
+    let refused = callers(&ctx, &target);
+    assert!(!refused.success, "{refused:?}");
+    assert_eq!(refused.data["code"], "permission_required", "{refused:?}");
+    assert_eq!(refused.data["asks"][0]["kind"], "external_directory");
+    assert_eq!(
+        refused.data["asks"][0]["patterns"],
+        json!([f.side.join("*")])
+    );
+    assert!(f.live_side().is_none());
+}
+
+#[test]
+fn side_copies_held_cold_build_returns_building_then_answers() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let target = f.side.join(TARGET);
+    for i in 0..128 {
+        std::fs::write(
+            f.side.join(format!("src/new_{i}.rs")),
+            format!("pub fn new_{i}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let hold =
+        aft_engine::test_bridge::display_data::data_layer::checkout::hold_call_graph_for_test(
+            &f.side,
+        );
+    let first = callers(&ctx, &target);
+    assert!(!first.success, "{first:?}");
+    assert_eq!(first.data["code"], "callgraph_building", "{first:?}");
+    drop(hold);
+    assert_caller(&settled(|| callers(&ctx, &target)), "side_caller");
+}
+
+#[test]
+fn side_copies_no_indexing_between_calls_and_idle_releases_handle() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let target = f.side.join(TARGET);
+    assert!(f.live_side().is_none());
+    assert_caller(&settled(|| callers(&ctx, &target)), "side_caller");
+    let handle = f.live_side().expect("context holds the side copy");
+
+    // Report the edit through write_intent. The checkout must not record a pending change.
+    let file = f.side.join(SOURCE);
+    let intent = crate::write_intent::record_paths([file.as_path()]);
+    write_caller(&f.side, "caller_after_intent");
+    drop(intent);
+    assert_eq!(handle.checkout().changed_paths(), 0);
+    assert_caller(&callers(&ctx, &target), "caller_after_intent");
+
+    let weak = Arc::downgrade(&handle);
+    drop(handle);
+    assert!(ctx.try_evict_idle_artifacts());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while weak.upgrade().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "idle teardown retained the side-copy handle"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(f.live_side().is_none());
+}
+
+fn trace_to_symbol(ctx: &AppContext, from: &Path, to: &Path) -> Response {
+    let params = json!({"file":from,"symbol":"side_caller","toFile":to,"toSymbol":"callee"});
+    super::trace_to_symbol::handle_trace_to_symbol(&request("trace_to_symbol", params), ctx)
+}
+
+#[test]
+fn side_copies_trace_relative_target_is_resolved_in_source_checkout() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    // A name that exists only in the side copy makes session-relative resolution fail.
+    std::fs::rename(f.side.join(TARGET), f.side.join("src/side_util.rs")).unwrap();
+    std::fs::write(
+        f.side.join(SOURCE),
+        "mod side_util;\nfn main() { side_caller(); }\nfn side_caller() { side_util::callee(1); }\n",
+    )
+    .unwrap();
+    let answer =
+        settled(|| trace_to_symbol(&ctx, &f.side.join(SOURCE), Path::new("src/side_util.rs")));
+    assert!(answer.success, "{answer:?}");
+    let text = answer.data.to_string();
+    assert!(
+        text.contains("side_util.rs") && text.contains("callee"),
+        "{text}"
+    );
+}
+
+#[test]
+fn side_copies_trace_refuses_cross_checkout_pairs() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    for (from, to) in [(&f.side, &f.main), (&f.main, &f.side)] {
+        let target = to.join(TARGET);
+        let refused = trace_to_symbol(&ctx, &from.join(SOURCE), &target);
+        assert_outside(&refused, &target, &f.main);
+    }
+    assert!(f.live_side().is_none());
+}
+
+#[test]
+fn side_copies_other_navigation_ops_read_the_side_graph() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let source = f.side.join(SOURCE);
+    let target = f.side.join(TARGET);
+    let queries = [
+        (
+            "call_tree",
+            super::call_tree::handle_call_tree as fn(&RawRequest, &AppContext) -> Response,
+            json!({"file":source,"symbol":"side_caller"}),
+            "callee",
+        ),
+        (
+            "impact",
+            super::impact::handle_impact,
+            json!({"file":target,"symbol":"callee"}),
+            "side_caller",
+        ),
+        (
+            "trace_to",
+            super::trace_to::handle_trace_to,
+            json!({"file":target,"symbol":"callee"}),
+            "side_caller",
+        ),
+        (
+            "trace_data",
+            super::trace_data::handle_trace_data,
+            json!({"file":target,"symbol":"callee","expression":"value"}),
+            "copied",
+        ),
+    ];
+    for (op, handle, params, expected) in queries {
+        let response = settled(|| handle(&request(op, params.clone()), &ctx));
+        assert!(response.success, "{op}: {response:?}");
+        assert!(
+            response.data.to_string().contains(expected),
+            "{op}: {response:?}"
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn side_copies_stalled_family_probe_refuses_within_budget_then_retries() {
+    use crate::bounded_io::{stall_running_helper, with_budget, Budget};
+
+    let f = Fixture::new();
+    let ctx = f.context();
+    let target = f.side.join(TARGET);
+    let marker = f.side.join(".git");
+    let stall = stall_running_helper(&marker);
+    let started = Instant::now();
+    let budget = Budget::after(Duration::from_secs(10))
+        .with_path_access_budget(&marker, Duration::from_secs(1));
+    let refused = with_budget(Some(budget), || callers(&ctx, &target));
+    assert_outside(&refused, &target, &f.main);
+    stall
+        .reached
+        .try_recv()
+        .expect("family probe entered the stalled lane");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(f.live_side().is_none());
+    drop(stall);
+    assert_caller(&settled(|| callers(&ctx, &target)), "side_caller");
+}
