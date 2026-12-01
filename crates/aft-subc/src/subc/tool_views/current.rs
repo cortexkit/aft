@@ -18,6 +18,19 @@ pub(super) fn append(entry: &mut Shipped) {
     entry.history.push(manifest);
 }
 
+pub(super) fn append_file_page(entry: &mut Shipped) {
+    let page = match entry.tool.name.as_str() {
+        "edit" => include_str!("edit.page.ui"),
+        "write" => include_str!("write.page.ui"),
+        "apply_patch" => include_str!("patch.page.ui"),
+        _ => return,
+    };
+    let mut manifest = entry.history.last().expect("shipped file view").clone();
+    manifest.template["page"]["source"] = json!(page);
+    manifest.template_revision += 1;
+    entry.history.push(manifest);
+}
+
 pub(super) fn append_bash_row(entry: &mut Shipped) {
     let mut manifest = entry.history.last().expect("redeclared bash view").clone();
     manifest.template["row"]["source"] = json!(with_bash_title(include_str!("bash.row.ui")));
