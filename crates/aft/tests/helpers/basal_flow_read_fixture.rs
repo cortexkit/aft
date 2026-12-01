@@ -121,6 +121,8 @@ async fn read_flows(fixture: &Path) {
         protocol_ver: subc_protocol::PROTOCOL_VERSION,
         control_ops: None,
         launch_nonce: None,
+        module_capabilities: None,
+        resume_token: None,
     };
     let flags = Flags::new(false, Priority::Interactive, false);
     let hello = Frame::build(

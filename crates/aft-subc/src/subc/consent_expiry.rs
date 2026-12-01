@@ -531,7 +531,8 @@ pub(super) async fn withdraw_on_own_route(
         route: Some((route, route_identity)),
         runtime: tokio::runtime::Handle::current(),
     };
-    match consumer.request(&route, body, options()).await {
+    let reply = consumer.request(&route, body, options()).await;
+    match reply.map_err(aft_base::protocol::preserve_module_call_error) {
         Ok(bytes) => super::decode_result(&bytes),
         Err(CallError::Module(body)) => Err(ConsentError::Refused {
             code: body.code,

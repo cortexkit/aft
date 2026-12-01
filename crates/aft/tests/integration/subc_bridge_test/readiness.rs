@@ -147,6 +147,7 @@ pub(super) async fn open_fake_daemon_session_with_features(
                     .collect(),
                 storage: None,
                 machine_id: None,
+                resume_token: None,
             })
             .expect("hello ack body"),
         )
@@ -207,4 +208,15 @@ pub(super) async fn ack_catalog_update(stream: &mut TcpStream, corr: u64) {
         .expect("catalog.update reply frame"),
     )
     .await;
+}
+pub(super) fn empty_hello_ack() -> Vec<u8> {
+    serde_json::to_vec(&ModuleHelloAckBody {
+        negotiated_ver: PROTOCOL_VERSION,
+        subc_ops: Vec::new(),
+        subc_capabilities: Vec::new(),
+        storage: None,
+        machine_id: None,
+        resume_token: None,
+    })
+    .expect("hello ack body")
 }

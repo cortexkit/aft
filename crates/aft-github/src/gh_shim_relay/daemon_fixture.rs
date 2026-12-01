@@ -164,6 +164,7 @@ pub(super) async fn fake_daemon(script: DaemonScript) -> FakeDaemon {
                                     subc_capabilities: Vec::new(),
                                     storage: None,
                                     machine_id: None,
+                                    resume_token: None,
                                 })
                                 .unwrap(),
                             )
