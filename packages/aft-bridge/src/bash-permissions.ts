@@ -9,6 +9,12 @@ export interface BashPermissionAsk {
   grant_id?: string;
   operation?: string;
   reason?: string;
+  /**
+   * Set on the scanner's fail-closed ask for a command it could not parse.
+   * Its `*` pattern stands for commands nobody has read, so hosts that can
+   * must ask the person even when an allow rule matches.
+   */
+  unreadable?: boolean;
 }
 
 export const BASH_PERMISSION_NOT_SETTLED =
@@ -32,7 +38,7 @@ export function groupBashPermissionAsks(asks: readonly BashPermissionAsk[]): Bas
   const grouped: BashPermissionAsk[] = [];
   let bash: BashPermissionAsk | undefined;
   for (const ask of asks) {
-    if (ask.kind !== "bash" || ask.reason) {
+    if (ask.kind !== "bash" || ask.reason || ask.unreadable) {
       grouped.push(ask);
       continue;
     }
