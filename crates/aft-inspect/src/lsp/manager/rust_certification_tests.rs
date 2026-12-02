@@ -502,6 +502,30 @@ fn scoped_sweep_reports_still_checking_when_certification_outlasts_its_deadline(
     assert!(fixture.wait_until_saved());
 }
 
+#[test]
+fn pending_certification_reports_finished_check_inputs_verifying_reason() {
+    let (fixture, _release) = pending_certification_with_open_file();
+    let reason = fixture
+        .owner
+        .lock()
+        .rust_check_running_reason(&fixture.key);
+    assert_eq!(
+        reason,
+        crate::inspect::diagnostics_category::RUST_CHECK_CERTIFICATION_PENDING_REASON,
+        "a check waiting for certification must name the verifying-inputs reason"
+    );
+    assert_eq!(
+        reason,
+        crate::lsp::completed_rust_check::certifier::pending_reason(),
+        "the running reason for a pending certification is the pending reason"
+    );
+    assert_ne!(
+        reason,
+        crate::inspect::diagnostics_category::RUST_CHECK_RUNNING_REASON,
+        "the pending-certification reason must differ from the still-running reason"
+    );
+}
+
 /// Wait until `cache` (still owned by the manager) has no certification work
 /// queued or running.
 fn wait_until_worker_idle(fixture: &Fixture) {

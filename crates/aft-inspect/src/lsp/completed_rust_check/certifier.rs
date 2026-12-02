@@ -19,11 +19,10 @@ pub(crate) const CERTIFY_BUDGET: Duration = Duration::from_secs(30);
 pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
 
 /// Why a server's Rust diagnostics are not current while its ended check is
-/// being certified. Cargo has finished; its inputs are still being verified.
-/// No reason text describes that state yet, so this returns the generic
-/// still-running reason, which the scoped sweep reports as still checking.
+/// being certified. Cargo finished; the check's inputs are still being
+/// verified against the files the compiler read.
 pub(crate) fn pending_reason() -> &'static str {
-    crate::inspect::diagnostics_category::RUST_CHECK_RUNNING_REASON
+    crate::inspect::diagnostics_category::RUST_CHECK_CERTIFICATION_PENDING_REASON
 }
 
 /// The fingerprint a check's certification compares against: taken at BEGIN,

@@ -28,6 +28,14 @@ use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
 #[doc(hidden)]
 pub const RUST_CHECK_RUNNING_REASON: &str = "rust-analyzer: cargo check still running; retry";
 
+/// Why a server's Rust diagnostics are not current while its ended check is
+/// being certified. Cargo finished; the check's inputs are still being
+/// verified against the files the compiler read. Agents see this text, so
+/// changing it needs product approval.
+#[doc(hidden)]
+pub const RUST_CHECK_CERTIFICATION_PENDING_REASON: &str =
+    "rust-analyzer: cargo check finished; its inputs are still being verified; retry";
+
 /// Why diagnostics are unknown after inspect's own `cargo check` finished in
 /// this request but the follow-up check that the Rust inputs did not change
 /// meanwhile ran out of time. The next request reuses the saved result.
