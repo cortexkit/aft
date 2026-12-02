@@ -894,7 +894,6 @@ pub(crate) struct PostEditDiagnosticsWait {
     expected_versions: Vec<(ServerKey, i32)>,
     pre_snapshot: HashMap<ServerKey, PreEditSnapshot>,
     pub(super) reused_content: HashMap<ServerKey, [u8; 32]>,
-    responses_at_start: HashMap<ServerKey, u64>,
     event_rx: EventReceiver,
     ingress_rx: Receiver<()>,
     wake_rx: Receiver<()>,
@@ -4289,14 +4288,6 @@ impl LspManager {
             expected_versions: expected_versions.to_vec(),
             pre_snapshot: pre_snapshot.clone(),
             reused_content: HashMap::new(),
-            responses_at_start: expected_versions
-                .iter()
-                .filter_map(|(key, _)| {
-                    self.clients
-                        .get(key)
-                        .map(|client| (key.clone(), client.received_message_count()))
-                })
-                .collect(),
             event_rx: self.event_rx.clone(),
             ingress_rx: self.ingress_rx.clone(),
             wake_rx,
@@ -4393,34 +4384,8 @@ impl LspManager {
                         && entry.diagnostics == *diagnostics
                 })
         });
-        for (key, _) in &wait.expected_versions {
-            if wait.fresh.contains_key(key) || wait.exited.contains(key) {
-                continue;
-            }
-            // A provisional or unversioned report still proves the server
-            // answered. Do not quarantine it merely for lacking authority.
-            let answered = self
-                .diagnostics
-                .entries_for_file(&wait.lookup_path)
-                .into_iter()
-                .any(|(stored_key, entry)| {
-                    stored_key == key
-                        && entry.epoch
-                            > wait
-                                .pre_snapshot
-                                .get(key)
-                                .copied()
-                                .unwrap_or_default()
-                                .epoch
-                });
-            if !answered {
-                if let (Some(client), Some(observed)) =
-                    (self.clients.get(key), wait.responses_at_start.get(key))
-                {
-                    client.mark_unresponsive_if_silent(*observed);
-                }
-            }
-        }
+        // A notification requires no reply. Missing diagnostics leave a gap,
+        // but only transport or request failures can establish unresponsiveness.
         let unresponsive_servers = wait
             .expected_versions
             .iter()

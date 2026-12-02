@@ -19469,7 +19469,7 @@ mod tests {
     }
 
     #[test]
-    fn frozen_lsp_diagnostics_timeout_stops_consulting_silent_server() {
+    fn frozen_lsp_diagnostics_timeout_keeps_syncing_text_to_silent_server() {
         use crate::lsp::client::LspEvent;
         use crate::lsp::registry::ServerKind;
 
@@ -19507,26 +19507,21 @@ mod tests {
             Duration::from_millis(100),
         );
         let key = ctx.lsp().active_server_keys().pop().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut marked = false;
-        while Instant::now() < deadline {
-            if ctx.lsp().producer_failure(&key) == Some("server not responding") {
-                marked = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // The caller's timeout is not a collector join. Quarantine can become
-        // visible before the collector releases admission for the next edit.
+        // The caller's timeout is not a collector join.
         let deadline = Instant::now() + Duration::from_secs(15);
         while ctx.lsp_post_edit_worker_running_for_test() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         let collector_idle = !ctx.lsp_post_edit_worker_running_for_test();
-        let skipped = ctx.lsp_notify_and_collect_diagnostics(
+        assert_ne!(
+            ctx.lsp().producer_failure(&key),
+            Some("server not responding")
+        );
+        std::fs::write(&file, "// another edit\n").unwrap();
+        let still_waiting = ctx.lsp_notify_and_collect_diagnostics(
             &file,
             "// another edit\n",
-            Duration::from_secs(2),
+            Duration::from_millis(100),
         );
         let count = ctx.lsp().server_count();
         std::fs::write(&release, "resume").unwrap();
@@ -19538,6 +19533,8 @@ mod tests {
                 LspEvent::Notification { method, .. } if method == "custom/resumed")
             }) {
                 resumed = true;
+            }
+            if resumed && !ctx.lsp_post_edit_worker_running_for_test() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -19553,10 +19550,6 @@ mod tests {
             "{outcome:?}"
         );
         assert!(
-            marked,
-            "diagnostics timeout did not mark the silent server unresponsive"
-        );
-        assert!(
             collector_idle,
             "the timed-out diagnostics collector did not settle"
         );
@@ -19566,8 +19559,8 @@ mod tests {
             "resumed server could not resync the current document: {recovered:?}"
         );
         assert!(
-            !skipped.complete() && skipped.unresponsive_servers.contains(&key),
-            "unresponsive diagnostics were consulted again: {skipped:?}"
+            !still_waiting.complete() && still_waiting.unresponsive_servers.is_empty(),
+            "a quiet server should leave a diagnostics gap: {still_waiting:?}"
         );
         // This fake uses push diagnostics, so didChange asks it to recheck.
         // The `recovered` result above requires diagnostics for the final edit
@@ -19589,8 +19582,11 @@ mod tests {
             .collect();
         assert_eq!(
             changes,
-            ["// small edit\n", "// current after resume\n"],
-            "the quarantined edit must send zero diagnostics consultations"
+            [
+                "// small edit\n",
+                "// another edit\n",
+                "// current after resume\n"
+            ],
         );
     }
 

@@ -2175,10 +2175,12 @@ impl LspClient {
         self.writer.is_unresponsive()
     }
 
+    #[cfg(test)]
     pub(crate) fn received_message_count(&self) -> u64 {
         self.writer.received_count()
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_unresponsive_if_silent(&self, observed: u64) {
         self.writer.mark_unresponsive_if_silent(observed);
     }
