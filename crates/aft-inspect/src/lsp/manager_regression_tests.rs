@@ -334,6 +334,47 @@ fn diagnostic_authority_capacity_counts_a_server_until_its_child_exits() {
 }
 
 #[test]
+fn local_capacity_does_not_retire_another_client_while_shared_retirement_is_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = Arc::new(parking_lot::Mutex::new(ServerCapacity::default()));
+    let owner = capacity_manager(&shared);
+    let peer = capacity_manager(&shared);
+    let config = Config::default();
+    for (name, manager) in [("owner", &owner), ("peer", &peer)] {
+        let root = tmp.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("main.ts");
+        std::fs::write(&file, "export const value = 1;").unwrap();
+        std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
+        assert_eq!(
+            settled_lsp(&mut manager.lock(), |lsp| lsp
+                .ensure_server_for_file(&file, &config))
+            .len(),
+            1
+        );
+    }
+    let mut peer = peer.lock();
+    let mut owner = owner.lock();
+    // Holding the peer's lock restricts the shared-ceiling attempt to its own client.
+    let retiring_child = Arc::clone(owner.capacity_slots.values().next().unwrap());
+    assert_eq!(
+        owner.make_server_capacity(2, 2).unwrap_err().durability,
+        FailureDurability::Capacity
+    );
+    assert!(owner.clients.is_empty());
+    assert_eq!(
+        peer.make_server_capacity(1, 2).unwrap_err().durability,
+        FailureDurability::Capacity
+    );
+    assert_eq!(
+        peer.clients.len(),
+        1,
+        "an admission already started a retirement"
+    );
+    drop(retiring_child);
+}
+
+#[test]
 fn server_capacity_prepare_failure_releases_its_process_slot() {
     let tmp = tempfile::tempdir().unwrap();
     let shared = Arc::new(parking_lot::Mutex::new(ServerCapacity::default()));
