@@ -56,6 +56,26 @@ fn impact(
 }
 
 #[test]
+fn callgraph_building_reply_suggests_unresolved_alternatives() {
+    let response = building_response("cold-graph");
+    let ctx = super::FormatContext {
+        callgraph_op: Some("callers".into()),
+        ..Default::default()
+    };
+    let rendered = super::format_response_with_context("callgraph", &response, &ctx);
+    assert_eq!(
+        rendered.lines().next(),
+        Some("callers: callgraph_building — Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph.")
+    );
+    assert!(!response.success);
+    assert_eq!(
+        response.data["index"],
+        serde_json::json!({"callgraph":{"status":"building","reason":null}})
+    );
+    assert_eq!(response.data.get("results"), Some(&serde_json::Value::Null));
+}
+
+#[test]
 fn rust_smart_pointer_fields_reach_callers_and_impact_without_internal_hints() {
     let (_temp, store) = fixture(&[
         ("Cargo.toml", "[package]\nname = \"pointer-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
