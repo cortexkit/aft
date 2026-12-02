@@ -4174,6 +4174,46 @@ mod tests {
     }
 
     #[test]
+    fn observed_rename_source_survives_recreation_and_batch_coalescing() {
+        use notify::event::{ModifyKind, RenameMode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("source.py");
+        let destination = root.join("destination.py");
+        for file in [&source, &destination] {
+            std::fs::write(file, "print(0)").unwrap();
+        }
+        let (tx, rx) = watcher_dispatch_channel();
+        let mut filter = WatcherFilterThread::new(
+            WatcherFilterConfig::new(root, None),
+            Arc::new(RwLock::new(None)),
+            Arc::new(AtomicU64::new(0)),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let paths = vec![source.clone(), destination.clone()];
+        let kind = notify::EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+        let removed = observed_removal_count(&kind, paths.len());
+        assert!(filter.push_raw_paths_with_removals(paths, false, removed));
+        assert!(filter.push_raw_paths_with_kind(vec![source.clone()], true));
+        assert!(filter.flush_pending());
+        let event = rx.try_recv().unwrap();
+        filter.hold_event(event);
+        filter.hold_event(WatcherDispatchEvent::ContentOnlyPaths(vec![source.clone()]));
+        let Some(WatcherDispatchEvent::PathsWithRemovals { paths, removed }) =
+            filter.backlog.pop_front()
+        else {
+            panic!("the held path batch must retain observed removals");
+        };
+        assert_eq!(
+            paths.into_iter().collect::<BTreeSet<_>>(),
+            [source.clone(), destination].into_iter().collect()
+        );
+        assert_eq!(removed, [source].into_iter().collect());
+    }
+
+    #[test]
     fn matcher_snapshot_releases_read_lock_before_path_work() {
         let directory = tempfile::tempdir().unwrap();
         let matcher = std::sync::Arc::new(std::sync::RwLock::new(Some(std::sync::Arc::new(
