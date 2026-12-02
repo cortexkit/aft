@@ -108,6 +108,7 @@ impl AppContext {
             ReadPathPurpose::File,
             true,
             false,
+            None,
         )
         .is_ok()
     }
