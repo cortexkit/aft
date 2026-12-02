@@ -4826,11 +4826,11 @@ where
     let health_rollup_cache = Arc::new(
         HealthRollupCache::new()
             .with_dependencies(dependencies.attach(
-                bus_health,
+                bus_health.clone(),
                 agent_commands.is_some(),
                 a0.manifest_sync(),
             ))
-            .with_storage_disk(storage_dir, startup_ctx.as_deref()),
+            .with_storage_disk(storage_dir, startup_ctx.as_deref(), bus_health),
     );
     let health_rollup_worker = HealthRollupWorker::start_for_session(
         Arc::clone(&health_rollup_cache),

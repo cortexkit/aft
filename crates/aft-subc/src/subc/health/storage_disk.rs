@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
+use subc_control::disk::DiskStatus;
 use subc_os::host::{disk_space, DiskSpace};
 
 use super::{HealthReport, HealthRollupCache, HealthStatus};
+use crate::late_result_bus::ConnectionHealth;
 
 const SAMPLE_INTERVAL_MS: u64 = 60_000;
 const LOW_DISK_DETAIL: &str = "low disk space for AFT storage at <path> (<free> free)";
@@ -36,7 +38,7 @@ impl Tracker {
         &mut self,
         now_ms: u64,
         roots: impl FnOnce() -> BTreeSet<PathBuf>,
-        daemon_dir: &Path,
+        describe_disk: impl FnOnce() -> Option<DiskStatus>,
         locate: impl Fn(&Path) -> Option<(PathBuf, u64)>,
         free_space: impl Fn(&Path) -> Option<DiskSpace>,
     ) -> Arc<[Observation]> {
@@ -47,18 +49,22 @@ impl Tracker {
             return self.observations.clone();
         }
         self.checked_at_ms = Some(now_ms);
-        let daemon_device = locate(daemon_dir).map(|(_, device)| device);
+        let daemon_device = describe_disk().and_then(|disk| {
+            let path = Path::new(&disk.path);
+            // A relative path is relative to the daemon's working directory.
+            if !path.is_absolute() {
+                return None;
+            }
+            locate(path).map(|(_, device)| device)
+        });
         let mut previous_low = std::mem::take(&mut self.low_devices);
         self.observations = roots()
             .into_iter()
             .filter_map(|path| {
                 let last_low = previous_low.remove(&path);
-                let location = daemon_device.and_then(|daemon| {
-                    locate(&path).map(|(resolved, device)| (daemon, resolved, device))
-                });
-                let (state, remember_low) = match location {
-                    Some((daemon, _, device)) if daemon == device => return None,
-                    Some((_, resolved, device)) => {
+                let (state, remember_low) = match locate(&path) {
+                    Some((_, device)) if daemon_device == Some(device) => return None,
+                    Some((resolved, device)) => {
                         let was_low = last_low == Some(device);
                         match free_space(&resolved) {
                             Some(space) => {
@@ -115,7 +121,7 @@ fn locate(path: &Path) -> Option<(PathBuf, u64)> {
 #[derive(Default)]
 pub(super) struct StorageDisk {
     startup_roots: BTreeSet<PathBuf>,
-    daemon_dir: Option<PathBuf>,
+    bus_health: Option<ConnectionHealth>,
     tracker: Mutex<Tracker>,
 }
 
@@ -125,7 +131,7 @@ impl StorageDisk {
         now_ms: u64,
         roots: impl Iterator<Item = &'a PathBuf>,
     ) -> Arc<[Observation]> {
-        let Some(daemon_dir) = self.daemon_dir.as_deref() else {
+        let Some(bus_health) = self.bus_health.as_ref() else {
             return Arc::default();
         };
         self.tracker
@@ -140,7 +146,9 @@ impl StorageDisk {
                         .chain(roots.cloned())
                         .collect()
                 },
-                daemon_dir,
+                // The module channel accepts only module ops. The bus already
+                // has a consumer connection for the client op server.describe.
+                || bus_health.describe_daemon().and_then(|reply| reply.disk),
                 locate,
                 disk_space,
             )
@@ -152,8 +160,9 @@ impl HealthRollupCache {
         mut self,
         storage_dir: &Path,
         startup_ctx: Option<&crate::context::AppContext>,
+        bus_health: ConnectionHealth,
     ) -> Self {
-        self.storage_disk.daemon_dir = Some(crate::storage_path::subc_data_dir());
+        self.storage_disk.bus_health = Some(bus_health);
         self.storage_disk
             .startup_roots
             .insert(storage_dir.to_owned());
@@ -215,13 +224,68 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     fn fake_device(path: &Path) -> Option<(PathBuf, u64)> {
-        let device = match path.to_str()? {
+        let device = match path.file_name()?.to_str()? {
             "daemon" | "same-volume" => 1,
-            "database" => 2,
-            "cache" => 3,
+            "database" | "measured-shared" => 2,
+            "cache" | "measured-other" => 3,
             _ => return None,
         };
         Some((path.to_owned(), device))
+    }
+
+    fn disk_sample(path: &str) -> DiskStatus {
+        DiskStatus {
+            path: std::path::absolute(path)
+                .unwrap()
+                .into_os_string()
+                .into_string()
+                .unwrap(),
+            available_bytes: 10 * GIB,
+            total_bytes: 100 * GIB,
+            low: false,
+            checked_at_ms: 0,
+        }
+    }
+
+    fn sample_described_disk(disk: Option<DiskStatus>, expected_reads: &[&str]) {
+        let reads = RefCell::new(Vec::new());
+        let observations = Tracker::default().refresh(
+            0,
+            || ["same-volume", "database"].map(PathBuf::from).into(),
+            || disk,
+            fake_device,
+            |path| {
+                reads.borrow_mut().push(path.to_owned());
+                Some(DiskSpace {
+                    free_bytes: GIB,
+                    total_bytes: 100 * GIB,
+                })
+            },
+        );
+        assert_eq!(
+            *reads.borrow(),
+            expected_reads.iter().map(PathBuf::from).collect::<Vec<_>>()
+        );
+        assert_eq!(observations.len(), expected_reads.len());
+        assert!(observations.iter().all(|row| row.state == State::Low(GIB)));
+    }
+
+    #[test]
+    fn health_storage_disk_skips_only_the_reported_daemon_device() {
+        sample_described_disk(Some(disk_sample("measured-shared")), &["same-volume"]);
+    }
+
+    #[test]
+    fn health_storage_disk_samples_all_roots_on_other_devices() {
+        sample_described_disk(
+            Some(disk_sample("measured-other")),
+            &["database", "same-volume"],
+        );
+    }
+
+    #[test]
+    fn health_storage_disk_samples_all_roots_without_a_daemon_sample() {
+        sample_described_disk(None, &["database", "same-volume"]);
     }
 
     #[test]
@@ -247,7 +311,7 @@ mod tests {
             let sampled = tracker.refresh(
                 tick as u64 * 60_000,
                 || ["cache", "database"].map(PathBuf::from).into(),
-                Path::new("daemon"),
+                || None,
                 fake_device,
                 |path| {
                     let (free_bytes, total_bytes) = if path == Path::new("database") {
@@ -269,17 +333,17 @@ mod tests {
     #[test]
     fn health_storage_disk_skips_daemon_volume_and_samples_at_most_once_a_minute() {
         let reads = RefCell::new(Vec::new());
-        let resolutions = Cell::new(0);
+        let describes = Cell::new(0);
         let mut tracker = Tracker::default();
         let mut refresh = |ms| {
             tracker.refresh(
                 ms,
                 || ["same-volume", "database"].map(PathBuf::from).into(),
-                Path::new("daemon"),
-                |path| {
-                    resolutions.set(resolutions.get() + 1);
-                    fake_device(path)
+                || {
+                    describes.set(describes.get() + 1);
+                    (ms == 0).then(|| disk_sample("daemon"))
                 },
+                fake_device,
                 |path| {
                     reads.borrow_mut().push(path.to_owned());
                     Some(DiskSpace {
@@ -293,11 +357,14 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].path, Path::new("database"));
         assert!(Arc::ptr_eq(&first, &refresh(59_999)));
-        assert_eq!(resolutions.get(), 3);
+        assert_eq!(describes.get(), 1);
         assert_eq!(*reads.borrow(), [PathBuf::from("database")]);
-        assert_eq!(refresh(60_000), first);
-        assert_eq!(resolutions.get(), 6);
-        assert_eq!(*reads.borrow(), vec![PathBuf::from("database"); 2]);
+        assert_eq!(refresh(60_000).len(), 2);
+        assert_eq!(describes.get(), 2);
+        assert_eq!(
+            *reads.borrow(),
+            ["database", "database", "same-volume"].map(PathBuf::from)
+        );
     }
 
     #[test]
@@ -311,7 +378,7 @@ mod tests {
             let observations = tracker.refresh(
                 tick * 60_000,
                 || [PathBuf::from("database")].into(),
-                Path::new("daemon"),
+                || None,
                 fake_device,
                 |_| {
                     free_bytes.map(|free_bytes| DiskSpace {
