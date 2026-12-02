@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use super::model::{Binding, LaunchAuthority, PolicySnapshot};
 use super::scope::{validate_scope_identity, Answer, ValidatedEnd};
-use super::store::Store;
+use super::store::{Store, WriteWait};
 use super::{Code, Refusal, ScopeRole};
 use crate::db::access_grants::ScopeKey;
 use crate::gh_shim_relay::{facade_reply, GhRelay};
@@ -632,7 +632,8 @@ impl LaunchContext {
             denial: None,
             provisioned: false,
         };
-        let (snapshot, desired) = match self.service.register_accepted_policy() {
+        let registration = self.service.register_accepted_policy_with(WriteWait::Mint);
+        let (snapshot, desired) = match registration {
             Ok(Some(value)) => value,
             Ok(None) => {
                 if let Ok(Some(old)) = self.service.store.latest_policy() {
@@ -724,12 +725,19 @@ impl Service {
     pub(crate) fn register_accepted_policy(
         &self,
     ) -> Result<Option<(PolicySnapshot, BTreeMap<String, String>)>, Refusal> {
+        self.register_accepted_policy_with(WriteWait::Default)
+    }
+
+    fn register_accepted_policy_with(
+        &self,
+        wait: WriteWait,
+    ) -> Result<Option<(PolicySnapshot, BTreeMap<String, String>)>, Refusal> {
         let Some((snapshot, desired, accepted_version)) = crate::gh_shim::capture_speech_policy()?
         else {
             return Ok(None);
         };
-        self.store.initialize_policy(&snapshot, accepted_version)?;
-        self.store.advance_policy(&snapshot)?;
+        self.store
+            .register_policy(&snapshot, accepted_version, wait)?;
         Ok(Some((snapshot, desired)))
     }
 }

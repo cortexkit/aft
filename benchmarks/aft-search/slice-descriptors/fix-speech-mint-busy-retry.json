@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "gh bot-write ticket mint retries a busy SQLite write for up to 250 ms; no search code or ranking input changes."
+}
