@@ -15,6 +15,8 @@ use super::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
 
 mod inputs;
 use inputs::{CachedFacts, SourceInputs, UnresolvedInput};
+#[cfg(test)]
+pub(crate) mod test_hook;
 #[cfg(feature = "test-hooks")]
 pub(crate) mod trace;
 
@@ -1263,9 +1265,16 @@ pub(crate) struct CompletedRustCheck {
     pub(crate) finished: bool,
     #[cfg(not(unix))]
     pre_spawn: Option<Fingerprint>,
+    #[cfg(test)]
+    certify_hook: Option<Arc<test_hook::CertifyHook>>,
 }
 
 impl CompletedRustCheck {
+    #[cfg(test)]
+    pub(crate) fn set_certify_hook_for_test(&mut self, hook: test_hook::CertifyHook) {
+        self.certify_hook = Some(Arc::new(hook));
+    }
+
     pub(crate) fn in_memory(root: &Path, checkout: &Path, mut runtime: Runtime) -> Option<Self> {
         let root = canonical(root)?;
         let checkout = canonical(checkout)?;
@@ -1290,6 +1299,8 @@ impl CompletedRustCheck {
             finished: false,
             #[cfg(not(unix))]
             pre_spawn,
+            #[cfg(test)]
+            certify_hook: None,
         })
     }
 
@@ -1552,6 +1563,8 @@ impl CompletedRustCheck {
             finished: false,
             #[cfg(not(unix))]
             pre_spawn,
+            #[cfg(test)]
+            certify_hook: None,
         })
     }
 
@@ -1626,6 +1639,16 @@ impl CompletedRustCheck {
         if !self.finished {
             return None;
         }
+        #[cfg(test)]
+        let deadline = match self.certify_hook.clone() {
+            Some(hook) if hook.fail => {
+                hook.enter(deadline);
+                self.abort();
+                return None;
+            }
+            Some(hook) => hook.enter(deadline),
+            None => deadline,
+        };
         self.finished = false;
         let started = self.started.take();
         let Some(pending) = self.pending.take() else {

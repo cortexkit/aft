@@ -4,6 +4,10 @@ use crate::lsp::analysis_progress::{Transition, ANALYSIS_TOKEN_LIMIT};
 use crate::lsp::completed_rust_check::trace;
 use crate::lsp::event_ingress::{IngressOverflow, ScopedReportLease};
 
+#[cfg(all(test, unix))]
+#[path = "rust_certification_tests.rs"]
+mod rust_certification_tests;
+
 fn earliest_settle(current: Option<Instant>, candidate: Option<Instant>) -> Option<Instant> {
     current.into_iter().chain(candidate).min()
 }
