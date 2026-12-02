@@ -3,10 +3,10 @@
   "native_response_json": {
     "id": "1",
     "success": true,
-    "text": "src/main.ts:1-1 [ambiguous_symbol run]\n\n1: symbol 'run' is ambiguous (2 candidates) — zoom a qualified name for its body\n2: - run() — function run(): void\n3: - Worker.run() — method run(): Promise<void>",
+    "text": "src/main.ts\n\nsymbol 'run' is ambiguous (2 candidates) and cannot choose a body. Retrying this exact zoom call will fail again. Pick one of these qualified names and pass the backticked name as `symbols`:\n- `run` — function run(): void (lines 3-5)\n- `Worker.run` — run(): Promise<void> (lines 9-11)",
     "name": "run",
     "kind": "ambiguous_symbol",
-    "content": "symbol 'run' is ambiguous (2 candidates) — zoom a qualified name for its body\n- run() — function run(): void\n- Worker.run() — method run(): Promise<void>",
+    "content": "symbol 'run' is ambiguous (2 candidates) and cannot choose a body. Retrying this exact zoom call will fail again. Pick one of these qualified names and pass the backticked name as `symbols`:\n- `run` — function run(): void (lines 3-5)\n- `Worker.run` — run(): Promise<void> (lines 9-11)",
     "context_before": [],
     "context_after": [],
     "annotations": {
@@ -18,13 +18,21 @@
         "name": "run",
         "qualified_name": "run",
         "kind": "function",
-        "signature": "run(): void"
+        "signature": "function run(): void",
+        "range": {
+          "start_line": 3,
+          "end_line": 5
+        }
       },
       {
         "name": "run",
         "qualified_name": "Worker.run",
         "kind": "method",
-        "signature": "run(): Promise<void>"
+        "signature": "run(): Promise<void>",
+        "range": {
+          "start_line": 9,
+          "end_line": 11
+        }
       }
     ],
     "content_files": [

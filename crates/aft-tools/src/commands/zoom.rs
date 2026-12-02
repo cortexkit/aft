@@ -601,14 +601,19 @@ fn handle_zoom_targets(
         }
     }
 
+    let has_ambiguity = entries
+        .iter()
+        .any(|entry| entry["response"]["kind"] == AMBIGUOUS_SYMBOL_KIND);
     let mut response = Response::success(
         &req.id,
         serde_json::json!({
             "targets": entries,
         }),
     );
-    if !gaps.is_empty() {
+    if has_ambiguity || !gaps.is_empty() {
         response.data["complete"] = false.into();
+    }
+    if !gaps.is_empty() {
         response.data["text"] = gaps
             .iter()
             .filter_map(|gap| gap["message"].as_str())
@@ -1141,6 +1146,7 @@ fn is_heading_zoom_language(lang: Option<LangId>) -> bool {
 }
 
 const RETRY_UNCHANGED_ZOOM_MESSAGE: &str = "Retrying this exact zoom call will fail again.";
+pub(crate) const AMBIGUOUS_SYMBOL_KIND: &str = "ambiguous_symbol";
 const MAX_ZOOM_SYMBOL_SUGGESTIONS: usize = 5;
 
 fn deterministic_zoom_refusal(reason: impl AsRef<str>, action: &str) -> String {
@@ -1475,7 +1481,7 @@ fn zoom_batch_symbols(
                 );
             }
         };
-        if json.get("success").and_then(|v| v.as_bool()) != Some(true) {
+        if !resp.success || resp.data["kind"] == AMBIGUOUS_SYMBOL_KIND {
             all_ok = false;
         }
         entries.push(serde_json::json!({
@@ -1637,7 +1643,7 @@ fn zoom_one_symbol_inner(
             &req.id,
             serde_json::json!({
                 "name": symbol_name,
-                "kind": "ambiguous_symbol",
+                "kind": AMBIGUOUS_SYMBOL_KIND,
                 "content": content,
                 "context_before": [],
                 "context_after": [],
