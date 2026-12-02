@@ -300,7 +300,7 @@ impl BgBuffer {
                     truncated,
                     Vec::new(),
                 ),
-                Err(_) => (String::new(), false, Vec::new()),
+                Err(error) => (String::new(), false, vec![read_gap("pty", &error)]),
             },
         }
     }
@@ -1160,6 +1160,21 @@ mod tests {
         let (text, truncated) = buffer.read_tail(1024);
         assert_eq!(text, "warning: kept\n", "an empty capture is not a gap");
         assert!(!truncated);
+    }
+
+    #[test]
+    fn read_tail_names_an_unreadable_pty_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = BgBuffer::Pty {
+            combined: ArtifactSource::Exact(dir.path().join("pty")),
+        };
+        let (text, truncated) = buffer.read_tail(1024);
+        assert!(
+            text.starts_with("[pty could not be read (")
+                && text.ends_with("); the output above may be incomplete]"),
+            "{text:?}"
+        );
+        assert!(truncated);
     }
 
     #[test]
