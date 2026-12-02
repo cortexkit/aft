@@ -51,11 +51,21 @@ impl LspManager {
         }
     }
 
-    pub(super) fn has_current_push_or_pull_certificate(
+    pub(super) fn has_current_open_diagnostic_certificate(
         &self,
         key: &ServerKey,
         file: &Path,
     ) -> bool {
+        // A closed file's pull is a workspace snapshot, not proof of the open
+        // text. A changed push for it can reflect a dependency change and must
+        // still trigger a fresh pull rather than being ignored.
+        if !self
+            .documents
+            .get(key)
+            .is_some_and(|store| store.is_open(file))
+        {
+            return false;
+        }
         self.diagnostics
             .report_for_server_file(key, file)
             .is_some_and(|entry| {

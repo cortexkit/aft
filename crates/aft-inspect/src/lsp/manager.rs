@@ -6184,7 +6184,7 @@ impl LspManager {
                     .remove(&(key.clone(), file.clone()));
             }
         }
-        if from_receive_order && self.has_current_push_or_pull_certificate(&key, &file) {
+        if from_receive_order && self.has_current_open_diagnostic_certificate(&key, &file) {
             return None;
         }
         if let Some(pulled) = self
