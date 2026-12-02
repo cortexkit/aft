@@ -196,7 +196,9 @@ async fn step_order_live_replay_cannot_follow_an_acknowledged_and_reused_key() {
         String::from_utf8_lossy(&reply.body)
     );
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
-    assert_eq!(body["code"], "database_unavailable");
+    // The attached execution's row is gone, so its result is no longer retained.
+    assert_eq!(body["code"], "result_not_retained");
+    assert_eq!(body["detail"]["outcome"], "unknown");
 }
 
 #[tokio::test]

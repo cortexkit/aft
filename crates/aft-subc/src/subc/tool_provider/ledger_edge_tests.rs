@@ -375,3 +375,30 @@ async fn route_goodbye_waits_for_its_keyed_terminal_settlement() {
     drop(writer);
     proxy.await.unwrap();
 }
+
+#[tokio::test]
+async fn attached_repeat_whose_row_is_gone_or_reused_answers_not_retained() {
+    for reuse in [false, true] {
+        let mut call = admitted_call(if reuse { "attach-reused" } else { "attach-gone" }).await;
+        call.attach(8);
+        // Let the repeat read its running row once before the row changes.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        call.with_conn(|conn| {
+            let now = ledger::now_ms();
+            ledger::settle(conn, &call.key, &recorded("ORIGINAL"), "ok", None, now).unwrap();
+            // An acknowledgement deletes the settled row and frees its key.
+            assert!(ledger::drop_entry(conn, &call.key).unwrap());
+            if reuse {
+                ledger::admit(conn, &call.key, "other", None, State::DispatchStarted).unwrap();
+                let other = recorded("ANOTHER CALL'S RESULT");
+                ledger::settle(conn, &call.key, &other, "ok", None, now).unwrap();
+            }
+        });
+        let reply = next_frame(&mut call.replies).await;
+        assert_eq!((reply.header.corr, reply.header.ty), (8, FrameType::Error));
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["code"], "result_not_retained", "reuse={reuse}: {body}");
+        assert_eq!(body["detail"]["outcome"], "unknown", "reuse={reuse}: {body}");
+        assert!(call.replies.try_recv().is_err(), "one terminal per request");
+    }
+}

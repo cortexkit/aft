@@ -26,6 +26,7 @@ use super::manifest;
 use crate::hashline::integration::RegistrationRequest;
 
 mod admission_close;
+mod attach;
 mod guidance;
 mod ledger_admission;
 mod route_order;
@@ -3028,19 +3029,9 @@ impl LedgerEdge {
                             Lane::CallLedger,
                             "ledger-attach".into(),
                             Box::new(move |ctx| {
-                                let row = ctx.db().and_then(|db| {
-                                    db.lock().ok().and_then(|conn| {
-                                        if include_tool_result_body {
-                                            ledger::get_for_replay(&conn, &key)
-                                        } else {
-                                            ledger::get(&conn, &key)
-                                        }
-                                        .ok()
-                                        .flatten()
-                                        .filter(|row| row.event_id == event_id)
-                                    })
-                                });
-                                let _ = row_tx.send(row);
+                                let read =
+                                    attach::read(ctx, &key, &event_id, include_tool_result_body);
+                                let _ = row_tx.send(read);
                                 Response::success("ledger-attach", json!({}))
                             }),
                         );
@@ -3048,57 +3039,71 @@ impl LedgerEdge {
                             _ = await_executor_response(rx, "ledger-attach".into()) => {},
                             _ = cancel.cancelled() => continue,
                         }
-                        if let Ok(Some(row)) = row_rx.await {
-                            if row.state == State::Settled {
-                                if terminal_claim.swap(true, Ordering::SeqCst) {
-                                    break;
+                        let read = row_rx.await.unwrap_or(attach::AttachRead::Unavailable);
+                        let (frame, source) = match read {
+                            attach::AttachRead::Running => {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+                                    _ = cancel.cancelled() => {},
                                 }
-                                if let Ok(frame) = edge.finish_recorded_result(
+                                continue;
+                            }
+                            // Every other read ends this request; answer it
+                            // only if no other path already has.
+                            _ if terminal_claim.swap(true, Ordering::SeqCst) => break,
+                            attach::AttachRead::Unavailable => {
+                                edge.finish_waiting(&decoded.frame);
+                                let _ = send_provider_error(
+                                    &writer,
+                                    &metrics,
+                                    &decoded.frame,
+                                    ErrorBody::new(
+                                        "database_unavailable",
+                                        "call ledger attachment is unavailable",
+                                    )
+                                    .with_detail(json!({"retryable":false})),
+                                )
+                                .await;
+                                break;
+                            }
+                            // The result this repeat attached to was acknowledged
+                            // and deleted; a row under the same key now is a
+                            // later call's, never this one's.
+                            attach::AttachRead::Gone => (
+                                edge.finish_replay(
+                                    &decoded.frame,
+                                    &ledger::not_retained(&response_key, "unknown"),
+                                ),
+                                None,
+                            ),
+                            attach::AttachRead::Settled(row) => (
+                                edge.finish_recorded_result(
                                     &decoded.frame,
                                     &response_key,
                                     row.frame.as_ref(),
-                                ) {
-                                    let _ = send_reliable_writer_frame(
-                                        &writer,
-                                        &metrics,
-                                        if carrier {
-                                            WriterFrame::plain(frame)
-                                        } else {
-                                            WriterFrame::retained_tool_response_with_source(
-                                                frame,
-                                                identity.reply_policy(),
-                                                call.arguments.get("path").and_then(Value::as_str),
-                                                row.tool_result_source,
-                                            )
-                                        },
-                                        "attached ledger result",
-                                    )
-                                    .await;
-                                }
-                                break;
-                            }
-                        } else {
-                            if terminal_claim.swap(true, Ordering::SeqCst) {
-                                break;
-                            }
-                            edge.finish_waiting(&decoded.frame);
-                            let _ = send_provider_error(
+                                ),
+                                row.tool_result_source,
+                            ),
+                        };
+                        if let Ok(frame) = frame {
+                            let _ = send_reliable_writer_frame(
                                 &writer,
                                 &metrics,
-                                &decoded.frame,
-                                ErrorBody::new(
-                                    "database_unavailable",
-                                    "call ledger attachment is unavailable",
-                                )
-                                .with_detail(json!({"retryable":false})),
+                                if carrier {
+                                    WriterFrame::plain(frame)
+                                } else {
+                                    WriterFrame::retained_tool_response_with_source(
+                                        frame,
+                                        identity.reply_policy(),
+                                        call.arguments.get("path").and_then(Value::as_str),
+                                        source,
+                                    )
+                                },
+                                "attached ledger result",
                             )
                             .await;
-                            break;
                         }
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_millis(250)) => {},
-                            _ = cancel.cancelled() => {},
-                        }
+                        break;
                     }
                 }
                 Ok((Admission::Repeat(row), _)) => {
