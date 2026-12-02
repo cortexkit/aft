@@ -53,13 +53,12 @@ pub fn render_memory_census_with_roots(
     let process = &snapshot.process;
     let dead_code_snapshots = crate::inspect::InspectManager::dead_code_snapshot_census();
     let slack = process.allocator.retained_slack_bytes.unwrap_or(0);
-    // Unattributed = what the process holds beyond the per-root attribution.
-    // phys_footprint already excludes MADV_FREE allocator slack (that is why it
-    // is preferred), so slack is subtracted only on the RSS fallback. On that
-    // fallback (Linux) slack is address space, not residency: it also counts
-    // free pages the allocator already returned, so subtracting it can
-    // understate the remainder. Attribution is an estimate, so the remainder
-    // floors at zero rather than rendering a negative "unattributed" line.
+    // Jemalloc's retained slack describes address space, not resident pages.
+    // Keep it separate from the signed difference between RSS and attribution.
+    #[cfg(target_os = "linux")]
+    let unattributed_bytes = process.unattributed_bytes;
+    // The physical footprint already excludes surrendered allocator pages.
+    #[cfg(not(target_os = "linux"))]
     let unattributed_bytes = match (process.phys_footprint_bytes, process.rss_bytes) {
         (Some(footprint), _) => Some(unattributed_from(
             footprint,
@@ -293,6 +292,7 @@ thread_local! {
 /// Bytes the process holds beyond the per-root attribution, floored at zero.
 /// `slack` is the retained allocator slack still counted in `held` (zero when
 /// `held` is a physical footprint, which already excludes it).
+#[cfg(any(test, not(target_os = "linux")))]
 fn unattributed_from(held: u64, attributed: u64, slack: u64) -> i64 {
     held.saturating_sub(attributed)
         .saturating_sub(slack)
@@ -320,6 +320,22 @@ mod tests {
             zero,
         );
         crate::memory_census::snapshot("ready", BTreeMap::from([("/repo".to_string(), root)]))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_retention_census_renders_signed_rss_residual() {
+        let mut snapshot = row_cache_fixture();
+        snapshot.process.phys_footprint_bytes = None;
+        snapshot.process.rss_bytes = Some(120);
+        snapshot.process.allocator.retained_slack_bytes = Some(1_000);
+        for (attributed, residual) in [(70, 50), (130, -10)] {
+            snapshot.process.total_attributed_bytes = attributed;
+            snapshot.process.unattributed_bytes = Some(residual);
+            let rendered = render_memory_census(&snapshot, None);
+            assert_eq!(rendered["process"]["allocator_slack_bytes"], 1_000);
+            assert_eq!(rendered["process"]["unattributed_bytes"], residual);
+        }
     }
 
     #[test]
