@@ -1,5 +1,10 @@
 use super::*;
 
+// Waits for a frame or an acknowledgement that must arrive. Each ends as soon
+// as it does; the limit only matters on a slow hosted runner (5 s timed out
+// on macOS). Negative "nothing arrives" checks keep their short windows.
+const POSITIVE_WAIT: Duration = Duration::from_secs(30);
+
 static JOBS: LazyLock<std::sync::Mutex<HashMap<u64, TestJob>>> = LazyLock::new(Default::default);
 pub(super) static CLOCKS: LazyLock<std::sync::Mutex<HashMap<u64, Arc<AtomicU64>>>> =
     LazyLock::new(Default::default);
@@ -210,7 +215,7 @@ impl Harness {
 
     async fn step(&mut self, at: u64, progress: bool) {
         self.steps.send((at, progress)).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), self.ack.recv())
+        tokio::time::timeout(POSITIVE_WAIT, self.ack.recv())
             .await
             .unwrap()
             .expect("job advanced");
@@ -218,7 +223,7 @@ impl Harness {
 
     async fn next(&mut self) -> Frame {
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut self.daemon))
+            let frame = tokio::time::timeout(POSITIVE_WAIT, read_frame(&mut self.daemon))
                 .await
                 .unwrap()
                 .unwrap()

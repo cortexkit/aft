@@ -107,7 +107,7 @@ jobs:
         with:
           node-version: "24"
       - name: Install governed-input validator dependencies
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/bun-install-retry
       - name: Build bridge dependency for workspace imports
         run: bun run --cwd packages/aft-bridge build
       - name: Governed-docs aggregate input validator
@@ -186,7 +186,7 @@ jobs:
             fi
           done
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/bun-install-retry
       - name: Bun lint
         run: bun run lint
       - name: Build bridge dependency for workspace imports
