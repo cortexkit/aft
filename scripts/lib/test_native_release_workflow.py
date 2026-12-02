@@ -299,7 +299,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     action = step.get("uses", "")
                     if action.startswith(("dtolnay/rust-toolchain@", "mozilla-actions/sccache-action@", "Swatinem/rust-cache@")):
                         self.assertNotIn("if", step)
-                    if action == "oven-sh/setup-bun@v2":
+                    if action == "./.github/actions/setup-bun":
                         self.assertEqual(step["with"]["no-cache"], "true")
                     if step.get("run", "").startswith("cargo build"):
                         self.assertEqual(step["env"]["CARGO_TARGET_DIR"],

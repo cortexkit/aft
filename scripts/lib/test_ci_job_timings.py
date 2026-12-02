@@ -18,7 +18,7 @@ SPEC.loader.exec_module(timings)
 class CIJobTimingTests(unittest.TestCase):
     def test_setup_actions_are_not_counted_as_test_execution(self):
         for action in ("Run Swatinem/rust-cache@v2", "Run mozilla-actions/sccache-action@v0.0.11",
-                       "Run oven-sh/setup-bun@v2", "Run dtolnay/rust-toolchain@stable"):
+                       "Run ./.github/actions/setup-bun", "Run dtolnay/rust-toolchain@stable"):
             self.assertEqual(timings.step_category(action), "setup_and_other")
 
     def test_combined_compile_test_steps_are_not_presented_as_pure_tests(self):

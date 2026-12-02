@@ -48,7 +48,7 @@ jobs:
           ref: refs/tags/${{ inputs.tag }}
           path: release-source
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./automation/.github/actions/setup-bun
         with:
           bun-version-file: automation/.bun-version
           token: ${{ github.token }}
