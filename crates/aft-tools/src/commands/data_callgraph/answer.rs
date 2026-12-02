@@ -66,14 +66,16 @@ struct Tally {
 /// Checks a read of `path` (absolute, or relative to the session's root) the
 /// way a read of its contents would be checked: by the search read policy,
 /// then by opening it, which refuses a second name of a protected file.
-/// `graph_member` says the call graph holds facts parsed from the file.
+/// `graph_member` is set when the call graph holds facts parsed from the
+/// file: the device and file id it had then. A name that no longer opens
+/// that file is hidden until the change is applied.
 /// Returns only a verdict; refusals and I/O errors can name the file.
 pub(super) fn live_decision(
     ctx: &AppContext,
     req_id: &str,
     session: &str,
     path: &Path,
-    graph_member: bool,
+    graph_member: Option<(u64, u64)>,
 ) -> Decision {
     use crate::context::WorkerSearchTool;
     let checked = crate::bounded_io::with_private_read_diagnostics(|| {
@@ -100,13 +102,30 @@ pub(super) fn live_decision(
             };
         }
     };
+    let observe_identity = graph_member.is_some();
     let opened = crate::bounded_io::with_private_read_diagnostics(|| {
-        crate::bounded_io::run(&resolved, None, |path| {
-            Ok(crate::bounded_io::open_content_file(&path).map(drop))
+        crate::bounded_io::run(&resolved, None, move |path| {
+            Ok(
+                crate::bounded_io::open_content_file(&path).and_then(|file| {
+                    drop(file);
+                    if !observe_identity {
+                        return Ok(None);
+                    }
+                    Ok(aft_store::stat::observe(&path)?.map(|stat| (stat.device, stat.file_id)))
+                }),
+            )
         })
     });
     match opened {
-        Ok(Ok(())) => Decision {
+        // The name now opens another file than the one the graph's facts
+        // were parsed from, such as a readable file put in place of a
+        // second name of a protected one: hide those facts until the change
+        // is applied, and leave the answer incomplete.
+        Ok(Ok(identity)) if graph_member.is_some() && identity != graph_member => Decision {
+            admitted: false,
+            settled: false,
+        },
+        Ok(Ok(_)) => Decision {
             admitted: true,
             settled: true,
         },
@@ -125,8 +144,8 @@ pub(super) fn live_decision(
             ) =>
         {
             Decision {
-                admitted: !graph_member,
-                settled: !graph_member,
+                admitted: graph_member.is_none(),
+                settled: graph_member.is_none(),
             }
         }
         _ => Decision {
@@ -151,12 +170,22 @@ impl ResultPolicy<'_> {
         if let Some(decision) = self.live.borrow().get(path) {
             return *decision;
         }
+        let graph_member = self
+            .view
+            .callgraph_has_file(path)
+            .then(|| {
+                self.view
+                    .current_state()
+                    .get(path.as_bytes())
+                    .map(|record| (record.stat.device, record.stat.file_id))
+            })
+            .flatten();
         let decision = live_decision(
             self.ctx,
             &self.req.id,
             self.req.session(),
             &self.root.join(path),
-            self.view.callgraph_has_file(path),
+            graph_member,
         );
         self.live.borrow_mut().insert(path.to_owned(), decision);
         decision
@@ -492,10 +521,12 @@ fn view_key(view: &CheckoutView) -> String {
 }
 
 /// Which of `records` (members of the checkout at `root`) can be judged by
-/// path: regular files with one name. A link, or a file with a second name
-/// elsewhere, can be another file than its path describes. The files are
-/// examined in one bounded batch; if it cannot finish, none of them is
-/// treated as static, and each is checked live instead.
+/// path: regular files with one name, still the file the record describes
+/// (same device and file id). A link, a file with a second name elsewhere, or
+/// a file put in place of the recorded one since the scan can be another file
+/// than its path describes. The files are examined in one bounded batch; if
+/// it cannot finish, none of them is treated as static, and each is checked
+/// live instead.
 fn regular_with_one_name<'r>(root: &Path, records: &[&'r PathRecord]) -> HashSet<&'r [u8]> {
     let candidates = records
         .iter()
@@ -506,9 +537,13 @@ fn regular_with_one_name<'r>(root: &Path, records: &[&'r PathRecord]) -> HashSet
             )
         })
         .filter_map(|record| {
-            std::str::from_utf8(&record.path)
-                .ok()
-                .map(|path| (record.path.as_slice(), root.join(path)))
+            std::str::from_utf8(&record.path).ok().map(|path| {
+                (
+                    record.path.as_slice(),
+                    root.join(path),
+                    (record.stat.device, record.stat.file_id),
+                )
+            })
         })
         .collect::<Vec<_>>();
     if candidates.is_empty() {
@@ -516,17 +551,20 @@ fn regular_with_one_name<'r>(root: &Path, records: &[&'r PathRecord]) -> HashSet
     }
     let paths = candidates
         .iter()
-        .map(|(_, path)| path.clone())
+        .map(|(_, path, recorded)| (path.clone(), *recorded))
         .collect::<Vec<_>>();
     let examined = crate::bounded_io::with_private_read_diagnostics(|| {
         crate::bounded_io::run(root, None, move |_| {
             Ok(paths
                 .iter()
-                .map(|path| {
+                .map(|(path, recorded)| {
                     matches!(
                         aft_base::file_identity::symlink_metadata_with_link_count(path),
                         Ok((metadata, 1)) if metadata.file_type().is_file()
-                    )
+                    ) && aft_store::stat::observe(path)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|stat| (stat.device, stat.file_id) == *recorded)
                 })
                 .collect::<Vec<_>>())
         })
@@ -537,7 +575,7 @@ fn regular_with_one_name<'r>(root: &Path, records: &[&'r PathRecord]) -> HashSet
     candidates
         .iter()
         .zip(single)
-        .filter_map(|((path, _), single)| single.then_some(*path))
+        .filter_map(|((path, _, _), single)| single.then_some(*path))
         .collect()
 }
 

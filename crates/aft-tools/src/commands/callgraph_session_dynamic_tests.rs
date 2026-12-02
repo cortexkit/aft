@@ -11,6 +11,8 @@ use super::callgraph_side_copies_tests::{
 };
 use crate::context::AppContext;
 use crate::protocol::Response;
+#[cfg(unix)]
+use aft_engine::test_bridge::display_data::AppContextTestExt as _;
 
 /// A directory beside the fixture's checkouts, outside every project root.
 fn outside(f: &Fixture, name: &str) -> PathBuf {
@@ -369,6 +371,90 @@ fn session_callgraph_hides_a_deleted_alias_until_the_refresh() {
     assert!(!names(&before, "hidden_alias"), "{before:?}");
 
     std::fs::remove_file(&alias).unwrap();
+    let after = callers(&ctx, &public);
+    assert!(after.success, "{after:?}");
+    assert!(!names(&after, "hidden_alias"), "{after:?}");
+    assert!(!names(&after, "alias.rs"), "{after:?}");
+    assert_eq!(after.data["complete"], false, "{after:?}");
+}
+
+/// Puts a readable file in place of `alias`, a second name of a denied file,
+/// without telling the watcher.
+#[cfg(unix)]
+fn replace_with_readable(alias: &Path) {
+    std::fs::remove_file(alias).unwrap();
+    std::fs::write(alias, "pub fn replacement() -> u32 { 0 }\n").unwrap();
+}
+
+/// A hard-link alias of a denied file replaced by a readable file before the
+/// watcher records the change: the name now opens another file than the one
+/// the graph's facts were parsed from. Those facts stay hidden and the answer
+/// is incomplete until the refresh.
+#[cfg(unix)]
+#[test]
+fn session_callgraph_hides_a_replaced_alias_until_the_refresh() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let secret = outside(&f, "secrets").join("secret.rs");
+    std::fs::write(
+        &secret,
+        "pub fn hidden_alias() -> u32 { crate::public::callee(1) }\n",
+    )
+    .unwrap();
+    let alias = f.main.join("src/alias.rs");
+    std::fs::hard_link(&secret, &alias).unwrap();
+    let ctx = f.context();
+    deny(&ctx, &secret);
+    let before = settled(|| callers(&ctx, &public));
+    assert!(!names(&before, "hidden_alias"), "{before:?}");
+
+    replace_with_readable(&alias);
+    let after = callers(&ctx, &public);
+    assert!(after.success, "{after:?}");
+    assert!(!names(&after, "hidden_alias"), "{after:?}");
+    assert!(!names(&after, "alias.rs"), "{after:?}");
+    assert_eq!(after.data["complete"], false, "{after:?}");
+}
+
+/// The same, when no answer has classified the alias yet: the first
+/// classification sees a readable regular file with one name, but not the
+/// file the record describes.
+#[cfg(unix)]
+#[test]
+fn session_callgraph_cold_classification_hides_a_replaced_alias() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let secret = outside(&f, "secrets").join("secret.rs");
+    std::fs::write(
+        &secret,
+        "pub fn hidden_alias() -> u32 { crate::public::callee(1) }\n",
+    )
+    .unwrap();
+    let ctx = f.context();
+    deny(&ctx, &secret);
+    settled(|| callers(&ctx, &public));
+
+    // Record the alias in the view without any answer examining it.
+    let alias = f.main.join("src/alias.rs");
+    std::fs::hard_link(&secret, &alias).unwrap();
+    ctx.data_note_paths(&[alias.clone()]);
+    let checkout = ctx.data_checkout().expect("the session checkout is bound");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        if let crate::data_layer::runtime::Fresh::Ready(view) =
+            checkout.fresh_view(std::time::Duration::from_secs(5))
+        {
+            if view.callgraph_has_file("src/alias.rs") {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the alias was never recorded"
+        );
+    }
+
+    replace_with_readable(&alias);
     let after = callers(&ctx, &public);
     assert!(after.success, "{after:?}");
     assert!(!names(&after, "hidden_alias"), "{after:?}");

@@ -308,7 +308,7 @@ pub fn pending_path_admits(ctx: &AppContext, req_id: &str, session: &str, path: 
         Some(root) if path.is_relative() => root.join(path),
         _ => path.to_path_buf(),
     };
-    answer::live_decision(ctx, req_id, session, &path, false).admitted
+    answer::live_decision(ctx, req_id, session, &path, None).admitted
 }
 
 pub(crate) fn grammar_gap(
