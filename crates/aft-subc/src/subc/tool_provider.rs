@@ -3662,10 +3662,8 @@ impl LedgerEdge {
             .unwrap()
             .iter()
             .filter_map(|(&key, wait)| {
-                (wait.admission.stop_owner.as_ref() == Some(owner)).then(|| {
-                    wait.cancel.cancel();
-                    key
-                })
+                (wait.admission.stop_owner.as_ref() == Some(owner) && wait.cancel.cancel_once())
+                    .then_some(key)
             })
             .collect()
     }

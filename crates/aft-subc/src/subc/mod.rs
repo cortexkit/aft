@@ -970,9 +970,7 @@ impl PersistentCancelSignal {
     }
 
     fn cancel(&self) {
-        if !self.inner.cancelled.swap(true, Ordering::SeqCst) {
-            self.inner.notify.notify_waiters();
-        }
+        self.cancel_once();
     }
 
     fn is_cancelled(&self) -> bool {

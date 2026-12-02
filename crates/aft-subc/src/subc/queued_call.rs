@@ -2,6 +2,16 @@
 
 use super::*;
 
+impl PersistentCancelSignal {
+    pub(super) fn cancel_once(&self) -> bool {
+        if self.inner.cancelled.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.inner.notify.notify_waiters();
+        true
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct AdmissionWait {
     route: RouteChannel,
