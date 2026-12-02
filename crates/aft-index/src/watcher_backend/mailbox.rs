@@ -10,7 +10,7 @@ type Events = Vec<notify::Result<notify::Event>>;
 type Events = notify::Result<notify::Event>;
 
 #[cfg(target_os = "linux")]
-pub(super) const NATIVE_QUEUE_CAPACITY: usize = 4096;
+pub(super) const NATIVE_QUEUE_CAPACITY: usize = crate::watcher_filter::RAW_INBOX_CAPACITY;
 #[cfg(target_os = "macos")]
 pub(super) const NATIVE_BATCH_EVENT_LIMIT: usize = 1024;
 #[cfg(target_os = "macos")]

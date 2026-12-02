@@ -132,6 +132,13 @@ impl ProjectWatcher {
         #[cfg(test)]
         let repair_started = tests::REPAIR_STARTED.take();
         let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+            // Listing a watched directory generates opens of our own. The
+            // filter ignores access events, so they must not fill this queue.
+            if event.as_ref().is_ok_and(|event| {
+                matches!(event.kind, EventKind::Access(_)) && !event.need_rescan()
+            }) {
+                return;
+            }
             #[cfg(test)]
             if allow_native_path
                 .as_ref()
@@ -1480,6 +1487,42 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn watcher_review_large_initial_tree_does_not_overflow_native_queue() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let directory_count = mailbox::NATIVE_QUEUE_CAPACITY + 1;
+        for index in 0..directory_count {
+            std::fs::create_dir(root.join(index.to_string())).unwrap();
+        }
+        let (raw_out, raw_in) = mpsc::channel();
+        let watcher = ProjectWatcher::create(
+            root.clone(),
+            Vec::new(),
+            raw_out,
+            Arc::new(RwLock::new(None)),
+            Arc::new(AtomicU64::new(1)),
+        )
+        .unwrap();
+        assert_eq!(watcher.watched_directory_count(), directory_count + 1);
+        let barrier = root.join("barrier.rs");
+        std::fs::write(&barrier, "barrier").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = raw_in
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .unwrap();
+            assert!(
+                !event.need_rescan(),
+                "watch registration overflowed its own event queue: {event:?}"
+            );
+            if event.paths.contains(&barrier) {
+                break;
+            }
+        }
+    }
+
+    #[test]
     fn index_store_regression_inotify_repair_precedes_content_scan() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -1763,7 +1806,9 @@ pub(super) mod tests {
         for path in &files {
             std::fs::write(path, "before rebuild").unwrap();
         }
-        wait_for_paths(&fixture.rx, &[directory, nested]);
+        // The nested create may precede its parent's watch. The arrival walk
+        // must report the affected files, not its own opens of directories.
+        wait_for_paths(&fixture.rx, &files);
         fixture.wait_until_watched();
 
         fixture.block.release();
