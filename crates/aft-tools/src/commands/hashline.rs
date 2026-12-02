@@ -183,6 +183,22 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
 
         let register_snapshot = binding.registers().clone();
         let (snapshots, registers) = binding.stores_mut();
+        let paths = inputs.iter().flat_map(|input| {
+            std::iter::once(input.canonical_path).chain(
+                input
+                    .mv_destination
+                    .as_ref()
+                    .map(|dest| dest.canonical_path),
+            )
+        });
+        // Other edit tools acquire file locks before accessing the backup store.
+        let _admission = (!preview).then(|| {
+            let paths: Vec<_> = paths.clone().collect();
+            for path in &paths {
+                crate::edit::mutation::before_check(path);
+            }
+            crate::edit::mutation::lock_files(&paths)
+        });
         let mut backups = ctx.backup().lock();
         let backups_enabled = backups.policy().enabled;
         let mut execute = ExecuteContext {
@@ -193,19 +209,8 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             backups_enabled,
             fault: None,
         };
-        let _mutation = (!preview).then(|| {
-            crate::runtime_drain::record_leaf_file_mutation(
-                ctx,
-                inputs.iter().flat_map(|input| {
-                    std::iter::once(input.canonical_path).chain(
-                        input
-                            .mv_destination
-                            .as_ref()
-                            .map(|dest| dest.canonical_path),
-                    )
-                }),
-            )
-        });
+        let _mutation =
+            (!preview).then(|| crate::runtime_drain::record_leaf_file_mutation(ctx, paths));
         let envelope = run_transaction(&inputs, &register_snapshot, &mut execute, preview)?;
         let display_files = display_files_from_envelope(&envelope, &display_baselines);
         Ok((envelope, display_files))
