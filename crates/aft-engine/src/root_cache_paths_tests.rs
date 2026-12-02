@@ -186,7 +186,14 @@ fn cache_root_doctor_ignores_harness_redirects_and_keeps_user_base() {
     }).to_string() }];
     // Cleanup excludes live storage owners, including this fixture's context.
     drop(ctx);
-    let report = reclaim_configured_inactive_caches(&tiers, &storage);
+    // Cleanup refuses while it can't rule out an older daemon. Without a
+    // supplied snapshot it scans every process on the host, so another test's
+    // exiting `aft` child, whose arguments can no longer be read, refuses it
+    // here. An empty snapshot skips the scan.
+    let report =
+        aft_base::cache_location::with_legacy_daemon_processes_for_test(String::new(), || {
+            reclaim_configured_inactive_caches(&tiers, &storage)
+        });
     assert!(report.error.is_none(), "{report:?}");
     assert!(cache.join("index").is_dir());
     assert!(
