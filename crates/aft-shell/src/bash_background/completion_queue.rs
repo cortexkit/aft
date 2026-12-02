@@ -645,6 +645,27 @@ impl BgTaskRegistry {
         }
     }
 
+    /// Publish the completion of a task that had already finished when it was
+    /// promoted to the background. While it ran in the foreground its notice
+    /// was suppressed (the foreground reply was meant to carry the result), but
+    /// the routing that suppressed it still marked the task routed, which would
+    /// stop this publication too. Clear that mark so the notice the promotion
+    /// now owes is queued; the queue's per-task dedupe keeps it to one. A task
+    /// that was already a background task when promoted keeps its mark, so a
+    /// notice it already delivered is not sent again.
+    pub(super) fn publish_promoted_terminal(
+        &self,
+        task: &Arc<BgTask>,
+        before_promote: &PersistedTask,
+    ) -> Result<(), String> {
+        if !before_promote.notify_on_completion && before_promote.completion_delivered {
+            if let Ok(mut routed) = task.terminal_notification_routed.lock() {
+                *routed = false;
+            }
+        }
+        self.post_terminal_transition(task, true)
+    }
+
     /// Refill the queue from notices that found it full, oldest first, as
     /// acknowledgements make room. Each is enqueued again from its task, which
     /// re-checks the delivered mark and the queued task ids, so a notice is

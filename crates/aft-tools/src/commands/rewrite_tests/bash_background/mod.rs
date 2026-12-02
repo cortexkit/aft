@@ -4,6 +4,7 @@ mod completion_replay_ordering_tests;
 pub(crate) mod default_kill_tests;
 mod launch_tests;
 mod persistence;
+mod promotion_notice_tests;
 mod pty_completion_tests;
 mod pty_status_tests;
 #[cfg(unix)]
