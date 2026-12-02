@@ -561,7 +561,10 @@ fn max_paths_single_event_benchmark() {
 fn reads_during_maintenance() {
     subc_bridge_test::run_subc_bridge_test_with_dispatch(
         "reads_during_maintenance",
-        Duration::from_secs(30),
+        // Setup, the concurrent reads and the watcher drain have their own
+        // deadlines. This outer watchdog only detects a hang and must outlive
+        // all three under suite contention.
+        Duration::from_secs(180),
         drive_reads_during_maintenance,
         |_, _, _| {},
         storm_dispatch,
