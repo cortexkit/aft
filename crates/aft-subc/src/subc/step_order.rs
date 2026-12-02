@@ -15,6 +15,9 @@ use subc_protocol::{ErrorBody, Frame};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+#[cfg(test)]
+mod tests;
+
 const MAX_WAIT: Duration = Duration::from_secs(2);
 const RECENT_IDLE: Duration = Duration::from_secs(60);
 const RECENT_STEPS: usize = 512;
@@ -54,10 +57,10 @@ struct Position {
     writers: usize,
 }
 
-#[derive(Default)]
 struct Step {
     active: HashMap<u32, Position>,
     finished: BTreeSet<u32>,
+    touched: Instant,
 }
 
 struct Recent {
@@ -102,6 +105,21 @@ impl Registry {
     fn expire(&mut self, now: Instant) {
         self.recent
             .retain(|_, entry| now - entry.touched < RECENT_IDLE);
+        // Some long-lived calls hand their result back on a different route.
+        // Forget stale observations, but leave a queued request to its own
+        // dispatch deadline even if the frame loop was suspended.
+        let count = self.steps.len();
+        self.steps.retain(|key, step| {
+            now - step.touched < RECENT_IDLE
+                || self
+                    .waiters
+                    .keys()
+                    .any(|request| &self.calls[request].step == key)
+        });
+        if self.steps.len() != count {
+            self.calls
+                .retain(|_, call| self.steps.contains_key(&call.step));
+        }
     }
 
     fn finish(&mut self, request: Request, now: Instant) -> bool {
@@ -110,6 +128,7 @@ impl Registry {
         };
         self.waiters.remove(&request);
         let step = self.steps.get_mut(&call.step).expect("registered step");
+        step.touched = now;
         let position = step
             .active
             .get_mut(&call.index)
@@ -167,7 +186,12 @@ pub(super) enum Admission {
 }
 
 impl StepOrder {
-    pub(super) fn admit(&self, frame: DecodedFrame, owner: Option<&RouteIdentity>) -> Admission {
+    pub(super) fn admit(
+        &self,
+        frame: DecodedFrame,
+        owner: Option<&RouteIdentity>,
+        live_key: impl FnOnce(&LedgerKey) -> bool,
+    ) -> Admission {
         let Some(owner) = owner.filter(|owner| owner.role == RouteRole::ToolProviderV1) else {
             return Admission::Ready(frame);
         };
@@ -175,7 +199,10 @@ impl StepOrder {
             return Admission::Ready(frame);
         };
         let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
-        if body.get("op").is_some_and(|op| op != "tool.call")
+        if body
+            .get("op")
+            .and_then(Value::as_str)
+            .is_some_and(|op| op != "tool.call")
             || super::tool_provider::recognized_operation(name)
         {
             return Admission::Ready(frame);
@@ -194,6 +221,11 @@ impl StepOrder {
             .and_then(Value::as_str)
             .filter(|key| call::validate_call_key(key).is_ok())
             .map(|key| super::tool_provider::LedgerEdge::key(owner, key));
+        // A retransmission observes the original call's ledger result. It
+        // cannot hold up that call or become a new execution in the step.
+        if ledger_key.as_ref().is_some_and(live_key) {
+            return Admission::Ready(frame);
+        }
         self.register(frame, owner, step, writes, background_shell, ledger_key)
     }
 
@@ -223,8 +255,10 @@ impl StepOrder {
         let recent = registry.recent.remove(&key);
         let active = registry.steps.entry(key.clone()).or_insert_with(|| Step {
             finished: recent.map_or_else(BTreeSet::new, |recent| recent.finished),
-            ..Step::default()
+            active: HashMap::new(),
+            touched: now,
         });
+        active.touched = now;
         let ready = now >= until || active.ready(&earlier, writes);
         let position = active.active.entry(step.index).or_default();
         position.calls += 1;
@@ -290,6 +324,12 @@ impl StepOrder {
                             .values()
                             .map(|entry| entry.touched + RECENT_IDLE),
                     )
+                    .chain(
+                        registry
+                            .steps
+                            .values()
+                            .map(|step| step.touched + RECENT_IDLE),
+                    )
                     .min()
             };
             if let Some(until) = until {
@@ -347,6 +387,19 @@ impl StepOrder {
             .expect("withdrawn step waiter");
         self.changed.notify_one();
         Some(waiter.not_started(key, "withdrawn"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_waiting(&self, route: RouteChannel, corr: u64) -> bool {
+        self.registry
+            .lock()
+            .unwrap()
+            .waiters
+            .contains_key(&(route, corr))
+    }
+
+    pub(super) fn clear(&self) {
+        *self.registry.lock().unwrap() = Registry::default();
     }
 
     pub(super) fn close_route(&self, route: RouteChannel) -> Result<Vec<Frame>, SubcError> {

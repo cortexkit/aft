@@ -1,5 +1,6 @@
 use super::*;
 use subc_protocol::session::{HealthReport, HealthStatus, MODULE_CONTROL_OP_HEALTH_CHECK};
+use subc_transport::read_frame;
 
 /// Backoff bounds for retrying the first settings fetch after a transient
 /// control failure.

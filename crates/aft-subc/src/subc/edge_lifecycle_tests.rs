@@ -4,6 +4,7 @@ struct Daemon {
     socket: tokio::io::DuplexStream,
     module: std::thread::JoinHandle<Result<ModuleLoopExit, SubcError>>,
     executor: Arc<Executor>,
+    metrics: Arc<DispatchPathMetrics>,
 }
 
 impl Daemon {
@@ -28,6 +29,8 @@ impl Daemon {
         let app = ctx.app().clone();
         let startup_ctx = manage_settings.then(|| ctx.clone());
         let workers = executor.clone();
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        let module_metrics = Arc::clone(&metrics);
         let module = std::thread::Builder::new()
             .stack_size(MODULE_RUNTIME_STACK_BYTES)
             .spawn(move || {
@@ -50,7 +53,7 @@ impl Daemon {
                     &storage,
                     startup_ctx,
                     QuiescedLsp::ReapInBackground,
-                    None,
+                    Some(module_metrics),
                     false,
                     None,
                     None,
@@ -61,6 +64,7 @@ impl Daemon {
             socket,
             module,
             executor,
+            metrics,
         };
         assert_eq!(daemon.recv().await.header.ty, FrameType::Hello);
         daemon.send(FrameType::HelloAck, 0, HELLO_CORR, ack).await;
@@ -165,6 +169,180 @@ fn dispatch(request: RawRequest, ctx: &AppContext) -> Response {
         "bash" => crate::commands::bash::handle(&request, ctx),
         _ => panic!("unexpected tool dispatch: {}", request.command),
     }
+}
+
+fn dispatch_step_file(request: RawRequest, ctx: &AppContext) -> Response {
+    match request.command.as_str() {
+        "read" => crate::commands::read::handle_read(&request, ctx),
+        "edit_match" => crate::commands::edit_match::handle_edit_match(&request, ctx),
+        _ => dispatch(request, ctx),
+    }
+}
+
+#[tokio::test]
+async fn step_order_edit_then_read_returns_new_text_without_overlap_note() {
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+
+    let (_dir, root) = test_support::test_root("step-order-real-file");
+    let ctx = test_support::test_ctx();
+    std::fs::write(root.as_path().join("file.txt"), "before-needle\n").unwrap();
+    let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
+    daemon.bind(root.as_path(), 1).await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+        .await;
+
+    // Send the read first to reproduce transport scheduling that reverses
+    // model order. The intervening ping proves the frame loop stays responsive.
+    let read = step_body(
+        json!({"name":"read", "arguments":{"path":"file.txt"}}),
+        &CallStep::new("msg", 1, vec![0], vec![]),
+    )
+    .unwrap();
+    daemon.send(FrameType::Request, 1, 21, read).await;
+    daemon.send(FrameType::Ping, 0, 1000, Value::Null).await;
+    loop {
+        let frame = daemon.recv().await;
+        assert_ne!(
+            (frame.header.channel, frame.header.corr),
+            (1, 21),
+            "read replied before the earlier edit arrived"
+        );
+        if frame.header.ty == FrameType::Pong && frame.header.corr == 1000 {
+            break;
+        }
+    }
+    let edit = step_body(json!({"name":"edit", "arguments":{"path":"file.txt","oldString":"before-needle","newString":"after-needle"}}), &CallStep::new("msg", 0, vec![], vec![])).unwrap();
+    daemon.send(FrameType::Request, 1, 20, edit).await;
+    let mut read_result = None;
+    let mut edit_result = None;
+    while read_result.is_none() || edit_result.is_none() {
+        let frame = daemon.recv().await;
+        if frame.header.channel == 1 {
+            match frame.header.corr {
+                20 => edit_result = Some(frame),
+                21 => read_result = Some(frame),
+                _ => {}
+            }
+        }
+    }
+    let read = read_result.unwrap();
+    let edit = edit_result.unwrap();
+    daemon.finish().await;
+    for frame in [&edit, &read] {
+        assert_eq!(
+            frame.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&frame.body)
+        );
+        let value: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(value["isError"], false, "{value}");
+    }
+    let read: Value = serde_json::from_slice(&read.body).unwrap();
+    let text = read["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("after-needle"), "{text}");
+    assert!(
+        !text.contains("Another call was still changing this file while it was read."),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn step_order_withdraw_ends_waiting_call_without_dispatching_it() {
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+
+    let (_dir, root) = test_support::test_root("step-order-withdraw");
+    let ctx = test_support::test_ctx();
+    let path = root.as_path().join("file.txt");
+    std::fs::write(&path, "before-needle\n").unwrap();
+    let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
+    daemon.bind(root.as_path(), 1).await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+        .await;
+    let edit = step_body(
+        json!({"name":"edit", "arguments":{"path":"file.txt","oldString":"before-needle","newString":"after-needle"},"call_key":"step-edit"}),
+        &CallStep::new("msg", 1, vec![0], vec![]),
+    ).unwrap();
+    daemon.send(FrameType::Request, 1, 21, edit).await;
+    daemon
+        .send(
+            FrameType::Request,
+            1,
+            22,
+            json!({"name":"tool.withdraw", "arguments":{"call_key":"step-edit"}}),
+        )
+        .await;
+    let ended = daemon.reply(1, 21).await;
+    let answer = daemon.reply(1, 22).await;
+    assert_eq!(ended.header.ty, FrameType::Error);
+    let ended: Value = serde_json::from_slice(&ended.body).unwrap();
+    assert_eq!(ended["code"], "not_started");
+    assert_eq!(ended["detail"]["reason"], "withdrawn");
+    assert_eq!(answer.header.ty, FrameType::Response);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&answer.body).unwrap(),
+        json!({"answer":"withdrawn"})
+    );
+
+    let pred = step_body(
+        json!({"name":"read", "arguments":{"path":"file.txt"}}),
+        &CallStep::new("msg", 0, vec![], vec![]),
+    )
+    .unwrap();
+    daemon.send(FrameType::Request, 1, 20, pred).await;
+    let pred = daemon.reply(1, 20).await;
+    assert_eq!(pred.header.ty, FrameType::Response);
+    daemon.finish().await;
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "before-needle\n");
+}
+
+#[tokio::test]
+async fn step_order_retransmission_of_a_live_key_attaches_instead_of_waiting() {
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+
+    let (_dir, root) = test_support::test_root("step-order-repeat");
+    let ctx = test_support::test_ctx();
+    let path = root.as_path().join("file.txt");
+    std::fs::write(&path, "before-needle\n").unwrap();
+    let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
+    daemon.bind(root.as_path(), 1).await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+        .await;
+
+    let release = hold_lane(&daemon.executor, &root, Lane::CallLedger).await;
+    let edit = json!({"name":"edit", "arguments":{"path":"file.txt","oldString":"before-needle","newString":"after-needle"},"call_key":"step-edit"});
+    daemon.send(FrameType::Request, 1, 21, edit.clone()).await;
+    daemon
+        .send(
+            FrameType::Request,
+            1,
+            22,
+            step_body(edit, &CallStep::new("msg", 1, vec![0], vec![])).unwrap(),
+        )
+        .await;
+    daemon.send(FrameType::Ping, 0, 1000, Value::Null).await;
+    let pong = daemon.reply(0, 1000).await;
+    assert_eq!(pong.header.ty, FrameType::Pong);
+    assert!(!daemon.metrics.step_order.is_waiting(route_key(1, 1), 22));
+    release.send(()).unwrap();
+
+    let mut replies = HashSet::new();
+    while replies.len() != 2 {
+        let frame = daemon.recv().await;
+        if frame.header.channel == 1 && matches!(frame.header.corr, 21 | 22) {
+            assert_eq!(
+                frame.header.ty,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&frame.body)
+            );
+            let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(reply["isError"], false, "{reply}");
+            replies.insert(frame.header.corr);
+        }
+    }
+    daemon.finish().await;
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "after-needle\n");
 }
 
 #[tokio::test]

@@ -5455,7 +5455,7 @@ where
                         let decoded = if step_waited || ledger_waited || database_waited {
                             decoded
                         } else {
-                            match step_order.admit(decoded, routes.get(&route)) {
+                            match step_order.admit(decoded, routes.get(&route), |key| ledger_edge.has_live_key(key)) {
                                 step_order::Admission::Ready(decoded) => decoded,
                                 step_order::Admission::Wait => continue,
                                 step_order::Admission::Invalid(decoded, error) => {
@@ -6448,6 +6448,7 @@ where
 
     connection_cancel.cancel();
     ledger_edge.close();
+    step_order.clear();
     cancel_all_active_tool_calls(&active_tool_calls, executor.as_ref(), "connection teardown");
     let setup_drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while pending_deferred_setups.count.load(Ordering::SeqCst) != 0

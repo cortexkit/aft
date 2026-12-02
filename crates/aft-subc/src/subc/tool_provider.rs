@@ -2629,6 +2629,23 @@ impl LedgerEdge {
             });
     }
 
+    pub(super) fn has_live_key(&self, key: &crate::db::call_ledger::Key) -> bool {
+        if self
+            .received
+            .lock()
+            .unwrap()
+            .values()
+            .any(|call| &call.key == key)
+        {
+            return true;
+        }
+        self.calls
+            .lock()
+            .unwrap()
+            .values()
+            .any(|call| &call.key == key)
+    }
+
     /// Returns the frame unchanged for keyless, legacy and refused calls.
     /// A refused admission never consumes a key or writes a row.
     pub(super) fn defer(
@@ -3159,7 +3176,10 @@ impl LedgerEdge {
             }
         };
         if let Custody::Withdraw { key, .. } = &custody {
-            if let Some(ended) = metrics.step_order.withdraw(key, &identity) {
+            if let Some(ended) = (!self.has_live_key(key))
+                .then(|| metrics.step_order.withdraw(key, &identity))
+                .flatten()
+            {
                 tokio::spawn(async move {
                     let _ =
                         send_reliable_writer_frame(&writer, &metrics, ended, "withdrawn step call")

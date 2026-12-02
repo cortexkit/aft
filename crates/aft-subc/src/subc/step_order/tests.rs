@@ -1,0 +1,602 @@
+use super::*;
+use crate::subc::{control_flags, test_support, FrameType, PhaseTrace};
+use serde_json::json;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+
+fn identity(session: &str) -> RouteIdentity {
+    let (_, root) = test_support::test_root("step-order");
+    let mut identity = test_support::route_identity(&root, session);
+    Arc::get_mut(&mut identity.0).unwrap().role = RouteRole::ToolProviderV1;
+    identity
+}
+
+fn body(name: &str, args: Value, step: &CallStep) -> Value {
+    call::step_body(json!({"name": name, "arguments": args}), step).unwrap()
+}
+
+fn frame(corr: u64, body: Value) -> DecodedFrame {
+    DecodedFrame {
+        frame: Frame::build(
+            FrameType::Request,
+            control_flags(),
+            1,
+            1,
+            corr,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap(),
+        phase_trace: PhaseTrace::new(Instant::now().into_std()),
+        parsed_body: Default::default(),
+        confinement: None,
+        launch_restore: None,
+        codemode_policies: None,
+    }
+}
+
+fn admit(
+    order: &StepOrder,
+    owner: &RouteIdentity,
+    corr: u64,
+    name: &str,
+    args: Value,
+    step: CallStep,
+) -> Admission {
+    order.admit(frame(corr, body(name, args, &step)), Some(owner), |_| false)
+}
+
+fn poll_ready(order: &StepOrder) -> Poll<u64> {
+    pin!(order.next_ready())
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .map(|decoded| decoded.frame.header.corr)
+}
+
+#[test]
+fn every_catalog_tool_has_a_step_order_classification() {
+    for preset in ["head", "worker", "reader"] {
+        for model in [None, Some("gpt-5.5"), Some("claude-opus-5-5")] {
+            let mut request = json!({"preset":preset,"system_text":{"preset":preset}});
+            if let Some(model) = model {
+                request["params"] = json!({"model":{"provider":"example","model":model}});
+            }
+            let catalog = super::super::tool_provider::catalog(request, &[], true).unwrap();
+            for entry in catalog["tools"].as_array().unwrap() {
+                let name = entry["name"].as_str().unwrap();
+                assert!(
+                    changes_files(name, &Value::Null).is_some(),
+                    "classify catalog tool {name}"
+                );
+            }
+        }
+    }
+    for (name, args, writes) in [
+        ("apply_patch", json!({}), true),
+        ("patch", json!({}), true),
+        ("ast_grep_replace", json!({"dryRun":true}), false),
+        ("ast_replace", json!({"dryRun":false}), true),
+        ("aft_safety", json!({"op":"undo"}), true),
+        ("safety", json!({"op":"restore"}), true),
+        ("safety", json!({"op":"checkpoint"}), false),
+        ("bash_watch", json!({}), false),
+        ("bash", json!({"background":true}), true),
+    ] {
+        assert_eq!(changes_files(name, &args), Some(writes), "{name} {args}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn later_read_waits_even_when_it_arrives_first() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            2,
+            "read",
+            json!({}),
+            CallStep::new("msg", 1, vec![0], vec![])
+        ),
+        Admission::Wait
+    ));
+    assert!(poll_ready(&order).is_pending());
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            1,
+            "edit",
+            json!({}),
+            CallStep::new("msg", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    assert!(poll_ready(&order).is_pending());
+    order.finish(route_key(1, 1), 1);
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_reads_start_together_but_a_writer_waits_for_both() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            2,
+            "read",
+            json!({}),
+            CallStep::new("msg", 1, vec![0], vec![])
+        ),
+        Admission::Wait
+    ));
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            1,
+            "read",
+            json!({}),
+            CallStep::new("msg", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            3,
+            "edit",
+            json!({}),
+            CallStep::new("msg", 2, vec![0, 1], vec![])
+        ),
+        Admission::Wait
+    ));
+    order.finish(route_key(1, 1), 1);
+    assert!(poll_ready(&order).is_pending());
+    order.finish(route_key(1, 1), 2);
+    assert_eq!(poll_ready(&order), Poll::Ready(3));
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreground_bash_releases_on_result_and_background_bash_on_start() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    for (corr, args) in [
+        (1, json!({})),
+        (2, json!({})),
+        (3, json!({"background":true})),
+    ] {
+        let earlier = (corr > 1).then(|| (corr - 2) as u32).into_iter().collect();
+        let decision = admit(
+            &order,
+            &owner,
+            corr,
+            "bash",
+            args,
+            CallStep::new("msg", corr as u32 - 1, earlier, vec![]),
+        );
+        assert_eq!(matches!(decision, Admission::Ready(_)), corr == 1);
+    }
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            4,
+            "read",
+            json!({}),
+            CallStep::new("msg", 3, vec![2], vec![])
+        ),
+        Admission::Wait
+    ));
+    for corr in [1, 2] {
+        order.shell_started(route_key(1, 1), corr);
+        assert!(poll_ready(&order).is_pending());
+        order.finish(route_key(1, 1), corr);
+        assert_eq!(poll_ready(&order), Poll::Ready(corr + 1));
+    }
+    order.shell_started(route_key(1, 1), 3);
+    assert_eq!(poll_ready(&order), Poll::Ready(4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn done_skips_even_an_active_writer_and_no_step_bypasses_the_gate() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            1,
+            "edit",
+            json!({}),
+            CallStep::new("msg", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            2,
+            "read",
+            json!({}),
+            CallStep::new("msg", 2, vec![0, 1], vec![0, 1])
+        ),
+        Admission::Ready(_)
+    ));
+    assert!(matches!(
+        order.admit(
+            frame(3, json!({"name":"read", "arguments":{}})),
+            Some(&owner),
+            |_| false
+        ),
+        Admission::Ready(_)
+    ));
+    assert_eq!(order.registry.lock().unwrap().calls.len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bound_releases_a_read_missing_an_earlier_position_while_a_write_overlaps() {
+    use crate::bash_background::task_identity_scope;
+    use crate::context::AppContext;
+    use crate::run_tool_call::{run_tool_call, ToolCallContext, ToolCallOutcome};
+
+    fn run(
+        owner: &RouteIdentity,
+        ctx: &AppContext,
+        name: &str,
+        args: Value,
+        before: impl Fn(),
+    ) -> crate::run_tool_call::ToolCallResult {
+        let _task_identity = task_identity_scope(Some(owner.task_identity()));
+        let call = ToolCallContext {
+            project_root: owner.project_root.clone(),
+            request_id: format!("test-{name}"),
+            session_id: Some(owner.session.clone()),
+            standard_edit_grammar: true,
+            ..Default::default()
+        };
+        let format =
+            crate::subc_format::FormatContext::from_tool_call(name, &args, &owner.project_root);
+        let ToolCallOutcome::Unary(result) = run_tool_call(
+            name,
+            args,
+            &format,
+            &call,
+            ctx,
+            &|req, ctx| {
+                before();
+                match req.command.as_str() {
+                    "edit_match" => crate::commands::edit_match::handle_edit_match(&req, ctx),
+                    "read" => crate::commands::read::handle_read(&req, ctx),
+                    other => panic!("unexpected dispatch: {other}"),
+                }
+            },
+            None,
+            None,
+        ) else {
+            panic!("expected a unary tool result")
+        };
+        assert!(result.response.success, "{:?}", result.response);
+        result
+    }
+
+    let order = StepOrder::default();
+    let (dir, root) = test_support::test_root("step-order-timeout");
+    let owner = test_support::route_identity(&root, "runner");
+    let path = root.as_path().join("overlap.txt");
+    std::fs::write(&path, "old text\n").unwrap();
+    let ctx = Arc::new(crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config {
+            project_root: Some(root.as_path().to_path_buf()),
+            restrict_to_project_root: true,
+            storage_dir: Some(dir.path().join("storage")),
+            ..Default::default()
+        },
+    ));
+    let writer = frame(1, json!({}));
+    assert!(matches!(
+        order.register(
+            writer,
+            &owner,
+            CallStep::new("msg", 0, vec![], vec![]),
+            true,
+            false,
+            None
+        ),
+        Admission::Ready(_)
+    ));
+    let reader = frame(3, json!({}));
+    assert!(matches!(
+        order.register(
+            reader,
+            &owner,
+            CallStep::new("msg", 2, vec![0, 1], vec![]),
+            false,
+            false,
+            None
+        ),
+        Admission::Wait
+    ));
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let edit_owner = owner.clone();
+    let edit_ctx = Arc::clone(&ctx);
+    let edit = std::thread::spawn(move || {
+        run(
+            &edit_owner,
+            &edit_ctx,
+            "edit",
+            json!({"path":"overlap.txt", "oldString":"old", "newString":"new"}),
+            || {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            },
+        )
+    });
+    entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    tokio::time::advance(MAX_WAIT - Duration::from_millis(1)).await;
+    assert!(poll_ready(&order).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(poll_ready(&order), Poll::Ready(3));
+    let result = run(&owner, &ctx, "read", json!({"path":"overlap.txt"}), || {});
+    resume_tx.send(()).unwrap();
+    edit.join().unwrap();
+    assert!(result
+        .text
+        .contains("Another call was still changing this file while it was read."));
+    assert_eq!(result.response.data["concurrent_change"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn different_sessions_and_messages_are_independent() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    let other = identity("other-runner");
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            1,
+            "edit",
+            json!({}),
+            CallStep::new("first", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            2,
+            "read",
+            json!({}),
+            CallStep::new("second", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    assert!(matches!(
+        admit(
+            &order,
+            &other,
+            3,
+            "read",
+            json!({}),
+            CallStep::new("first", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            4,
+            "read",
+            json!({}),
+            CallStep::new("second", 1, vec![0], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    assert!(matches!(
+        admit(
+            &order,
+            &other,
+            5,
+            "read",
+            json!({}),
+            CallStep::new("first", 1, vec![0], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    assert_eq!(order.registry.lock().unwrap().steps.len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_reuses_a_recent_finished_index_then_it_expires() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            1,
+            "edit",
+            json!({}),
+            CallStep::new("msg", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    order.finish(route_key(1, 1), 1);
+    assert!(order.registry.lock().unwrap().steps.is_empty());
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            2,
+            "read",
+            json!({}),
+            CallStep::new("msg", 1, vec![0], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    order.finish(route_key(1, 1), 2);
+    tokio::time::advance(RECENT_IDLE).await;
+    assert!(poll_ready(&order).is_pending());
+    assert!(order.registry.lock().unwrap().recent.is_empty());
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            3,
+            "read",
+            json!({}),
+            CallStep::new("msg", 2, vec![0], vec![])
+        ),
+        Admission::Wait
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn recent_steps_evict_oldest_entries_even_in_one_busy_session() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    for corr in 0..=RECENT_STEPS as u64 {
+        assert!(matches!(
+            admit(
+                &order,
+                &owner,
+                corr,
+                "read",
+                json!({}),
+                CallStep::new(format!("msg:{corr}"), 0, vec![], vec![])
+            ),
+            Admission::Ready(_)
+        ));
+        order.finish(route_key(1, 1), corr);
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    let registry = order.registry.lock().unwrap();
+    assert_eq!(registry.recent.len(), RECENT_STEPS);
+    assert!(!registry
+        .recent
+        .contains_key(&StepKey(owner.task_identity(), "msg:0".into())));
+    assert!(registry.recent.contains_key(&StepKey(
+        owner.task_identity(),
+        format!("msg:{RECENT_STEPS}")
+    )));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_removes_the_waiter_before_its_deadline() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            1,
+            "edit",
+            json!({}),
+            CallStep::new("msg", 1, vec![0], vec![])
+        ),
+        Admission::Wait
+    ));
+    assert!(poll_ready(&order).is_pending());
+    assert!(order.cancel(route_key(1, 1), 1).is_some());
+    assert!(order.registry.lock().unwrap().steps.is_empty());
+    tokio::time::advance(MAX_WAIT).await;
+    assert!(poll_ready(&order).is_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn withdraw_claims_only_waiters_not_released_by_the_gate() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    let keyed_frame = |corr| {
+        let mut call = body("edit", json!({}), &CallStep::new("msg", 1, vec![0], vec![]));
+        call["call_key"] = json!("target");
+        frame(corr, call)
+    };
+    let key = super::super::tool_provider::LedgerEdge::key(&owner, "target");
+    assert!(matches!(
+        order.admit(keyed_frame(2), Some(&owner), |_| false),
+        Admission::Wait
+    ));
+    assert!(poll_ready(&order).is_pending());
+    let withdrawn = order
+        .withdraw(&key, &owner)
+        .expect("waiting call is withdrawable");
+    assert_eq!(withdrawn.header.corr, 2);
+    let error = serde_json::from_slice::<Value>(&withdrawn.body).unwrap();
+    assert_eq!(error["code"], "not_started");
+    assert_eq!(error["detail"]["reason"], "withdrawn");
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            1,
+            "read",
+            json!({}),
+            CallStep::new("msg", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    order.finish(route_key(1, 1), 1);
+    assert!(poll_ready(&order).is_pending());
+
+    let mut call = body(
+        "edit",
+        json!({}),
+        &CallStep::new("next", 1, vec![0], vec![]),
+    );
+    call["call_key"] = json!("target");
+    assert!(matches!(
+        order.admit(frame(4, call), Some(&owner), |_| false),
+        Admission::Wait
+    ));
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            3,
+            "read",
+            json!({}),
+            CallStep::new("next", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    order.finish(route_key(1, 1), 3);
+    assert_eq!(poll_ready(&order), Poll::Ready(4));
+    assert!(
+        order.withdraw(&key, &owner).is_none(),
+        "released call belongs to the ledger path"
+    );
+}
+
+#[test]
+fn malformed_step_uses_wire_contract_error() {
+    let owner = identity("runner");
+    for step in [
+        Value::Null,
+        json!({"message_id":"msg", "index":0, "earlier":[]}),
+    ] {
+        let incoming = frame(1, json!({"name":"read", "arguments":{}, "step":step}));
+        let Admission::Invalid(_, error) =
+            StepOrder::default().admit(incoming, Some(&owner), |_| false)
+        else {
+            panic!("malformed step must be rejected")
+        };
+        assert_eq!(error.code, "invalid_request");
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["detail"]["field"],
+            "step"
+        );
+    }
+}
