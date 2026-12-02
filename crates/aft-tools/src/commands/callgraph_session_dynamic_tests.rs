@@ -222,6 +222,31 @@ fn session_callgraph_pending_notice_omits_denied_paths() {
         allowed.response
     );
     assert_eq!(allowed.response.data["complete"], false);
+
+    #[cfg(unix)]
+    {
+        let secret = f.main.join("src/secret");
+        std::fs::create_dir(&secret).unwrap();
+        std::os::unix::fs::symlink("..", secret.join("dirlink_pending")).unwrap();
+        deny(&ctx, &secret);
+        let blocked = call(&[&secret.join("dirlink_pending/public.rs"), &public]);
+        assert!(blocked.response.success, "{:?}", blocked.response);
+        assert!(
+            names(&blocked.response, "src/public.rs"),
+            "{:?}",
+            blocked.response
+        );
+        assert!(
+            !names(&blocked.response, "dirlink_pending"),
+            "{:?}",
+            blocked.response
+        );
+        assert!(
+            !blocked.text.contains("dirlink_pending"),
+            "{}",
+            blocked.text
+        );
+    }
 }
 
 /// A read failure recorded by the shared store can name any member. A
@@ -628,6 +653,107 @@ fn session_reads_refuse_links_at_a_denied_location_even_if_the_target_is_allowed
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_and_trace(ctx: &AppContext, public: &Path, file: &Path) -> [Response; 2] {
+    [
+        super::read::handle_read(
+            &super::callgraph_side_copies_tests::request("read", json!({"file": file})),
+            ctx,
+        ),
+        trace_to_file(ctx, public, file),
+    ]
+}
+
+#[cfg(unix)]
+#[test]
+fn session_callgraph_refuses_directory_links_in_denied_folders() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let secret = f.main.join("src/secret");
+    std::fs::create_dir(&secret).unwrap();
+    let link = secret.join("dirlink");
+    let ctx = f.context();
+    deny(&ctx, &secret);
+    settled(|| callers(&ctx, &public));
+
+    for restricted in [false, true] {
+        ctx.update_config(|config| config.restrict_to_project_root = restricted);
+        for name in ["absent.rs", "public.rs"] {
+            let path = link.join(name);
+            let absent = read_and_trace(&ctx, &public, &path);
+            std::os::unix::fs::symlink("..", &link).unwrap();
+            let through_link = read_and_trace(&ctx, &public, &path);
+            std::fs::remove_file(&link).unwrap();
+            for (absent, through_link) in absent.into_iter().zip(through_link) {
+                assert_eq!(absent.data["code"], "denied_floor", "{absent:?}");
+                assert!(!through_link.success, "{through_link:?}");
+                assert_eq!(through_link.data, absent.data, "{path:?}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_callgraph_refuses_middle_links_in_denied_folders() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let secret = f.main.join("src/secret");
+    std::fs::create_dir(&secret).unwrap();
+    let first = f.main.join("src/hop1.rs");
+    let middle = secret.join("hop2.rs");
+    std::os::unix::fs::symlink("secret/hop2.rs", &first).unwrap();
+    let ctx = f.context();
+    deny(&ctx, &secret);
+    settled(|| callers(&ctx, &public));
+
+    for restricted in [false, true] {
+        ctx.update_config(|config| config.restrict_to_project_root = restricted);
+        let absent = read_and_trace(&ctx, &public, &first);
+        for target in ["../public.rs", "../absent.rs"] {
+            std::os::unix::fs::symlink(target, &middle).unwrap();
+            for (absent, through_link) in absent.iter().zip(read_and_trace(&ctx, &public, &first)) {
+                assert_eq!(absent.data["code"], "denied_floor", "{absent:?}");
+                assert!(!through_link.success, "{through_link:?}");
+                assert_eq!(through_link.data, absent.data, "{target}");
+            }
+            std::fs::remove_file(&middle).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_callgraph_refuses_outside_links_like_other_outside_paths() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let secret = outside(&f, "outside_secret");
+    let path = secret.join("outside.rs");
+    let ctx = f.context();
+    deny(&ctx, &secret);
+    settled(|| callers(&ctx, &public));
+
+    for (restricted, code) in [(false, "denied_floor"), (true, "path_outside_root")] {
+        ctx.update_config(|config| config.restrict_to_project_root = restricted);
+        let absent = read_and_trace(&ctx, &public, &path);
+        std::fs::write(&path, "pub fn goal() {}\n").unwrap();
+        let regular = read_and_trace(&ctx, &public, &path);
+        std::fs::remove_file(&path).unwrap();
+        for (absent, regular) in absent.iter().zip(regular) {
+            assert_eq!(absent.data["code"], code, "{absent:?}");
+            assert_eq!(regular.data, absent.data);
+        }
+        for target in [&public, &f.main.join("src/absent.rs")] {
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            for (absent, through_link) in absent.iter().zip(read_and_trace(&ctx, &public, &path)) {
+                assert!(!through_link.success, "{through_link:?}");
+                assert_eq!(through_link.data, absent.data, "{target:?}");
+            }
+            std::fs::remove_file(&path).unwrap();
         }
     }
 }
