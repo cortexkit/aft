@@ -50,6 +50,17 @@ impl AdmissionWait {
     pub(super) fn released_frame(&self) -> Result<Frame, SubcError> {
         released_frame(self.route, self.corr, self.meta)
     }
+
+    pub(super) fn released_frame_for_close(
+        &self,
+        attached_repeat: bool,
+    ) -> Result<Frame, SubcError> {
+        if attached_repeat {
+            attached_repeat_released_frame(self.route, self.corr, self.meta)
+        } else {
+            self.released_frame()
+        }
+    }
 }
 
 pub(super) fn cancelled_frame(
@@ -119,6 +130,24 @@ pub(super) fn released_frame(
         request.flags,
         "route_released",
         "route released before execution; the tool did not run",
+    )
+}
+
+/// Route close for an attached repeat: the call keeps running, so the reply
+/// must not claim the tool did not run. The code stays `route_released`.
+pub(super) fn attached_repeat_released_frame(
+    route: RouteChannel,
+    corr: u64,
+    request: RequestFrameMeta,
+) -> Result<Frame, SubcError> {
+    build_error_frame(
+        request.ver,
+        route.channel,
+        route.epoch,
+        corr,
+        request.flags,
+        "route_released",
+        "this request stopped waiting; the call itself was not affected",
     )
 }
 

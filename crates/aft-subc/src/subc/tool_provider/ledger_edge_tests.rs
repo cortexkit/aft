@@ -531,3 +531,45 @@ async fn proxy_parses_each_body_at_most_once_and_never_a_flagged_hold() {
     drop(writer);
     proxy.await.unwrap();
 }
+
+#[test]
+fn route_close_tells_attached_repeats_the_call_keeps_running() {
+    let (edge, _) = LedgerEdge::new();
+    let route = route_key(42, 1);
+    for (corr, attached) in [(7u64, false), (8u64, true)] {
+        let decoded = keyed_read(corr, "shared-call");
+        edge.waiting.lock().unwrap().insert(
+            (route, corr),
+            LedgerWait {
+                admission: crate::subc::AdmissionWait::from_decoded(&decoded, "read"),
+                cancel: crate::subc::PersistentCancelSignal::new(),
+                terminal_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                undispatched: None,
+                attached_repeat: attached,
+            },
+        );
+    }
+    let frames = edge.release_route_admissions(route).unwrap();
+    assert_eq!(frames.len(), 2, "each wait owes exactly one terminal");
+    let mut plain = None;
+    let mut attached = None;
+    for frame in &frames {
+        assert_eq!(frame.header.ty, FrameType::Error, "{frame:?}");
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["code"], "route_released", "{body}");
+        match frame.header.corr {
+            7 => plain = Some(body["message"].as_str().unwrap().to_owned()),
+            8 => attached = Some(body["message"].as_str().unwrap().to_owned()),
+            corr => panic!("unexpected terminal corr={corr}"),
+        }
+    }
+    assert_eq!(
+        plain.as_deref(),
+        Some("route released before execution; the tool did not run"),
+    );
+    assert_eq!(
+        attached.as_deref(),
+        Some("this request stopped waiting; the call itself was not affected"),
+    );
+    assert!(edge.waiting.lock().unwrap().is_empty());
+}

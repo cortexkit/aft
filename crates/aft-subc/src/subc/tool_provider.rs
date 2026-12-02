@@ -2054,6 +2054,10 @@ struct LedgerWait {
     cancel: super::PersistentCancelSignal,
     terminal_claim: std::sync::Arc<std::sync::atomic::AtomicBool>,
     undispatched: Option<admission_close::Undispatched>,
+    /// True once the wait attached to a call that already started
+    /// (`Admission::Repeat` on a running row). Route close must not tell it
+    /// the tool did not run.
+    attached_repeat: bool,
 }
 
 struct LedgerCall {
@@ -2960,6 +2964,7 @@ impl LedgerEdge {
                 cancel: cancel.clone(),
                 terminal_claim: terminal_claim.clone(),
                 undispatched: None,
+                attached_repeat: false,
             },
         );
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -3071,6 +3076,16 @@ impl LedgerEdge {
                         }
                         return;
                     };
+                    // From here the wait observes a call that already started.
+                    // Route close must not claim the tool did not run.
+                    if let Some(wait) = edge
+                        .waiting
+                        .lock()
+                        .unwrap()
+                        .get_mut(&(route, decoded.frame.header.corr))
+                    {
+                        wait.attached_repeat = true;
+                    }
                     loop {
                         if terminal_claim.load(Ordering::SeqCst) {
                             break;
@@ -12735,6 +12750,7 @@ mod ledger_terminal_tests {
                 cancel: cancel.clone(),
                 terminal_claim: terminal_claim.clone(),
                 undispatched: None,
+                attached_repeat: false,
             },
         );
         let census = crate::subc::drain::held_request_census(
@@ -12780,6 +12796,7 @@ mod ledger_terminal_tests {
                 cancel: PersistentCancelSignal::new(),
                 terminal_claim: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 undispatched: None,
+                attached_repeat: false,
             },
         );
         let frame = edge
