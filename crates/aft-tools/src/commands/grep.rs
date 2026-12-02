@@ -2281,6 +2281,69 @@ mod tests {
     }
 
     #[test]
+    fn grep_path_exclusions_apply_before_the_store_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("vendor")).unwrap();
+        std::fs::write(root.join("vendor/a.ts"), "needle\n".repeat(5)).unwrap();
+        for path in ["z.ts", "z.tsx", "z.txt"] {
+            std::fs::write(root.join(path), "needle\n").unwrap();
+        }
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        work_probe::set_store_cap(&root, 4);
+        let grep = |include: &str, exclude: &[&str]| {
+            let req = serde_json::from_value(serde_json::json!({
+                "id": "path-exclusions", "command": "grep", "pattern": "needle",
+                "include": include, "exclude": exclude, "max_results": 4,
+            }))
+            .unwrap();
+            let response = handle_grep(&req, &ctx);
+            assert!(response.success, "{response:?}");
+            response.data
+        };
+        let control = grep("**/*.{ts,tsx}", &[]);
+        assert_eq!(control["truncated"], true, "{control}");
+        assert!(
+            control["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| { Path::new(row["file"].as_str().unwrap()).ends_with("vendor/a.ts") }),
+            "{control}"
+        );
+
+        for (include, exclude, expected) in [
+            ("**/*.{ts,tsx},!**/vendor/**", &[][..], 2),
+            ("!**/vendor/**", &[][..], 3),
+            ("!**/vendor/**", &["**/*.txt"][..], 2),
+        ] {
+            let reply = grep(include, exclude);
+            assert_eq!(reply["total_matches"], expected, "{reply}");
+            assert_eq!(reply["truncated"], false, "{reply}");
+            let mut names: Vec<_> = reply["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    Path::new(row["file"].as_str().unwrap())
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                })
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, ["z.ts", "z.tsx", "z.txt"][..expected]);
+        }
+    }
+
+    #[test]
     fn capped_search_keeps_the_same_rows_whatever_order_files_arrive() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();

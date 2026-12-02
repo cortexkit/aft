@@ -1024,6 +1024,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn glob_path_exclusions_apply_before_the_page_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(project.join("vendor")).unwrap();
+        for i in 0..DEFAULT_MAX_RESULTS {
+            let path = project.join(format!("vendor/{i:03}.ts"));
+            std::fs::write(&path, "vendor").unwrap();
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_600_000_000, 0))
+                .unwrap();
+        }
+        for name in ["keep.ts", "keep.tsx", "keep.txt"] {
+            let path = project.join(name);
+            std::fs::write(&path, "source").unwrap();
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_500_000_000, 0))
+                .unwrap();
+        }
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(project),
+                ..Default::default()
+            },
+        );
+        let glob = |pattern: &str| {
+            let req = serde_json::from_value(serde_json::json!({
+                "id": "path-exclusions", "command": "glob", "pattern": pattern,
+            }))
+            .unwrap();
+            let response = handle_glob(&req, &ctx);
+            assert!(response.success, "{response:?}");
+            response.data
+        };
+        let control = glob("**/*.{ts,tsx}");
+        let files = control["files"].as_array().unwrap();
+        assert_eq!(files.len(), DEFAULT_MAX_RESULTS, "{control}");
+        assert!(
+            files.iter().all(|file| {
+                Path::new(file.as_str().unwrap())
+                    .parent()
+                    .unwrap()
+                    .ends_with("vendor")
+            }),
+            "{control}"
+        );
+
+        for (pattern, expected) in [("**/*.{ts,tsx},!**/vendor/**", 2), ("!**/vendor/**", 3)] {
+            let reply = glob(pattern);
+            assert_eq!(reply["total"], expected, "{reply}");
+            assert_eq!(reply["complete"], true, "{reply}");
+            let mut names: Vec<_> = reply["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| {
+                    Path::new(file.as_str().unwrap())
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                })
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, ["keep.ts", "keep.tsx", "keep.txt"][..expected]);
+        }
+    }
+
+    #[test]
     fn glob_uses_flat_layout_when_directory_headings_would_hide_names() {
         let root = Path::new("/project");
         let files: Vec<_> = (0..21)
