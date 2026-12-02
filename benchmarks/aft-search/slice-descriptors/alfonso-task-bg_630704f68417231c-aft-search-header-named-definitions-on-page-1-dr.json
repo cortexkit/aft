@@ -1,0 +1,7 @@
+{
+  "slice_class": "ranking",
+  "targeted_mechanism": "split_query_pattern_fusion",
+  "kind": "ranking",
+  "fixtures": ["followup-census:910003", "followup-census:910005", "followup-census:900019", "followup-census:900020"],
+  "note": "Promote missing header-named definitions after the first three split results before paging. Rank verified whole qualified names above part-name evidence without changing the order within either group. Remove only the query-overlap clause from the pattern summary text."
+}
