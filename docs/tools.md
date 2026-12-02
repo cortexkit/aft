@@ -1422,14 +1422,14 @@ Backup and recovery for risky edits.
 |----|-------------|
 | `undo` | Undo the entire last tool call (omit `path`), or the last edit to one file (pass `path`) |
 | `history` | List all edit snapshots for a file |
-| `checkpoint` | Save a named snapshot; explicit files may be untracked or gitignored |
+| `checkpoint` | Save a named snapshot; explicit files may be untracked or gitignored. Omit `files` to snapshot only files already edited in this session |
 | `restore` | Restore files to a named checkpoint |
 | `list` | List all available checkpoints |
 | `purge` | Permanently delete this session's undo backups and checkpoint copies of `path` (a file, or everything under a directory, up to the project root); asks edit permission for the path and cannot be undone |
 
 ```json
 // Checkpoint before a multi-file refactor
-{ "op": "checkpoint", "name": "before-auth-refactor" }
+{ "op": "checkpoint", "name": "before-auth-refactor", "files": ["src/auth.ts", "src/session.ts"] }
 
 // Restore if something goes wrong
 { "op": "restore", "name": "before-auth-refactor" }
