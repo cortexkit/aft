@@ -1,5 +1,7 @@
+use std::fs;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aft_base::url_fetch::deadline_tests::{serve, url};
 
@@ -135,4 +137,92 @@ fn outline_says_when_a_url_has_no_headings() {
             format!("{target}\nNo headings found on this page.")
         );
     }
+}
+
+fn prime_legacy_html(ctx: &AppContext, target: &str, body: &str) {
+    let cache_dir = ctx.cache_dir();
+    let path = crate::url_fetch::cache_content_path_for_url(&cache_dir, target, ".md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, body).unwrap();
+    fs::write(
+        crate::url_fetch::cache_meta_path_for_url(&cache_dir, target),
+        serde_json::to_vec(&serde_json::json!({
+            "url": target,
+            "contentType": "text/markdown; charset=utf-8",
+            "responseContentType": "text/html",
+            "extension": ".md",
+            "html_converted": true,
+            "fetchedAt": SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+            "downloaded_bytes": body.len(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn older_html_cache_entries_are_downloaded_again_to_find_redirects() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    let address = serve(move |path, stream| {
+        requests.lock().unwrap().push(path.to_string());
+        let body = match path {
+            "/start" => "<meta http-equiv=refresh content='0; url=/guide'>",
+            "/guide" => "<h1>Guide</h1>",
+            _ => panic!("unexpected request path: {path}"),
+        };
+        reply(stream, "text/html", body);
+    });
+    let storage = tempfile::tempdir().unwrap();
+    let ctx = context(storage.path());
+    let target = url(address, "/start");
+    let destination = url(address, "/guide");
+    let expected_line = format!("Followed the page's redirect to {destination}.");
+    prime_legacy_html(&ctx, &target, "Old redirect stub\n");
+    for _ in 0..2 {
+        let text = outline(&ctx, &target);
+        assert_eq!(text.lines().next(), Some(expected_line.as_str()));
+        assert!(text.contains("# Guide"), "{text}");
+    }
+    assert_eq!(*seen.lock().unwrap(), ["/start", "/guide"]);
+}
+
+#[test]
+fn older_html_cache_entry_is_served_if_the_upgrade_download_fails() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    let address = serve(move |path, mut stream| {
+        requests.lock().unwrap().push(path.to_string());
+        stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let storage = tempfile::tempdir().unwrap();
+    let ctx = context(storage.path());
+    let target = url(address, "/unavailable");
+    prime_legacy_html(&ctx, &target, "# Cached\n");
+    for _ in 0..2 {
+        let text = outline(&ctx, &target);
+        assert!(text.contains("# Cached"), "{text}");
+    }
+    assert_eq!(*seen.lock().unwrap(), ["/unavailable"]);
+}
+
+#[test]
+fn older_html_cache_entry_is_served_if_cache_configuration_is_unavailable() {
+    let storage = tempfile::tempdir().unwrap();
+    let ctx = crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config {
+            storage_dir: Some(storage.path().to_path_buf()),
+            cache_config_unknown: Some("user config is not valid JSONC".into()),
+            url_fetch_allow_private: true,
+            ..Default::default()
+        },
+    );
+    let address = serve(|path, _| panic!("unexpected request path: {path}"));
+    let target = url(address, "/cached");
+    prime_legacy_html(&ctx, &target, "# Cached\n");
+    let text = outline(&ctx, &target);
+    assert!(text.contains("# Cached"), "{text}");
 }
