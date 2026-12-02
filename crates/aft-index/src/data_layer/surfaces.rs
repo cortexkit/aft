@@ -2474,7 +2474,7 @@ mod status_disk_tests {
 
     #[test]
     fn status_disk_measurement_publishes_a_large_manifest_and_counts_a_stray() {
-        use aft_store::family::{Family, Publication};
+        use aft_store::family::{Family, Publication, PublishSync};
         use std::fs;
 
         const SEGMENT_COUNT: usize = 10_000;
@@ -2487,17 +2487,19 @@ mod status_disk_tests {
                 writer.finish_segment(pending).unwrap()
             })
             .collect();
-        writer
+        let publication = writer
             .publish(&Publication {
                 add_segments,
                 ..Publication::default()
             })
             .unwrap();
+        assert_eq!(publication.sync, PublishSync::Synced);
         drop(writer);
 
         let segments = dir.path().join("segments");
         let stray = segments.join(format!("{}.seg", SEGMENT_COUNT + 1));
         fs::write(stray, b"unpublished segment").unwrap();
+        let root_entries = fs::read_dir(dir.path()).unwrap().count();
         let expected = [dir.path(), segments.as_path()]
             .into_iter()
             .flat_map(|path| fs::read_dir(path).unwrap())
@@ -2524,6 +2526,7 @@ mod status_disk_tests {
         );
         assert_eq!(payload["disk"]["data_store_bytes"], expected);
         assert_eq!(payload["disk"]["data_store_bytes_stale"], false);
+        assert_eq!(usage.examined, root_entries + 1);
     }
 
     #[test]

@@ -63,8 +63,8 @@ impl DirectoryStamps {
 }
 
 /// Measures a family without opening a snapshot or taking a lease. Published
-/// lengths come from the newest readable manifest; other files are measured
-/// under the same entry and deadline limits as manifest discovery. Returns
+/// lengths come from the newest readable manifest and don't use the walk's
+/// entry allowance. Discovery and the walk both stop at the deadline. Returns
 /// `None` to reuse `previous` when bounded discovery finds the same published
 /// generation and the root entry count and directory stamps still match. Pass
 /// a previous sample only for the same family.
@@ -146,9 +146,10 @@ struct RootEntries {
 
 impl Scan {
     fn finish(self, stop: Option<DiskUsageStop>, reuse: Option<ReuseKey>) -> DiskUsage {
-        // I/O failures may be transient even when the directory stamps don't move.
+        // A fresh time budget or a retry after an I/O failure may finish even
+        // when the directory stamps don't change.
         let reuse = match stop {
-            None | Some(DiskUsageStop::EntryCap | DiskUsageStop::Deadline) => reuse,
+            None | Some(DiskUsageStop::EntryCap) => reuse,
             _ => None,
         };
         DiskUsage {
@@ -163,7 +164,7 @@ impl Scan {
         let mut entries = self.open_dir(&layout.dir)?;
         let mut root = Vec::new();
         let mut manifests = Vec::new();
-        while let Some(entry) = self.next_entry(&mut entries)? {
+        while let Some(entry) = self.next_entry(&mut entries, |_| false)? {
             if let Some(number) = entry
                 .file_name()
                 .to_str()
@@ -208,12 +209,18 @@ impl Scan {
         }
         while let Some(dir) = pending.pop() {
             let mut entries = self.open_dir(&dir)?;
-            while let Some(entry) = self.next_entry(&mut entries)? {
-                if (dir == segments && published_segment(&entry, manifest))
-                    || (!covered_states.is_empty() && covered_states.contains(&entry.path()))
-                {
-                    continue;
+            let is_segments_dir = dir == segments;
+            // Strays share the directory with published segments. We have to
+            // read the names to find strays, so a very large directory can
+            // still hit the deadline without reading metadata for covered files.
+            let covered = |entry: &DirEntry| {
+                if is_segments_dir {
+                    published_segment(entry, manifest)
+                } else {
+                    !covered_states.is_empty() && covered_states.contains(&entry.path())
                 }
+            };
+            while let Some(entry) = self.next_entry(&mut entries, covered)? {
                 self.measure_entry(entry, &mut pending)?;
             }
         }
@@ -257,15 +264,24 @@ impl Scan {
         fs::read_dir(path).map_err(|_| DiskUsageStop::UnreadableDirectory)
     }
 
-    fn next_entry(&mut self, entries: &mut ReadDir) -> Result<Option<DirEntry>, DiskUsageStop> {
-        // Don't request another entry merely to find out if the limit landed
-        // on EOF. Without observing EOF, the count must be marked partial.
-        self.check_budget()?;
-        let entry = entries.next();
-        self.examined += usize::from(entry.is_some());
-        entry
-            .transpose()
-            .map_err(|_| DiskUsageStop::UnreadableEntry)
+    fn next_entry(
+        &mut self,
+        entries: &mut ReadDir,
+        covered: impl Fn(&DirEntry) -> bool,
+    ) -> Result<Option<DirEntry>, DiskUsageStop> {
+        loop {
+            // Don't advance even to check for EOF once either limit is hit.
+            // Without observing EOF, the count must be marked partial.
+            self.check_budget()?;
+            match entries.next() {
+                Some(Ok(entry)) if covered(&entry) => continue,
+                Some(entry) => {
+                    self.examined += 1;
+                    return entry.map(Some).map_err(|_| DiskUsageStop::UnreadableEntry);
+                }
+                None => return Ok(None),
+            }
+        }
     }
 
     fn measure_entry(
@@ -403,7 +419,9 @@ mod tests {
 
         // Expire only after discovery, when there is a matching key to reuse.
         scan.deadline = Instant::now();
-        let stop = scan.walk(&layout, root.entries, &manifest, manifest_bytes).err();
+        let stop = scan
+            .walk(&layout, root.entries, &manifest, manifest_bytes)
+            .err();
         assert_eq!(stop, Some(DiskUsageStop::Deadline));
         let previous = scan.finish(stop, Some(reuse));
 
