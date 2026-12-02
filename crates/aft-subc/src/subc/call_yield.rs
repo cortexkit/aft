@@ -502,12 +502,11 @@ pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>, watches: &Wa
             }
             // Keep the original incarnation visible while the recovery scan
             // has claimed the record but has not yet registered its wait.
-            if body["_aft_restart_watch"]
-                .get("origin_incarnation")
-                .is_none()
-            {
-                body["_aft_restart_watch"]["origin_incarnation"] =
-                    body["_aft_watch_incarnation"].clone();
+            let incarnation = body["_aft_watch_incarnation"].clone();
+            if let Some(checkpoint) = body["_aft_restart_watch"].as_object_mut() {
+                checkpoint
+                    .entry("origin_incarnation")
+                    .or_insert(incarnation);
             }
             body["_aft_watch_incarnation"] = serde_json::json!(ledger::provider_incarnation());
             ledger::refresh_watch_hold(&conn, &key, &body.to_string().into_bytes())?;
