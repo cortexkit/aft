@@ -21,14 +21,13 @@ impl LspManager {
         }
     }
 
-    pub(super) fn record_and_reject_push(
+    pub(super) fn receive_diagnostic_push(
         &mut self,
         key: &ServerKey,
         file: &Path,
-        version: Option<i32>,
+        published: lsp_types::PublishDiagnosticsParams,
         order: Option<u64>,
-        rows: &[StoredDiagnostic],
-    ) -> bool {
+    ) -> Option<Vec<StoredDiagnostic>> {
         let older_receipt = self
             .documents
             .get(key)
@@ -41,12 +40,20 @@ impl LspManager {
                 )
                 .is_some_and(|(received, accepted)| received <= accepted);
         if older_receipt {
-            return true;
+            return None;
         }
-        self.record_compiler_push(key, file, rows, order);
-        self.documents.get_mut(key).is_some_and(|store| {
-            store.rejects_push_after_removal(file, version.is_none(), !rows.is_empty(), order)
-        })
+        let versionless = published.version.is_none();
+        // The lifetime fence concerns what the server sent, even if a
+        // diagnostic such as inactive code does not become a stored row.
+        let nonempty = !published.diagnostics.is_empty();
+        let rows = from_lsp_diagnostics(file.to_path_buf(), published.diagnostics, &key.kind);
+        self.record_compiler_push(key, file, &rows, order);
+        if self.documents.get_mut(key).is_some_and(|store| {
+            store.rejects_push_after_removal(file, versionless, nonempty, order)
+        }) {
+            return None;
+        }
+        Some(rows)
     }
 
     pub(super) fn note_accepted_push_receipt(

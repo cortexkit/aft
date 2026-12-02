@@ -6088,11 +6088,8 @@ impl LspManager {
                 .unwrap_or_else(|| "none".to_string()),
             diagnostic_count
         );
-        let stored = from_lsp_diagnostics(file.clone(), publish_params.diagnostics, &server);
         let key = ServerKey { kind: server, root };
-        if self.record_and_reject_push(&key, &file, version, receive_order, &stored) {
-            return None;
-        }
+        let stored = self.receive_diagnostic_push(&key, &file, publish_params, receive_order)?;
         if self
             .clients
             .get(&key)
