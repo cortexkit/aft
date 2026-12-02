@@ -213,9 +213,25 @@ fn reliable_ingress_overflow_recovers_attached_and_detached_runner_completions_o
     };
     assert!(frames.try_recv().is_err());
     assert!(capture.receiver.try_recv().is_err());
+    // Recovery takes the executor's actor list and each registry's pending
+    // completions with try-locks, and when either is busy it leaves the
+    // missed flag set for the next tick, as the daemon's loop does. On a slow
+    // runner a background thread can hold one of them through a fixed number
+    // of ticks, so tick until the completion arrives.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let pushed = loop {
+        tick();
+        if let Ok(pushed) = frames.try_recv() {
+            break pushed;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recovery pushed no completion within 30 s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // Recovery must not push the same completion again on later ticks.
     tick();
-    tick();
-    let pushed = frames.try_recv().unwrap();
     assert_eq!(push_frame_task_id(&pushed).as_deref(), Some(TASK));
     assert!(frames.try_recv().is_err());
     let runner_notice = capture
