@@ -99,7 +99,7 @@ jobs:
           path: ${{ runner.temp }}/queue-context.json
           if-no-files-found: error
           retention-days: 7
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -133,7 +133,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}

@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::gh_shim_speech::model::{
     AuthorityRecord, ExecutionSeal, LaunchAuthority, PolicySnapshot,
@@ -26,6 +27,12 @@ pub(crate) use legacy_dispatch::LegacyDispatchStatus;
 pub struct Store {
     path: PathBuf,
     anchor: Arc<OnceLock<Arc<Anchor>>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WriteWait {
+    Default,
+    Mint,
 }
 
 type Anchor = Mutex<TrackedConnection>;
@@ -263,6 +270,51 @@ impl Store {
         self.connect_with(|| rows::connect(&self.path))
     }
 
+    fn immediate_write<T>(
+        &self,
+        wait: WriteWait,
+        mut write: impl FnMut(&Transaction<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let mut attempt = |mut conn: TrackedConnection, deadline: Option<Instant>| {
+            if let Some(deadline) = deadline {
+                conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .map_err(db_error)?;
+            }
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_error)?;
+            let result = write(&tx)?;
+            tx.commit().map_err(db_error)?;
+            Ok(result)
+        };
+        if matches!(wait, WriteWait::Default) {
+            return attempt(self.connect()?, None);
+        }
+
+        let deadline = Instant::now() + crate::db::TOOL_RETRY_BUSY_WAIT;
+        loop {
+            let result = self
+                .connect_with(|| {
+                    rows::connect_with_busy_timeout(
+                        &self.path,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                })
+                .and_then(|conn| attempt(conn, Some(deadline)));
+            let Err(error) = result else { return result };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if error.reason != "storage_busy" || remaining.is_zero() {
+                return Err(error);
+            }
+            // SQLite can report a lock without calling its busy handler.
+            // Back off before retrying the rolled-back transaction.
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            if Instant::now() >= deadline {
+                return Err(error);
+            }
+        }
+    }
+
     fn connect_with(
         &self,
         open: impl Fn() -> rusqlite::Result<TrackedConnection>,
@@ -360,29 +412,22 @@ impl Store {
             ));
         }
         let (text, digest) = encoded(record)?;
-        let mut conn = self.connect()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        check_scopes(&tx, &record.launch)?;
-        check_not_revoked(&tx, &record.incarnation)?;
-        rows::capture(
-            &tx,
-            &record.incarnation,
-            &AuthorityRow {
-                record_json: text,
-                record_digest: digest,
-                ticket_digest: None,
-                phase: "candidate".into(),
-                generation: 0,
-                minting_run: record.minting_run.clone(),
-                harness: record.harness.clone(),
-                session_id: record.session_id.clone(),
-                task_id: record.task_id.clone(),
-            },
-        )
-        .map_err(db_error)?;
-        tx.commit().map_err(db_error)
+        let row = AuthorityRow {
+            record_json: text,
+            record_digest: digest,
+            ticket_digest: None,
+            phase: "candidate".into(),
+            generation: 0,
+            minting_run: record.minting_run.clone(),
+            harness: record.harness.clone(),
+            session_id: record.session_id.clone(),
+            task_id: record.task_id.clone(),
+        };
+        self.immediate_write(WriteWait::Mint, |tx| {
+            check_scopes(tx, &record.launch)?;
+            check_not_revoked(tx, &record.incarnation)?;
+            rows::capture(tx, &record.incarnation, &row).map_err(db_error)
+        })
     }
 
     pub(crate) fn seal(&self, incarnation: &str, seal: &ExecutionSeal) -> Result<(), Refusal> {
@@ -943,11 +988,32 @@ fn policy_generation(conn: &rusqlite::Connection, policy: &PolicySnapshot) -> Re
 }
 
 impl Store {
-    /// One-time upgrade provisioning; admission never repairs an initialized ledger.
+    pub(crate) fn register_policy(
+        &self,
+        policy: &PolicySnapshot,
+        strict_legacy_version: u64,
+        wait: WriteWait,
+    ) -> Result<(), Refusal> {
+        self.initialize_policy_with_wait(policy, strict_legacy_version, wait)?;
+        self.advance_policy_with_wait(policy, wait)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn initialize_policy(
         &self,
         policy: &PolicySnapshot,
         strict_legacy_version: u64,
+    ) -> Result<i64, Refusal> {
+        self.initialize_policy_with_wait(policy, strict_legacy_version, WriteWait::Default)
+    }
+
+    /// Provision the ledger once during upgrade; never repair an initialized ledger here.
+    fn initialize_policy_with_wait(
+        &self,
+        policy: &PolicySnapshot,
+        strict_legacy_version: u64,
+        wait: WriteWait,
     ) -> Result<i64, Refusal> {
         if !policy_bytes_valid(policy)
             || strict_legacy_version == 0
@@ -955,10 +1021,10 @@ impl Store {
         {
             return Err(rollback());
         }
-        let mut conn = self.connect()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
+        self.immediate_write(wait, |tx| Self::initialize_policy_in(tx, policy))
+    }
+
+    fn initialize_policy_in(tx: &Transaction<'_>, policy: &PolicySnapshot) -> Result<i64, Refusal> {
         let initialized: Option<bool> = tx
             .query_row(
                 "SELECT initialized FROM gh_speech_initialization WHERE singleton=1",
@@ -990,17 +1056,23 @@ impl Store {
         } else if initialized != Some(true) {
             return Err(rollback());
         }
-        let generation = policy_generation(&tx, policy)?;
-        tx.commit().map_err(db_error)?;
-        Ok(generation)
+        policy_generation(tx, policy)
     }
 
     pub(crate) fn advance_policy(&self, policy: &PolicySnapshot) -> Result<i64, Refusal> {
-        let mut conn = self.connect()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        let old_generation = policy_generation(&tx, policy)?;
+        self.advance_policy_with_wait(policy, WriteWait::Default)
+    }
+
+    fn advance_policy_with_wait(
+        &self,
+        policy: &PolicySnapshot,
+        wait: WriteWait,
+    ) -> Result<i64, Refusal> {
+        self.immediate_write(wait, |tx| Self::advance_policy_in(tx, policy))
+    }
+
+    fn advance_policy_in(tx: &Transaction<'_>, policy: &PolicySnapshot) -> Result<i64, Refusal> {
+        let old_generation = policy_generation(tx, policy)?;
         let old: String = tx
             .query_row(
                 "SELECT version FROM gh_speech_policy_watermarks WHERE artifact_id=?1",
@@ -1014,11 +1086,10 @@ impl Store {
             tx.execute("UPDATE gh_speech_policy_watermarks SET version=?2,digest=?3,generation=generation+1 WHERE artifact_id=?1",
                 params![policy.artifact_id,policy.version.to_string(),policy.digest]).map_err(db_error)?;
         }
-        let generation = policy_generation(&tx, policy)?;
+        let generation = policy_generation(tx, policy)?;
         if generation < old_generation {
             return Err(rollback());
         }
-        tx.commit().map_err(db_error)?;
         Ok(generation)
     }
 }

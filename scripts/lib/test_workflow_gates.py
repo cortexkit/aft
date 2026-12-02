@@ -64,6 +64,19 @@ def workflow_job(job_id: str) -> str:
 
 
 class BunSetupWorkflowTests(unittest.TestCase):
+    # Workflows install Bun through the local retry wrapper so a transient
+    # runner failure while unpacking the archive retries once instead of
+    # failing the job. The wrapper forwards its inputs to the pinned
+    # upstream action, so this checks the wrapper call sites and the
+    # wrapper definition separately.
+    WRAPPER = "./.github/actions/setup-bun"
+    # crates-retry.yml checks the repo out under automation/ instead of the
+    # workspace root, so the wrapper resolves through that checkout there.
+    # This is the only workflow where the automation-relative path is valid.
+    CRATES_WRAPPER = "./automation/.github/actions/setup-bun"
+    WRAPPERS = (WRAPPER, CRATES_WRAPPER)
+    UPSTREAM = "oven-sh/setup-bun@v2"
+
     def test_setup_bun_uses_only_the_committed_version_file_and_workflow_token(self) -> None:
         root = Path(__file__).resolve().parents[2]
         github = root / ".github"
@@ -80,17 +93,24 @@ class BunSetupWorkflowTests(unittest.TestCase):
             for path, config in definitions.items()
             for name, job in config.get("jobs", {"composite": config.get("runs", {})}).items()
         }
+        wrapper_definitions = {
+            key for key in groups
+            if key[0].parent.name == "setup-bun" and key[0].name in ("action.yml", "action.yaml")
+        }
 
-        def ordered_steps(path, group, ancestors=()):
+        def ordered_steps(path, group, ancestors=(), through_wrapper=False):
             self.assertNotIn(path, ancestors, f"recursive composite action: {path}")
             for index, step in enumerate(groups[path, group]):
-                yield (path, group, index), step
+                yield (path, group, index), step, through_wrapper
                 action = step.get("uses", "")
                 if action.startswith("./.github/actions/"):
                     for name in ("action.yml", "action.yaml"):
                         nested = root / action / name
                         if (nested, "composite") in groups:
-                            yield from ordered_steps(nested, "composite", (*ancestors, path))
+                            yield from ordered_steps(
+                                nested, "composite", (*ancestors, path),
+                                through_wrapper or action == self.WRAPPER,
+                            )
                             break
 
         setup_action = "oven-sh/setup-bun@"
@@ -99,7 +119,38 @@ class BunSetupWorkflowTests(unittest.TestCase):
             for (path, group), steps in groups.items()
             for index, step in enumerate(steps)
             if step.get("uses", "").startswith(setup_action)
+        } - {
+            (path, group, index)
+            for path, group in wrapper_definitions
+            for index, step in enumerate(groups[path, group])
+            if step.get("uses", "").startswith(setup_action)
         }
+        # No workflow may run the upstream action directly: every setup goes
+        # through the retry wrapper. Composite actions keep their own direct
+        # uses, checked in the caller's job like any other nested setup.
+        direct = sorted(
+            (path, group, index)
+            for (path, group), steps in groups.items()
+            for index, step in enumerate(steps)
+            if step.get("uses", "") == self.UPSTREAM
+            and path.is_relative_to(github / "workflows")
+        )
+        self.assertEqual(direct, [], "workflows must set up Bun through the retry wrapper")
+        wrapper_sites = {
+            (path, group, index)
+            for (path, group), steps in groups.items()
+            for index, step in enumerate(steps)
+            if step.get("uses", "") in self.WRAPPERS
+            and path.is_relative_to(github / "workflows")
+        }
+        crates_wrapper_sites = {
+            site for site in wrapper_sites
+            if groups[site[0], site[1]][site[2]].get("uses", "") == self.CRATES_WRAPPER
+        }
+        self.assertTrue(
+            all(path == github / "workflows/crates-retry.yml" for path, _, _ in crates_wrapper_sites),
+            "the automation-relative wrapper path is only valid where the repo is checked out under automation/",
+        )
         workflow_refs = {
             "",
             "${{ github.sha }}",
@@ -107,12 +158,15 @@ class BunSetupWorkflowTests(unittest.TestCase):
             "${{ github.event.pull_request.head.sha || github.sha }}",
         }
         seen_sites = set()
+        checked_wrapper_sites = set()
         for path, job in groups:
             if not path.is_relative_to(github / "workflows"):
                 continue
             checkout_pins = set()
             # Composite steps use the caller's workspace and earlier checkouts.
-            for site, step in ordered_steps(path, job):
+            # Steps nested in the retry wrapper forward `${{ inputs.* }}`, so
+            # their inputs are checked on the wrapper definition instead.
+            for site, step, through_wrapper in ordered_steps(path, job):
                 action = step.get("uses", "")
                 inputs = step.get("with") or {}
                 if action.startswith("actions/checkout@"):
@@ -127,7 +181,18 @@ class BunSetupWorkflowTests(unittest.TestCase):
                         and inputs.get("ref", "") in workflow_refs
                     ):
                         checkout_pins.add(checkout_pin)
-                if action.startswith(setup_action):
+                if action in self.WRAPPERS:
+                    checked_wrapper_sites.add(site)
+                    with self.subTest(workflow=path.relative_to(root), job=job, step=site):
+                        self.assertNotIn("bun-version", inputs, "direct versions, including latest, override .bun-version")
+                        self.assertNotIn("bun-download-url", inputs, "custom URLs bypass the shared version pin")
+                        self.assertEqual(inputs.get("token"), "${{ github.token }}")
+                        self.assertIn(
+                            PurePosixPath(inputs.get("bun-version-file") or ""), checkout_pins,
+                            f"Bun must read {pin} from a preceding checkout of the workflow source; "
+                            f"valid paths: {[str(p) for p in sorted(checkout_pins)]}",
+                        )
+                elif action.startswith(setup_action) and not through_wrapper:
                     seen_sites.add(site)
                     with self.subTest(workflow=path.relative_to(root), job=job, step=site):
                         self.assertNotIn("bun-version", inputs, "direct versions, including latest, override .bun-version")
@@ -140,6 +205,47 @@ class BunSetupWorkflowTests(unittest.TestCase):
                         )
         self.assertTrue(expected_sites, "no Bun setup sites found")
         self.assertEqual(seen_sites, expected_sites, "a Bun setup site was not checked in its caller's job")
+        self.assertTrue(wrapper_sites, "no Bun setup wrapper sites found")
+        self.assertEqual(
+            checked_wrapper_sites, wrapper_sites,
+            "a wrapper call site was not checked in its caller's job",
+        )
+
+    def test_setup_bun_wrapper_retries_the_pinned_upstream_action(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        action = workflow_gates.parse_workflow(str(root / ".github/actions/setup-bun/action.yml"))
+        declared = action.get("inputs", {})
+        self.assertEqual(set(declared), {"bun-version", "bun-version-file", "no-cache", "token"})
+        # An input passed through `with:` replaces the inner action's default
+        # even when empty, so each default repeats oven-sh/setup-bun's own.
+        upstream_defaults = {
+            "bun-version": "",
+            "bun-version-file": "",
+            "no-cache": "false",
+            "token": "${{ github.token }}",
+        }
+        for name, spec in declared.items():
+            with self.subTest(input=name):
+                self.assertEqual(spec.get("default"), upstream_defaults[name])
+        self.assertEqual(action["runs"]["using"], "composite")
+        steps = action["runs"]["steps"]
+        self.assertEqual(len(steps), 2)
+        first, second = steps
+        for step in steps:
+            with self.subTest(step=step.get("name")):
+                self.assertEqual(step["uses"], self.UPSTREAM)
+                self.assertEqual(step.get("with"), {
+                    "bun-version": "${{ inputs.bun-version }}",
+                    "bun-version-file": "${{ inputs.bun-version-file }}",
+                    "no-cache": "${{ inputs.no-cache }}",
+                    "token": "${{ inputs.token }}",
+                })
+        self.assertEqual(first.get("id"), "attempt-1")
+        self.assertTrue(first.get("continue-on-error"), "the first attempt must not fail the job before the retry")
+        self.assertEqual(
+            second.get("if"), "${{ !cancelled() && steps.attempt-1.outcome == 'failure' }}",
+        )
+        self.assertNotIn("continue-on-error", second, "a failed retry must fail the job")
 
 
 class ReleaseNarliWindowTests(unittest.TestCase):
@@ -589,7 +695,7 @@ class LightPREventGateTests(unittest.TestCase):
                     work = steps[1:]
                     self.assertEqual(work[0]["uses"], "actions/setup-python@v6")
                     self.assertEqual(work[1], WINDOWS_UNIT_NATIVE_STATE_SETUP if platform == "windows" else NATIVE_STATE_SETUP)
-                    self.assertEqual(work[2]["uses"], "oven-sh/setup-bun@v2")
+                    self.assertEqual(work[2]["uses"], "./.github/actions/setup-bun")
                     self.assertEqual(work[3]["uses"], "actions/setup-node@v5")
                     self.assertEqual(work[4], step)
                     self.assertEqual(work[-1], step)
@@ -1419,7 +1525,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
                 steps = job["steps"]
                 native_state = next(step for step in steps if step.get("uses") == NATIVE_STATE_SETUP["uses"])
                 self.assertEqual(native_state, WINDOWS_UNIT_NATIVE_STATE_SETUP)
-                bun = next(step for step in steps if step.get("uses") == "oven-sh/setup-bun@v2")
+                bun = next(step for step in steps if step.get("uses") == "./.github/actions/setup-bun")
                 self.assertEqual(bun["with"]["bun-version-file"], ".bun-version")
                 self.assertEqual(bun["with"]["no-cache"], "true")
                 node = next(step for step in steps if step.get("uses") == "actions/setup-node@v5")
@@ -2273,8 +2379,14 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
                 # A hosted-only composite gates every nested transfer as well.
                 if "runner.environment == 'github-hosted'" in step.get("if", ""):
                     continue
-                if action == "oven-sh/setup-bun@v2":
-                    self.assertIn(step["with"]["no-cache"], ("true", "${{ runner.environment == 'self-hosted' }}"))
+                if action in ("oven-sh/setup-bun@v2", "./.github/actions/setup-bun"):
+                    no_cache = step["with"].get("no-cache", "")
+                    if no_cache.startswith("${{ inputs."):
+                        # Pass-through inside the retry wrapper: the wrapper's
+                        # own inputs are checked where the wrapper is used.
+                        self.assertEqual(no_cache, "${{ inputs.no-cache }}")
+                    else:
+                        self.assertIn(no_cache, ("true", "${{ runner.environment == 'self-hosted' }}"))
                 if action == "actions/setup-node@v5":
                     self.assertIn(step["with"]["package-manager-cache"], ("false", "${{ runner.environment == 'github-hosted' }}"))
                 if action == "actions/setup-python@v6":
@@ -2301,7 +2413,7 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
         for name, job in self.native_jobs():
             with self.subTest(job=name):
                 steps = job["steps"]
-                self.assertEqual(steps[3]["uses"], "oven-sh/setup-bun@v2")
+                self.assertEqual(steps[3]["uses"], "./.github/actions/setup-bun")
                 self.assertEqual(steps[4]["uses"], "actions/setup-node@v5")
                 rust = [step for step in steps if step.get("uses") in (rust_action, windows_rust)]
                 if not rust:

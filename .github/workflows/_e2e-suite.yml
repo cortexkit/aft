@@ -172,7 +172,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -266,7 +266,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -440,7 +440,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -501,7 +501,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -616,7 +616,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}

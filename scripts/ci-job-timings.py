@@ -29,7 +29,10 @@ def step_category(name: str) -> str:
         return "compile_and_test"
     if lower.startswith("post "):
         return "cleanup"
-    if lower.startswith("run ") and "@" in lower:
+    # Composite setup actions report as `Run ./path/to/action`: no `@`, but
+    # still setup. Bun setup runs through the local retry wrapper, whose
+    # outer step reports under its action path.
+    if lower.startswith("run ") and ("@" in lower or "./" in lower):
         return "setup_and_other"
     if "archive" in lower and lower.startswith("build"):
         return "compile"
