@@ -3278,6 +3278,11 @@ impl LedgerEdge {
         let op = op.to_owned();
         let executor = executor.clone();
         let custody_root = identity.root.clone();
+        // Keep the frame charges until this task has answered custody. Any
+        // attachments that need replay keep their charge in the ready queue.
+        let mut completion = effect
+            .as_ref()
+            .map(|(key, _)| metrics.step_order.custody_completion(&custody_root, key));
         tokio::spawn(async move {
             let response = await_executor_response(rx, op.clone()).await;
             let (result, new_step_record) = result_rx.await.unwrap_or_else(|_| {
@@ -3289,9 +3294,6 @@ impl LedgerEdge {
                     false,
                 )
             });
-            if let Some((key, _)) = &effect {
-                metrics.step_order.finish_withdrawal(&custody_root, key);
-            }
             let result = match result {
                 Ok(CustodyReply {
                     kill_elsewhere: Some(kill),
@@ -3323,7 +3325,10 @@ impl LedgerEdge {
                             } else {
                                 // A row won admission before the withdrawal transaction.
                                 // Replay that row normally, including digest and scope checks.
-                                metrics.step_order.replay([claim.request]);
+                                completion
+                                    .as_mut()
+                                    .expect("step custody completion")
+                                    .replay(claim);
                             }
                         }
                     }

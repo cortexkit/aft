@@ -897,6 +897,43 @@ async fn step_order_custody_claim_retains_its_waiter_budget() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn step_order_custody_replay_retains_bytes_until_dequeued() {
+    let order = Arc::new(StepOrder::default());
+    let owner = identity("runner");
+    let payload = json!({"content":"x".repeat(1 << 20)});
+    let key = |corr| super::super::tool_provider::LedgerEdge::key(&owner, &format!("key-{corr}"));
+    let check = |corr| {
+        order.begin_key_check(
+            frame(
+                corr,
+                body(
+                    "write",
+                    payload.clone(),
+                    &CallStep::new("msg", 0, vec![], vec![]),
+                ),
+            ),
+            &owner,
+            LedgerCall {
+                key: key(corr),
+                digest: "digest".into(),
+                scope: None,
+            },
+        )
+    };
+    for corr in 1..=7 {
+        assert!(check(corr).is_ok());
+    }
+    let claim = order.withdraw(&key(1), &owner.root, None).pop().unwrap();
+    assert!(check(8).is_err(), "custody still holds the body");
+    let mut completion = order.custody_completion(&owner.root, &key(1));
+    completion.replay(claim);
+    drop(completion);
+    assert!(check(8).is_err(), "the ready replay still holds the body");
+    assert_eq!(poll_ready(&order), Poll::Ready(1));
+    assert!(check(8).is_ok());
+}
+
+#[tokio::test(start_paused = true)]
 async fn step_order_retains_a_stop_seen_before_cancel_handoff() {
     let order = StepOrder::default();
     let owner = identity("runner");

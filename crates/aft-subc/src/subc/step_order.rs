@@ -8,7 +8,7 @@ use crate::db::call_ledger::{Admission as LedgerAdmission, Key as LedgerKey, Sco
 use crate::protocol::Response;
 use cortexkit_role_tool_provider::call::{self, CallStep};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_protocol::{ErrorBody, Frame};
@@ -153,6 +153,33 @@ pub(super) struct ReadyFrame {
 pub(super) struct Withdrawal {
     pub digest: String,
     pub request: DecodedFrame,
+    charge: WaitCharge,
+}
+
+#[derive(Clone)]
+struct WaitCharge {
+    session: SessionKey,
+    bytes: usize,
+}
+
+pub(super) struct CustodyCompletion {
+    order: Arc<StepOrder>,
+    root: super::ProjectRootId,
+    key: LedgerKey,
+    replays: Vec<Withdrawal>,
+}
+
+impl CustodyCompletion {
+    pub(super) fn replay(&mut self, claim: Withdrawal) {
+        self.replays.push(claim);
+    }
+}
+
+impl Drop for CustodyCompletion {
+    fn drop(&mut self) {
+        self.order
+            .finish_custody(&self.root, &self.key, std::mem::take(&mut self.replays));
+    }
 }
 
 #[derive(Default)]
@@ -162,8 +189,8 @@ struct Registry {
     calls: HashMap<Request, Call>,
     waiters: HashMap<Request, Waiter>,
     checks: HashMap<Request, KeyCheck>,
-    replays: VecDeque<DecodedFrame>,
-    withdrawing: HashSet<(super::ProjectRootId, LedgerKey)>,
+    replays: VecDeque<Withdrawal>,
+    withdrawing: HashMap<(super::ProjectRootId, LedgerKey), Vec<WaitCharge>>,
 }
 
 impl Step {
@@ -196,7 +223,10 @@ impl Registry {
     }
 
     fn can_wait(&self, session: &SessionKey, size: usize) -> bool {
-        if self.waiters.len() + self.checks.len() >= WAITERS || size > WAITER_BYTES_PER_SESSION {
+        let in_custody: usize = self.withdrawing.values().map(Vec::len).sum();
+        if self.waiters.len() + self.checks.len() + self.replays.len() + in_custody >= WAITERS
+            || size > WAITER_BYTES_PER_SESSION
+        {
             return false;
         }
         let (mut count, mut local_bytes, mut total_bytes) = (0, size, size);
@@ -214,6 +244,18 @@ impl Registry {
             if &SessionKey::of(&check.owner) == session {
                 count += 1;
                 local_bytes += bytes;
+            }
+        }
+        for charge in self
+            .withdrawing
+            .values()
+            .flatten()
+            .chain(self.replays.iter().map(|claim| &claim.charge))
+        {
+            total_bytes += charge.bytes;
+            if &charge.session == session {
+                count += 1;
+                local_bytes += charge.bytes;
             }
         }
         count < WAITERS_PER_SESSION
@@ -263,6 +305,10 @@ impl Registry {
         shrink_sparse(&mut self.waiters);
         shrink_sparse(&mut self.recent);
         shrink_sparse(&mut self.checks);
+        shrink_sparse(&mut self.withdrawing);
+        if self.replays.capacity() > 64 && self.replays.capacity() / 4 > self.replays.len() {
+            self.replays.shrink_to((self.replays.len() * 2).max(16));
+        }
     }
 
     fn finish(&mut self, request: Request, now: Instant) -> bool {
@@ -308,7 +354,7 @@ impl Registry {
     fn take_pending(
         &mut self,
         keep_position: bool,
-        matches: impl Fn(&RouteIdentity, Request, Option<&LedgerCall>) -> bool,
+        mut matches: impl FnMut(&RouteIdentity, Request, Option<&LedgerCall>) -> bool,
     ) -> Vec<(DecodedFrame, Option<LedgerCall>)> {
         let waiting: Vec<_> = self
             .waiters
@@ -580,11 +626,6 @@ impl StepOrder {
         registry.checks.contains_key(&request) || registry.waiters.contains_key(&request)
     }
 
-    pub(super) fn replay(&self, requests: impl IntoIterator<Item = DecodedFrame>) {
-        self.registry.lock().unwrap().replays.extend(requests);
-        self.changed.notify_one();
-    }
-
     #[cfg(test)]
     pub(super) async fn next_ready(&self) -> DecodedFrame {
         self.next_dispatch().await.frame
@@ -597,9 +638,9 @@ impl StepOrder {
                 let mut registry = self.registry.lock().unwrap();
                 let now = Instant::now();
                 registry.expire(now);
-                if let Some(frame) = registry.replays.pop_front() {
+                if let Some(claim) = registry.replays.pop_front() {
                     return ReadyFrame {
-                        frame,
+                        frame: claim.request,
                         resume: Resume::Retry,
                     };
                 }
@@ -757,20 +798,38 @@ impl StepOrder {
         scope: Option<&ScopeIdentity>,
     ) -> Vec<Withdrawal> {
         let mut registry = self.registry.lock().unwrap();
+        let custody_key = (root.clone(), key.clone());
+        if registry.withdrawing.contains_key(&custody_key) {
+            return Vec::new();
+        }
+        let mut sessions = HashMap::new();
         let mut claims: Vec<_> = registry
-            .take_pending(true, |owner, _, ledger| {
-                &owner.root == root
+            .take_pending(true, |owner, request, ledger| {
+                let matches = &owner.root == root
                     && ledger
-                        .is_some_and(|ledger| &ledger.key == key && ledger.scope.as_ref() == scope)
+                        .is_some_and(|ledger| &ledger.key == key && ledger.scope.as_ref() == scope);
+                if matches {
+                    sessions.insert(request, SessionKey::of(owner));
+                }
+                matches
             })
             .into_iter()
             .map(|(request, ledger)| Withdrawal {
                 digest: ledger.expect("keyed step claim").digest,
+                charge: WaitCharge {
+                    session: sessions
+                        .remove(&self::request(&request.frame))
+                        .expect("claimed session"),
+                    bytes: request.frame.body.len(),
+                },
                 request,
             })
             .collect();
         if !claims.is_empty() {
-            registry.withdrawing.insert((root.clone(), key.clone()));
+            registry.withdrawing.insert(
+                custody_key,
+                claims.iter().map(|claim| claim.charge.clone()).collect(),
+            );
             claims.sort_by_key(|claim| {
                 (
                     claim.request.phase_trace.received_at(),
@@ -787,15 +846,39 @@ impl StepOrder {
             .lock()
             .unwrap()
             .withdrawing
-            .contains(&(root.clone(), key.clone()))
+            .contains_key(&(root.clone(), key.clone()))
     }
 
+    pub(super) fn custody_completion(
+        self: &Arc<Self>,
+        root: &super::ProjectRootId,
+        key: &LedgerKey,
+    ) -> CustodyCompletion {
+        CustodyCompletion {
+            order: self.clone(),
+            root: root.clone(),
+            key: key.clone(),
+            replays: Vec::new(),
+        }
+    }
+
+    fn finish_custody(
+        &self,
+        root: &super::ProjectRootId,
+        key: &LedgerKey,
+        replays: Vec<Withdrawal>,
+    ) {
+        let mut registry = self.registry.lock().unwrap();
+        registry.withdrawing.remove(&(root.clone(), key.clone()));
+        if !replays.is_empty() {
+            registry.replays.extend(replays);
+            self.changed.notify_one();
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn finish_withdrawal(&self, root: &super::ProjectRootId, key: &LedgerKey) {
-        self.registry
-            .lock()
-            .unwrap()
-            .withdrawing
-            .remove(&(root.clone(), key.clone()));
+        self.finish_custody(root, key, Vec::new());
     }
 
     #[cfg(test)]
