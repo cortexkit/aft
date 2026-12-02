@@ -1,4 +1,5 @@
 //! Track overlapping file calls without ordering them or retaining finished calls.
+//! Shell commands do not publish paths here: AFT cannot know which files they will change.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
