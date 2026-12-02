@@ -7,6 +7,8 @@ import {
   BASH_RETURN_PATHS_DESCRIPTION,
   BASH_RUNON_DESCRIPTION,
   type BridgePool,
+  bashToolDescription,
+  type WatchCallerRole,
 } from "@cortexkit/aft-bridge";
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
@@ -14,8 +16,6 @@ import { resolveBashConfig } from "./config.js";
 import { astTools } from "./tools/ast.js";
 import {
   bashCompanionRegistered,
-  bashTimeoutDescription,
-  bashToolDescription,
   createBashKillTool,
   createBashStatusTool,
   createBashTool,
@@ -159,6 +159,29 @@ function argsToJsonSchema(def: ToolDefinition): Record<string, unknown> {
   return jsonSchema;
 }
 
+function catalogBashDescription(
+  ctx: PluginContext,
+  remoteRuns: boolean,
+  role: WatchCallerRole,
+): string {
+  const { compress, background } = resolveBashConfig(ctx.config);
+  // The catalog renderer drops names from this text after it knows the tool set.
+  return bashToolDescription({
+    compress,
+    background,
+    role,
+    remoteRuns,
+    search: true,
+    grep: true,
+    read: true,
+    outline: true,
+    zoom: true,
+    watch: true,
+    status: true,
+    write: true,
+  });
+}
+
 /**
  * Build the bare-name → JSON Schema map for subc build_manifest.
  */
@@ -214,20 +237,7 @@ export function buildSubcToolSchemas(
   }
 
   const bashSchema = argsToJsonSchema(bash);
-  // The catalog has no `bash_watch` (the waiting loop lives in the OpenCode and
-  // Pi plugins, not in the module), so the catalog description must not steer
-  // the model to it. Only the description differs; the bash arguments stay the
-  // OpenCode tool's own.
-  const bashConfig = resolveBashConfig(ctx.config);
-  bashSchema.description = bashToolDescription(
-    false,
-    bashConfig.compress,
-    bashConfig.background,
-    true,
-    true,
-    false,
-    { remoteRuns },
-  );
+  bashSchema.description = catalogBashDescription(ctx, remoteRuns, "primary");
   const bashProperties = (bashSchema.properties ??= {}) as Record<string, unknown>;
   bashProperties.foreground_orchestrate = consumerOnly({
     type: "boolean",
@@ -343,36 +353,16 @@ export const SUBC_BARE_TOOL_NAMES: readonly SubcBareToolName[] = BARE_TOOL_ORDER
  * A worker is a delegated session: once its turn ends it has delivered its
  * result, and nothing (no completion reminder, no async notification) wakes
  * it. Waiting descriptions use the same builders as the OpenCode tools;
- * remote-run advice appears only in the enabled session override. `bash` and
- * `powershell` keep their arguments but describe promotion and waiting for a
- * worker, `bash_status` is the OpenCode tool's own (which points at
- * `bash_watch`), and `bash_watch` is the OpenCode tool's schema with its
- * worker description.
+ * Remote-run advice appears only in the enabled session override. `bash`
+ * describes promotion and waiting for a worker, `bash_status` points at
+ * `bash_watch`, and `bash_watch` uses its worker description.
  */
 export function buildSubcToolPresets(
   remoteRuns = false,
 ): Record<string, Record<string, Record<string, unknown>>> {
   const ctx = makeSubcSchemaStubCtx();
   const base = buildSubcToolSchemas(remoteRuns);
-  const bashConfig = resolveBashConfig(ctx.config);
   const statusRegistered = bashCompanionRegistered(ctx.config, "bash_status");
-  const workerTimeout = bashTimeoutDescription(bashConfig.background, "worker");
-  const withWorkerTimeout = (schema: Record<string, unknown>): Record<string, unknown> => {
-    const clone = structuredClone(schema);
-    const properties = clone.properties as Record<string, Record<string, unknown>>;
-    properties.timeout = { ...properties.timeout, description: workerTimeout };
-    return clone;
-  };
-  const bash = withWorkerTimeout(base.bash);
-  bash.description = bashToolDescription(
-    false,
-    bashConfig.compress,
-    bashConfig.background,
-    true,
-    true,
-    true,
-    { role: "worker", remoteRuns },
-  );
   return {
     head: {
       bash_watch: headBashWatchSchema(
@@ -381,8 +371,8 @@ export function buildSubcToolPresets(
       ),
     },
     worker: {
-      bash,
-      powershell: withWorkerTimeout(base.powershell),
+      bash: { ...base.bash, description: catalogBashDescription(ctx, remoteRuns, "worker") },
+      powershell: base.powershell,
       bash_status: argsToJsonSchema(createBashStatusTool(ctx)),
       bash_watch: workerBashWatchSchema(
         argsToJsonSchema(createBashWatchTool(ctx)),

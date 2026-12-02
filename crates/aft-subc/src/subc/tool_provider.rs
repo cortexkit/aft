@@ -973,7 +973,11 @@ fn render_tool_references(tools: &mut [CatalogTool]) {
     let served: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
     for tool in tools.iter_mut() {
         if let Some(description) = tool.description.as_mut() {
-            *description = resolve_tool_references(description, &served);
+            *description = if tool.name == "bash" {
+                manifest::render_bash_description(description, &served)
+            } else {
+                resolve_tool_references(description, &served)
+            };
         }
     }
 }

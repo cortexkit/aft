@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { isTerminalStatus } from "./bash-format.js";
+import { BASH_RUNON_GUIDANCE } from "./bash-host-fallback.js";
 import { relativePathEscapesRoot } from "./path-display.js";
 
 // Helpers for the bash-output hint nudges appended to bash tool results.
@@ -14,6 +15,91 @@ import { relativePathEscapesRoot } from "./path-display.js";
 
 /** Who is calling bash_watch: a delegated worker session or a primary one. */
 export type WatchCallerRole = "worker" | "primary";
+
+export const BASH_WAIT_DESCRIPTION =
+  "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.";
+
+export const BASH_BACKGROUND_TIMEOUT_DESCRIPTION =
+  "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.";
+
+interface BashDescriptionOptions {
+  compress: boolean;
+  background: boolean;
+  remoteRuns?: boolean;
+  powershell?: boolean;
+  role?: WatchCallerRole;
+  search?: boolean;
+  grep?: boolean;
+  read?: boolean;
+  outline?: boolean;
+  zoom?: boolean;
+  watch?: boolean;
+  status?: boolean;
+  write?: boolean;
+}
+
+function bashCodeSearchSteer(options: BashDescriptionOptions): string {
+  const list = [
+    options.search && "aft_search (a question, or a pattern ranked by relevance)",
+    options.grep && "grep (every matching line)",
+    options.read && "read",
+    options.outline && (options.zoom ? "aft_outline or aft_zoom" : "aft_outline"),
+    !options.outline && options.zoom && "aft_zoom",
+  ]
+    .filter(Boolean)
+    .join(", ");
+  return `Don't use bash to search or read code${list ? `: use ${list}` : ""}.`;
+}
+
+export function bashToolDescription(options: BashDescriptionOptions): string {
+  const opening = options.powershell
+    ? "Execute PowerShell commands through AFT."
+    : "Execute shell commands.";
+  const compression = options.compress
+    ? " Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself."
+    : "";
+  const foreground = ["Commands run in the foreground and return inline."];
+  if (options.background) {
+    const worker = options.role === "worker";
+    foreground.push(
+      worker
+        ? "One that runs long moves to the background as a task that never wakes you."
+        : "One that runs long moves to the background, and a completion reminder arrives when it exits.",
+      "Use wait: true when you need the result before doing anything else.",
+    );
+    const background = "Use background: true only when you have other work to do meanwhile";
+    foreground.push(
+      worker && options.watch
+        ? `${background}, then wait on it with bash_watch before you report${options.status ? "; never poll bash_status in a loop" : ""}.`
+        : `${background}.`,
+    );
+    if (!worker && options.watch) {
+      foreground.push(
+        "bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you.",
+      );
+    }
+    const pty = "pty: true runs interactive programs";
+    const ptyControls = options.write
+      ? `; drive them with ${options.status ? "bash_status and " : ""}bash_write`
+      : options.status
+        ? "; inspect them with bash_status"
+        : "";
+    foreground.push(
+      "Don't change or delete files a background command uses until it finishes.",
+      "A `nohup … &` launch still holds the call unless you redirect its output.",
+      `${pty}${ptyControls}.`,
+    );
+  }
+  if (!options.powershell) {
+    foreground.push("timeout kills the command and its child processes (exit 124).");
+  }
+  const first = `${opening}${compression}\n\n${foreground.join(" ")}`;
+  if (options.powershell) {
+    return `${first}\n\nPowerShell syntax is not analyzed as POSIX shell. Each command requires explicit approval so syntax AFT cannot safely interpret is never auto-allowed.`;
+  }
+  const remote = options.remoteRuns ? `\n\n${BASH_RUNON_GUIDANCE}` : "";
+  return `${first}${remote}\n\n${bashCodeSearchSteer(options)} When a list is cut, the reply ends with \`shown N of M <unit> (<reason>) · narrow: <knobs>\`; if that line is absent, the list is complete.`;
+}
 
 /** Sync bash_watch deadline used by a primary session that passes no timeout. */
 export const DEFAULT_PRIMARY_WATCH_TIMEOUT_MS = 30_000;

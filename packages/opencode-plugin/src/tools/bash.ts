@@ -1,14 +1,17 @@
 import {
   adaptToolError,
+  BASH_BACKGROUND_TIMEOUT_DESCRIPTION,
   BASH_DESCRIPTION,
   BASH_HOST_FALLBACK_REFUSAL,
   BASH_RETURN_PATHS_DESCRIPTION,
   BASH_RUNON_DESCRIPTION,
   BASH_RUNON_GUIDANCE,
+  BASH_WAIT_DESCRIPTION,
   type BashPermissionAsk,
   type BridgeRequestOptions,
   BridgeTransportUnavailableError,
   bashHostFallbackAskPattern,
+  bashToolDescription,
   classifyBashHostFallbackError,
   coerceBoolean,
   escalationAskText,
@@ -22,8 +25,6 @@ import {
   runBashHostFallback,
   runningTaskStatusHint,
   sleep,
-  type WatchCallerRole,
-  WORKER_WAIT_LIMIT_PHRASE,
   withBashPermissionLoop,
   workerBackgroundTaskNote,
 } from "@cortexkit/aft-bridge";
@@ -212,16 +213,6 @@ function listenForForegroundAbort(
 }
 
 /**
- * Agent-facing wording follows the project-resolved setting so the wait behavior
- * and its per-message escape hatch are explicit to the agent.
- */
-function userMessageDetachDescription(detachOnUserMessage: boolean): string {
-  return detachOnUserMessage
-    ? "Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`."
-    : "Because `bash.detach_on_user_message` is false, a new message leaves this wait blocking; include the literal `&detach` anywhere to force detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`.";
-}
-
-/**
  * Whether a bash companion tool (`bash_status`, `bash_watch`, `bash_write`,
  * `bash_kill`) is registered for this configuration: it needs
  * `bash.background` and must not be in `disabled_tools`. Descriptions use this
@@ -232,103 +223,6 @@ export function bashCompanionRegistered(
   companion: "bash_status" | "bash_watch" | "bash_write" | "bash_kill",
 ): boolean {
   return resolveBashConfig(config).background && toolEnabled(config, companion);
-}
-
-/**
- * How the description tells the agent to wait on a background task. Hosts that
- * register `bash_watch` steer short waits to it; the subc module catalog has no
- * `bash_watch`, so its variant names only the tools a catalog consumer can call.
- * `bash_status` is named only when it is registered.
- */
-function backgroundWaitDescription(
-  watchToolRegistered: boolean,
-  statusRegistered: boolean,
-  role: WatchCallerRole = "primary",
-): string {
-  if (watchToolRegistered && role === "worker") {
-    // A delegated worker is never woken by a completion reminder, so it is
-    // told only how to wait; the primary wording below offers ending the turn.
-    const noPolling = statusRegistered ? "; never loop bash_status to wait" : "";
-    return `then wait on it with bash_watch before you report a result: a background task never wakes you, and a watch without a timeout waits up to ${WORKER_WAIT_LIMIT_PHRASE}, then reports it is still running; watch again to keep waiting. Never background a command and immediately bash_watch it (that wastes a turn for what foreground returns in one)${noPolling}.`;
-  }
-  if (watchToolRegistered) {
-    const noPolling = statusRegistered ? ", and never loop bash_status to wait" : "";
-    return `then bash_watch handles only a short remaining wait (in a main session a watch defaults to 30s, max bash.watch_sync_max_ms, 120s by default; in a delegated session a watch without a timeout waits up to the worker wait limit, bash.worker_wait_max_ms, 30 minutes by default, then reports it is still running; watch again to keep waiting); for anything longer, first do the work that doesn't need this result, end the turn only when everything left needs it, and let the completion reminder wake you, or use bash({wait:true}) when the result is needed before anything else — never background a command and immediately bash_watch it (that wastes a turn for what foreground returns in one)${noPolling}.`;
-  }
-  return statusRegistered
-    ? "the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else."
-    : "the task keeps running after the call returns and a completion reminder arrives when it exits. Use bash({wait:true}) instead when the result is needed before anything else.";
-}
-
-/** How a PTY session is driven, naming only the companions that exist. */
-function ptyDriveClause(statusRegistered: boolean, writeRegistered: boolean): string {
-  if (statusRegistered && writeRegistered) {
-    return ', and is driven with bash_status({ outputMode: "screen" }) plus bash_write';
-  }
-  if (statusRegistered)
-    return ', and its screen is read with bash_status({ outputMode: "screen" })';
-  if (writeRegistered) return ", and is driven with bash_write";
-  return "";
-}
-
-/**
- * Which neighbouring tools the bash description may name. Each defaults to
- * registered; `watchToolRegistered`, `aftSearchRegistered` and `zoomEnabled`
- * are separate positional arguments for historical reasons.
- */
-export interface BashDescriptionSurface {
-  outline?: boolean;
-  status?: boolean;
-  write?: boolean;
-  /**
-   * Whose surface this describes. Defaults to `primary`, the wording every
-   * plugin registration uses (it covers both roles). The subc module
-   * catalog's `worker` preset asks for `worker`, which never offers a
-   * completion reminder or ending the turn.
-   */
-  role?: WatchCallerRole;
-  /** Add remote-run guidance only where the tool also offers its parameter. */
-  remoteRuns?: boolean;
-}
-
-export function bashToolDescription(
-  aftSearchRegistered: boolean,
-  compressionOn: boolean,
-  backgroundOn: boolean,
-  detachOnUserMessage = true,
-  zoomEnabled = true,
-  watchToolRegistered = true,
-  surface: BashDescriptionSurface = {},
-): string {
-  const outline = surface.outline !== false;
-  const status = surface.status !== false;
-  const write = surface.write !== false;
-  const role = surface.role ?? "primary";
-  const autoPromote =
-    role === "worker"
-      ? "keep it off otherwise so a long command moves to the background while you work"
-      : "keep it off otherwise so auto-promote can remind you while you work";
-  const steerTools = [
-    aftSearchRegistered ? "aft_search (concepts, identifiers, regex, literals)" : "the grep tool",
-    "read",
-    ...(outline ? ["aft_outline"] : []),
-  ].join(", ");
-  const searchSteer = `use ${steerTools}${zoomEnabled ? ", or aft_zoom" : ""} instead`;
-  const compression = compressionOn
-    ? " Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks."
-    : "";
-  const tasks = backgroundOn
-    ? ` Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); ${userMessageDetachDescription(detachOnUserMessage)} Use it when you need the result before doing anything else; ${autoPromote}. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; ${backgroundWaitDescription(watchToolRegistered, status, role)} Do not change or delete files a background command uses until it finishes. A \`nohup … &\` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background${ptyDriveClause(status, write)}.`
-    : " Commands run in the foreground to completion; timeout is the hard kill cap (default 30 minutes).";
-  const outputRules = backgroundOn
-    ? " Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report."
-    : "";
-  const timeoutRules =
-    " `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.";
-  const remoteRuns = surface.remoteRuns ? ` ${BASH_RUNON_GUIDANCE}` : "";
-  return `Execute shell commands.${compression}${tasks}${outputRules}${timeoutRules}${remoteRuns}
-
-DO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — ${searchSteer}. When a list is cut, the reply ends with \`shown N of M <unit> (<reason>) · narrow: <knobs>\`; absence of that line means the list is complete.`;
 }
 
 type BridgeCaller = typeof callBashBridge;
@@ -393,26 +287,6 @@ export function nativeSandboxEnabled(config: PluginContext["config"]): boolean {
   return config.sandbox?.profile?.head !== undefined && config.sandbox.profile.head !== "off";
 }
 
-/**
- * The `timeout` argument's description. The primary wording is what every
- * plugin registration shows; the subc module catalog's `worker` preset uses
- * the worker wording, because a worker's promoted command never sends it a
- * completion reminder.
- */
-export function bashTimeoutDescription(
-  backgroundOn: boolean,
-  role: WatchCallerRole = "primary",
-): string {
-  if (!backgroundOn) {
-    return "Hard kill cap in milliseconds (positive integer). When omitted, the foreground command can run up to 30 minutes and returns inline when it finishes.";
-  }
-  const promoted =
-    role === "worker"
-      ? "moves to the background as a task that won't wake you, so wait on it with bash_watch; wait:true disables promotion and remains inline until completion, the timeout, or the worker wait limit"
-      : "is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms";
-  return `Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window ${promoted}. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.`;
-}
-
 export function createBashTool(
   ctx: PluginContext,
   aftSearchRegisteredOverride?: boolean,
@@ -432,14 +306,7 @@ export function createBashTool(
   // when the tool is built; a stale call that still sends a removed argument is
   // ignored in `execute` rather than rejected.
   const waitArg = initialBashCfg.background
-    ? {
-        wait: z
-          .boolean()
-          .optional()
-          .describe(
-            `When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); ${userMessageDetachDescription(initialBashCfg.detach_on_user_message)} Use only when you know the result is required before doing anything else.`,
-          ),
-      }
+    ? { wait: z.boolean().optional().describe(BASH_WAIT_DESCRIPTION) }
     : {};
   const sandboxArg = nativeSandboxEnabled(ctx.config)
     ? {
@@ -500,7 +367,9 @@ export function createBashTool(
       .string()
       .describe("Shell command to execute. Supports pipes, redirection, and normal shell syntax."),
     timeout: optionalInt(1, Number.MAX_SAFE_INTEGER).describe(
-      bashTimeoutDescription(initialBashCfg.background),
+      initialBashCfg.background
+        ? BASH_BACKGROUND_TIMEOUT_DESCRIPTION
+        : "Hard kill cap in milliseconds (positive integer). When omitted, the foreground command can run up to 30 minutes and returns inline when it finishes.",
     ),
     workdir: z
       .string()
@@ -526,28 +395,27 @@ export function createBashTool(
     get description() {
       const baseDescription =
         surfaceDescription ??
-        bashToolDescription(
-          false,
-          initialBashCfg.compress,
-          initialBashCfg.background,
-          true,
-          toolEnabled(ctx.config, "aft_zoom"),
-          bashCompanionRegistered(ctx.config, "bash_watch"),
-          {
-            outline: toolEnabled(ctx.config, "aft_outline"),
-            status: statusRegistered,
-            write: writeRegistered,
-            remoteRuns: false,
-          },
-        );
-      return remoteRuns() ? `${baseDescription}\n\n${BASH_RUNON_GUIDANCE}` : baseDescription;
+        bashToolDescription({
+          search: aftSearchRegisteredOverride,
+          grep: toolEnabled(ctx.config, "grep"),
+          read: toolEnabled(ctx.config, "read"),
+          compress: initialBashCfg.compress,
+          background: initialBashCfg.background,
+          zoom: toolEnabled(ctx.config, "aft_zoom"),
+          watch: bashCompanionRegistered(ctx.config, "bash_watch"),
+          outline: toolEnabled(ctx.config, "aft_outline"),
+          status: statusRegistered,
+          write: writeRegistered,
+        });
+      if (!remoteRuns()) return baseDescription;
+      // The remote paragraph sits before the final code-search paragraph.
+      const beforeSearch = baseDescription.lastIndexOf("\n\n");
+      return `${baseDescription.slice(0, beforeSearch)}\n\n${BASH_RUNON_GUIDANCE}${baseDescription.slice(beforeSearch)}`;
     },
     set description(value: string) {
       // Registration narrows companion wording after disabled tools are known.
       // Keep that wording, but derive remote guidance from the live gate.
-      surfaceDescription = value
-        .replaceAll(` ${BASH_RUNON_GUIDANCE}`, "")
-        .replaceAll(`\n\n${BASH_RUNON_GUIDANCE}`, "");
+      surfaceDescription = value;
     },
     get args() {
       return normalizeToolArgSchemas({

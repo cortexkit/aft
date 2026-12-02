@@ -1,10 +1,9 @@
-import { unknownDisabledTools } from "@cortexkit/aft-bridge";
+import { bashToolDescription, unknownDisabledTools } from "@cortexkit/aft-bridge";
 import type { ToolDefinition } from "@opencode-ai/plugin";
 
 import { type AftConfig, resolveBashConfig, resolvedDisabledTools } from "./config.js";
 import { normalizeToolMap } from "./normalize-schemas.js";
 import { astTools } from "./tools/ast.js";
-import { bashToolDescription } from "./tools/bash.js";
 import { conflictTools } from "./tools/conflicts.js";
 import {
   projectV2Tool,
@@ -181,8 +180,8 @@ export function buildAftToolDefinitions(
  * Rewrite the `bash` description for the final registered surface.
  *
  * The description names other tools: its code-search prohibition steers to
- * `aft_search` (else the grep tool), `aft_outline` and `aft_zoom`, and its
- * background sentences name `bash_watch`, `bash_status` and `bash_write`. Which of those exist is only known
+ * `aft_search`, `grep`, `read`, `aft_outline` and `aft_zoom`, and its
+ * background sentences name `bash_watch`, `bash_status` and `bash_write`. The final set is known
  * once `disabled_tools` has been applied, so the tool factory's default
  * wording is replaced here. The compression and background/PTY sentences
  * follow the resolved bash config.
@@ -194,19 +193,18 @@ function describeBashForRegisteredSurface(
   const bash = allTools.bash;
   if (!bash) return;
   const bashCfg = resolveBashConfig(config);
-  bash.description = bashToolDescription(
-    "aft_search" in allTools,
-    bashCfg.compress,
-    bashCfg.background,
-    bashCfg.detach_on_user_message,
-    "aft_zoom" in allTools,
-    "bash_watch" in allTools,
-    {
-      outline: "aft_outline" in allTools,
-      status: "bash_status" in allTools,
-      write: "bash_write" in allTools,
-    },
-  );
+  bash.description = bashToolDescription({
+    search: "aft_search" in allTools,
+    grep: "grep" in allTools,
+    read: "read" in allTools,
+    compress: bashCfg.compress,
+    background: bashCfg.background,
+    zoom: "aft_zoom" in allTools,
+    watch: "bash_watch" in allTools,
+    outline: "aft_outline" in allTools,
+    status: "bash_status" in allTools,
+    write: "bash_write" in allTools,
+  });
 }
 
 /** Backward-compatible V1 name for the shared definition inventory. */
