@@ -18,7 +18,7 @@
 //! `CONTRACT.md` in `cortexkit-role-tool-provider`; its strings, request
 //! parsing and answer shapes come from that crate.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ use serde_json::Value;
 use subc_protocol::ErrorBody;
 
 use super::RouteChannel;
+use crate::db::call_ledger as ledger;
 
 /// The provider capability (manifest and `role.describe`) promising
 /// `tool.yield`, and the route-bind capability a consumer declares to opt in.
@@ -266,11 +267,19 @@ impl WatchYields {
     }
 
     /// Fence recovery and collect registered watches under the same lock.
+    #[cfg(test)]
     pub(super) fn stop_session(&self, session: &SessionKey) -> Vec<WatchStop> {
+        self.stop_session_with_registered(session).0
+    }
+
+    pub(super) fn stop_session_with_registered(
+        &self,
+        session: &SessionKey,
+    ) -> (Vec<WatchStop>, HashSet<ledger::Key>, bool) {
         let mut state = self.lock();
-        if Instant::now() < self.recovery_until {
-            state.recovery_fences.insert(session.clone());
-        }
+        let owns_fence =
+            Instant::now() < self.recovery_until && state.recovery_fences.insert(session.clone());
+        let mut registered = HashSet::new();
         let stops: Vec<_> = state
             .watches
             .iter()
@@ -278,21 +287,23 @@ impl WatchYields {
                 if watch.session.as_ref() != Some(session) {
                     return None;
                 }
+                let signal = watch.signal.upgrade()?;
                 let request = match id {
                     WatchId::Request(route, corr) => Some((*route, *corr)),
-                    WatchId::Recovered(_) => None,
+                    WatchId::Recovered(key) => {
+                        registered.insert(key.clone());
+                        None
+                    }
                 };
-                Some(WatchStop {
-                    request,
-                    signal: watch.signal.upgrade()?,
-                })
+                Some(WatchStop { request, signal })
             })
             .collect();
         drop(state);
-        stops
+        let stops = stops
             .into_iter()
             .filter(|watch| watch.signal.stop_for_session())
-            .collect()
+            .collect();
+        (stops, registered, owns_fence)
     }
 
     /// Ask the watch answering `corr` on `route` to end now. False when no
@@ -489,6 +500,15 @@ pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>, watches: &Wa
             {
                 continue;
             }
+            // Keep the original incarnation visible while the recovery scan
+            // has claimed the record but has not yet registered its wait.
+            if body["_aft_restart_watch"]
+                .get("origin_incarnation")
+                .is_none()
+            {
+                body["_aft_restart_watch"]["origin_incarnation"] =
+                    body["_aft_watch_incarnation"].clone();
+            }
             body["_aft_watch_incarnation"] = serde_json::json!(ledger::provider_incarnation());
             ledger::refresh_watch_hold(&conn, &key, &body.to_string().into_bytes())?;
             waits.push((key, body));
@@ -601,6 +621,101 @@ pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>, watches: &Wa
             watch_finished(&signal, &response);
         }
     }
+}
+
+pub(super) enum RecordedWatchStop {
+    Found,
+    Stopped,
+    AlreadyFinished,
+}
+
+/// Look up held watches left by a previous provider. Stop has blocked the
+/// owner's recovery from resuming them, but only recovery settles their rows.
+pub(super) fn observe_unregistered_watch_stops(
+    database: &std::path::Path,
+    session: &SessionKey,
+    registered: &HashSet<ledger::Key>,
+    owns_fence: bool,
+    deadline: Instant,
+    mut report: impl FnMut(&ledger::Key, RecordedWatchStop),
+) -> rusqlite::Result<()> {
+    if !database.is_file() || Instant::now() >= deadline {
+        return Ok(());
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    conn.busy_timeout(Duration::from_millis(100))?;
+    let keys = {
+        let mut stmt = conn.prepare("SELECT carrier,call_key,frame_body FROM call_ledger WHERE state='DispatchStarted' AND frame_body IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                ledger::Key {
+                    carrier: row.get(0)?,
+                    call_key: row.get(1)?,
+                },
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut keys = Vec::new();
+        for row in rows {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let (key, bytes) = row?;
+            if registered.contains(&key) {
+                continue;
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let Some(saved) = body.get("_aft_restart_watch") else {
+                continue;
+            };
+            let origin = saved
+                .get("origin_incarnation")
+                .unwrap_or(&body["_aft_watch_incarnation"]);
+            if origin == ledger::provider_incarnation() {
+                continue;
+            }
+            let Ok(principal) = serde_json::from_value(saved["principal"].clone()) else {
+                continue;
+            };
+            if super::stop_session::key_for_principal(&principal).as_ref() == Some(session) {
+                report(&key, RecordedWatchStop::Found);
+                keys.push(key);
+            }
+        }
+        keys
+    };
+    let mut keys = keys;
+    while !keys.is_empty() && Instant::now() < deadline {
+        keys.retain(|key| {
+            if Instant::now() >= deadline {
+                return true;
+            }
+            let Ok(Some(row)) = ledger::get(&conn, key) else {
+                return true;
+            };
+            if row.state != ledger::State::Settled {
+                return true;
+            }
+            let outcome = if owns_fence && row.outcome.as_deref() == Some("cancelled") {
+                RecordedWatchStop::Stopped
+            } else {
+                RecordedWatchStop::AlreadyFinished
+            };
+            report(key, outcome);
+            false
+        });
+        if !keys.is_empty() {
+            std::thread::sleep(
+                Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn schedule_recovery(
@@ -776,10 +891,10 @@ mod tests {
         }
         let reply = crate::subc::stop_session::stop_shells(
             Arc::new(crate::context::Executor::new()),
-            storage,
-            owner,
+            storage.clone(),
+            owner.clone(),
             crate::bash_background::persistence::unix_millis(),
-            tokio::time::Instant::now() + Duration::from_millis(250),
+            tokio::time::Instant::now() + Duration::from_millis(500),
             Vec::new(),
         )
         .await;
@@ -790,6 +905,31 @@ mod tests {
             reply.items[0].reason.as_deref(),
             Some("The tool call has not confirmed that it stopped.")
         );
+
+        let watches = WatchYields::default();
+        let (_, registered, owns_fence) = watches.stop_session_with_registered(&owner);
+        let (report, mut observations) = tokio::sync::mpsc::unbounded_channel();
+        let lookup = tokio::task::spawn_blocking(move || {
+            observe_unregistered_watch_stops(
+                &storage.join("aft.db"),
+                &owner,
+                &registered,
+                owns_fence,
+                Instant::now() + Duration::from_secs(3),
+                |key, result| {
+                    let _ = report.send((key.clone(), result));
+                },
+            )
+        });
+        let (key, state) = observations.recv().await.unwrap();
+        assert_eq!(key.carrier, "own-watch");
+        assert!(matches!(state, RecordedWatchStop::Found));
+        recover_watches(ctx, &watches);
+        let (key, state) = observations.recv().await.unwrap();
+        assert_eq!(key.carrier, "own-watch");
+        assert!(matches!(state, RecordedWatchStop::Stopped));
+        lookup.await.unwrap().unwrap();
+        assert!(observations.recv().await.is_none());
     }
 
     #[cfg(unix)]

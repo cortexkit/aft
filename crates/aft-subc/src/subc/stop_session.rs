@@ -256,6 +256,8 @@ pub(super) struct StopBatch {
 struct StopWitnesses {
     watches: Vec<call_yield::WatchStop>,
     ledger: Vec<tool_provider::LedgerStop>,
+    registered_watches: HashSet<crate::db::call_ledger::Key>,
+    owns_watch_fence: bool,
 }
 
 impl StopBatch {
@@ -398,9 +400,32 @@ async fn stop_shells_before_saved(
         DiscoveryComplete,
         WatchEnded,
         LedgerFinished(usize, tool_provider::LedgerStopOutcome),
+        RecordedWatch(crate::db::call_ledger::Key, call_yield::RecordedWatchStop),
     }
     let (progress, mut receive) = mpsc::unbounded_channel();
-    let StopWitnesses { watches, ledger } = witnesses;
+    let StopWitnesses {
+        watches,
+        ledger,
+        registered_watches,
+        owns_watch_fence,
+    } = witnesses;
+    let watch_database = storage_dir.join("aft.db");
+    let watch_owner = key.clone();
+    let watch_progress = progress.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = call_yield::observe_unregistered_watch_stops(
+            &watch_database,
+            &watch_owner,
+            &registered_watches,
+            owns_watch_fence,
+            deadline.into_std(),
+            |key, state| {
+                let _ = watch_progress.send(Progress::RecordedWatch(key.clone(), state));
+            },
+        ) {
+            log::warn!("held watch stop lookup failed: {error}");
+        }
+    });
     let mut ledger_items = Vec::new();
     for stop in ledger {
         let (route, corr) = stop.request;
@@ -508,6 +533,7 @@ async fn stop_shells_before_saved(
         });
     });
     let mut shells = BTreeMap::new();
+    let mut recorded_watches = HashMap::new();
     let mut discovered = false;
     loop {
         match tokio::time::timeout_at(deadline, receive.recv()).await {
@@ -516,6 +542,9 @@ async fn stop_shells_before_saved(
             }
             Ok(Some(Progress::DiscoveryComplete)) => discovered = true,
             Ok(Some(Progress::WatchEnded)) => {}
+            Ok(Some(Progress::RecordedWatch(key, state))) => {
+                recorded_watches.insert(key, state);
+            }
             Ok(Some(Progress::LedgerFinished(index, outcome))) => match outcome {
                 tool_provider::LedgerStopOutcome::Stopped => {
                     if let Some(item) = &mut ledger_items[index] {
@@ -539,6 +568,20 @@ async fn stop_shells_before_saved(
     }
     items.extend(shells.into_values());
     items.extend(ledger_items.into_iter().flatten());
+    items.extend(recorded_watches.into_values().map(|state| {
+        match state {
+            call_yield::RecordedWatchStop::Found => {
+                StopItem::new("call", "Tool call", outcomes::COULD_NOT_STOP)
+                    .with_reason("The tool call has not confirmed that it stopped.")
+            }
+            call_yield::RecordedWatchStop::Stopped => {
+                StopItem::new("call", "Tool call", outcomes::STOPPED)
+            }
+            call_yield::RecordedWatchStop::AlreadyFinished => {
+                StopItem::new("call", "Tool call", outcomes::ALREADY_FINISHED)
+            }
+        }
+    }));
     items.extend(watches.into_iter().map(|watch| {
         let (outcome, reason) = if watch.signal.is_finished() {
             (outcomes::STOPPED, None)
@@ -659,7 +702,10 @@ pub(super) fn stop_calls(
                 .push(queued_call::cancelled_frame(route, corr, request)?);
         }
     }
-    for watch in metrics.watch_yields.stop_session(key) {
+    let (watches, registered, owns_fence) = metrics.watch_yields.stop_session_with_registered(key);
+    batch.witnesses.registered_watches = registered;
+    batch.witnesses.owns_watch_fence = owns_fence;
+    for watch in watches {
         if let Some((route, corr)) = watch.request {
             seen.insert((route, corr));
             let (request, outcome) = stop_active_executor_call(active_calls, executor, route, corr);
