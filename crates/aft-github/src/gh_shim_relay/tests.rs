@@ -2236,6 +2236,24 @@ pub(crate) async fn fake_daemon_holding_first_request() -> FakeDaemon {
     .await
 }
 
+pub(crate) async fn fake_daemon_with_delayed_read_reply(
+    reply: Value,
+    delay: Duration,
+) -> (FakeDaemon, Arc<tokio::sync::Notify>) {
+    let received = Arc::new(tokio::sync::Notify::new());
+    let notify = received.clone();
+    let daemon = fake_daemon(DaemonScript {
+        reply: Some(Arc::new(move |_, _| {
+            notify.notify_one();
+            reply.clone()
+        })),
+        request_reply_delay: Some(delay),
+        ..Default::default()
+    })
+    .await;
+    (daemon, received)
+}
+
 #[tokio::test]
 async fn published_sdk_reservation_expired_budget_names_timeout_without_enqueuing() {
     let daemon = fake_daemon(DaemonScript::default()).await;
