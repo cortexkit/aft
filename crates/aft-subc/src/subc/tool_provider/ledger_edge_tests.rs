@@ -307,3 +307,71 @@ async fn detached_terminal_does_not_hold_other_routes_behind_a_running_read() {
     drop(writer);
     proxy.await.unwrap();
 }
+
+#[tokio::test]
+async fn route_goodbye_waits_for_its_keyed_terminal_settlement() {
+    let (dir, root) = test_support::test_root("goodbye-after-terminal");
+    let ctx = ledger_ctx(&dir);
+    let executor = Arc::new(crate::context::Executor::new());
+    executor.register_actor(root.clone(), ctx.clone());
+    let key = fixture_key("reclaimed");
+    admit_running(&ctx, &key);
+    let (edge, _) = LedgerEdge::new();
+    edge.calls
+        .lock()
+        .unwrap()
+        .insert((route_key(42, 3), 7), ledger_call(&root, &key, false, false));
+    // Hold the CallLedger lane so the terminal's settlement stays pending.
+    let (release, held) = hold_lane(&executor, &root, Lane::CallLedger).await;
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+    let (writer, proxy) = edge.proxy(actual, executor.clone(), metrics.clone());
+    let terminal = build_error_frame(
+        PROTOCOL_VERSION,
+        42,
+        3,
+        7,
+        control_flags(),
+        "outcome_unknown",
+        "root reclaimed",
+    )
+    .unwrap();
+    send_reliable_writer_frame(&writer, &metrics, terminal, "test").await.unwrap();
+    let goodbye = build_goodbye_frame(PROTOCOL_VERSION, 42, 3, 0).unwrap();
+    send_reliable_writer_frame(&writer, &metrics, goodbye, "test").await.unwrap();
+    send_reliable_writer_frame(&writer, &metrics, response(42, 3, 8, json!({})), "test")
+        .await
+        .unwrap();
+    send_reliable_writer_frame(&writer, &metrics, response(50, 1, 9, json!({})), "test")
+        .await
+        .unwrap();
+    // Another route is not held behind this route's settlement.
+    let first = next_frame(&mut socket).await;
+    assert_eq!((first.header.channel, first.header.corr), (50, 9));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), socket.recv())
+            .await
+            .is_err(),
+        "the Goodbye must wait for the route's pending terminal"
+    );
+    release.send(()).unwrap();
+    held.await.unwrap();
+    let order: Vec<_> = [
+        next_frame(&mut socket).await,
+        next_frame(&mut socket).await,
+        next_frame(&mut socket).await,
+    ]
+    .iter()
+    .map(|frame| (frame.header.ty, frame.header.corr))
+    .collect();
+    assert_eq!(
+        order,
+        [
+            (FrameType::Error, 7),
+            (FrameType::Goodbye, 0),
+            (FrameType::Response, 8)
+        ]
+    );
+    drop(writer);
+    proxy.await.unwrap();
+}

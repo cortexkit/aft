@@ -28,6 +28,7 @@ use crate::hashline::integration::RegistrationRequest;
 mod admission_close;
 mod guidance;
 mod ledger_admission;
+mod route_order;
 mod shell_detaches;
 pub(super) mod versions;
 pub(super) use shell_detaches::ShellDetaches;
@@ -3963,6 +3964,7 @@ impl LedgerEdge {
         use crate::db::call_ledger::{self as ledger, RecordedFrame, State};
         let (sender, mut receiver) = mpsc::channel::<WriterFrame>(WRITER_QUEUE_CAPACITY);
         let edge = self.clone();
+        let order = std::sync::Arc::new(route_order::RouteOrder::default());
         let task = tokio::spawn(async move {
             while let Some(mut outgoing) = receiver.recv().await {
                 let route = route_key(outgoing.header.channel, outgoing.header.epoch);
@@ -4014,6 +4016,9 @@ impl LedgerEdge {
                             call.detached = true;
                         }
                     }
+                    let Some(outgoing) = order.admit(route, outgoing) else {
+                        continue;
+                    };
                     if actual.send(outgoing).await.is_err() {
                         break;
                     }
@@ -4028,6 +4033,11 @@ impl LedgerEdge {
                     None
                 };
                 let Some(mut call) = call else {
+                    // A route's Goodbye, and frames after it, may wait behind
+                    // the route's terminals that are still settling.
+                    let Some(outgoing) = order.admit(route, outgoing) else {
+                        continue;
+                    };
                     if actual.send(outgoing).await.is_err() {
                         break;
                     }
@@ -4041,6 +4051,7 @@ impl LedgerEdge {
                     // command. A terminal task write will record its real result.
                     // The job is a writer, so it waits for the root's reads: it
                     // runs off this loop, and the frame follows once it is done.
+                    let ticket = order.reserve(route);
                     let rx = executor.submit_async(
                         call.root,
                         Lane::Mutating,
@@ -4050,10 +4061,10 @@ impl LedgerEdge {
                             Response::success("ledger-detach", json!({}))
                         }),
                     );
-                    let actual = actual.clone();
+                    let (actual, order) = (actual.clone(), order.clone());
                     tokio::spawn(async move {
                         let _ = await_executor_response(rx, "ledger-detach".into()).await;
-                        let _ = actual.send(outgoing).await;
+                        order.complete(ticket, Some(outgoing), &actual).await;
                     });
                     continue;
                 }
@@ -4091,6 +4102,10 @@ impl LedgerEdge {
                     ty: outgoing.header.ty,
                     body: copy_terminal_body(&outgoing.body),
                 });
+                // A detached call's request was already answered, so it has
+                // no frame for the route to wait for.
+                let ticket = (!detached).then(|| order.reserve(route));
+                let order = order.clone();
                 // The reply is held until this settlement commits. On the
                 // call-ledger lane it does not wait for the root's reads,
                 // maintenance or a running writer.
@@ -4206,8 +4221,8 @@ impl LedgerEdge {
                         );
                         outgoing.frame = uncertain_settlement_frame(&outgoing);
                     }
-                    if !detached && actual.send(outgoing).await.is_err() {
-                        return;
+                    if let Some(ticket) = ticket {
+                        order.complete(ticket, Some(outgoing), &actual).await;
                     }
                 });
             }

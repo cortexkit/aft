@@ -1,0 +1,156 @@
+//! Keeps a route's frames in order when some of them wait for their ledger
+//! settlement.
+//!
+//! The ledger proxy holds a keyed call's terminal until its settlement
+//! commits, while every other frame goes straight to the socket. Without this,
+//! a route's `Goodbye` sent right after a keyed terminal reaches the socket
+//! first, and the daemon then receives the terminal for a route it already
+//! closed. A `Goodbye` therefore waits until the route's held terminals have
+//! been forwarded, and every later frame for that route queues behind it. The
+//! waiting happens in the settlement tasks, never in the proxy loop, so other
+//! routes are not delayed.
+
+use std::collections::{HashMap, VecDeque};
+
+use subc_protocol::FrameType;
+
+use crate::subc::{RouteChannel, WriterFrame, WriterSender};
+
+#[derive(Default)]
+pub(super) struct RouteOrder {
+    routes: std::sync::Mutex<HashMap<RouteChannel, RouteQueue>>,
+    next_slot: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct RouteQueue {
+    /// Held terminals taken while nothing was queued. Each is forwarded by
+    /// its own task, and the queue waits until all of them have been.
+    settling: usize,
+    /// Frames that must leave in this order once `settling` is zero. A held
+    /// terminal taken while frames are queued keeps its place as a `Pending`
+    /// slot until its settlement finishes.
+    queue: VecDeque<Slot>,
+    /// One task is sending queued frames; others leave their frames to it.
+    flushing: bool,
+}
+
+enum Slot {
+    Pending(u64),
+    Ready(Option<WriterFrame>),
+}
+
+/// A held terminal's place in its route's order.
+pub(super) struct Ticket {
+    route: RouteChannel,
+    slot: Option<u64>,
+}
+
+impl RouteOrder {
+    /// Takes a place for a terminal that is forwarded later by
+    /// [`RouteOrder::complete`].
+    pub(super) fn reserve(&self, route: RouteChannel) -> Ticket {
+        let mut routes = self.routes.lock().unwrap();
+        let queue = routes.entry(route).or_default();
+        if queue.flushing || !queue.queue.is_empty() {
+            let id = self
+                .next_slot
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            queue.queue.push_back(Slot::Pending(id));
+            return Ticket {
+                route,
+                slot: Some(id),
+            };
+        }
+        queue.settling += 1;
+        Ticket { route, slot: None }
+    }
+
+    /// Returns `frame` when it can be sent now. Otherwise it is queued and a
+    /// settlement task sends it in order.
+    pub(super) fn admit(&self, route: RouteChannel, frame: WriterFrame) -> Option<WriterFrame> {
+        let mut routes = self.routes.lock().unwrap();
+        let Some(queue) = routes.get_mut(&route) else {
+            return Some(frame);
+        };
+        if queue.flushing
+            || !queue.queue.is_empty()
+            || (frame.header.ty == FrameType::Goodbye && queue.settling > 0)
+        {
+            queue.queue.push_back(Slot::Ready(Some(frame)));
+            return None;
+        }
+        Some(frame)
+    }
+
+    /// Forwards a reserved terminal (`None` when it sends nothing), then any
+    /// queued frames it was holding back. Returns false once the socket
+    /// writer has closed.
+    pub(super) async fn complete(
+        &self,
+        ticket: Ticket,
+        frame: Option<WriterFrame>,
+        actual: &WriterSender,
+    ) -> bool {
+        let mut open = true;
+        match ticket.slot {
+            None => {
+                if let Some(frame) = frame {
+                    open = actual.send(frame).await.is_ok();
+                }
+                let mut routes = self.routes.lock().unwrap();
+                if let Some(queue) = routes.get_mut(&ticket.route) {
+                    queue.settling -= 1;
+                }
+            }
+            Some(id) => {
+                let mut routes = self.routes.lock().unwrap();
+                let slot = routes.get_mut(&ticket.route).and_then(|queue| {
+                    queue
+                        .queue
+                        .iter_mut()
+                        .find(|slot| matches!(slot, Slot::Pending(pending) if *pending == id))
+                });
+                if let Some(slot) = slot {
+                    *slot = Slot::Ready(frame);
+                }
+            }
+        }
+        self.flush(ticket.route, actual).await && open
+    }
+
+    async fn flush(&self, route: RouteChannel, actual: &WriterSender) -> bool {
+        let mut owner = false;
+        let mut open = true;
+        loop {
+            let ready = {
+                let mut routes = self.routes.lock().unwrap();
+                let Some(queue) = routes.get_mut(&route) else {
+                    return open;
+                };
+                if queue.flushing && !owner {
+                    return open;
+                }
+                let mut ready = Vec::new();
+                while queue.settling == 0 && matches!(queue.queue.front(), Some(Slot::Ready(_))) {
+                    if let Some(Slot::Ready(Some(frame))) = queue.queue.pop_front() {
+                        ready.push(frame);
+                    }
+                }
+                if ready.is_empty() {
+                    queue.flushing = false;
+                    if queue.settling == 0 && queue.queue.is_empty() {
+                        routes.remove(&route);
+                    }
+                    return open;
+                }
+                queue.flushing = true;
+                owner = true;
+                ready
+            };
+            for frame in ready {
+                open &= actual.send(frame).await.is_ok();
+            }
+        }
+    }
+}
