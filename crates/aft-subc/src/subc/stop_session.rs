@@ -563,8 +563,7 @@ pub(super) async fn stop_calls(
             seen.remove(&(route, corr));
             continue;
         }
-        let (request, cancelled) =
-            cancel_active_executor_call(active_calls, executor, route, corr, "session stop");
+        let (request, cancelled) = stop_active_executor_call(active_calls, executor, route, corr);
         if let Some(request) = request {
             send_reliable_writer_frame(
                 writer,
@@ -608,6 +607,15 @@ pub(super) async fn stop_calls(
         ));
     }
     Ok(items)
+}
+
+fn stop_active_executor_call(
+    active: &ActiveToolCalls,
+    executor: &Executor,
+    route: RouteChannel,
+    corr: u64,
+) -> (Option<RequestFrameMeta>, JobCancelOutcome) {
+    cancel_active_executor_call(active, executor, route, corr, "session stop")
 }
 
 /// Stops tracking a call and cancels its executor job. A returned frame means
@@ -714,6 +722,38 @@ pub(super) fn spawn_bash_kill_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_session_committed_call_keeps_its_terminal_result() {
+        let (_dir, root) = test_support::test_root("committed-session-stop");
+        let executor = Executor::new();
+        let route = super::super::route_key(8, 1);
+        let cancellation = JobCancellation::new();
+        assert!(cancellation.try_seal_committed());
+        let active = Arc::new(StdMutex::new(HashMap::from([(
+            (route, 9),
+            ActiveToolCall {
+                root_id: root,
+                stop_key: Some(SessionKey::new("direct", "runner", "session")),
+                cancellation,
+                detach_policy: RouteDetachPolicy::RetainForReplay,
+                tool: "write".into(),
+                started_at: Instant::now(),
+                request: test_support::test_request_meta(),
+                answering: false,
+            },
+        )])));
+        let (terminal, outcome) = stop_active_executor_call(&active, &executor, route, 9);
+        assert_eq!(outcome, JobCancelOutcome::RunningCommitted);
+        assert!(
+            terminal.is_none(),
+            "stop does not own the result after commit"
+        );
+        assert!(
+            claim_active_tool_call(&active, route, 9),
+            "the real result is still deliverable"
+        );
+    }
 
     #[test]
     fn stop_session_receipts_expire_from_first_request_without_evicting_early() {
