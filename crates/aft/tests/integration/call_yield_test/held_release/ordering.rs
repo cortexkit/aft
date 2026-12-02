@@ -66,7 +66,7 @@ async fn wait_for_pause(arrived: std_mpsc::Receiver<()>) {
 pub(super) fn normalized(value: &Value) -> Value {
     let task = regex::Regex::new(r"bash-[0-9a-f]+").unwrap();
     let time = regex::Regex::new(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{3})?Z").unwrap();
-    let remaining = regex::Regex::new(r"about [^.;]+ remain").unwrap();
+    let remaining = regex::Regex::new(r"about [^;]+? remain").unwrap();
     let text = value.to_string();
     let text = task.replace_all(&text, "TASK");
     let text = time.replace_all(&text, "TIME");

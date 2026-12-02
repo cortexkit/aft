@@ -307,6 +307,17 @@ fn held_release_of_a_drain_hold_is_refused_after_aft_restarts() {
         call(&mut stream, 1, 100, "bash", &key,
             json!({"description":"Wait across a module drain", "command":held_command(&pid_path, &release), "wait":true, "timeout":60000}),
         ).await;
+        let until = Instant::now() + Duration::from_secs(20);
+        while !pid_path.is_file() {
+            inbox
+                .collect_for(&mut stream, Duration::from_millis(50))
+                .await;
+            assert!(
+                Instant::now() < until,
+                "the code-mode command never started: {:?}",
+                inbox.frames.iter().map(body).collect::<Vec<_>>()
+            );
+        }
         let pid = read_pid(&pid_path).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         send_module_draining(&mut stream).await;
