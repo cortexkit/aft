@@ -170,20 +170,55 @@ impl WriteScope {
     }
 
     pub(crate) fn handler_result(&self, response: &Response) {
-        let changed = response.success
-            || response.data["partial"] == true
-            || response.data["bytes_written"]
-                .as_u64()
-                .is_some_and(|bytes| bytes > 0)
-            || response.data["rolled_back"] == false
-            || response.data.get("rollback_error").is_some();
-        if !changed {
+        if refused_before_write(response) {
             CURRENT_WRITE.with(|slot| {
                 if let Some(writer) = slot.borrow_mut().take() {
                     writer.remove_paths(false);
                 }
             });
         }
+    }
+}
+
+fn refused_before_write(response: &Response) -> bool {
+    // Permission asks normally precede mutation, but a batch can ask again
+    // after an earlier member changed a file. Any reported effects win over
+    // the refusal code. An unknown failure may also have changed the file.
+    !response.success
+        && matches!(
+            response.data["code"].as_str(),
+            Some(
+                "invalid_request"
+                    | "invalid_argument"
+                    | "match_not_found"
+                    | "batch_edit_failed"
+                    | "overlapping_edits"
+                    | crate::protocol::ERROR_PERMISSION_REQUIRED
+            )
+        )
+        && !reports_possible_write(&response.data)
+}
+
+fn reports_possible_write(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().any(reports_possible_write),
+        Value::Object(fields) => fields.iter().any(|(name, child)| {
+            matches!(
+                name.as_str(),
+                "partial" | "bytes_written" | "rolled_back" | "rollback" | "changed_files"
+            ) || name.starts_with("rollback_")
+                || ["deleted", "applied", "moved"].iter().any(|&effect| {
+                    name == effect
+                        || name
+                            .strip_prefix(effect)
+                            .is_some_and(|rest| rest.starts_with('_'))
+                        || name
+                            .strip_suffix(effect)
+                            .is_some_and(|rest| rest.ends_with('_'))
+                })
+                || reports_possible_write(child)
+        }),
+        _ => false,
     }
 }
 
