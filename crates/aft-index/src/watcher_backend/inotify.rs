@@ -256,6 +256,7 @@ impl ProjectWatcher {
                 let mut rebuild_needed = false;
                 let mut repair_retry_at = None;
                 let mut retained_before_loss = 0usize;
+                let mut native_loss_after_request = None;
 
                 while !thread_shutdown.load(Ordering::Acquire) {
                     if new_directory_files.due() {
@@ -397,17 +398,27 @@ impl ProjectWatcher {
                         }
                         exclusion_paths = replacement_paths;
                     }
-                    let repair_sequence = repair.pending().filter(|_| {
-                        retained_before_loss == 0
-                            && repair_retry_at.is_none_or(|deadline| Instant::now() >= deadline)
-                    });
-                    let from_plan = attempted && rebuild_needed;
+                    let repair_sequence = repair
+                        .pending()
+                        .filter(|_| {
+                            retained_before_loss == 0
+                                && repair_retry_at.is_none_or(|deadline| Instant::now() >= deadline)
+                        })
+                        .filter(|sequence| {
+                            native_loss_after_request.is_none_or(|previous| *sequence > previous)
+                        });
+                    // A loss may cause the drain to replace the matcher. Wait
+                    // for its repair request rather than starting a plan-only
+                    // walk in the interval between publication and request.
+                    let from_plan = attempted
+                        && rebuild_needed
+                        && (native_loss_after_request.is_none() || repair_sequence.is_some());
                     if pending_rebuild.is_none() && (repair_sequence.is_some() || from_plan) {
+                        if matcher_generation.load(Ordering::Acquire) != generation {
+                            continue;
+                        }
                         #[cfg(test)]
-                        if let Some(sender) = repair_started
-                            .as_ref()
-                            .filter(|_| repair_sequence.is_some())
-                        {
+                        if let Some(sender) = repair_started.as_ref() {
                             let _ = sender.send(watched_directories.keys().cloned().collect());
                         }
                         let boundary = exclusion_state.boundary().cloned();
@@ -423,6 +434,9 @@ impl ProjectWatcher {
                             })
                         }) {
                             Ok(result) => {
+                                if repair_sequence.is_some() {
+                                    native_loss_after_request = None;
+                                }
                                 pending_rebuild = Some(PendingWatchRebuild {
                                     generation,
                                     result,
@@ -466,7 +480,7 @@ impl ProjectWatcher {
                     match message {
                         Ok(Message::Events(Ok(event))) => {
                             if event.need_rescan() {
-                                repair.request();
+                                native_loss_after_request = Some(repair.pending().unwrap_or(0));
                             }
                             let directory_arrival = is_directory_arrival(&event);
                             if event.paths.iter().any(|path| {
@@ -602,7 +616,7 @@ impl ProjectWatcher {
                             // prefix before walking. Otherwise a queued removal
                             // can undo a replacement watch installed by the repair.
                             retained_before_loss = backend_rx.retained_len();
-                            repair.request();
+                            native_loss_after_request = Some(repair.pending().unwrap_or(0));
                             if tx.send(Ok(mailbox::loss_event())).is_err() {
                                 return;
                             }
@@ -1523,6 +1537,57 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn watcher_review_one_native_loss_starts_one_repair_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let barrier = root.join("barrier");
+        let generation = Arc::new(AtomicU64::new(1));
+        let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
+        let (raw_out, raw_in) = mpsc::channel();
+        let (started_out, started_in) = mpsc::channel();
+        REPAIR_STARTED.set(Some(started_out));
+        ALLOW_NATIVE_PATH.set(Some(barrier.clone()));
+        let watcher = ProjectWatcher::create(
+            root,
+            Vec::new(),
+            raw_out,
+            Arc::new(RwLock::new(None)),
+            generation.clone(),
+        )
+        .unwrap();
+        let send = |event| assert!(watcher.native_sender.send(Ok(event)).unwrap());
+        send(mailbox::loss_event());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let barrier = || {
+            send(Event::new(EventKind::Create(CreateKind::File)).add_path(barrier.clone()));
+            loop {
+                let event = raw_in
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                    .unwrap();
+                if event.paths.contains(&barrier) {
+                    break;
+                }
+            }
+        };
+        barrier();
+        // Let the generation wake reach the backend before requesting its repair.
+        generation.fetch_add(1, Ordering::Release);
+        counters.wake_for_matcher(&generation);
+        barrier();
+        let repair = counters.request_watch_repair(&generation);
+        while !repair.is_complete() {
+            assert!(Instant::now() < deadline, "repair never acknowledged");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            started_in.try_iter().count(),
+            1,
+            "the backend started a second walk for the same loss"
+        );
+    }
+
+    #[test]
     fn index_store_regression_inotify_repair_precedes_content_scan() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -1620,13 +1685,14 @@ pub(super) mod tests {
         REPAIR_STARTED.set(Some(started_out));
         ALLOW_NATIVE_PATH.set(Some(barrier_path.clone()));
         let blocker_for_watch = blocker.clone();
+        let generation = Arc::new(AtomicU64::new(1));
         let mut pause_once = true;
         let watcher = ProjectWatcher::create_with_watch(
             root.clone(),
             Vec::new(),
             raw_out,
             Arc::new(RwLock::new(None)),
-            Arc::new(AtomicU64::new(1)),
+            generation.clone(),
             move |watcher, path| {
                 if path == blocker_for_watch && std::mem::take(&mut pause_once) {
                     paused_out.send(()).unwrap();
@@ -1656,6 +1722,19 @@ pub(super) mod tests {
         assert!(!send(create().add_path(directory.clone())));
         release_out.send(()).unwrap();
 
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = raw_in
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .unwrap();
+            if event.need_rescan() {
+                break;
+            }
+        }
+        let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
+        let _repair = counters.request_watch_repair(&generation);
+
         let watched_at_repair = started_in.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
             !watched_at_repair.contains(&directory),
@@ -1668,18 +1747,15 @@ pub(super) mod tests {
             != directory
         {}
         std::fs::write(&barrier_path, "watched after repair").unwrap();
-        let mut saw_loss = false;
         loop {
             let event = raw_in
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap()
                 .unwrap();
-            saw_loss |= event.need_rescan();
             if event.paths.contains(&barrier_path) {
                 break;
             }
         }
-        assert!(saw_loss, "native saturation must be reported to the filter");
     }
 
     struct ReincludeFixture {
