@@ -890,6 +890,66 @@ fn audit3_batch_delete_reports_a_later_refusal_as_incomplete() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn concurrent_change_keeps_a_partial_batch_delete_overlap() {
+    use crate::commands::delete_file::{install_unlink_seam_for_test, UnlinkStage};
+    use crate::run_tool_call::{run_tool_call, DispatchFn, ToolCallContext, ToolCallOutcome};
+    use std::{sync::mpsc, time::Duration};
+
+    let s = SwapFixture::new();
+    let first = s.f.root.join("first.txt");
+    std::fs::write(&first, "first contents").unwrap();
+    let run = |name: &str, args: Value, dispatch: &DispatchFn<'_>| {
+        let context = ToolCallContext {
+            project_root: s.f.root.clone(),
+            session_id: Some("audit-session".into()),
+            request_id: format!("overlap-{name}"),
+            ..Default::default()
+        };
+        let format = crate::subc_format::FormatContext::from_tool_call(name, &args, &s.f.root);
+        let ToolCallOutcome::Unary(result) = run_tool_call(
+            name, args, &format, &context, &s.f.ctx, dispatch, None, None,
+        );
+        result
+    };
+    let observed = std::thread::scope(|scope| {
+        let (read_tx, read_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let run = &run;
+        let path = first.clone();
+        let reader = scope.spawn(move || {
+            run("read", json!({"path":path}), &|req, ctx| {
+                let response = crate::commands::read::handle_read(&req, ctx);
+                assert!(response.success, "{:?}", response.data);
+                // Hold the read after capturing contents, before its overlap is finalized.
+                read_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                response
+            })
+        });
+        read_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let _route = s.f.plugin();
+        let _seam = install_unlink_seam_for_test(s.swap_at(UnlinkStage::BeforeUnlink));
+        let deletion = run(
+            "delete",
+            json!({"files":[first, s.sub.join("victim.txt")]}),
+            &|req, ctx| crate::commands::delete_file::handle_delete_file(&req, ctx),
+        );
+        assert_eq!(deletion.response.data["code"], "permission_required");
+        assert_eq!(
+            deletion.response.data["deleted"].as_array().unwrap().len(),
+            1
+        );
+        assert!(!first.exists());
+        assert!(s.outside_victim.exists());
+        release_tx.send(()).unwrap();
+        reader.join().unwrap()
+    });
+    assert_eq!(observed.response.data["concurrent_change"], true);
+    assert!(observed.text.starts_with("Another call was still changing this file while it was read. Read it again to see the change.\n"));
+}
+
 /// Layout for swaps around the pinned unlink's authorization:
 /// `root/sub/victim.txt` is requested, `root/real` is an in-root directory
 /// with a decoy of the same name, and `outside/dir/victim.txt` must survive.
