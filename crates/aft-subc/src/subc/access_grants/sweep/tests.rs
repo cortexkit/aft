@@ -551,6 +551,8 @@ fn protected(census: &[&store::ScopeKey], routed: &[&store::ScopeKey]) -> Protec
     Protected {
         census: Arc::new(Mutex::new(Some(keys(census)))),
         routed: Arc::new(move || routed.clone()),
+        warm_up: Duration::ZERO,
+        census_seen: Arc::default(),
     }
 }
 
@@ -667,6 +669,8 @@ async fn unended_scope_sweep_skips_routed_and_census_scopes() {
     let unread = Protected {
         census: Arc::default(),
         routed: Arc::new(|| Arc::new(HashSet::new())),
+        warm_up: Duration::ZERO,
+        census_seen: Arc::default(),
     };
     let stats = unended_tick(&db, &mut None, &unread, |_| async {
         panic!("described before the census was read")
@@ -702,6 +706,8 @@ async fn unended_scope_sweep_skips_a_scope_a_route_takes_over_during_its_describ
                 }
             })
         },
+        warm_up: Duration::ZERO,
+        census_seen: Arc::default(),
     };
     let stats = unended_tick(&db, &mut None, &guard, |_| {
         bound.store(true, Ordering::SeqCst);
@@ -757,4 +763,77 @@ async fn unended_scope_sweep_leaves_scopes_with_saved_grants_to_the_grant_paging
         store::saved_scope_batch(&conn, None, PER_TICK).unwrap(),
         [saved]
     );
+}
+
+#[tokio::test]
+async fn unended_scope_sweep_waits_out_the_warm_up_after_the_census_is_read() {
+    let (_dir, db) = fixture();
+    let key = register(&db, "worker", 1);
+    let census: Arc<Mutex<Option<Arc<HashSet<Key>>>>> = Arc::default();
+    let no_routes: Arc<dyn Fn() -> Arc<HashSet<Key>> + Send + Sync> =
+        Arc::new(|| Arc::new(HashSet::new()));
+    // The production guard waits minutes after the census is first read.
+    let production = Protected::new(census.clone(), no_routes.clone());
+    assert_eq!(production.warm_up, UNENDED_WARM_UP);
+    assert!(UNENDED_WARM_UP >= Duration::from_secs(60));
+    *census.lock().unwrap() = Some(Arc::default());
+    let stats = unended_tick(&db, &mut None, &production, |_| async {
+        panic!("described during the warm-up")
+    })
+    .await;
+    assert_eq!(stats.described, 0);
+    assert!(!production.ready());
+
+    // A short warm-up shows the paging starts once it has passed.
+    let short = Protected {
+        warm_up: Duration::from_millis(200),
+        census_seen: Arc::default(),
+        ..production.clone()
+    };
+    assert!(!short.ready(), "the census was only just seen");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(short.ready());
+    let stats = unended_tick(&db, &mut None, &short, |_| {
+        std::future::ready(Ok(reply(ScopeStatus::Ended, true)))
+    })
+    .await;
+    assert_eq!((stats.described, stats.ended), (1, 1));
+    assert!(store::scope_ended(&db.lock().unwrap(), &key).unwrap());
+}
+
+/// Test runtimes with paused time jump their clock forward whenever every
+/// task waits. The warm-up uses the wall clock, so such a fixture running the
+/// scope worker still never reaches the never-ended paging.
+#[tokio::test(start_paused = true)]
+async fn unended_scope_sweep_warm_up_ignores_paused_test_time() {
+    let census: Arc<Mutex<Option<Arc<HashSet<Key>>>>> = Arc::new(Mutex::new(Some(Arc::default())));
+    let guard = Protected::new(census, Arc::new(|| Arc::new(HashSet::new())));
+    assert!(!guard.ready());
+    tokio::time::sleep(UNENDED_WARM_UP * 2).await;
+    assert!(!guard.ready());
+}
+
+#[tokio::test]
+async fn unended_scope_sweep_defers_an_end_while_another_writer_holds_the_database() {
+    let (dir, db) = fixture();
+    let key = register(&db, "worker", 1);
+    let guard = protected(&[], &[]);
+    let ended = |_| std::future::ready(Ok(reply(ScopeStatus::Ended, true)));
+    // Another process holds the write lock. Waiting for it would hold the
+    // connection mutex through the steady busy wait, so the end is deferred.
+    let foreign = rusqlite::Connection::open(dir.path().join("aft.db")).unwrap();
+    foreign.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let stats = unended_tick(&db, &mut None, &guard, ended).await;
+    assert_eq!(
+        (stats.ended, stats.deferred, stats.database_errors),
+        (1, 1, 0)
+    );
+    assert!(!store::scope_ended(&db.lock().unwrap(), &key).unwrap());
+    assert_eq!(agent_rows(&db, &key), 1);
+    // A later pass ends it once the write lock is free.
+    foreign.execute_batch("COMMIT").unwrap();
+    let stats = unended_tick(&db, &mut None, &guard, ended).await;
+    assert_eq!((stats.ended, stats.deferred), (1, 0));
+    assert!(store::scope_ended(&db.lock().unwrap(), &key).unwrap());
+    assert_eq!(agent_rows(&db, &key), 0);
 }

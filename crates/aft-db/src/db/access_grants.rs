@@ -627,6 +627,32 @@ pub fn end_saved_scope(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<us
     Ok(deleted)
 }
 
+/// How long [`try_end_saved_scope`] keeps retrying while another process
+/// holds the `aft.db` write lock, before it leaves the end to a later pass.
+const SWEEP_END_BUSY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// [`end_saved_scope`] for a background sweep, without making requests wait
+/// on it. It takes the connection mutex only if it is free and never sleeps
+/// in SQLite's busy wait while holding it (see `maintenance_write`). Returns
+/// `Ok(None)` when the mutex was held or another process kept the write lock:
+/// the scope stays unended, so the sweep reaches it again on a later pass.
+pub fn try_end_saved_scope(
+    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    key: &ScopeKey,
+) -> Result<Option<usize>, String> {
+    let budget = crate::db::maintenance_busy_budget(SWEEP_END_BUSY_WAIT);
+    match crate::db::maintenance_write(db, budget, |conn| end_saved_scope(conn, key)) {
+        Ok(deleted) => Ok(Some(deleted)),
+        Err(
+            crate::db::MaintenanceWriteError::MutexHeld | crate::db::MaintenanceWriteError::Busy(_),
+        ) => Ok(None),
+        Err(crate::db::MaintenanceWriteError::Poisoned) => {
+            Err("grant database lock poisoned".to_string())
+        }
+        Err(crate::db::MaintenanceWriteError::Failed(error)) => Err(error.to_string()),
+    }
+}
+
 pub fn launch_params(
     conn: &Connection,
     key: &PolicyKey,

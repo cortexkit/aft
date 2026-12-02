@@ -320,19 +320,16 @@ where
     let worker = tokio::spawn(async move {
         let (coverage, covered) = tokio::sync::watch::channel(scope_watch::Coverage::default());
         let census: Arc<StdMutex<Option<Arc<HashSet<scope_watch::Key>>>>> = Arc::default();
-        let protected = access_grants::sweep::Protected {
-            census: census.clone(),
-            routed: {
-                let routed = routed.clone();
-                Arc::new(move || {
-                    routed
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .keys
-                        .clone()
-                })
-            },
-        };
+        let protected = access_grants::sweep::Protected::new(census.clone(), {
+            let routed = routed.clone();
+            Arc::new(move || {
+                routed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .keys
+                    .clone()
+            })
+        });
         let sweep_control = control.clone();
         let sweep_executor = executor.clone();
         let mut grant_sweep = Box::pin(async move {

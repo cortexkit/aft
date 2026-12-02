@@ -23,6 +23,8 @@ pub(in crate::subc) struct Stats {
     pub errors: u64,
     pub timeouts: u64,
     pub database_errors: u64,
+    /// Confirmed ends left for a later pass because the database was busy.
+    pub deferred: u64,
     pub last_pass_at_ms: i64,
 }
 
@@ -37,6 +39,7 @@ impl Stats {
         self.errors += other.errors;
         self.timeouts += other.timeouts;
         self.database_errors += other.database_errors;
+        self.deferred += other.deferred;
         self.last_pass_at_ms = other.last_pass_at_ms;
     }
 }
@@ -210,6 +213,24 @@ where
             let current = reply
                 .as_ref()
                 .is_ok_and(|reply| same_incarnation(incarnation, reply));
+            // The never-ended paging describes scopes this process may not
+            // hold: the census and routes are this process's own, and several
+            // AFT processes can share one storage directory (the storage
+            // lease, `acquire_daemon_storage_lease`, is a shared lock keyed
+            // only by the directory). Acting on the daemon's answer for such a
+            // scope is right only because the daemon is the authority for
+            // every scope of its owners, whichever process registered it. That
+            // holds while every AFT process using a storage directory talks to
+            // the same daemon, which is the supported setup of one daemon per
+            // user, but nothing enforces it: the storage directory is resolved
+            // locally (`AFT_STORAGE_DIR`, the `storage_dir` setting,
+            // `AFT_CACHE_DIR`, then the data home; see
+            // `aft_base::storage_path`), and the daemon is the one named by
+            // the `--subc` connection file, chosen separately. A second
+            // daemon would answer synced `NotLive` for scopes it never saw,
+            // and this sweep would end them in aft.db. That fails closed
+            // (access only narrows), but the scope cannot be revived at that
+            // epoch.
             let ends = current
                 && reply
                     .as_ref()
@@ -231,15 +252,25 @@ where
         // the saved-grant transaction does not run on that lane.
         if replies[&reference] && !skip(&request) {
             let db = db.clone();
-            match tokio::task::spawn_blocking(move || {
-                let conn = db
-                    .lock()
-                    .map_err(|_| "grant database lock poisoned".to_string())?;
-                store::end_saved_scope(&conn, &key).map_err(|error| error.to_string())
+            let ended = tokio::task::spawn_blocking(move || match paging {
+                Paging::Grants => {
+                    let conn = db
+                        .lock()
+                        .map_err(|_| "grant database lock poisoned".to_string())?;
+                    store::end_saved_scope(&conn, &key)
+                        .map(Some)
+                        .map_err(|error| error.to_string())
+                }
+                // This paging ends scopes steadily, several times a minute
+                // while it works through a backlog. Requests must not wait
+                // behind its write: if the connection or the write lock is
+                // busy, leave the scope unended and reach it on a later pass.
+                Paging::Unended => store::try_end_saved_scope(&db, &key),
             })
-            .await
-            {
-                Ok(Ok(deleted)) => stats.deleted_grants += deleted as u64,
+            .await;
+            match ended {
+                Ok(Ok(Some(deleted))) => stats.deleted_grants += deleted as u64,
+                Ok(Ok(None)) => stats.deferred += 1,
                 _ => stats.database_errors += 1,
             }
         }
@@ -251,33 +282,74 @@ where
 /// under a live route, and those in the lifecycle census (live shells, parked
 /// runs, pending consent, saved grants and held calls), which have their own
 /// scope watch and cleanup. `census` is `None` until the scope worker has
-/// read the census once; until then the paging does not run, so it cannot
-/// end a scope whose watch would have settled its calls.
+/// read the census once; until then, and for `warm_up` after this sweep first
+/// sees it read, the paging does not run and every scope counts as
+/// protected, so it cannot end a scope whose watch would have settled its
+/// calls.
 #[derive(Clone)]
 pub(in crate::subc) struct Protected {
     pub(in crate::subc) census: Arc<Mutex<Option<Arc<HashSet<Key>>>>>,
     /// The scope keys of the connection's live routes.
     pub(in crate::subc) routed: Arc<dyn Fn() -> Arc<HashSet<Key>> + Send + Sync>,
+    /// How long the paging waits after the census is first read before it
+    /// describes anything. Production uses [`UNENDED_WARM_UP`]; the sweep's
+    /// own tests use zero.
+    pub(in crate::subc) warm_up: Duration,
+    /// When this sweep first saw the census read. Measured on the wall clock,
+    /// so a test runtime with paused time does not skip the warm-up.
+    pub(in crate::subc) census_seen: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
+/// How long the never-ended paging waits after the census is first read.
+/// Startup already describes every census scope to arm its watch; the paging
+/// adds a steady describe load of its own, which can wait until that settles.
+/// Test fixtures that run the scope worker for less than this never reach the
+/// paging, so its describes cannot interleave with the control frames they
+/// expect.
+pub(in crate::subc) const UNENDED_WARM_UP: Duration = Duration::from_secs(5 * 60);
+
 impl Protected {
-    fn ready(&self) -> bool {
-        self.census
+    /// The production guard: the census is unread and the warm-up has not
+    /// started.
+    pub(in crate::subc) fn new(
+        census: Arc<Mutex<Option<Arc<HashSet<Key>>>>>,
+        routed: Arc<dyn Fn() -> Arc<HashSet<Key>> + Send + Sync>,
+    ) -> Self {
+        Self {
+            census,
+            routed,
+            warm_up: UNENDED_WARM_UP,
+            census_seen: Arc::default(),
+        }
+    }
+
+    /// The census if it has been read and the warm-up since this sweep first
+    /// saw it read has passed.
+    fn census(&self) -> Option<Arc<HashSet<Key>>> {
+        let census = self
+            .census
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+            .clone()?;
+        let now = std::time::Instant::now();
+        let seen = *self
+            .census_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(now);
+        (now.saturating_duration_since(seen) >= self.warm_up).then_some(census)
+    }
+
+    fn ready(&self) -> bool {
+        self.census().is_some()
     }
 
     fn covers_reference(&self, stamp: &ScopeStamp) -> bool {
         let (owner, scope_ref, _) = scope_describe::stamp_key(stamp);
         let same = |key: &Key| key.0 == owner && key.1 == scope_ref;
-        let census = self
-            .census
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        // Fail closed: an unread census protects everything.
-        let Some(census) = census else {
+        // Fail closed: an unread census, or one still warming up, protects
+        // everything.
+        let Some(census) = self.census() else {
             return true;
         };
         census.iter().any(same) || (self.routed)().iter().any(same)
