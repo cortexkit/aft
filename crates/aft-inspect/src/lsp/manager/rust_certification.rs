@@ -124,6 +124,15 @@ impl LspManager {
             .collect()
     }
 
+    /// Whether this server's ended check is waiting for its certification
+    /// worker. Its compiler rows may still be proven by that certification.
+    pub(crate) fn rust_certification_pending(&self, key: &ServerKey) -> bool {
+        self.clients
+            .get(key)
+            .and_then(|client| client.completed_rust_check.as_ref())
+            .is_some_and(|cache| cache.certification_pending())
+    }
+
     /// The earliest moment a pending certification counts as refused.
     pub(super) fn rust_certification_deadline(&self) -> Option<Instant> {
         self.clients

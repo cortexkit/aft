@@ -386,7 +386,12 @@ pub(crate) fn sweep_scoped_files(
             // Ask for a new check once every document is open, whose results
             // then carry document versions, and pull after it.
             if key.kind == ServerKind::Rust && lsp.rust_compiler_report_unproven(&key, file) {
-                recheck.entry(key.clone()).or_insert_with(|| file.clone());
+                // A certification still running can prove these rows. A new
+                // check would supersede it, so wait for it as for a running
+                // check instead of asking for one.
+                if !lsp.rust_certification_pending(&key) {
+                    recheck.entry(key.clone()).or_insert_with(|| file.clone());
+                }
                 retry_pulls.push((
                     file.clone(),
                     key,

@@ -3,7 +3,7 @@
 //! test hook, so no test depends on real slowness.
 
 use super::*;
-use crate::lsp::client::RustCheckState;
+use crate::lsp::client::{LspClient, RustCheckState};
 use crate::lsp::completed_rust_check::test_hook::CertifyHook;
 use crate::lsp::completed_rust_check::{CompletedRustCheck, Runtime};
 use crate::lsp::manager::idle_fixture::{
@@ -11,7 +11,7 @@ use crate::lsp::manager::idle_fixture::{
 };
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -29,6 +29,47 @@ struct Fixture {
     clock: Arc<Mutex<Instant>>,
     next_order: u64,
     settle_at: Option<Instant>,
+}
+
+/// Where the fake server logs the checks it was asked for. It lives beside the
+/// record storage, outside the checked workspace.
+fn check_log(storage: &Path) -> PathBuf {
+    storage.join("checks.log")
+}
+
+/// A rust-analyzer stand-in for `key`, with a completed-check cache saving
+/// into `storage`.
+fn rust_client(
+    manager: &LspManager,
+    key: &ServerKey,
+    storage: &Path,
+    env: &[(&'static str, &'static str)],
+) -> LspClient {
+    let binary = crate::fake_lsp_test_helper::fake_server_binary();
+    let log = check_log(storage);
+    let mut client = lifecycle_fake_client_with_env(
+        manager,
+        key,
+        &binary,
+        [
+            ("AFT_FAKE_LSP_SERVER_STATUS", "disabled"),
+            ("AFT_FAKE_LSP_CHECK_LOG", log.to_str().unwrap()),
+        ]
+        .into_iter()
+        .chain(env.iter().copied()),
+    );
+    client.set_rust_analyzer_quiescent(true);
+    let runtime = Runtime {
+        binary,
+        args: Vec::new(),
+        env: HashMap::new(),
+        options: None,
+        launch_env: None,
+        validation_gate: None,
+    };
+    client.completed_rust_check =
+        Some(CompletedRustCheck::new(&key.root, &key.root, storage, runtime).unwrap());
+    client
 }
 
 impl Fixture {
@@ -57,27 +98,7 @@ impl Fixture {
             manager.startup_owner = Arc::downgrade(&owner);
             let read = Arc::clone(&clock);
             manager.set_retry_clock(RetryClock::from_fn(move || *read.lock()));
-            let binary = crate::fake_lsp_test_helper::fake_server_binary();
-            let mut client = lifecycle_fake_client_with_env(
-                &manager,
-                &key,
-                &binary,
-                [("AFT_FAKE_LSP_SERVER_STATUS", "disabled")]
-                    .into_iter()
-                    .chain(env.iter().copied()),
-            );
-            client.set_rust_analyzer_quiescent(true);
-            let runtime = Runtime {
-                binary,
-                args: Vec::new(),
-                env: HashMap::new(),
-                options: None,
-                launch_env: None,
-                validation_gate: None,
-            };
-            client.completed_rust_check = Some(
-                CompletedRustCheck::new(&key.root, &key.root, storage.path(), runtime).unwrap(),
-            );
+            let client = rust_client(&manager, &key, storage.path(), env);
             manager.clients.insert(key.clone(), client);
         }
         Self {
@@ -467,4 +488,52 @@ fn scoped_sweep_reports_still_checking_when_certification_outlasts_its_deadline(
     );
     drop(release);
     assert!(fixture.wait_until_saved());
+}
+
+/// Wait until `cache` (still owned by the manager) has no certification work
+/// queued or running.
+fn wait_until_worker_idle(fixture: &Fixture) {
+    assert!(
+        fixture.wait_for(|manager| fixture.cache(manager).certifier_idle_for_test()),
+        "the certification worker finished its jobs"
+    );
+}
+
+#[test]
+fn scoped_sweep_does_not_request_a_check_while_certification_is_pending() {
+    // The fake logs each check it is asked for and runs none of them, so a
+    // requested check shows in the log without starting a new run.
+    let mut fixture = Fixture::new(&[
+        ("AFT_FAKE_LSP_PULL", "1"),
+        ("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1"),
+        ("AFT_FAKE_LSP_CHECK_ON_SAVE", "10"),
+        ("AFT_FAKE_LSP_CHECK_DROP", "load,save,run"),
+    ]);
+    fixture.begin();
+    // lib.rs is closed, so its compiler rows cannot be matched to its content
+    // until the check that pushed them is certified.
+    fixture.publish_compiler_error(None);
+    assert!(fixture
+        .owner
+        .lock()
+        .rust_compiler_report_unproven(&fixture.key, &fixture.file()));
+    fixture.end();
+    let (release, entered) = hold_capture(&fixture);
+    fixture.settle();
+    fixture.owner.lock().drain_events();
+    entered
+        .recv_timeout(WAIT)
+        .expect("the settled check started its certification capture");
+    let sweep = scoped_sweep(&fixture, Duration::from_millis(500));
+    assert!(sweep.still_checking.contains(&fixture.key), "{sweep:?}");
+    let requested = std::fs::read_to_string(check_log(fixture.storage.path())).unwrap_or_default();
+    assert!(
+        !requested.contains("save"),
+        "the sweep asked for a new check while the ended one was certifying: {requested:?}"
+    );
+    drop(release);
+    assert!(
+        fixture.wait_for(|manager| fixture.certified_rows_applied(manager)),
+        "the certification the sweep left alone proves the compiler rows"
+    );
 }
