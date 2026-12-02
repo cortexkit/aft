@@ -5187,17 +5187,17 @@ where
                 log::warn!("subc attach: fatal executor response requested teardown");
                 break Ok(ModuleLoopExit::SkipSearchFlush);
             }
-            (maybe_frame, database_waited, ledger_waited, project_view, step_waited) = async {
+            (maybe_frame, database_waited, ledger_waited, project_view, step_resume) = async {
                 if let Some(frame) = candidate_requests.next_ready() {
-                    return (Some(Ok(frame)), false, false, None, false);
+                    return (Some(Ok(frame)), false, false, None, None);
                 }
                 tokio::select! {
-                    frame = reader_rx.recv() => (frame, false, false, None, false),
-                    frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None, false),
-                    frame = database_waits.next(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, false),
-                    frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None, false),
-                    (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view), false),
-                    frame = step_order.next_ready() => (Some(Ok(frame)), false, false, None, true),
+                    frame = reader_rx.recv() => (frame, false, false, None, None),
+                    frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None, None),
+                    frame = database_waits.next(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, None),
+                    frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None, None),
+                    (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view), None),
+                    ready = step_order.next_dispatch() => (Some(Ok(ready.frame)), false, false, None, Some(ready.resume)),
                 }
             } => {
                 let frame = match maybe_frame {
@@ -5254,7 +5254,7 @@ where
                     continue;
                 }
 
-                if !step_waited && !database_waited && !ledger_waited && frame.frame.header.ty == FrameType::Request && frame.frame.header.channel != 0 {
+                if step_resume.is_none() && !database_waited && !ledger_waited && frame.frame.header.ty == FrameType::Request && frame.frame.header.channel != 0 {
                     dispatch_path_metrics.tool_received_decoded(&frame);
                 }
                 let DecodedFrame { frame, phase_trace, parsed_body, confinement, launch_restore, codemode_policies } = frame;
@@ -5415,7 +5415,7 @@ where
                     FrameType::Request => {
                         let route = route_key(frame.header.channel, frame.header.epoch);
                         let decoded = DecodedFrame { frame, phase_trace, parsed_body, confinement, launch_restore, codemode_policies };
-                        let decoded = if step_waited || ledger_waited || database_waited {
+                        let decoded = if step_resume.is_some() || ledger_waited || database_waited {
                             decoded
                         } else {
                             match step_order.admit(decoded, routes.get(&route)) {
@@ -5614,7 +5614,7 @@ where
                         // Path checks refuse grant-dependent access; shells disclose
                         // the missing grants and use only currently effective authority.
                         let decoded = if !ledger_waited && !management_routes.contains_key(&route) {
-                            match ledger_edge.defer_after_step(decoded, routes_for_call, &executor, &writer_tx, &dispatch_path_metrics, step_waited) {
+                            match ledger_edge.defer_after_step(decoded, routes_for_call, &executor, &writer_tx, &dispatch_path_metrics, step_resume) {
                                 Ok(()) => continue,
                                 Err(decoded) => decoded,
                             }
@@ -22348,7 +22348,7 @@ mod writer_setup_tests {
                 .unwrap()
                 < loop_source.find("tool_received").unwrap()
         );
-        assert!(loop_source.contains("!step_waited && !database_waited && !ledger_waited"));
+        assert!(loop_source.contains("step_resume.is_none() && !database_waited && !ledger_waited"));
     }
 }
 

@@ -446,24 +446,41 @@ pub fn admit_with_event_id(
     state: State,
     include_body: bool,
 ) -> rusqlite::Result<(Admission, Option<String>)> {
+    admit_or_probe(conn, key, digest, scope, Some(state), include_body)
+        .map(|result| result.expect("admission permits creating an absent key"))
+}
+
+/// With no initial state, check the exact replay or conflict under the same
+/// transaction as admission, but leave an absent key unclaimed.
+pub fn admit_or_probe(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    state: Option<State>,
+    include_body: bool,
+) -> rusqlite::Result<Option<(Admission, Option<String>)>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if let Some(mut row) = get(&tx, key)? {
-        return Ok(if row.digest == digest && row.scope.as_ref() == scope {
-            if include_body && row.state == State::Settled {
-                row.tool_result_source = load_tool_result_source(&tx, key)?;
-            }
-            (Admission::Repeat(row), None)
-        } else {
-            (Admission::Conflict, None)
-        });
+        return Ok(Some(
+            if row.digest == digest && row.scope.as_ref() == scope {
+                if include_body && row.state == State::Settled {
+                    row.tool_result_source = load_tool_result_source(&tx, key)?;
+                }
+                (Admission::Repeat(row), None)
+            } else {
+                (Admission::Conflict, None)
+            },
+        ));
     }
+    let Some(state) = state else { return Ok(None) };
     #[cfg(any(test, feature = "test-support"))]
     run_after_ledger_read(&tx);
     let event_id = insert_call(&tx, key, digest, scope, state)?;
     tx.commit()?;
     crash_point(state);
     aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
-    Ok((Admission::New, Some(event_id)))
+    Ok(Some((Admission::New, Some(event_id))))
 }
 
 fn insert_call(

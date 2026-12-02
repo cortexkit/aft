@@ -27,6 +27,7 @@ use crate::hashline::integration::RegistrationRequest;
 
 mod admission_close;
 mod guidance;
+mod ledger_admission;
 mod shell_detaches;
 pub(super) mod versions;
 pub(super) use shell_detaches::ShellDetaches;
@@ -2677,7 +2678,7 @@ impl LedgerEdge {
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
     ) -> Result<(), super::DecodedFrame> {
-        self.defer_after_step(decoded, routes, executor, writer, metrics, false)
+        self.defer_after_step(decoded, routes, executor, writer, metrics, None)
     }
 
     pub(super) fn defer_after_step(
@@ -2687,7 +2688,7 @@ impl LedgerEdge {
         executor: &std::sync::Arc<crate::context::Executor>,
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
-        step_checked: bool,
+        resume: Option<super::step_order::Resume>,
     ) -> Result<(), super::DecodedFrame> {
         use super::*;
         use crate::db::call_ledger::{self as ledger, Admission, State};
@@ -2828,46 +2829,51 @@ impl LedgerEdge {
             &json!({"name":call.name,"schema_pin":call.schema_pin,"arguments":call.arguments}),
         )
         .expect("admitted JSON has canonical bytes");
-        let decoded = if !step_checked
-            && body.get("step").is_some()
-            && !self.has_live_key(
-                &key,
-                Some((route, decoded.frame.header.corr)),
-                &metrics.step_order,
-            ) {
+        let include_tool_result_body = identity.tool_result_body && !carrier;
+        let candidate = step_order::LedgerCall {
+            key: key.clone(),
+            digest,
+            scope,
+        };
+        let gate_checked = matches!(&resume, Some(step_order::Resume::Allowed));
+        let replay = match resume {
+            Some(step_order::Resume::Replay(result)) => Some(*result),
+            _ => None,
+        };
+        let decoded = if !gate_checked && replay.is_none() && body.get("step").is_some() {
             let id = format!("step-key-{}-{}", route.channel, decoded.frame.header.corr);
-            let candidate = step_order::LedgerCall {
-                key: key.clone(),
-                digest: digest.clone(),
-                scope: scope.clone(),
-            };
+            self.note_received(&decoded, routes);
             match metrics
                 .step_order
-                .begin_key_check(decoded, &identity, candidate)
+                .begin_key_check(decoded, &identity, candidate.clone())
             {
                 Ok(check) => {
-                    let key = key.clone();
+                    let sweep_due = self.sweep_due(&identity.root, Instant::now());
+                    let (result_tx, result_rx) = oneshot::channel();
                     let rx = executor.submit_async(
                         identity.root.clone(),
                         Lane::CallLedger,
                         id.clone(),
                         Box::new(move |ctx| {
-                            let fresh = ctx
-                                .db()
-                                .and_then(|db| {
-                                    let conn = db.lock().ok()?;
-                                    ledger::contains_key(&conn, &key).ok().map(|exists| !exists)
-                                })
-                                .unwrap_or(false);
-                            Response::success(id, json!({"fresh": fresh}))
+                            let result = ledger_admission::run(
+                                ctx,
+                                &id,
+                                candidate,
+                                None,
+                                include_tool_result_body,
+                                sweep_due,
+                            )
+                            .map(|result| result.map(|(admission, _)| admission));
+                            let _ = result_tx.send(result);
+                            Response::success(id, json!({}))
                         }),
                     );
                     let metrics = metrics.clone();
                     tokio::spawn(async move {
-                        let fresh = rx
-                            .await
-                            .is_ok_and(|response| response.data["fresh"] == true);
-                        metrics.step_order.key_checked(&check, fresh);
+                        let response = await_executor_response(rx, "ledger-admission".into()).await;
+                        metrics
+                            .step_order
+                            .key_checked(&check, result_rx.await.unwrap_or(Err(response)));
                     });
                     return Ok(());
                 }
@@ -2882,7 +2888,6 @@ impl LedgerEdge {
         let metrics = metrics.clone();
         let root = identity.root.clone();
         let request_id = format!("ledger-{}-{}", route.channel, decoded.frame.header.corr);
-        let include_tool_result_body = identity.tool_result_body && !carrier;
         let response_key = key.clone();
         let cancel = PersistentCancelSignal::new();
         let terminal_claim = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2898,87 +2903,46 @@ impl LedgerEdge {
             },
         );
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        let sweep_due = self.sweep_due(&root, std::time::Instant::now());
-        // Admission only writes the ledger row, so it runs on the call-ledger
-        // lane rather than waiting for the root's reads to drain.
-        let rx = executor.submit_async(
-            root.clone(),
-            crate::executor::Lane::CallLedger,
-            request_id.clone(),
-            Box::new(move |ctx| {
-                let result = (|| {
-                    // Use the database-dependent gate for every keyed tool, even a
-                    // read. Keyless reads continue through their existing gate.
-                    if let Some(refusal) = ctx.database_runtime_refusal(&request_id, "bash") {
-                        return Err(refusal);
-                    }
-                    let Some(db) = ctx.db() else {
-                        return Err(crate::protocol::Response::error_with_data(
-                            &request_id,
-                            "database_unavailable",
-                            "Call ledger is unavailable; no tool operation was performed.",
-                            json!({"retryable":false}),
-                        ));
+        let rx = if let Some(replay) = replay {
+            // A probe that found a row already selected the replay under the
+            // durable admission transaction. Do not retry it as a new call.
+            let _ = result_tx.send(replay.map(|admission| (admission, None)));
+            None
+        } else {
+            let sweep_due = self.sweep_due(&root, Instant::now());
+            // The ledger lane cannot wait behind the tool's dependency wait.
+            Some(executor.submit_async(
+                root.clone(),
+                Lane::CallLedger,
+                request_id.clone(),
+                Box::new(move |ctx| {
+                    let state = if held {
+                        State::Prepared
+                    } else {
+                        State::DispatchStarted
                     };
-                    let conn = db.lock().map_err(|_| {
-                        crate::protocol::Response::error(
-                            &request_id,
-                            "database_unavailable",
-                            "Call ledger database mutex is poisoned",
-                        )
-                    })?;
-                    let now = ledger::now_ms();
-                    if sweep_due {
-                        ledger::sweep(&conn, now).map_err(|error| {
-                            Response::error_with_data(
-                                &request_id,
-                                "database_unavailable",
-                                error.to_string(),
-                                json!({"retryable":false}),
-                            )
-                        })?;
-                    }
-                    ledger::reduce_expired(&conn, &key, now)
-                        .and_then(|_| {
-                            ledger::admit_with_event_id(
-                                &conn,
-                                &key,
-                                &digest,
-                                scope.as_ref(),
-                                if held {
-                                    State::Prepared
-                                } else {
-                                    State::DispatchStarted
-                                },
-                                include_tool_result_body,
-                            )
-                        })
-                        .map(|(admission, event_id)| {
-                            (
-                                admission,
-                                event_id.map(|event_id| admission_close::Undispatched {
-                                    db: db.clone(),
-                                    key,
-                                    event_id,
-                                }),
-                            )
-                        })
-                        .map_err(|error| {
-                            crate::protocol::Response::error_with_data(
-                                &request_id,
-                                "database_unavailable",
-                                error.to_string(),
-                                json!({"retryable":false}),
-                            )
-                        })
-                })();
-                let _ = result_tx.send(result);
-                crate::protocol::Response::success(request_id, json!({}))
-            }),
-        );
+                    let result = ledger_admission::run(
+                        ctx,
+                        &request_id,
+                        candidate,
+                        Some(state),
+                        include_tool_result_body,
+                        sweep_due,
+                    )
+                    .map(|result| result.expect("fresh admission permits creating a row"));
+                    let _ = result_tx.send(result);
+                    Response::success(request_id, json!({}))
+                }),
+            ))
+        };
         tokio::spawn(async move {
-            let response = await_executor_response(rx, "ledger-admission".into()).await;
-            let result = result_rx.await.unwrap_or(Err(response));
+            let response = match rx {
+                Some(rx) => Some(await_executor_response(rx, "ledger-admission".into()).await),
+                None => None,
+            };
+            let result = result_rx
+                .await
+                .unwrap_or_else(|_| Err(response.expect("probe already sent its result")));
             match result {
                 Ok((Admission::New, mut undispatched)) => {
                     let admitted = {

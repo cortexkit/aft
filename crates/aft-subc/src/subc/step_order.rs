@@ -4,11 +4,11 @@ use super::tool_provider::RouteRole;
 use super::{
     queued_call, route_key, DecodedFrame, RequestFrameMeta, RouteChannel, RouteIdentity, SubcError,
 };
-use crate::db::call_ledger::{Key as LedgerKey, ScopeIdentity};
+use crate::db::call_ledger::{Admission as LedgerAdmission, Key as LedgerKey, ScopeIdentity};
+use crate::protocol::Response;
 use cortexkit_role_tool_provider::call::{self, CallStep};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_protocol::{ErrorBody, Frame};
@@ -131,12 +131,22 @@ struct KeyCheck {
     owner: RouteIdentity,
     ledger: LedgerCall,
     until: Instant,
-    outcome: Arc<AtomicU8>,
+    outcome: Arc<KeyCheckResult>,
 }
 
-const CHECKING: u8 = 0;
-const FRESH: u8 = 1;
-const BYPASS: u8 = 2;
+#[derive(Default)]
+pub(super) struct KeyCheckResult(Mutex<Option<Result<Option<LedgerAdmission>, Response>>>);
+
+pub(super) enum Resume {
+    Allowed,
+    Retry,
+    Replay(Box<Result<LedgerAdmission, Response>>),
+}
+
+pub(super) struct ReadyFrame {
+    pub frame: DecodedFrame,
+    pub resume: Resume,
+}
 
 pub(super) struct Withdrawal {
     pub digest: String,
@@ -473,7 +483,7 @@ impl StepOrder {
         frame: DecodedFrame,
         owner: &RouteIdentity,
         ledger: LedgerCall,
-    ) -> Result<Arc<AtomicU8>, DecodedFrame> {
+    ) -> Result<Arc<KeyCheckResult>, DecodedFrame> {
         let until = Instant::from_std(frame.phase_trace.received_at()) + MAX_WAIT;
         let mut registry = self.registry.lock().unwrap();
         if Instant::now() >= until
@@ -481,7 +491,7 @@ impl StepOrder {
         {
             return Err(frame);
         }
-        let outcome = Arc::new(AtomicU8::new(CHECKING));
+        let outcome = Arc::new(KeyCheckResult::default());
         registry.checks.insert(
             request(&frame.frame),
             KeyCheck {
@@ -496,8 +506,12 @@ impl StepOrder {
         Ok(outcome)
     }
 
-    pub(super) fn key_checked(&self, outcome: &AtomicU8, fresh: bool) {
-        outcome.store(if fresh { FRESH } else { BYPASS }, Ordering::Release);
+    pub(super) fn key_checked(
+        &self,
+        outcome: &KeyCheckResult,
+        result: Result<Option<LedgerAdmission>, Response>,
+    ) {
+        *outcome.0.lock().unwrap() = Some(result);
         self.changed.notify_one();
     }
 
@@ -511,7 +525,12 @@ impl StepOrder {
         self.changed.notify_one();
     }
 
+    #[cfg(test)]
     pub(super) async fn next_ready(&self) -> DecodedFrame {
+        self.next_dispatch().await.frame
+    }
+
+    pub(super) async fn next_dispatch(&self) -> ReadyFrame {
         loop {
             let changed = self.changed.notified();
             let until = {
@@ -519,24 +538,28 @@ impl StepOrder {
                 let now = Instant::now();
                 registry.expire(now);
                 if let Some(frame) = registry.replays.pop_front() {
-                    return frame;
+                    return ReadyFrame {
+                        frame,
+                        resume: Resume::Retry,
+                    };
                 }
-                if let Some((&request, result)) =
-                    registry.checks.iter().find_map(|(request, check)| {
-                        let result = if now >= check.until {
-                            BYPASS
-                        } else {
-                            check.outcome.load(Ordering::Acquire)
-                        };
-                        (result != CHECKING).then_some((request, result))
-                    })
-                {
+                if let Some((&request, _)) = registry.checks.iter().find(|(_, check)| {
+                    now >= check.until || check.outcome.0.lock().unwrap().is_some()
+                }) {
                     let check = registry
                         .checks
                         .remove(&request)
                         .expect("checked step request");
-                    if result != FRESH {
-                        return check.frame;
+                    match check.outcome.0.lock().unwrap().take() {
+                        None | Some(Ok(None)) => {}
+                        Some(result) => {
+                            return ReadyFrame {
+                                frame: check.frame,
+                                resume: Resume::Replay(Box::new(
+                                    result.map(|admission| admission.expect("checked ledger row")),
+                                )),
+                            }
+                        }
                     }
                     let body = check.frame.body().expect("validated tool call");
                     let step = call::step(body)
@@ -556,7 +579,12 @@ impl StepOrder {
                         background,
                         Some(check.ledger),
                     ) {
-                        Admission::Ready(frame) => return frame,
+                        Admission::Ready(frame) => {
+                            return ReadyFrame {
+                                frame,
+                                resume: Resume::Allowed,
+                            }
+                        }
                         Admission::Wait => {
                             #[cfg(test)]
                             self.waiter_added.notify_waiters();
@@ -574,11 +602,15 @@ impl StepOrder {
                 if let Some(request) = ready {
                     // This is the dispatch boundary of the gate. A competing
                     // withdraw can claim only a waiter that is still in the map.
-                    return registry
+                    let frame = registry
                         .waiters
                         .remove(&request)
                         .expect("ready step waiter")
                         .frame;
+                    return ReadyFrame {
+                        frame,
+                        resume: Resume::Allowed,
+                    };
                 }
                 registry
                     .waiters
