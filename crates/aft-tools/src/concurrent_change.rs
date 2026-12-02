@@ -32,7 +32,8 @@ struct Session {
 
 struct Reader {
     paths: Vec<PathBuf>,
-    overlapped: bool,
+    writers: HashSet<u64>,
+    finished_overlap: bool,
 }
 
 struct Call {
@@ -78,13 +79,19 @@ pub(crate) fn begin_read(req: &RawRequest, ctx: &AppContext) -> Option<ReadCall>
     let call = Call::new(req, ctx);
     let mut sessions = SESSIONS.lock();
     let session = sessions.entry(call.session.clone()).or_default();
-    let overlapped = session
+    let writers = session
         .writers
-        .values()
-        .any(|files| intersects(files, &paths));
-    session
-        .readers
-        .insert(call.id, Reader { paths, overlapped });
+        .iter()
+        .filter_map(|(&id, files)| intersects(files, &paths).then_some(id))
+        .collect();
+    session.readers.insert(
+        call.id,
+        Reader {
+            paths,
+            writers,
+            finished_overlap: false,
+        },
+    );
     Some(ReadCall(Some(call)))
 }
 
@@ -100,7 +107,7 @@ impl ReadCall {
             .take()
             .and_then(|call| call.remove(|session, id| session.readers.remove(&id)))
             .flatten()
-            .is_some_and(|reader| reader.overlapped)
+            .is_some_and(|reader| reader.finished_overlap || !reader.writers.is_empty())
     }
 }
 
@@ -119,21 +126,31 @@ impl WriteCall {
         }
         let mut sessions = SESSIONS.lock();
         let session = sessions.entry(self.0.session.clone()).or_default();
-        // A writer that both starts and finishes during a read still overlaps it.
-        for reader in session
-            .readers
-            .values_mut()
-            .filter(|reader| !reader.overlapped)
-        {
-            reader.overlapped = intersects(&paths, &reader.paths);
+        for reader in session.readers.values_mut() {
+            if !reader.finished_overlap && intersects(&paths, &reader.paths) {
+                reader.writers.insert(self.0.id);
+            }
         }
         session.writers.entry(self.0.id).or_default().extend(paths);
+    }
+
+    fn remove_paths(&self, preserve_overlap: bool) {
+        self.0.remove(|session, id| {
+            if session.writers.remove(&id).is_some() {
+                for reader in session.readers.values_mut() {
+                    // A writer that starts and finishes inside a read still overlaps it.
+                    if reader.writers.remove(&id) && preserve_overlap {
+                        reader.finished_overlap = true;
+                    }
+                }
+            }
+        });
     }
 }
 
 impl Drop for WriteCall {
     fn drop(&mut self) {
-        self.0.remove(|session, id| session.writers.remove(&id));
+        self.remove_paths(true);
     }
 }
 
@@ -150,6 +167,23 @@ pub(crate) struct WriteScope(Option<WriteCall>);
 impl WriteScope {
     pub(crate) fn enter(call: Option<WriteCall>) -> Self {
         Self(CURRENT_WRITE.with(|slot| slot.replace(call)))
+    }
+
+    pub(crate) fn handler_result(&self, response: &Response) {
+        let changed = response.success
+            || response.data["partial"] == true
+            || response.data["bytes_written"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0)
+            || response.data["rolled_back"] == false
+            || response.data.get("rollback_error").is_some();
+        if !changed {
+            CURRENT_WRITE.with(|slot| {
+                if let Some(writer) = slot.borrow_mut().take() {
+                    writer.remove_paths(false);
+                }
+            });
+        }
     }
 }
 
