@@ -903,9 +903,39 @@ fn ensure_additive_indexes(conn: &Connection) -> rusqlite::Result<()> {
             "CREATE INDEX IF NOT EXISTS idx_bash_watch_delivery_acks_acknowledged ON bash_watch_delivery_acks(acknowledged_at)",
         )?;
     }
+    for (table, index) in SCOPE_END_INDEXES {
+        if conn
+            .prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1")?
+            .exists([table])?
+        {
+            conn.execute_batch(index)?;
+        }
+    }
     Ok(())
 }
 }
+
+// Scope end deletes these tables' rows by (owner, scope_ref, epoch), and the
+// owner-rename migration looks them up by owner. Their own keys start with the
+// bind identity, so without these indexes every scope end scans each table
+// whole while it holds the write lock. Each table first exists at a later
+// schema version than some databases this runs on (launch params at v16,
+// remote-exec policies at v14, edit modes at v26), so each index is created
+// only when its table is there.
+const SCOPE_END_INDEXES: [(&str, &str); 3] = [
+    (
+        "access_launch_params",
+        "CREATE INDEX IF NOT EXISTS idx_access_launch_params_scope ON access_launch_params(owner, scope_ref, epoch)",
+    ),
+    (
+        "remote_exec_policies",
+        "CREATE INDEX IF NOT EXISTS idx_remote_exec_policies_scope ON remote_exec_policies(owner, scope_ref, epoch)",
+    ),
+    (
+        "catalog_edit_modes",
+        "CREATE INDEX IF NOT EXISTS idx_catalog_edit_modes_scope ON catalog_edit_modes(owner, scope_ref, epoch)",
+    ),
+];
 
 /// `host_state` key recording that shell command text written to
 /// `compression_events.command` by earlier builds has been cleared.
