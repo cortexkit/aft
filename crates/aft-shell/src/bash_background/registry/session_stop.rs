@@ -343,3 +343,81 @@ fn saved_task_records(
     }
     records
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner() -> TaskIdentity {
+        TaskIdentity {
+            principal: Some("direct".into()),
+            harness: "runner".into(),
+            session: "session".into(),
+        }
+    }
+
+    fn local_task(
+        registry: &BgTaskRegistry,
+        dir: &tempfile::TempDir,
+        harness: &str,
+        status: BgTaskStatus,
+    ) -> String {
+        let _owner = crate::bash_background::task_identity_scope(Some(owner()));
+        let (id, task) = super::super::test_support::insert_terminal_piped_task(
+            registry, dir, "true", "", "", false,
+        );
+        let mut state = task.lock_state().unwrap();
+        state.metadata.launching_raw_harness = Some(harness.into());
+        state.metadata.mark_terminal(status, None, None);
+        crate::bash_background::persistence::write_task(&task.paths.json, &state.metadata).unwrap();
+        id
+    }
+
+    #[test]
+    fn stop_session_local_unknown_live_keeps_uncertainty() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+        let id = local_task(&registry, &dir, "runner", BgTaskStatus::FateUnknown);
+        let task = registry
+            .session_stop_tasks(&owner(), "runner", u64::MAX)
+            .pop()
+            .expect("include the unknown task");
+        assert_eq!(task.display.id, id);
+        assert!(matches!(task.stop(), SessionStopOutcome::Unconfirmed));
+    }
+
+    #[test]
+    fn stop_session_local_unknown_saved_keeps_uncertainty() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+        let id = local_task(&registry, &dir, "runner", BgTaskStatus::FateUnknown);
+        registry.detach();
+        let (recovered, errors) = BgTaskRegistry::recover_saved_session_tasks(
+            dir.path(),
+            &owner(),
+            "runner",
+            u64::MAX,
+            &[],
+        );
+        assert!(errors.is_empty());
+        let task = recovered
+            .iter()
+            .flat_map(|registry| registry.session_stop_tasks(&owner(), "runner", u64::MAX))
+            .find(|task| task.display.id == id)
+            .expect("include the saved unknown task");
+        assert!(matches!(task.stop(), SessionStopOutcome::Unconfirmed));
+    }
+
+    #[test]
+    fn stop_session_same_principal_and_session_keep_raw_harnesses_isolated() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+        let runner = local_task(&registry, &dir, "runner", BgTaskStatus::Completed);
+        let broca = local_task(&registry, &dir, "broca", BgTaskStatus::Completed);
+        for (harness, id) in [("runner", runner), ("broca", broca)] {
+            let tasks = registry.session_stop_tasks(&owner(), harness, u64::MAX);
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].display.id, id);
+        }
+    }
+}
