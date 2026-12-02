@@ -49,6 +49,10 @@ const REGEX_SCAN_CONTEXT_BYTES: usize = 4;
 /// older output from its window, so the non-match is not a complete answer.
 /// Literal patterns never set it: their kept tail is exact.
 const REGEX_WINDOW_SCAN_INCOMPLETE: &str = "No match found, but the scan is incomplete: a regex match longer than 64 KiB may have been missed. Literal patterns are always scanned in full.";
+/// Added to an exited task's no-match result when the terminal cap removed
+/// output the watch had not read, so a match there was not checked. It is
+/// distinct from the regex-window sentence above.
+const OUTPUT_DROPPED_SCAN_INCOMPLETE: &str = "Some output was dropped before this watch read it (the 100 MiB output limit); a match there was not checked.";
 /// Most lines of a still-running command's output shown to a worker.
 const WORKER_OUTPUT_TAIL_LINES: usize = 20;
 const WORKER_OUTPUT_TAIL_BYTES: usize = 8 * 1024;
@@ -150,8 +154,9 @@ struct Waited {
     /// The task exited without a match, but the regex window dropped bytes.
     scan_incomplete: bool,
     /// The terminal cap removed output from the front of a capture before
-    /// the watch had read it. Reported through `scan_incomplete` in the JSON
-    /// reply only: the window sentence in the text is about regexes.
+    /// the watch had read it. Reported through `scan_incomplete` (for
+    /// completeness) and `scan_incomplete_reason: "output_dropped"` in the
+    /// JSON reply, with its own sentence in the text.
     output_skipped: bool,
 }
 
@@ -1019,6 +1024,9 @@ impl WatchJob {
         if waited.scan_incomplete || waited.output_skipped {
             data["waited"]["scan_incomplete"] = json!(true);
         }
+        if waited.output_skipped {
+            data["waited"]["scan_incomplete_reason"] = json!("output_dropped");
+        }
         if let Some((text, offset, stream)) = &waited.matched {
             data["waited"]["match"] = json!(text);
             data["waited"]["match_offset"] = json!(offset);
@@ -1074,6 +1082,10 @@ impl WatchJob {
             // time while scanning output pages captured before the task exited.
             WaitReason::Timeout if !running => {
                 text.push_str(&format!("\n{waited_text}; watch limit reached while scanning captured output. The task already exited; the pattern scan is incomplete. Use a longer watch or paged raw output to inspect the remaining bytes."));
+                if waited.output_skipped {
+                    text.push(' ');
+                    text.push_str(OUTPUT_DROPPED_SCAN_INCOMPLETE);
+                }
             }
             WaitReason::Timeout if self.worker => {
                 text.push_str(&format!(
@@ -1092,6 +1104,10 @@ impl WatchJob {
                     .map(|code| format!(", exit {code}"))
                     .unwrap_or_default();
                 text.push_str(&format!("\n{waited_text}; task exited ({status}{exit})."));
+                if waited.output_skipped {
+                    text.push(' ');
+                    text.push_str(OUTPUT_DROPPED_SCAN_INCOMPLETE);
+                }
                 if waited.scan_incomplete {
                     text.push(' ');
                     text.push_str(REGEX_WINDOW_SCAN_INCOMPLETE);
@@ -1644,7 +1660,15 @@ mod tests {
         };
         let response = job.reply("cut", snapshot.clone(), &waited);
         assert_eq!(response.data["waited"]["scan_incomplete"], json!(true));
+        assert_eq!(
+            response.data["waited"]["scan_incomplete_reason"],
+            json!("output_dropped")
+        );
         let text = job.render(&snapshot, &waited);
+        assert!(
+            text.contains(OUTPUT_DROPPED_SCAN_INCOMPLETE),
+            "a cut needs its own sentence: {text}"
+        );
         assert!(
             !text.contains(REGEX_WINDOW_SCAN_INCOMPLETE),
             "the regex window sentence does not describe a cut: {text}"
@@ -1839,7 +1863,12 @@ mod tests {
             waited.scan_incomplete,
             "a 200 KiB match was ruled out by a 64 KiB window"
         );
+        assert!(!waited.output_skipped, "{text}");
         assert!(text.contains(REGEX_WINDOW_SCAN_INCOMPLETE), "{text}");
+        assert!(
+            !text.contains(OUTPUT_DROPPED_SCAN_INCOMPLETE),
+            "the cut sentence does not describe a window drop: {text}"
+        );
     }
 
     #[test]
