@@ -353,9 +353,9 @@ export const SUBC_BARE_TOOL_NAMES: readonly SubcBareToolName[] = BARE_TOOL_ORDER
  * A worker is a delegated session: once its turn ends it has delivered its
  * result, and nothing (no completion reminder, no async notification) wakes
  * it. Waiting descriptions use the same builders as the OpenCode tools;
- * Remote-run advice appears only in the enabled session override. `bash`
- * describes promotion and waiting for a worker, `bash_status` points at
- * `bash_watch`, and `bash_watch` uses its worker description.
+ * Remote-run advice appears only when remote runs are enabled. `bash` tells
+ * workers how to wait when commands move to the background, and `bash_status`
+ * points at `bash_watch`, which uses its worker description.
  */
 export function buildSubcToolPresets(
   remoteRuns = false,

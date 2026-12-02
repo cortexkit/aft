@@ -33,11 +33,11 @@ export {
 } from "./bash-format.js";
 export {
   abortableSleep,
-  commandInvokesCodeSearch,
-  DEFAULT_PRIMARY_WATCH_TIMEOUT_MS,
   BASH_BACKGROUND_TIMEOUT_DESCRIPTION,
   BASH_WAIT_DESCRIPTION,
   bashToolDescription,
+  commandInvokesCodeSearch,
+  DEFAULT_PRIMARY_WATCH_TIMEOUT_MS,
   DEFAULT_WORKER_WAIT_MAX_MS,
   formatWaitDuration,
   formatWatchWaited,

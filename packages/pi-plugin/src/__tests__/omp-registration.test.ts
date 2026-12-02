@@ -217,8 +217,9 @@ describe("Full surface registration funnel", () => {
     // Check bash tool description has folded guidance
     const bashTool = tools.get("bash");
     expect(bashTool).toBeDefined();
-    expect(bashTool?.description).toContain("Run shell commands (timeout in milliseconds");
-    expect(bashTool?.description).toContain("- DO NOT use bash for code search or exploration");
+    expect(bashTool?.description).toStartWith("Execute shell commands.");
+    expect(bashTool?.description?.split("Don't use bash to search or read code")).toHaveLength(2);
+    expect(bashTool?.description).not.toContain("Run shell commands (timeout in milliseconds");
   });
 
   test("OMP keeps loadMode essential and the exec tier on bash re-registered by a live config reload", () => {

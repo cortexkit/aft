@@ -9,6 +9,7 @@ import {
 } from "../bash-format.js";
 import {
   abortableSleep,
+  bashToolDescription,
   commandInvokesCodeSearch,
   formatWaitDuration,
   formatWatchWaited,
@@ -24,6 +25,29 @@ import {
   workerBackgroundTaskNote,
   workerWatchStillRunning,
 } from "../bash-hints.js";
+
+describe("bash tool description", () => {
+  test("worker guidance waits before reporting without a wake-up promise", () => {
+    const text = bashToolDescription({
+      role: "worker",
+      compress: false,
+      background: true,
+      watch: true,
+      status: true,
+      write: true,
+    });
+    expect(text.split("\n\n")[1]).toBe(
+      "Commands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).",
+    );
+  });
+
+  test("PowerShell keeps its approval guidance, not the bash-only rules", () => {
+    const options = { powershell: true, compress: false, background: false };
+    expect(bashToolDescription(options)).toBe(
+      "Execute PowerShell commands through AFT.\n\nCommands run in the foreground and return inline.\n\nPowerShell syntax is not analyzed as POSIX shell. Each command requires explicit approval so syntax AFT cannot safely interpret is never auto-allowed.",
+    );
+  });
+});
 
 describe("resolveBashTaskId", () => {
   const job = "01234567-89ab-cdef-0123-456789abcdef";
