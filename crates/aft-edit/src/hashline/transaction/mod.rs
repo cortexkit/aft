@@ -258,6 +258,7 @@ pub fn plan_transaction(
         });
     }
 
+    let mut destinations = BTreeSet::new();
     for (source, mv) in &moves {
         if rem_paths.contains(source) {
             return Err(HashlineRejection::parse(format!(
@@ -274,6 +275,12 @@ pub fn plan_transaction(
         if source_paths.contains(mv.destination.canonical_path) {
             return Err(HashlineRejection::parse(format!(
                 "{} targets a canonical path that is also edited by another patch section; split the move and destination edit into separate requests",
+                mv.operation_label
+            )));
+        }
+        if !destinations.insert(mv.destination.canonical_path) {
+            return Err(HashlineRejection::parse(format!(
+                "{} targets a canonical path that is also targeted by another MV section; use a different destination for each move",
                 mv.operation_label
             )));
         }
