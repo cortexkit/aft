@@ -133,7 +133,13 @@ impl StorageDisk {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .refresh(
                 now_ms,
-                || self.startup_roots.iter().chain(roots).cloned().collect(),
+                || {
+                    self.startup_roots
+                        .iter()
+                        .cloned()
+                        .chain(roots.cloned())
+                        .collect()
+                },
                 daemon_dir,
                 locate,
                 disk_space,
