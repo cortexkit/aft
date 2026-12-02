@@ -10,6 +10,8 @@ use crate::protocol::{RawRequest, Response};
 #[cfg(test)]
 mod backup_bookkeeping_tests;
 #[cfg(test)]
+mod concurrent_change_tests;
+#[cfg(test)]
 mod outline_wait_probe;
 #[cfg(test)]
 mod pipeline_path_tests;
