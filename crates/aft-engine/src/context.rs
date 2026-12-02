@@ -2670,12 +2670,7 @@ pub struct AppContext {
     /// checkouts in the data layer; empty otherwise (see
     /// `data_layer::parent`).
     data_children: crate::data_layer::parent::ChildCheckouts,
-    /// Repositories outside this root that `aft_search` was asked about,
-    /// each answered from its own checkout in the data layer, by root (see
-    /// `commands::data_search::ExternalSearch`). Released when idle.
-    data_external: parking_lot::Mutex<
-        std::collections::HashMap<PathBuf, Arc<crate::parent_search::external::ExternalSearch>>,
-    >,
+    data_external: parking_lot::Mutex<external_checkouts::ExternalCheckouts>,
     callgraph_executor: parking_lot::Mutex<Option<crate::executor::RootMaintenanceExecutor>>,
     /// Checkout view load failures of this project (see [`ViewLoadHealth`]).
     /// Read by the health snapshot; written by every query that loads a view.
@@ -3035,6 +3030,8 @@ mod lsp_access;
 mod post_edit_diagnostics;
 mod route_lifetime;
 pub use route_lifetime::MeaningOpenerGuard;
+#[path = "context/external_checkouts.rs"]
+mod external_checkouts;
 #[path = "context/runtime_handles.rs"]
 mod runtime_handles;
 mod watcher_matcher;
@@ -3216,7 +3213,7 @@ impl AppContext {
             data_layer_followed_configure: AtomicU64::new(0),
             data_bind_failure: parking_lot::Mutex::new(None),
             data_children: Default::default(),
-            data_external: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            data_external: Default::default(),
             callgraph_executor: parking_lot::Mutex::new(None),
             view_load_health: parking_lot::Mutex::new(ViewLoadHealth::default()),
             search_exact_memo: Arc::new(crate::search_state::memo::ExactMemoStore::new()),
@@ -6449,24 +6446,6 @@ impl AppContext {
             };
         }
         slot.clone()
-    }
-
-    /// The search of the repository at `root`, outside this context's root,
-    /// on the data layer: the one this context holds, or `bind()`'s, kept
-    /// until the context's idle handles are released. A `None` from `bind`
-    /// is not kept, so the next query looks again.
-    pub(crate) fn external_data_search(
-        &self,
-        root: &Path,
-        bind: impl FnOnce() -> Option<crate::parent_search::external::ExternalSearch>,
-    ) -> Option<Arc<crate::parent_search::external::ExternalSearch>> {
-        let mut external = self.data_external.lock();
-        if let Some(search) = external.get(root) {
-            return Some(Arc::clone(search));
-        }
-        let search = Arc::new(bind()?);
-        external.insert(root.to_path_buf(), Arc::clone(&search));
-        Some(search)
     }
 
     /// Makes `checkout` this context's checkout in the data layer, kept
@@ -10355,6 +10334,7 @@ impl AppContext {
             &mut estimates,
             crate::data_layer::surfaces::memory_estimate(self),
         );
+        let data_layer = self.with_external_checkout_memory(data_layer, false);
         Self::memory_root_snapshot_from(estimates).with_data_layer(data_layer)
     }
 
@@ -10488,6 +10468,7 @@ impl AppContext {
             &mut estimates,
             crate::data_layer::surfaces::memory_estimate_for_rollup(self),
         );
+        let data_layer = self.with_external_checkout_memory(data_layer, true);
         let measured_age_ms = measured_age_ms.max(
             data_layer
                 .as_ref()

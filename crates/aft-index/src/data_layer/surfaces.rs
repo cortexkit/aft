@@ -1253,6 +1253,17 @@ pub struct DataLayerMemory {
 }
 
 impl DataLayerMemory {
+    /// The checkout's own bytes across all its planes, excluding process-wide caches.
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> u64 {
+        self.shared
+            .estimated_bytes
+            .unwrap_or(0)
+            .saturating_add(self.text)
+            .saturating_add(self.callgraph)
+            .saturating_add(self.meaning)
+    }
+
     /// The age of the oldest checkout walk included in this figure.
     pub(crate) fn measured_age_ms(&self) -> u64 {
         self.shared
