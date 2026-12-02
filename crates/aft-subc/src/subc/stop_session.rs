@@ -231,8 +231,9 @@ impl FirstReceipt {
             return;
         };
         sender.send_replace(Some(body.clone()));
-        // Even when the byte limit prevents storing the body, keep the ID so
-        // a later repeat answers empty rather than stopping new work.
+        // The byte limit protects provider memory. When it cannot store a
+        // receipt, keep the ID and replay an empty reply: tool-provider §5.1
+        // requires a repeat to stop nothing new, not to replay the same body.
         let receipt = if cache.bytes + body.len() <= MAX_PROVIDER_RECEIPT_BYTES {
             cache.bytes += body.len();
             Receipt::Ready(body)
