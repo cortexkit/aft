@@ -238,6 +238,7 @@ pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
             if let Err(response) = authorize_stored_keys(ctx, &req.id, &plan.touched) {
                 return response;
             }
+            crate::concurrent_change::add_write_paths(plan.touched.iter().map(PathBuf::as_path));
             let _mutation = crate::runtime_drain::record_file_mutation(
                 ctx,
                 plan.touched.iter().map(|path| path.as_path()),
