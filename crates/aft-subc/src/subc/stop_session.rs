@@ -525,6 +525,22 @@ pub(super) fn stop_calls(
         .collect();
     let items = &mut batch.items;
     let mut seen = HashSet::new();
+    for (route, corr, request) in metrics.held_bash_calls.stop_approvals(key) {
+        seen.insert((route, corr));
+        items.push(call_item(route, corr, outcomes::STOPPED, None));
+        if ledger.mark_not_started(route, corr, "cancelled") {
+            batch.terminals.extend(
+                ledger
+                    .withdrawn_frame(route, corr, request.ver, request.flags)
+                    .transpose()
+                    .map_err(SubcError::FrameBuild)?,
+            );
+        } else {
+            batch
+                .terminals
+                .push(queued_call::cancelled_frame(route, corr, request)?);
+        }
+    }
     for request in metrics.watch_yields.stop_session(key) {
         if let Some((route, corr)) = request {
             seen.insert((route, corr));

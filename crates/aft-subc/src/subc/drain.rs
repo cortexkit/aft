@@ -350,25 +350,110 @@ impl Drop for ProgressLifetimeGuard {
 #[derive(Default)]
 pub(super) struct HeldBashCalls {
     calls: StdMutex<HashMap<(RouteChannel, u64), HeldBashCall>>,
+    approvals: StdMutex<HashMap<(RouteChannel, u64), std::sync::Weak<ProgramBashApproval>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApprovalPhase {
+    Waiting,
+    Starting,
+    Stopped,
+}
+
+pub(super) struct ProgramBashApproval {
+    session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+    request: RequestFrameMeta,
+    phase: StdMutex<ApprovalPhase>,
+    pub(super) claim: Arc<BashCallClaim>,
+}
+
+impl ProgramBashApproval {
+    /// Keep a stop from slipping between approval and startup registration.
+    pub(super) fn launch<T>(&self, submit: impl FnOnce() -> T) -> Option<T> {
+        let mut phase = self.phase.lock().unwrap();
+        if *phase == ApprovalPhase::Stopped {
+            return None;
+        }
+        *phase = ApprovalPhase::Starting;
+        Some(submit())
+    }
+
+    pub(super) fn wait_for_permission(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap();
+        if *phase == ApprovalPhase::Stopped {
+            return false;
+        }
+        *phase = ApprovalPhase::Waiting;
+        true
+    }
 }
 
 impl HeldBashCalls {
     /// Starts tracking a call and returns the claim its wait task must honour.
     pub(super) fn insert(&self, route: RouteChannel, corr: u64) -> Arc<BashCallClaim> {
         let claim = Arc::new(BashCallClaim::default());
+        self.insert_claim(route, corr, claim.clone());
+        claim
+    }
+
+    pub(super) fn insert_claim(&self, route: RouteChannel, corr: u64, claim: Arc<BashCallClaim>) {
         self.lock().insert(
             (route, corr),
             HeldBashCall {
                 since: Instant::now(),
                 phase: BashHoldPhase::Spawning,
-                claim: Arc::clone(&claim),
+                claim,
                 detach: None,
                 _progress: None,
                 keepalive_key: None,
                 startup: None,
             },
         );
-        claim
+    }
+
+    pub(super) fn register_approval(
+        &self,
+        route: RouteChannel,
+        corr: u64,
+        session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+        request: RequestFrameMeta,
+    ) -> Arc<ProgramBashApproval> {
+        let approval = Arc::new(ProgramBashApproval {
+            session,
+            request,
+            phase: StdMutex::new(ApprovalPhase::Waiting),
+            claim: Arc::new(BashCallClaim::default()),
+        });
+        let mut approvals = self.approvals.lock().unwrap();
+        approvals.retain(|_, pending| pending.strong_count() > 0);
+        approvals.insert((route, corr), Arc::downgrade(&approval));
+        approval
+    }
+
+    pub(super) fn stop_approvals(
+        &self,
+        session: &cortexkit_role_tool_provider::stop_session::SessionKey,
+    ) -> Vec<(RouteChannel, u64, RequestFrameMeta)> {
+        let approvals: Vec<_> = self
+            .approvals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&key, approval)| {
+                let approval = approval.upgrade()?;
+                (approval.session.as_ref() == Some(session)).then_some((key, approval))
+            })
+            .collect();
+        approvals
+            .into_iter()
+            .filter_map(|((route, corr), approval)| {
+                let mut phase = approval.phase.lock().unwrap();
+                let awaiting = *phase == ApprovalPhase::Waiting;
+                *phase = ApprovalPhase::Stopped;
+                approval.claim.request_cancel();
+                awaiting.then_some((route, corr, approval.request))
+            })
+            .collect()
     }
 
     pub(super) fn record_startup(&self, route: RouteChannel, corr: u64, startup: BashStartup) {
