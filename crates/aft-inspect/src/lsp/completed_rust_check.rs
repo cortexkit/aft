@@ -1815,7 +1815,7 @@ impl CompletedRustCheck {
     }
 
     /// How many certifications this cache has handed to its worker.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(unix, feature = "test-support")))]
     pub(crate) fn certifications_requested_for_test(&self) -> u64 {
         self.certifications_requested
     }
