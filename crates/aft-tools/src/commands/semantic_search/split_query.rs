@@ -600,8 +600,12 @@ pub(super) fn apply_placements(
                 .position(|row| row.result.path == path)
                 .unwrap_or_else(|| {
                     let index = entries.len();
+                    // This file has no query score. Use zero so the confidence
+                    // check can compare scores if it is one of the first two hits.
+                    let mut result = definition_candidate(path);
+                    result.fusion_score = Some(0.0);
                     entries.push(super::blocks::BlockEntry {
-                        result: definition_candidate(path),
+                        result,
                         tier_index: 0,
                         admitted_contributions: Vec::new(),
                         lane_attribution: Vec::new(),

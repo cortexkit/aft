@@ -16406,6 +16406,22 @@ mod split_request_tests {
     }
 
     #[test]
+    fn split_header_definitions_can_fill_an_empty_query_page() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        for file in ["loader.rs", "secondary.rs"] {
+            std::fs::write(root.join(file), "pub fn load_config() {}\n").expect("definition");
+        }
+        let ctx = context(&root);
+        let reply = search(
+            &ctx,
+            serde_json::json!({"query": "quartz hexagonal beacons", "pattern": "load_config"}),
+        );
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(file_names(&reply), ["loader.rs", "secondary.rs"]);
+    }
+
+    #[test]
     fn qualified_content_precedes_part_declarations_and_keeps_fallback() {
         let project = tempfile::tempdir().expect("project");
         let root = std::fs::canonicalize(project.path()).expect("canonical root");

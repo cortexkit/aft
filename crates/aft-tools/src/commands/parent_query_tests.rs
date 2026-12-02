@@ -1019,8 +1019,8 @@ fn search_status_parent_session_accepts_pattern_only_and_split_requests() {
 
 #[test]
 fn split_search_places_parent_header_definitions_before_cutting_pages() {
-    let parents = TempDir::new().expect("parents");
-    let storage = TempDir::new().expect("storage");
+    let parents = tempfile::tempdir().expect("parents");
+    let storage = tempfile::tempdir().expect("storage");
     let root = std::fs::canonicalize(parents.path()).expect("canonical parent");
     let alpha = root.join("alpha");
     let beta = root.join("beta");
