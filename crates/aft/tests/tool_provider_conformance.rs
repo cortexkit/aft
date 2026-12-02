@@ -4540,7 +4540,8 @@ async fn conformance_inventory(subject: Subject) {
     expected_skipped.extend(versions::CASES.map(str::to_owned));
     // The restart case needs a yield fixture, then checks whether the caller
     // can end the resulting held call with a result. AFT does not offer that.
-    if subject.call_yield_call(true).is_some() {
+    #[cfg(feature = "test-hooks")]
+    if yield_fixture::supports_call(&subject) {
         let case = "held_release_after_restart_yield";
         assert!(expected_inapplicable.remove(case));
         expected_skipped.insert(case.into());
