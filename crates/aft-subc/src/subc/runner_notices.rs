@@ -312,12 +312,18 @@ impl CodeSearchNotice {
             .template
             .as_ref()
             .is_some_and(|(id, _)| *id == notice_templates::CODE_SEARCH);
+        let kind = notice
+            .template
+            .as_ref()
+            .map_or("aft.diagnostics", |(id, _)| *id);
         let mut attempt = NudgeAttempt::default();
         // Rendering can run on either an actor thread or a Tokio worker. Keep
         // the synchronous send's runtime off both callers' runtime stacks.
         let outcome = std::thread::scope(|scope| {
             scope
-                .spawn(|| self.send_once(notice, budget, is_code_search.then_some(&mut attempt)))
+                // Every kind records its send id and probe outcome so the
+                // outcome line can name them; only the log line differs.
+                .spawn(|| self.send_once(notice, budget, Some(&mut attempt)))
                 .join()
         })
         .unwrap_or_else(|_| retry(FailureClass::Runtime, "code-search notice sender panicked"));
@@ -326,20 +332,54 @@ impl CodeSearchNotice {
             self.log_code_search_outcome(&attempt, &outcome);
             return;
         }
-        match outcome {
-            Outcome::Accepted | Outcome::Pending => {}
-            Outcome::NotDelivered(reason) => log::info!(
-                "runner code-search nudge call_key={} not_delivered reason={reason}; dropped",
-                self.call_key
-            ),
-            Outcome::Final(failure) | Outcome::Retry(failure) => crate::slog_info!(
-                "runner code-search nudge call_key={} dropped class={:?} code={} detail={}",
-                self.call_key,
-                failure.class,
-                failure.code.as_deref().unwrap_or("none"),
-                failure.detail
-            ),
-        }
+        self.log_nudge_outcome(kind, &attempt, &outcome);
+    }
+
+    /// Outcome line for every non-code-search nudge. The code-search line
+    /// keeps its historic wording, which log-sweep scripts match on to count
+    /// code-search nudge outcomes; this one names the real kind (the template
+    /// id, or `aft.diagnostics`) instead. A refusal names
+    /// the runner's `code` and, when present, its `detail.field`. Neither
+    /// line logs the notice text or the runner's message, which can quote
+    /// tool content.
+    fn log_nudge_outcome(&self, kind: &str, attempt: &NudgeAttempt, outcome: &Outcome) {
+        let (session, harness) = self.log_target();
+        let send_id = attempt.send_id.as_deref().unwrap_or("none");
+        let probe = match attempt.ordered {
+            Some(Some(true)) => "confirmed",
+            Some(Some(false)) => "not advertised",
+            Some(None) => "unavailable",
+            None => "not completed",
+        };
+        let result = match outcome {
+            Outcome::Pending => "sent, ordered, awaiting delivery".into(),
+            Outcome::Accepted => match attempt.ack {
+                Some(SendAck::Delivered) => "delivered reason=runner confirmed delivery".into(),
+                Some(SendAck::Finished) => {
+                    "delivery not confirmed reason=runner finished without a receipt".into()
+                }
+                Some(SendAck::Superseded) => "dropped reason=runner superseded the notice".into(),
+                Some(SendAck::Expired) => "dropped reason=notice expired".into(),
+                Some(SendAck::TemplatePartGone) => "dropped reason=template part is gone".into(),
+                None => "sent reason=runner accepted without a receipt".into(),
+            },
+            Outcome::NotDelivered(reason) => format!("not_delivered reason={reason}; dropped"),
+            Outcome::Final(failure) | Outcome::Retry(failure) => {
+                let code = failure.code.as_deref().unwrap_or("none");
+                if failure.class == FailureClass::PeerRefusal {
+                    match failure.field.as_deref() {
+                        Some(field) => format!("refused; dropped code={code} field={field}"),
+                        None => format!("refused; dropped code={code}"),
+                    }
+                } else {
+                    format!("dropped class={:?} code={code}", failure.class)
+                }
+            }
+        };
+        crate::slog_info!(
+            "runner nudge kind={kind} call_key={} send_id={send_id} session={session} harness={harness} probe={probe}; {result}",
+            self.call_key
+        );
     }
 
     fn log_code_search_outcome(&self, attempt: &NudgeAttempt, outcome: &Outcome) {
