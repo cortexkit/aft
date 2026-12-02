@@ -460,4 +460,56 @@ mod tests {
             assert_eq!(tasks[0].display.id, id);
         }
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_session_uses_remote_proof_for_a_task_of_unknown_fate() {
+        use crate::exec_remote::types::{Outcome, TerminalRecord};
+        use crate::exec_remote::wire_fixture::{daemon, id, Script};
+        use remote::fixture::{
+            cancel_requests, cancel_unknown_terminal, finished_remote_for_cancel,
+        };
+
+        for (script, stopped) in [
+            (Script::Cancel, true),
+            (
+                Script::CancelTerminal {
+                    terminal: || TerminalRecord::new(id(), Outcome::Exit { code: 0 }, 1, 0, 0),
+                    stderr: "",
+                },
+                false,
+            ),
+        ] {
+            let daemon = daemon(script, "exec-remote/v1").await;
+            let dir = tempfile::tempdir().unwrap();
+            let (registry, task_id, _) = {
+                let _owner = crate::bash_background::task_identity_scope(Some(owner()));
+                finished_remote_for_cancel(
+                    dir.path(),
+                    daemon.connection.clone(),
+                    cancel_unknown_terminal(),
+                )
+            };
+            let task = registry
+                .session_stop_tasks(&owner(), "runner", u64::MAX)
+                .pop()
+                .expect("owned remote task");
+            assert_eq!(task.display.id, task_id);
+            let outcome = tokio::task::spawn_blocking(move || task.stop())
+                .await
+                .unwrap();
+            assert_eq!(cancel_requests(&daemon).len(), 1);
+            if stopped {
+                assert!(
+                    matches!(outcome, SessionStopOutcome::Stopped),
+                    "runner proved cancellation"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, SessionStopOutcome::AlreadyFinished),
+                    "runner proved natural exit"
+                );
+            }
+        }
+    }
 }
