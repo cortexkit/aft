@@ -259,6 +259,7 @@ impl LspManager {
                     .diagnostics
                     .latest_pull_for_rust
                     .get(&(key.clone(), file.clone()));
+                let has_pull = pulled.is_some();
                 let merged =
                     union_of_diagnostics(pulled.cloned().unwrap_or_default(), compiler.clone());
                 let version = document.map(|document| document.version);
@@ -271,7 +272,7 @@ impl LspManager {
                     false,
                 );
                 self.diagnostics.certify_content(&key, file, Some(hash));
-                if pulled.is_some() {
+                if has_pull {
                     self.diagnostics.mark_document_pull(&key, file);
                 }
                 diagnostics_changed = true;

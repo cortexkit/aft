@@ -206,6 +206,7 @@ mod tests {
                 notification_versions: Default::default(),
                 pending_notifications: Default::default(),
                 replay_pid: None,
+                removed_during_replay: Default::default(),
             },
         );
 
