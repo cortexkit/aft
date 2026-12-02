@@ -138,6 +138,58 @@ pub fn with_bounded_policy_paths<T>(
     }
 }
 
+/// How many symbolic links [`resolve_through_links`] follows before it stops.
+const MAX_LINK_HOPS: usize = 40;
+
+/// `path` (absolute) as a read would reach it: its existing part resolved,
+/// and a symbolic link whose target is missing followed to that target, hop
+/// by hop, rather than judged at the link's own location. The missing rest
+/// is kept as written. Judging a dangling link by where it points makes a
+/// policy answer the same whether or not the target exists.
+#[must_use]
+pub fn resolve_through_links(path: &Path) -> PathBuf {
+    // Components are resolved on disk, never lexically first: `link/..`
+    // names the parent of the link's target, not the link's own folder.
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_LINK_HOPS {
+        let mut ancestor = current.clone();
+        let mut tail = Vec::new();
+        let canonical = loop {
+            if let Ok(canonical) = ancestor.canonicalize() {
+                break canonical;
+            }
+            let Some(name) = ancestor.file_name().map(ToOwned::to_owned) else {
+                return crate::path_identity::normalize_path(&current);
+            };
+            tail.push(name);
+            if !ancestor.pop() {
+                return crate::path_identity::normalize_path(&current);
+            }
+        };
+        // The first missing component may be a link to a missing target.
+        let Some(first) = tail.last() else {
+            return crate::path_identity::normalize_path(&canonical);
+        };
+        match std::fs::read_link(canonical.join(first)) {
+            Ok(target) => {
+                let mut next = canonical.join(target);
+                for component in tail.iter().rev().skip(1) {
+                    next.push(component);
+                }
+                current = next;
+            }
+            Err(_) => {
+                let mut resolved = canonical;
+                for component in tail.iter().rev() {
+                    resolved.push(component);
+                }
+                return crate::path_identity::normalize_path(&resolved);
+            }
+        }
+    }
+    crate::path_identity::normalize_path(&current)
+}
+
 fn resolve_policy_path(path: &Path) -> PathBuf {
     #[cfg(any(test, feature = "test-support"))]
     path_probe::record(path_probe::Kind::Resolve, path);
@@ -150,23 +202,7 @@ fn resolve_policy_path(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
     };
-    let mut ancestor = path.clone();
-    let mut tail = Vec::new();
-    loop {
-        if let Ok(mut canonical) = ancestor.canonicalize() {
-            for component in tail.iter().rev() {
-                canonical.push(component);
-            }
-            return crate::path_identity::normalize_path(&canonical);
-        }
-        let Some(name) = ancestor.file_name().map(ToOwned::to_owned) else {
-            return crate::path_identity::normalize_path(&path);
-        };
-        tail.push(name);
-        if !ancestor.pop() {
-            return crate::path_identity::normalize_path(&path);
-        }
-    }
+    resolve_through_links(&path)
 }
 
 #[cfg(any(test, feature = "test-support"))]

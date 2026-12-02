@@ -9678,8 +9678,8 @@ impl AppContext {
 
         // Resolve the path (follow symlinks, normalize ..). If canonicalization
         // fails, inspect existing components without following symlinks first.
-        // Then resolve the nearest existing ancestor without letting a broken
-        // symlink escape the project root.
+        // Then resolve the nearest existing ancestor; the policy check judges a
+        // link whose target is missing at that target (`resolve_through_links`).
         let resolve = |req_id: &str, path: &Path, resolved_root: &Path, raw_root: &Path| {
             match std::fs::canonicalize(path) {
                 Ok(resolved) => Ok(resolved),

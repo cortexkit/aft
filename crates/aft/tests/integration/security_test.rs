@@ -256,8 +256,18 @@ fn write_refuses_dangling_symlink_before_preview_or_undo() {
                 link.display()
             )
         );
+        // A link is judged where it points, whether or not its target
+        // exists, so this link outside the root into it is refused as a
+        // dangling link, not by its own location.
         let response = write(&outside_link, "not written", preview);
-        assert_error_code(&response, "path_outside_root");
+        assert_error_code(&response, "dangling_symlink");
+        assert_eq!(
+            response["message"],
+            format!(
+                "Cannot write through dangling symlink '{}'. Write to the target path instead.",
+                outside_link.display()
+            )
+        );
         assert!(!target.exists());
         assert_eq!(fs::read_link(&link).unwrap(), original_target);
         assert_eq!(

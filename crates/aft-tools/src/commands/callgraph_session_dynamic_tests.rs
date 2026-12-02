@@ -461,3 +461,42 @@ fn session_callgraph_cold_classification_hides_a_replaced_alias() {
     assert!(!names(&after, "alias.rs"), "{after:?}");
     assert_eq!(after.data["complete"], false, "{after:?}");
 }
+
+/// A link into a denied folder is judged where it points, whether or not
+/// its target exists: `trace_to_symbol`'s `toFile` and a plain read refuse a
+/// link to a missing file the same way as a link to a present one.
+#[cfg(unix)]
+#[test]
+fn session_reads_refuse_a_link_into_a_denied_folder_whether_or_not_its_target_exists() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let secret = f.main.join("src/secret");
+    std::fs::create_dir(&secret).unwrap();
+    std::fs::write(secret.join("present.rs"), "pub fn goal() {}\n").unwrap();
+    let present = f.main.join("src/alias_present.rs");
+    let absent = f.main.join("src/alias_absent.rs");
+    std::os::unix::fs::symlink("secret/present.rs", &present).unwrap();
+    std::os::unix::fs::symlink("secret/absent.rs", &absent).unwrap();
+    let ctx = f.context();
+    deny(&ctx, &secret);
+    settled(|| callers(&ctx, &public));
+
+    let traced = [&present, &absent].map(|link| trace_to_file(&ctx, &public, link));
+    let read = [&present, &absent].map(|link| {
+        super::read::handle_read(
+            &super::callgraph_side_copies_tests::request("read", json!({"file": link})),
+            &ctx,
+        )
+    });
+    for (op, [present, absent]) in [("trace_to_symbol", &traced), ("read", &read)] {
+        assert!(
+            !present.success && !absent.success,
+            "{op}: {present:?} / {absent:?}"
+        );
+        assert_eq!(present.data["code"], "denied_floor", "{op}: {present:?}");
+        assert_eq!(
+            present.data["code"], absent.data["code"],
+            "{op}: {present:?} / {absent:?}"
+        );
+    }
+}
