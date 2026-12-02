@@ -6155,7 +6155,7 @@ impl LspManager {
                 .get_mut(&key)
                 .and_then(|store| store.note_versioned_diagnostics(&file, version))
             {
-                if version < open {
+                if version != open {
                     return (versioned_lifetime
                         && self
                             .diagnostics
@@ -6217,6 +6217,9 @@ impl LspManager {
                 self.unproven_rust_compiler_reports
                     .remove(&(key.clone(), file.clone()));
             }
+        }
+        if from_receive_order && self.has_current_push_or_pull_certificate(&key, &file) {
+            return None;
         }
         if let Some(pulled) = self.latest_pull_for_rust.get(&(key.clone(), file.clone())) {
             // A rust-analyzer push in pull mode carries only `cargo check`

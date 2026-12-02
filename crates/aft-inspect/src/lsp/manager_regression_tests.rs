@@ -1096,6 +1096,8 @@ fn scoped_publish_preserves_certified_history_for_a_stale_replacement() {
         .unwrap();
     let version = manager.documents[&key].version(&file).unwrap();
     queue_scoped_publish(&manager, &key, &file, Some(version), serde_json::json!([]));
+    manager.drain_events();
+    manager.documents.get_mut(&key).unwrap().bump_version(&file).unwrap();
     queue_scoped_publish(&manager, &key, &file, None, serde_json::json!([]));
     manager.drain_events();
 
@@ -1302,6 +1304,10 @@ fn versionless_push_stays_provisional_after_a_versioned_report_for_this_document
     manager.drain_events();
     assert!(manager.report_content_hash(&key, &file).is_some());
 
+    let text = std::fs::read_to_string(&file).unwrap();
+    let edited = DiskSnapshot::for_content(&file, &text, Instant::now()).with_sync_order(Some(10));
+    assert_eq!(manager.documents.get_mut(&key).unwrap().bump_version_with(&file, &edited), Some(3));
+
     ordered_versionless_publish(&manager, &key, &file, 11, new_closed_diagnostics());
     manager.drain_events();
     let report = manager
@@ -1315,10 +1321,9 @@ fn versionless_push_stays_provisional_after_a_versioned_report_for_this_document
 
     let store = manager.documents.get_mut(&key).unwrap();
     store.close(&file).unwrap();
-    let text = std::fs::read_to_string(&file).unwrap();
     let snapshot =
         DiskSnapshot::for_content(&file, &text, Instant::now()).with_sync_order(Some(20));
-    assert_eq!(store.open_with(file.clone(), &snapshot), 3);
+    assert_eq!(store.open_with(file.clone(), &snapshot), 4);
     ordered_versionless_publish(&manager, &key, &file, 21, json!([]));
     manager.drain_events();
     assert!(
