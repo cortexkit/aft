@@ -14,6 +14,10 @@ mod external_pattern;
 mod first_text_wait;
 mod folder_scope;
 pub use crate::search_state::generation_token;
+pub(crate) use folder_scope::path_allowed_by_include_tests;
+use folder_scope::{
+    grep_path_exclusion, path_is_hidden_test_file, path_is_test_support_file, project_relative_path,
+};
 pub mod lexical_lane;
 pub use crate::search_state::memo;
 mod nearest_names;
@@ -128,14 +132,13 @@ use crate::feature_status::{
     cause as feature_cause, observed_index_status, IndexEffective, IndexObservation, IndexPlane,
 };
 use crate::grep_executor::{self, GrepParams};
-use crate::inspect::job::{is_test_file, is_test_support_file};
 use crate::list_envelope::{ListEnvelope, Reason, Total, Unit};
 use crate::pattern_compile::{self, CompileOpts, CompileResult};
 use crate::protocol::{RawRequest, Response};
 use crate::query_shape::{self, QueryKind, QueryShape};
 use crate::search_index::{
-    sort_grep_matches_by_mtime_desc, GrepMatch, GrepPathExclusion, GrepResult, IndexStatus,
-    PathFilters, SearchIndex, INTERACTIVE_ARTIFACT_READ_BUDGET,
+    sort_grep_matches_by_mtime_desc, GrepMatch, GrepResult, IndexStatus, PathFilters, SearchIndex,
+    INTERACTIVE_ARTIFACT_READ_BUDGET,
 };
 use crate::semantic_index::{
     query_embedding_is_busy, query_embedding_timeout_budget, strip_query_embedding_busy_marker,
@@ -687,7 +690,7 @@ fn handle_semantic_search_with_disk_fallback(
         Ok(_) => (None, None),
         Err(response) => return response,
     };
-    let _folder_scope = folder_scope::enter(folder);
+    let _folder_scope = folder_scope::enter(folder, requested_path.is_some());
     crate::bounded_io::name_walk_root(
         external_root.as_deref().unwrap_or(&project_root),
         requested_path.map(Path::new).unwrap_or(&project_root),
@@ -2531,37 +2534,6 @@ fn absolute_display_root(root: &Path) -> PathBuf {
 
 fn default_top_k() -> usize {
     DEFAULT_TOP_K
-}
-
-fn project_relative_path<'a>(path: &'a Path, project_root: &'a Path) -> &'a Path {
-    path.strip_prefix(project_root).unwrap_or(path)
-}
-
-fn path_is_test_support_file(path: &Path, project_root: &Path) -> bool {
-    let relative = project_relative_path(path, project_root);
-    is_test_support_file(relative.to_string_lossy().as_ref())
-}
-
-/// Whether `path` is something `aft_search` hides unless `include_tests` is set:
-/// a test-support file (fixtures/mocks/snapshots) OR an actual test file
-/// (`*.test.ts`, `__tests__/`, `*_test.rs`, …). Search is a code-discovery tool,
-/// so test code is noise by default; `include_tests: true` shows both classes.
-fn path_is_hidden_test_file(path: &Path, project_root: &Path) -> bool {
-    let relative = project_relative_path(path, project_root);
-    let rel = relative.to_string_lossy();
-    is_test_support_file(rel.as_ref()) || is_test_file(rel.as_ref())
-}
-
-pub(crate) fn path_allowed_by_include_tests(
-    path: &Path,
-    project_root: &Path,
-    include_tests: bool,
-) -> bool {
-    include_tests || !path_is_hidden_test_file(path, project_root)
-}
-
-fn grep_path_exclusion(include_tests: bool) -> Option<GrepPathExclusion> {
-    (!include_tests).then_some(path_is_hidden_test_file)
 }
 
 fn lexical_candidate_exactness(
@@ -5203,8 +5175,9 @@ fn run_engine_ranking(
             &|path| {
                 let allowed = candidate_filter(path);
                 // A stale indexed path would not be admitted even with tests enabled.
-                if !allowed
-                    && !excluded_test_name_match.get()
+                if !excluded_test_name_match.get()
+                    && !path_allowed_by_include_tests(path, project_root, include_tests)
+                    && folder_scope::checksum_allowed(path)
                     && path
                         .symlink_metadata()
                         .is_ok_and(|metadata| metadata.is_file())
@@ -5563,7 +5536,9 @@ fn run_engine_ranking(
     let key = CanonicalListKey {
         project_root: project_root.to_path_buf(),
         search_folder: folder_scope::folder().as_deref().map(Path::to_path_buf),
-        snapshot_generation: generation.as_str().to_string(),
+        snapshot_generation: folder_scope::memo_generation(generation.clone())
+            .as_str()
+            .to_string(),
         normalized_query: exact_lane::normalize_exact_phrase(query),
         include_tests,
         split: split.map(|split| split.identity.clone()),
@@ -5821,6 +5796,7 @@ fn run_engine_ranking(
 
     drop(fusion_cost);
     let _snippet_cost = telemetry::CostPhase::start("snippet");
+    let pattern_sites = split.map(|split| split.patterns.definition_lines());
     let mut results = Vec::with_capacity(page.reply.page.len());
     for entry in &page.reply.page {
         let ranked = &entry.result;
@@ -5878,10 +5854,19 @@ fn run_engine_ranking(
                 _ => "hybrid",
             },
         };
-        // Ranking admits a file's highest-scoring chunk, which may be its
-        // summary. A textual winner can still have a useful lower-scoring
-        // symbol: show that symbol instead of replacing it with a comment
-        // line. Keep the winning path and every ranking/score field intact.
+        let pattern_file = split.and_then(|split| split.patterns.file(&ranked.path));
+        let definition_line = pattern_sites
+            .as_ref()
+            .and_then(|sites| sites.get(&ranked.path))
+            .copied();
+        if pattern_file
+            .is_some_and(|file| file.show_matching_symbol(ctx, definition_line, &mut result))
+        {
+            results.push(result);
+            continue;
+        }
+        // A textual winner backed by a semantic summary can still have a
+        // useful lower-scoring symbol preview.
         if matches!(result.kind, SymbolKind::FileSummary)
             && (result.exact || result.source == "lexical")
         {
@@ -5895,13 +5880,9 @@ fn run_engine_ranking(
                 result.snippet = symbol.snippet;
             }
         }
-        let pattern_file = split
-            .filter(|_| matches!(result.kind, SymbolKind::FileSummary) && !result.exact)
-            .and_then(|split| split.patterns.file(&ranked.path));
-        if let Some(pattern_file) = pattern_file {
-            // Show the line the pattern matched (its declaration when it has
-            // one): the agent named that text, so it explains the result
-            // better than a line picked by the prose's tokens.
+        if let Some(pattern_file) =
+            pattern_file.filter(|_| matches!(result.kind, SymbolKind::FileSummary) && !result.exact)
+        {
             let leading = pattern_file.leading_line();
             let anchor = leading.line_text.find(&leading.match_text).unwrap_or(0);
             result.start_line = leading.line.saturating_sub(1);
@@ -7916,7 +7897,9 @@ fn collect_degraded_grep_files(
             continue;
         }
         let path = entry.into_path();
-        if !include_tests && path_is_hidden_test_file(&path, project_root) {
+        if !folder_scope::checksum_allowed(&path)
+            || !path_allowed_by_include_tests(&path, project_root, include_tests)
+        {
             continue;
         }
         if files.len() >= DEGRADED_GREP_FILE_LIMIT {
@@ -12315,7 +12298,7 @@ mod tests {
         let text = crate::commands::data_search::DataText::ready(&ctx)
             .expect("the checkout's text plane serves");
         let folder = crate::path_identity::normalize_path(&root.join("src/a"));
-        let _scope = folder_scope::enter(Some(folder.clone()));
+        let _scope = folder_scope::enter(Some(folder.clone()), true);
         let filename = "after_publication.rs";
         let lookup = |live| {
             with_watcher_live_for_test(live, || {
@@ -16830,6 +16813,114 @@ mod split_request_tests {
         assert_eq!(response["complete"], false);
         assert_eq!(response["pattern_summary"]["files_matched"], 3);
         assert_eq!(response["pattern_summary"]["definition_files"], 1);
+    }
+
+    #[test]
+    fn reply_quality_split_row_uses_the_header_definition_and_first_mention() {
+        let (_dir, root) = project();
+        std::fs::write(
+            root.join("src/loader.rs"),
+            "fn apply() {\n    load_config();\n}\n\npub fn load_config() {\n    load_from_disk();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/cli.rs"),
+            "fn run() {\n    load_config();\n}\n\nfn schedule() {\n    // scheduler drains the work queue\n    load_config();\n}\n",
+        )
+        .unwrap();
+        let ctx = context(&root);
+        let response = search(
+            &ctx,
+            serde_json::json!({"query": "scheduler drains the work queue", "pattern": "load_config"}),
+        );
+        let text = response["text"].as_str().expect("text");
+        let site = Path::new("src").join("loader.rs");
+        assert!(
+            text.contains(&format!("defined in {}:5", site.display())),
+            "{text}"
+        );
+        let rows = response["results"].as_array().expect("results");
+        for (file, symbol, start, end) in
+            [("loader.rs", "load_config", 5, 7), ("cli.rs", "run", 1, 3)]
+        {
+            let row = rows
+                .iter()
+                .find(|row| row["file"].as_str().unwrap().ends_with(file))
+                .expect(file);
+            assert_eq!(row["name"], symbol, "{row}");
+            assert_eq!(row["start_line"], start, "{row}");
+            assert_eq!(row["end_line"], end, "{row}");
+        }
+    }
+
+    #[test]
+    fn reply_quality_search_hides_test_vectors_unless_requested() {
+        let (_dir, root) = project();
+        let vectors = root.join("test-vectors/load-samples");
+        std::fs::create_dir_all(&vectors).unwrap();
+        std::fs::write(vectors.join("README.md"), "Example for load_config\n").unwrap();
+        let ctx = context(&root);
+        for include_tests in [true, false] {
+            let response = search(
+                &ctx,
+                serde_json::json!({"pattern": "load_config", "includeTests": include_tests}),
+            );
+            let names = file_names(&response);
+            assert!(names.iter().any(|name| name == "loader.rs"), "{response}");
+            assert_eq!(
+                names.iter().any(|name| name == "README.md"),
+                include_tests,
+                "{response}"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_quality_search_hides_untargeted_checksum_manifests() {
+        let (_dir, root) = project();
+        let releases = root.join("releases");
+        std::fs::create_dir_all(&releases).unwrap();
+        let checksums = [
+            "SHA256SUMS",
+            "SHA512SUMS",
+            "MD5SUMS",
+            "release.sha256",
+            "release.sha512",
+        ];
+        for name in checksums {
+            std::fs::write(releases.join(name), "1b466  load_config\n").unwrap();
+        }
+        std::fs::write(root.join("Cargo.lock"), "1b466  load_config\n").unwrap();
+        let ctx = context(&root);
+        for field in ["pattern", "query"] {
+            let response = search(
+                &ctx,
+                serde_json::json!({(field): "load_config", "includeTests": true}),
+            );
+            let names = file_names(&response);
+            assert!(names.iter().any(|name| name == "loader.rs"), "{response}");
+            if field == "pattern" {
+                assert!(names.iter().any(|name| name == "Cargo.lock"), "{response}");
+            }
+            for name in checksums {
+                assert!(
+                    !names.iter().any(|found| found == name),
+                    "{name}: {response}"
+                );
+            }
+        }
+        for target in ["releases", "releases/SHA256SUMS"] {
+            let response = search(
+                &ctx,
+                serde_json::json!({"pattern": "load_config", "path": target}),
+            );
+            assert!(
+                file_names(&response)
+                    .iter()
+                    .any(|name| name == "SHA256SUMS"),
+                "{target}: {response}"
+            );
+        }
     }
 
     /// A split reply describes a semantic lane that is not ready in the same

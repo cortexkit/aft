@@ -1,14 +1,15 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::GenerationToken;
 use crate::context::{AppContext, WorkerSearchTool};
+use crate::file_kind::{is_checksum_manifest, is_test_file, is_test_support_file};
 use crate::git_root_resolution::{self, GitRootResolutionError, SearchPath};
 use crate::grep_executor::{self, GrepParams, GrepScope};
 use crate::pattern_compile::CompiledPattern;
 use crate::protocol::{RawRequest, Response};
-use crate::search_index::{GrepScanOrder, PathFilters};
+use crate::search_index::{GrepPathExclusion, GrepScanOrder, PathFilters};
 
 pub(super) fn resolve(
     req: &RawRequest,
@@ -80,20 +81,67 @@ pub(super) fn resolve(
 
 thread_local! {
     static FOLDER: RefCell<Option<Arc<Path>>> = const { RefCell::new(None) };
+    static PATH_REQUESTED: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(super) struct Restore(Option<Arc<Path>>);
+pub(super) struct Restore(Option<Arc<Path>>, bool);
 
 impl Drop for Restore {
     fn drop(&mut self) {
         FOLDER.with(|slot| slot.replace(std::mem::take(&mut self.0)));
+        PATH_REQUESTED.set(self.1);
     }
 }
 
-/// Search routing and candidate selection are synchronous. Capture the folder
-/// before handing work to another thread, rather than reading the slot there.
-pub(super) fn enter(folder: Option<PathBuf>) -> Restore {
-    Restore(FOLDER.with(|slot| slot.replace(folder.map(Arc::from))))
+/// Candidate workers must capture the request's scope on the search thread.
+pub(super) fn enter(folder: Option<PathBuf>, path_requested: bool) -> Restore {
+    Restore(
+        FOLDER.with(|slot| slot.replace(folder.map(Arc::from))),
+        PATH_REQUESTED.replace(path_requested),
+    )
+}
+
+pub(super) fn checksum_allowed(path: &Path) -> bool {
+    PATH_REQUESTED.get() || !is_checksum_manifest(path)
+}
+
+fn is_checksum_path(path: &Path, _: &Path) -> bool {
+    is_checksum_manifest(path)
+}
+
+fn is_test_or_checksum_path(path: &Path, root: &Path) -> bool {
+    is_checksum_manifest(path) || path_is_hidden_test_file(path, root)
+}
+
+pub(super) fn grep_path_exclusion(include_tests: bool) -> Option<GrepPathExclusion> {
+    // Choose the callback before crossing threads. includeTests controls
+    // fixtures, while only an explicit path makes checksum manifests eligible.
+    match (PATH_REQUESTED.get(), include_tests) {
+        (true, true) => None,
+        (true, false) => Some(path_is_hidden_test_file),
+        (false, true) => Some(is_checksum_path),
+        (false, false) => Some(is_test_or_checksum_path),
+    }
+}
+
+pub(super) fn project_relative_path<'a>(path: &'a Path, root: &'a Path) -> &'a Path {
+    path.strip_prefix(root).unwrap_or(path)
+}
+
+pub(super) fn path_is_test_support_file(path: &Path, root: &Path) -> bool {
+    let relative = project_relative_path(path, root);
+    is_test_support_file(relative.to_string_lossy().as_ref())
+}
+
+/// By default, search hides fixtures and other test support as well as tests.
+pub(super) fn path_is_hidden_test_file(path: &Path, root: &Path) -> bool {
+    let relative = project_relative_path(path, root);
+    let relative = relative.to_string_lossy();
+    is_test_support_file(&relative) || is_test_file(&relative)
+}
+
+pub(crate) fn path_allowed_by_include_tests(path: &Path, root: &Path, include_tests: bool) -> bool {
+    include_tests || !path_is_hidden_test_file(path, root)
 }
 
 pub(super) fn folder() -> Option<Arc<Path>> {
@@ -122,8 +170,11 @@ pub(super) fn filters() -> PathFilters {
 
 pub(super) fn candidates(project_root: &Path, include_tests: bool) -> impl Fn(&Path) -> bool + '_ {
     let in_folder = predicate();
+    let allow_checksums = PATH_REQUESTED.get();
     move |path| {
-        in_folder(path) && super::path_allowed_by_include_tests(path, project_root, include_tests)
+        in_folder(path)
+            && (allow_checksums || !is_checksum_manifest(path))
+            && path_allowed_by_include_tests(path, project_root, include_tests)
     }
 }
 
@@ -134,6 +185,11 @@ pub(super) fn memo_generation(generation: GenerationToken) -> GenerationToken {
             generation.as_str(),
             blake3::hash(folder.as_os_str().as_encoded_bytes()),
         )),
+        // An explicitly named root has a different candidate set from the
+        // same root searched by default: its checksum manifests are eligible.
+        None if PATH_REQUESTED.get() => {
+            GenerationToken::new_with_str(&format!("{}|explicit-path", generation.as_str()))
+        }
         None => generation,
     }
 }

@@ -28,7 +28,8 @@
 //! which is computed from the pattern list alone and so is the same on every
 //! page.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::search_index::{GrepFileCollection, GrepFileMatches, GrepMatch, GrepResult};
@@ -256,6 +257,73 @@ impl PatternFile {
     pub(crate) fn leading_line(&self) -> &GrepMatch {
         &self.file.lines[0]
     }
+
+    /// Use the pattern's source location, not the chunk the query scored.
+    /// The summary can name a definition that was not kept among the ranked
+    /// file's preview lines, so its line number alone can locate the symbol.
+    pub(super) fn show_matching_symbol(
+        &self,
+        ctx: &super::AppContext,
+        definition_line: Option<u32>,
+        result: &mut super::HybridResult,
+    ) -> bool {
+        let matched = match definition_line {
+            Some(line) => self.file.lines.iter().find(|matched| matched.line == line),
+            None => self.file.lines.iter().min_by_key(|matched| matched.line),
+        };
+        let line =
+            definition_line.unwrap_or_else(|| matched.unwrap_or(self.leading_line()).line) - 1;
+        // Grep reports 1-based character columns, while parser ranges use
+        // 0-based byte columns. A truncated line may not carry the match.
+        let columns = matched.and_then(|matched| {
+            let (start, _) = matched
+                .line_text
+                .char_indices()
+                .nth(matched.column.saturating_sub(1) as usize)?;
+            let end = start
+                + matched
+                    .match_text
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .len()
+                    .max(1);
+            Some((start as u32, end as u32))
+        });
+        let Ok(symbols) = ctx.provider().list_symbols(self.path()) else {
+            return false;
+        };
+        let Some(symbol) = symbols
+            .into_iter()
+            .filter(|symbol| {
+                let range = &symbol.range;
+                range.start_line <= line
+                    && line <= range.end_line
+                    && columns.is_none_or(|(start, end)| {
+                        (range.start_line < line || range.start_col < end)
+                            && (line < range.end_line || start < range.end_col)
+                    })
+            })
+            .min_by_key(|symbol| {
+                let range = &symbol.range;
+                (
+                    range.end_line - range.start_line,
+                    Reverse(range.start_line),
+                    Reverse(range.start_col),
+                    range.end_col,
+                )
+            })
+        else {
+            return false;
+        };
+        result.name = symbol.name;
+        result.kind = symbol.kind;
+        result.start_line = symbol.range.start_line;
+        result.end_line = symbol.range.end_line;
+        result.exported = symbol.exported;
+        result.snippet.clear();
+        true
+    }
 }
 
 /// The pattern's complete, ranked file list, materialized before any block is
@@ -444,6 +512,10 @@ impl PatternList {
 
     pub(crate) fn file(&self, path: &Path) -> Option<&PatternFile> {
         self.files.iter().find(|file| file.path() == path)
+    }
+
+    pub(super) fn definition_lines(&self) -> HashMap<PathBuf, u32> {
+        self.definition_sites().into_iter().collect()
     }
 
     /// The admission lane's candidates: the given admitted definition files,
