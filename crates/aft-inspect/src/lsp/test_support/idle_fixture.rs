@@ -305,6 +305,18 @@ pub fn drain_flycheck_end_for_maintenance_test(
     };
     client.completed_rust_check = Some(cache);
     manager.clients.insert(key.clone(), client);
+    // The fake registers for watched files right after initialization. Take
+    // that request in now: arriving after the fixture's last drain, it would
+    // leave the manager with work the caller does not expect.
+    let registered_by = Instant::now() + Duration::from_secs(10);
+    while !manager.clients[&key].has_watched_file_registration() {
+        assert!(
+            Instant::now() < registered_by,
+            "the fake server never registered for watched files"
+        );
+        manager.drain_events();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     finish_flycheck_for_maintenance_test(manager, &key, 1);
     let settle_at = manager.clients[&key]
         .rust_publish_settle_deadline()

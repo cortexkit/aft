@@ -116,15 +116,17 @@ async fn assert_idle_flycheck_persistence(overflow: bool) {
     assert_eq!(completion.requeue_kind, None);
     note_maintenance_completion(live_roots.get_mut(&root).unwrap(), None, false, true);
     // The drain hands the settled check to its certification worker, which
-    // fingerprints the inputs off the manager lock and then saves the record.
-    let saved_by = Instant::now() + Duration::from_secs(10);
+    // fingerprints the inputs off the manager lock, then takes the lock to
+    // apply and save the result. Wait until maintenance is idle again: the
+    // record is saved and the language-server manager has nothing to drain.
+    let idle_by = Instant::now() + Duration::from_secs(10);
     let record = loop {
-        if let Some(record) = persisted_record() {
+        if let Some(record) = persisted_record().filter(|_| !ctx.lsp_drain_has_work()) {
             break record;
         }
         assert!(
-            Instant::now() < saved_by,
-            "idle maintenance must write the completed check"
+            Instant::now() < idle_by,
+            "idle maintenance must write the completed check and settle"
         );
         std::thread::sleep(Duration::from_millis(10));
     };
