@@ -22487,28 +22487,28 @@ mod pong_priority_tests {
     use std::task::{Context as TaskContext, Poll, Waker};
 
     #[derive(Default)]
-    struct Gate {
-        blocked: AtomicBool,
+    pub(super) struct Gate {
+        pub(super) blocked: AtomicBool,
         waiter: StdMutex<Option<Waker>>,
-        entered: Notify,
+        pub(super) entered: Notify,
     }
     impl Gate {
-        fn release(&self) {
+        pub(super) fn release(&self) {
             self.blocked.store(false, Ordering::SeqCst);
             if let Some(waiter) = self.waiter.lock().unwrap().take() {
                 waiter.wake();
             }
         }
     }
-    struct ReleaseOnDrop(Arc<Gate>);
+    pub(super) struct ReleaseOnDrop(pub(super) Arc<Gate>);
     impl Drop for ReleaseOnDrop {
         fn drop(&mut self) {
             self.0.release();
         }
     }
-    struct GatedWriter<W> {
-        inner: W,
-        gate: Arc<Gate>,
+    pub(super) struct GatedWriter<W> {
+        pub(super) inner: W,
+        pub(super) gate: Arc<Gate>,
     }
     impl<W: AsyncWrite + Unpin> AsyncWrite for GatedWriter<W> {
         fn poll_write(

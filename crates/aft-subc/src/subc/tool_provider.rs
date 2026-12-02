@@ -1957,6 +1957,20 @@ pub(super) struct LedgerEdge {
     >,
     // How long a yield waits for its call's admission before it is answered.
     yield_admission_wait: Duration,
+    #[cfg(test)]
+    handoff_gate: Option<std::sync::Arc<AdmissionHandoffGate>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct AdmissionHandoffGate {
+    pub(super) entered: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_ADMISSION_HANDOFF: std::sync::Arc<AdmissionHandoffGate>;
 }
 
 #[cfg(test)]
@@ -2523,6 +2537,8 @@ impl LedgerEdge {
                 authorizing: Default::default(),
                 ready,
                 yield_admission_wait,
+                #[cfg(test)]
+                handoff_gate: TEST_ADMISSION_HANDOFF.try_with(Clone::clone).ok(),
             }),
             receiver,
         )
@@ -2931,6 +2947,11 @@ impl LedgerEdge {
                     // admission check above and the send stay one step on the
                     // frame loop's single-threaded runtime.
                     admission_gate().await;
+                    #[cfg(test)]
+                    if let Some(gate) = &edge.handoff_gate {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
                     let _ = edge.ready.send(decoded);
                 }
                 Ok((Admission::Repeat(row), _)) if row.state != State::Settled => {
