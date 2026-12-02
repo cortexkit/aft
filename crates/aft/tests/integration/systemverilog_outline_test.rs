@@ -121,6 +121,33 @@ fn systemverilog_oversized_sources_are_refused_before_grammar_loading() {
             assert!(start.elapsed() < Duration::from_secs(5), "{reply:#}");
         }
     }
+    let oversized = root.path().join("oversized.sv");
+    for args in [
+        json!({"target":[oversized]}),
+        json!({"target":root.path()}),
+        json!({"target":root.path(), "files":true}),
+    ] {
+        let reply = request(&mut aft, "outline", args, false);
+        assert_eq!(reply["complete"], false, "{reply:#}");
+        assert!(
+            reply["skipped_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| {
+                    item["file"]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with("oversized.sv"))
+                        && item["reason"] == "file_too_large (over 4 MiB)"
+                }),
+            "{reply:#}"
+        );
+        assert!(
+            reply["text"].as_str().unwrap().contains("over 4 MiB"),
+            "{reply:#}"
+        );
+        assert!(grammar_gap(&reply).is_none(), "{reply:#}");
+    }
 }
 
 #[test]
@@ -210,6 +237,32 @@ fn systemverilog_cached_grammar_outlines_and_zooms_the_design_offline() {
             assert!(text.lines().any(|line| line.contains(item)), "{text}");
         }
     }
+    let listing = request(
+        &mut aft,
+        "outline",
+        json!({"target":root.path(), "files":true}),
+        true,
+    );
+    assert_eq!(listing["complete"], true, "{listing:#}");
+    let rows = listing["files"].as_array().unwrap();
+    let row = |file: &str| rows.iter().find(|item| item["path"] == file).unwrap();
+    for file in ["proof.v", "v_source.v", "macros.vh", "comment.v", "mixed.v"] {
+        assert_eq!(row(file)["language"], "unknown", "{listing:#}");
+        assert_eq!(row(file)["symbols"], 0, "{listing:#}");
+    }
+    for file in ["example.v", "example.vh"] {
+        assert_eq!(row(file)["language"], "systemverilog", "{listing:#}");
+        assert_eq!(row(file)["symbols"], 1, "{listing:#}");
+    }
+
+    let broken = root.path().join("broken.v");
+    fs::write(&broken, "module broken; wire a; assign a = ; endmodule\n").unwrap();
+    let outline = request(&mut aft, "outline", json!({"target":broken}), false);
+    assert_eq!(outline["success"], true, "{outline:#}");
+    assert!(
+        outline["text"].as_str().unwrap().contains("module broken"),
+        "{outline:#}"
+    );
     drop(aft);
     // The new process has no in-memory grammar and its transport cannot fetch it.
     let mut aft = offline_aft(root.path(), storage.path());
@@ -296,21 +349,29 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
         (
             "proof.v",
             "Theorem identity : True. Proof. exact I. Qed.",
-            Some("markers-lexical"),
+            None,
         ),
         (
             "v_source.v",
             "module main\nfn main() { println('hello') }",
-            Some("markers-lexical"),
+            None,
         ),
-        ("macro.vh", "`define WIDTH 8\n", Some("markers-lexical")),
+        ("macro.vh", "`define WIDTH 8\n", None),
         ("macro.svh", "`define WIDTH 8\n", Some("systemverilog")),
-        ("partial.v", "module partial;", Some("markers-lexical")),
         ("partial.sv", "module partial;", Some("systemverilog")),
     ] {
         let classified = aft::data_layer::content::language_for(path, source.as_bytes());
         assert_eq!(classified.as_deref(), expected, "{path}: {classified:?}");
     }
+    let broken = "module broken; wire a; assign a = ; endmodule";
+    assert_eq!(
+        aft::data_layer::content::language_for("broken.v", broken.as_bytes()).as_deref(),
+        Some("systemverilog")
+    );
+    assert!(downloaded::cached_hdl_tree(broken)
+        .unwrap()
+        .root_node()
+        .has_error());
     let source = "module reuse_tree; function int f(); return 1; endfunction endmodule";
     assert_eq!(
         aft::data_layer::content::language_for("reuse.v", source.as_bytes()).as_deref(),
@@ -326,17 +387,33 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
         "index extraction must reuse the detection tree"
     );
     let design = tempfile::tempdir().unwrap();
-    fs::write(design.path().join("valid.v"), "module valid; endmodule").unwrap();
+    fs::write(
+        design.path().join("valid.v"),
+        "module valid; // TODO HDL\nendmodule",
+    )
+    .unwrap();
     fs::write(
         design.path().join("proof.v"),
         "Theorem identity : True. Proof. exact I. Qed.",
     )
     .unwrap();
-    fs::write(design.path().join("macro.vh"), "`define WIDTH 8\n").unwrap();
+    fs::write(
+        design.path().join("macro.vh"),
+        "`define WIDTH 8\n// TODO not HDL\n",
+    )
+    .unwrap();
     let indexed = aft::data_layer::trace_measure::build_for_test(design.path(), 2).unwrap();
     assert!(indexed.resolved.contains_key("valid.v"));
     assert!(!indexed.resolved.contains_key("proof.v"));
     assert!(!indexed.resolved.contains_key("macro.vh"));
+    assert_eq!(
+        indexed.records.len(),
+        1,
+        "only valid.v gets a content record"
+    );
+    let record = indexed.records.values().next().unwrap();
+    assert_eq!(record.language, "systemverilog");
+    assert_eq!(record.todos.as_ref().unwrap().language, "systemverilog");
     downloaded::check_source_size(
         Path::new("boundary.sv"),
         downloaded::MAX_SOURCE_BYTES as u64,

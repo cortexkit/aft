@@ -10,7 +10,8 @@ Files ending in `.luau` get outlines, symbol navigation (`aft_outline`, `aft_zoo
 
 Files ending in `.sv` or `.svh` get outlines and symbol navigation
 (`aft_outline`, `aft_zoom`). Ambiguous `.v` and `.vh` files are recognized only
-when parsing finds a design unit (such as a module) and no top-level parse error;
+when parsing finds a design unit (such as a module) and no top-level parse error.
+Syntax errors inside a design unit do not change the detected language.
 Coq/V source and macro-only `.vh` files remain unsupported. This rule is shared
 by navigation and background indexing. The tools show written declarations, including modules,
 interfaces, packages, functions, and tasks. They do not preprocess includes or

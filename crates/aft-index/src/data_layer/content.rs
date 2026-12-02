@@ -249,7 +249,7 @@ pub fn language_for(path: &str, source: &[u8]) -> Option<String> {
                         .map_err(join::extraction_error)
                 });
                 if matches!(confirmed, Ok(false)) {
-                    return Some(format!("{MARKERS_PREFIX}{}", TodoLanguage::Lexical.name()));
+                    return None;
                 }
             }
             return Some(language.into());

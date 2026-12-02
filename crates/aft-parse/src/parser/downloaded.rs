@@ -139,15 +139,13 @@ pub(super) fn parse_hdl(path: &Path, source: &str) -> Result<Tree, AftError> {
 }
 
 /// Only actual syntax nodes count; comments and strings are never evidence.
-/// An error-bearing root cannot confirm an ambiguous file's language.
+/// Errors inside a design unit do not invalidate the file type.
 /// `.sv`/`.svh` never need this heuristic and retain error recovery.
 pub fn confirms_hdl(tree: &Tree) -> bool {
-    if tree.root_node().has_error() {
-        return false;
-    }
-    let mut cursor = tree.root_node().walk();
+    let root = tree.root_node();
+    let mut cursor = root.walk();
     let mut found = false;
-    for node in tree.root_node().named_children(&mut cursor) {
+    for node in root.children(&mut cursor) {
         if node.is_error() || node.is_missing() {
             return false;
         }
