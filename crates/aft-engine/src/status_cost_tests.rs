@@ -306,12 +306,14 @@ fn status_and_push_rebuild_missing_meaning_coverage_without_a_fill() {
 fn status_push_matches_legacy_after_fill_refresh_checkpoint_create_and_delete_without_store_reads()
 {
     let fixture = Fixture::new(32);
+    let disk = fixture.checkout.disk_measurement();
+    // Both status paths need real byte counts for parity. The production walk
+    // deadline can cut either count short when a shared runner is busy.
+    disk.set_walk_budget_for_test(Duration::from_secs(60));
     fixture.ctx.bind_status_context();
     let assert_parity = || {
-        // Explicit status still hydrates checkpoints and measures disk use.
-        // Disk bytes on pushes are now a timestamped sample, so take a fresh
-        // sample while the fixture is idle before comparing that measurement.
-        fixture.checkout.disk_measurement().expire_for_test();
+        // Refresh the cached push sample before comparing it with explicit status.
+        disk.expire_for_test();
         let start = Instant::now();
         loop {
             let push = fixture.ctx.try_build_status_push_snapshot().unwrap();

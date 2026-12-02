@@ -418,9 +418,14 @@ async function runV1CoreLoaderHost(
   const args = ["--print-logs", "--log-level", "DEBUG", "debug", "file", "list", "."];
   const { untilStderr, allowFailure } = options;
   if (untilStderr === undefined) {
+    // OpenCode spends most of a V1 run before it loads any plugin: its log
+    // shows nothing between reading its config and AFT's first line, which
+    // takes about 65 s on a fast hosted runner and 90 s on a slow one. The
+    // limit covers that host-side wait with room to spare; AFT's own
+    // loading takes about a second.
     return run(executable, args, isolation.project, {
       env: isolation.env,
-      timeoutMs: 90_000,
+      timeoutMs: 210_000,
       allowFailure,
     });
   }
@@ -3434,7 +3439,7 @@ export default entry;
     expect(events).not.toContain("effect-called");
     expect(events).not.toContain("setup-called");
     expect(transcript).not.toContain("AFT V2 runtime starting");
-  }, 120_000);
+  }, 240_000);
 
   test("pinned V1 core loader ignores a file:// package directory's V2 effect", async () => {
     const { v1 } = await ensureHostInstalls();
@@ -3450,7 +3455,7 @@ export default entry;
     expect(events).not.toContain("effect-called");
     expect(events).not.toContain("setup-called");
     expect(transcript).not.toContain("AFT V2 runtime starting");
-  }, 120_000);
+  }, 240_000);
 
   test("pinned V1 core loader cannot run the V2 effect body for a file:// server entry", async () => {
     const { v1 } = await ensureHostInstalls();
@@ -3470,7 +3475,7 @@ export default entry;
     expect(events).not.toContain("setup-called");
     expect(transcript).not.toContain("AFT V2 runtime starting");
     expect(transcript).toContain(skipped);
-  }, 150_000);
+  }, 240_000);
 
   test("pinned V1 core loader does not import a package subpath spec", async () => {
     const { v1 } = await ensureHostInstalls();
@@ -3487,7 +3492,7 @@ export default entry;
     expect(events).not.toContain("effect-called");
     expect(events).not.toContain("server-called");
     expect(transcript).not.toContain("AFT V2 runtime starting");
-  }, 120_000);
+  }, 240_000);
 
   test("operator OpenCode database and logs are unchanged during every host invocation", async () => {
     const operatorAfter = await snapshotOperatorState(!allowLiveOperatorWrites);
