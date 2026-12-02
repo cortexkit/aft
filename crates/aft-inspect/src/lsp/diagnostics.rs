@@ -1,3 +1,5 @@
+mod merge_cache;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -205,6 +207,10 @@ pub(super) struct ProviderStamp {
 pub struct DiagnosticsStore {
     /// Primary store keyed by `(ServerKey, canonical file path)`.
     entries: HashMap<(ServerKey, PathBuf), DiagnosticEntry>,
+    /// Compiler pushes and native Rust pulls are kept independently so one
+    /// cannot remove the other's diagnostics when updating the merged report.
+    pub(super) latest_push_for_pull_servers: merge_cache::DiagnosticMergeCache,
+    pub(super) latest_pull_for_rust: merge_cache::DiagnosticMergeCache,
     memory_bytes: u64,
     diagnostic_count: usize,
     /// Secondary lookup from a file to every server with a cached report.
@@ -360,6 +366,8 @@ impl DiagnosticsStore {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            latest_push_for_pull_servers: Default::default(),
+            latest_pull_for_rust: Default::default(),
             memory_bytes: 0,
             diagnostic_count: 0,
             by_file: HashMap::new(),
@@ -1319,6 +1327,8 @@ impl DiagnosticsStore {
     /// Remove the least-recently-used entry, returning its key for telemetry.
     fn evict_lru(&mut self) -> Option<(ServerKey, PathBuf)> {
         let evicted = self.order.first_key_value()?.1.clone();
+        self.latest_push_for_pull_servers.remove(&evicted);
+        self.latest_pull_for_rust.remove(&evicted);
         self.remove_cached_entry(&evicted);
         self.debug_assert_index_consistent();
         Some(evicted)

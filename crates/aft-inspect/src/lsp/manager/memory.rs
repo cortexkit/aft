@@ -1,6 +1,4 @@
-use std::collections::HashMap;
 use std::mem::size_of;
-use std::ops::Deref;
 use std::path::PathBuf;
 
 use super::{
@@ -11,56 +9,6 @@ use super::{
 use crate::memory::{usize_to_u64, MemoryEstimate};
 
 type FileKey = (ServerKey, PathBuf);
-type MergeEntries = HashMap<FileKey, Vec<StoredDiagnostic>>;
-
-/// The Rust push and pull caches have private copies of rows also published to
-/// the diagnostic store. Count vector elements on writes, not during a census.
-#[derive(Default)]
-pub(super) struct DiagnosticMergeCache {
-    entries: MergeEntries,
-    diagnostics: usize,
-}
-
-impl Deref for DiagnosticMergeCache {
-    type Target = MergeEntries;
-
-    fn deref(&self) -> &Self::Target {
-        &self.entries
-    }
-}
-
-impl DiagnosticMergeCache {
-    pub(super) fn insert(&mut self, key: FileKey, value: Vec<StoredDiagnostic>) {
-        self.diagnostics += value.len();
-        if let Some(old) = self.entries.insert(key, value) {
-            self.diagnostics -= old.len();
-        }
-    }
-
-    pub(super) fn remove(&mut self, key: &FileKey) -> Option<Vec<StoredDiagnostic>> {
-        let old = self.entries.remove(key)?;
-        self.diagnostics -= old.len();
-        Some(old)
-    }
-
-    pub(super) fn retain(&mut self, mut keep: impl FnMut(&FileKey, &[StoredDiagnostic]) -> bool) {
-        self.entries.retain(|key, value| {
-            let keep = keep(key, value);
-            if !keep {
-                self.diagnostics -= value.len();
-            }
-            keep
-        });
-    }
-
-    fn bytes(&self) -> u64 {
-        items::<(FileKey, Vec<StoredDiagnostic>)>(self.entries.len()).saturating_add(items::<
-            StoredDiagnostic,
-        >(
-            self.diagnostics,
-        ))
-    }
-}
 
 fn items<T>(len: usize) -> u64 {
     usize_to_u64(len.saturating_mul(size_of::<T>()))
@@ -105,10 +53,9 @@ impl LspManager {
             ))
             .saturating_add(items::<(PathBuf, PendingWatchedChange)>(watched_changes));
 
-        let push_pull_bytes = self
-            .latest_push_for_pull_servers
+        let push_pull_bytes = self.diagnostics.latest_push_for_pull_servers
             .bytes()
-            .saturating_add(self.latest_pull_for_rust.bytes())
+            .saturating_add(self.diagnostics.latest_pull_for_rust.bytes())
             .saturating_add(items::<(FileKey, Option<[u8; 32]>)>(
                 self.unproven_rust_compiler_reports.len(),
             ));
@@ -148,8 +95,8 @@ impl LspManager {
             .count_u64("pending_event_bytes", pending_event_bytes)
             .count("event_channel_items", channel_items)
             .count_u64("event_channel_bytes", channel_bytes)
-            .count("latest_push_files", self.latest_push_for_pull_servers.len())
-            .count("latest_pull_files", self.latest_pull_for_rust.len())
+            .count("latest_push_files", self.diagnostics.latest_push_for_pull_servers.len())
+            .count("latest_pull_files", self.diagnostics.latest_pull_for_rust.len())
             .count(
                 "unproven_compiler_report_files",
                 self.unproven_rust_compiler_reports.len(),
@@ -207,11 +154,9 @@ mod tests {
                 .publish(key.clone(), file.clone(), vec![diagnostic.clone()]);
         }
         let file_key = (rust.clone(), file.clone());
-        manager
-            .latest_push_for_pull_servers
+        manager.diagnostics.latest_push_for_pull_servers
             .insert(file_key.clone(), vec![diagnostic.clone()]);
-        manager
-            .latest_pull_for_rust
+        manager.diagnostics.latest_pull_for_rust
             .insert(file_key.clone(), vec![diagnostic.clone(); 2]);
         manager
             .unproven_rust_compiler_reports
@@ -303,13 +248,13 @@ mod tests {
         );
 
         manager.event_rx.try_recv().unwrap();
-        manager.latest_push_for_pull_servers.remove(&file_key);
-        manager.latest_pull_for_rust.insert(file_key, Vec::new());
+        manager.diagnostics.latest_push_for_pull_servers.remove(&file_key);
+        manager.diagnostics.latest_pull_for_rust.insert(file_key, Vec::new());
         assert_eq!(
-            manager.latest_pull_for_rust.bytes(),
+            manager.diagnostics.latest_pull_for_rust.bytes(),
             items::<(FileKey, Vec<StoredDiagnostic>)>(1)
         );
-        manager.latest_pull_for_rust.retain(|_, _| false);
+        manager.diagnostics.latest_pull_for_rust.retain(|_, _| false);
         let drained = manager.estimated_memory();
         assert_eq!(drained.counts["event_channel_items"], 0);
         assert_eq!(drained.counts["event_channel_bytes"], 0);

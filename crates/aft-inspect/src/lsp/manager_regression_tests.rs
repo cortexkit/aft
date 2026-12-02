@@ -552,6 +552,7 @@ fn idle_lsp_detach_clears_only_reaped_instance_state_and_restarts_during_stop() 
             .diagnostics
             .has_report_for_server_file(&key, &fixture.idle));
         assert!(!manager
+            .diagnostics
             .latest_pull_for_rust
             .contains_key(&(key.clone(), fixture.idle.clone())));
     }
@@ -713,11 +714,9 @@ fn seed_instance_state(manager: &mut LspManager, key: &ServerKey, file: &Path) {
     manager
         .diagnostics
         .publish(key.clone(), file.to_path_buf(), Vec::new());
-    manager
-        .latest_push_for_pull_servers
+    manager.diagnostics.latest_push_for_pull_servers
         .insert((key.clone(), file.to_path_buf()), Vec::new());
-    manager
-        .latest_pull_for_rust
+    manager.diagnostics.latest_pull_for_rust
         .insert((key.clone(), file.to_path_buf()), Vec::new());
     manager.inspect_closed_documents.insert(
         (key.clone(), file.to_path_buf()),
@@ -736,8 +735,8 @@ fn taking_clients_forgets_every_instance_cache() {
     let mut manager = LspManager::new();
     seed_instance_state(&mut manager, &key(tmp.path()), &file);
     assert!(manager.take_all_clients().is_empty());
-    assert!(manager.latest_push_for_pull_servers.is_empty());
-    assert!(manager.latest_pull_for_rust.is_empty());
+    assert!(manager.diagnostics.latest_push_for_pull_servers.is_empty());
+    assert!(manager.diagnostics.latest_pull_for_rust.is_empty());
     assert!(manager.inspect_closed_documents.is_empty());
     assert!(manager.watched_file_skip_logged.is_empty());
     assert!(manager.documents.is_empty());
@@ -767,8 +766,8 @@ fn exiting_server_forgets_only_its_instance_state() {
     assert!(!manager.watched_file_skip_logged.contains(&exited));
     assert!(manager.watched_file_skip_logged.contains(&live));
     for cache in [
-        &manager.latest_pull_for_rust,
-        &manager.latest_push_for_pull_servers,
+        &manager.diagnostics.latest_pull_for_rust,
+        &manager.diagnostics.latest_push_for_pull_servers,
     ] {
         assert!(!cache.contains_key(&(exited.clone(), file.clone())));
         assert!(cache.contains_key(&(live.clone(), file.clone())));
@@ -1160,10 +1159,9 @@ fn diagnostics_lru_drops_both_merge_inputs_on_insert_and_shrink() {
                 .diagnostics
                 .publish_full(key.clone(), file.clone(), vec![], None, None);
             let pair = (key.clone(), file.clone());
-            manager
-                .latest_push_for_pull_servers
+            manager.diagnostics.latest_push_for_pull_servers
                 .insert(pair.clone(), vec![]);
-            manager.latest_pull_for_rust.insert(pair, vec![]);
+            manager.diagnostics.latest_pull_for_rust.insert(pair, vec![]);
         }
         manager
             .diagnostics
@@ -1176,8 +1174,8 @@ fn diagnostics_lru_drops_both_merge_inputs_on_insert_and_shrink() {
             .report_for_server_file(&rust, &file)
             .is_none());
         for cache in [
-            &manager.latest_push_for_pull_servers,
-            &manager.latest_pull_for_rust,
+            &manager.diagnostics.latest_push_for_pull_servers,
+            &manager.diagnostics.latest_pull_for_rust,
         ] {
             assert!(
                 cache.get(&evicted).is_none(),
