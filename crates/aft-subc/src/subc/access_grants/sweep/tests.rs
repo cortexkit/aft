@@ -522,3 +522,239 @@ fn sweep_ledger_owner_matches_the_live_principal_id() {
         );
     }
 }
+
+/// Register a scope the way a bind does, with no saved grant, so only the
+/// never-ended paging can reach it.
+fn register(db: &Db, name: &str, epoch: u64) -> store::ScopeKey {
+    let key = store::ScopeKey {
+        owner: store::owner_key(&subc_protocol::Principal::Reserved {
+            module_id: "prefrontal".into(),
+        }),
+        scope_ref: name.into(),
+        epoch,
+    };
+    let conn = db.lock().unwrap();
+    store::register_scope(&conn, &key, None, &Config::default()).unwrap();
+    store::register_worker(&conn, &key).unwrap();
+    key
+}
+
+fn protected(census: &[&store::ScopeKey], routed: &[&store::ScopeKey]) -> Protected {
+    let keys = |keys: &[&store::ScopeKey]| -> Arc<HashSet<Key>> {
+        Arc::new(
+            keys.iter()
+                .map(|key| scope_describe::stamp_key(&stamp(key).unwrap()))
+                .collect(),
+        )
+    };
+    let routed = keys(routed);
+    Protected {
+        census: Arc::new(Mutex::new(Some(keys(census)))),
+        routed: Arc::new(move || routed.clone()),
+    }
+}
+
+async fn unended_tick<F, Fut>(
+    db: &Db,
+    incarnation: &mut Option<String>,
+    protected: &Protected,
+    describe: F,
+) -> Stats
+where
+    F: Fn(ScopeStamp) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<ModuleControlResponseToModule, readiness::ControlError>,
+    >,
+{
+    tick_page(
+        db.clone(),
+        Paging::Unended,
+        &mut None,
+        PER_TICK,
+        incarnation,
+        describe,
+        |stamp| protected.covers_reference(stamp),
+    )
+    .await
+}
+
+fn agent_rows(db: &Db, key: &store::ScopeKey) -> i64 {
+    db.lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM access_scope_agents WHERE scope_ref=?1 AND epoch=?2",
+            rusqlite::params![key.scope_ref, key.epoch.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unended_scope_sweep_ends_a_registered_scope_after_a_confirmed_describe() {
+    for (status, synced) in [(ScopeStatus::Ended, false), (ScopeStatus::NotLive, true)] {
+        let (_dir, db) = fixture();
+        let key = register(&db, "worker", 1);
+        let stats = unended_tick(&db, &mut None, &protected(&[], &[]), |stamp| {
+            assert_eq!(stamp.scope_ref, "worker");
+            std::future::ready(Ok(reply(status, synced)))
+        })
+        .await;
+        assert_eq!((stats.described, stats.ended), (1, 1));
+        assert!(store::scope_ended(&db.lock().unwrap(), &key).unwrap());
+        assert_eq!(agent_rows(&db, &key), 0);
+        // The ended scope leaves the paging: the next pass describes nothing.
+        let next = unended_tick(&db, &mut None, &protected(&[], &[]), |_| async {
+            panic!("an ended scope was described again")
+        })
+        .await;
+        assert_eq!(next.described, 0);
+    }
+}
+
+#[tokio::test]
+async fn unended_scope_sweep_keeps_scopes_without_a_definite_end() {
+    let (_dir, db) = fixture();
+    for name in ["unsynced", "error", "timeout", "live", "unconfigured"] {
+        let key = register(&db, name, 1);
+        let stats = unended_tick(&db, &mut None, &protected(&[], &[]), |_| async {
+            match name {
+                "unsynced" => Ok(reply(ScopeStatus::NotLive, false)),
+                "error" => Err(readiness::ControlError::ConnectionClosed),
+                "timeout" => Err(readiness::ControlError::Timeout),
+                "unconfigured" => Ok(ModuleControlResponseToModule::ScopeDescribe {
+                    status: ScopeStatus::Ended,
+                    scope_epoch: Some(1),
+                    daemon_incarnation: "test".into(),
+                    owner_synced: true,
+                    owner_configured: false,
+                    scope: None,
+                }),
+                _ => Ok(reply(ScopeStatus::Live, true)),
+            }
+        })
+        .await;
+        assert_eq!(stats.ended, 0, "{name}");
+        assert!(
+            !store::scope_ended(&db.lock().unwrap(), &key).unwrap(),
+            "{name}"
+        );
+        assert_eq!(agent_rows(&db, &key), 1, "{name}");
+        // Keep one unended scope at a time in the paging.
+        db.lock()
+            .unwrap()
+            .execute("DELETE FROM access_scopes WHERE scope_ref=?1", [name])
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unended_scope_sweep_skips_routed_and_census_scopes() {
+    let (_dir, db) = fixture();
+    let routed = register(&db, "routed", 1);
+    let held = register(&db, "held", 3);
+    // A route or census entry protects every epoch of its scope reference.
+    let live_route = store::ScopeKey {
+        epoch: 2,
+        ..routed.clone()
+    };
+    let guard = protected(&[&held], &[&live_route]);
+    let stats = unended_tick(&db, &mut None, &guard, |stamp| async move {
+        panic!("protected scope {} was described", stamp.scope_ref)
+    })
+    .await;
+    assert_eq!(stats.described, 0);
+    // Until the census has been read once, every scope is protected.
+    let unread = Protected {
+        census: Arc::default(),
+        routed: Arc::new(|| Arc::new(HashSet::new())),
+    };
+    let stats = unended_tick(&db, &mut None, &unread, |_| async {
+        panic!("described before the census was read")
+    })
+    .await;
+    assert_eq!(stats.described, 0);
+    let conn = db.lock().unwrap();
+    for key in [&routed, &held] {
+        assert!(!store::scope_ended(&conn, key).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn unended_scope_sweep_skips_a_scope_a_route_takes_over_during_its_describe() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, db) = fixture();
+    let key = register(&db, "rebound", 1);
+    let bound = Arc::new(AtomicBool::new(false));
+    let guard = Protected {
+        census: Arc::new(Mutex::new(Some(Arc::default()))),
+        routed: {
+            let bound = bound.clone();
+            let routed: Arc<HashSet<Key>> = Arc::new(
+                [scope_describe::stamp_key(&stamp(&key).unwrap())]
+                    .into_iter()
+                    .collect(),
+            );
+            Arc::new(move || {
+                if bound.load(Ordering::SeqCst) {
+                    routed.clone()
+                } else {
+                    Arc::default()
+                }
+            })
+        },
+    };
+    let stats = unended_tick(&db, &mut None, &guard, |_| {
+        bound.store(true, Ordering::SeqCst);
+        std::future::ready(Ok(reply(ScopeStatus::Ended, true)))
+    })
+    .await;
+    assert_eq!(stats.described, 1);
+    assert!(!store::scope_ended(&db.lock().unwrap(), &key).unwrap());
+}
+
+#[tokio::test]
+async fn unended_scope_sweep_ignores_answers_across_a_daemon_restart() {
+    let (_dir, db) = fixture();
+    let key = register(&db, "worker", 1);
+    let answer = |incarnation: &'static str| {
+        move |_| {
+            std::future::ready(Ok(ModuleControlResponseToModule::ScopeDescribe {
+                status: ScopeStatus::Ended,
+                scope_epoch: Some(1),
+                daemon_incarnation: incarnation.into(),
+                owner_synced: true,
+                owner_configured: true,
+                scope: None,
+            }))
+        }
+    };
+    // The sweep last heard from incarnation "before"; the first answer from
+    // another incarnation is not acted on.
+    let mut seen = Some("before".to_string());
+    let guard = protected(&[], &[]);
+    let stats = unended_tick(&db, &mut seen, &guard, answer("after")).await;
+    assert_eq!(
+        (stats.described, stats.ended, stats.indeterminate),
+        (1, 0, 1)
+    );
+    assert!(!store::scope_ended(&db.lock().unwrap(), &key).unwrap());
+    assert_eq!(seen.as_deref(), Some("after"));
+    // A later answer from the same incarnation ends the scope.
+    let stats = unended_tick(&db, &mut seen, &guard, answer("after")).await;
+    assert_eq!(stats.ended, 1);
+    assert!(store::scope_ended(&db.lock().unwrap(), &key).unwrap());
+}
+
+#[tokio::test]
+async fn unended_scope_sweep_leaves_scopes_with_saved_grants_to_the_grant_paging() {
+    let (dir, db) = fixture();
+    let saved = save(&db, dir.path(), "saved", 1);
+    let registered = register(&db, "registered", 1);
+    let conn = db.lock().unwrap();
+    let page = store::unended_scope_batch(&conn, None, PER_TICK).unwrap();
+    assert_eq!(page, [registered]);
+    assert_eq!(
+        store::saved_scope_batch(&conn, None, PER_TICK).unwrap(),
+        [saved]
+    );
+}

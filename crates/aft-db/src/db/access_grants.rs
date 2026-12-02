@@ -536,11 +536,46 @@ pub fn saved_scope_batch(
     after: Option<&ScopeKey>,
     limit: usize,
 ) -> rusqlite::Result<Vec<ScopeKey>> {
-    let mut stmt = conn.prepare(
+    scope_batch(
+        conn,
         "SELECT DISTINCT owner,scope_ref,epoch FROM access_grants
         WHERE (owner,scope_ref,epoch) > (?1,?2,?3)
         ORDER BY owner,scope_ref,epoch LIMIT ?4",
-    )?;
+        after,
+        limit,
+    )
+}
+
+/// Keyset pagination over registered scopes that are not ended and hold no
+/// saved grant (those are paged by [`saved_scope_batch`]). A scope that only
+/// ever had registration rows is otherwise never described, so nothing would
+/// end it. Like the grant paging, this bounds background lifecycle probes.
+pub fn unended_scope_batch(
+    conn: &Connection,
+    after: Option<&ScopeKey>,
+    limit: usize,
+) -> rusqlite::Result<Vec<ScopeKey>> {
+    scope_batch(
+        conn,
+        "SELECT owner,scope_ref,epoch FROM access_scopes AS s
+        WHERE (owner,scope_ref,epoch) > (?1,?2,?3) AND ended=0
+        AND NOT EXISTS (SELECT 1 FROM access_grants AS g
+            WHERE g.owner=s.owner AND g.scope_ref=s.scope_ref AND g.epoch=s.epoch)
+        ORDER BY owner,scope_ref,epoch LIMIT ?4",
+        after,
+        limit,
+    )
+}
+
+/// Run a keyset page query whose parameters are the cursor's owner, scope
+/// reference and epoch text, then the page size.
+fn scope_batch(
+    conn: &Connection,
+    sql: &str,
+    after: Option<&ScopeKey>,
+    limit: usize,
+) -> rusqlite::Result<Vec<ScopeKey>> {
+    let mut stmt = conn.prepare(sql)?;
     let epoch = after.map(|key| key.epoch.to_string()).unwrap_or_default();
     let rows = stmt
         .query_map(

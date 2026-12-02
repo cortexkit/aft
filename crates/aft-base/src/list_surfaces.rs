@@ -664,9 +664,9 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "db/access_grants.rs",
-        enclosing_item: "saved_scope_batch",
+        enclosing_item: "saved_scope_batch, unended_scope_batch",
         location_or_primitive: "SQL LIMIT, PER_TICK (4)",
-        reason: "Keyset pagination bounds background lifecycle probes, not permissions.list; every live grant remains listed and later maintenance ticks continue after the saved cursor.",
+        reason: "Keyset pagination bounds background lifecycle probes, not permissions.list; every live grant and registered scope remains stored and later maintenance ticks continue after the saved cursor.",
     },
     ExclusionEntry {
         file: "db/codemode_owners.rs",

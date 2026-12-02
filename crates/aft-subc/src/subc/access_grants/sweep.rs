@@ -1,7 +1,9 @@
-//! Reconcile saved grants with daemon lifecycle state, away from tool calls.
+//! Reconcile saved grants and registered scopes with daemon lifecycle state,
+//! away from tool calls.
+use super::super::scope_watch::Key;
 use super::super::{readiness, scope_describe, DispatchPathMetrics, Executor};
 use crate::db::{access_grants as store, TrackedConnection};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_protocol::{scope::ScopeStamp, session::ModuleControlResponseToModule};
@@ -76,6 +78,8 @@ where
     .await
 }
 
+/// One page of the saved-grant paging, as its own pass.
+#[cfg(test)]
 async fn tick_unwatched<F, Fut, C>(
     db: Db,
     cursor: &mut Option<store::ScopeKey>,
@@ -89,17 +93,88 @@ where
         Output = Result<ModuleControlResponseToModule, readiness::ControlError>,
     >,
 {
-    let mut stats = Stats {
-        ticks: 1,
-        ..Stats::default()
+    let mut stats = tick_page(
+        db,
+        Paging::Grants,
+        cursor,
+        PER_TICK,
+        &mut None,
+        describe,
+        covered,
+    )
+    .await;
+    stats.ticks = 1;
+    stats
+}
+
+/// Which rows a page of the sweep reads.
+#[derive(Clone, Copy)]
+enum Paging {
+    /// Scopes holding saved grants.
+    Grants,
+    /// Registered scopes that are not ended and hold no saved grant. Nothing
+    /// else learns that such a scope ended, so without this paging its rows
+    /// would stay in aft.db forever.
+    Unended,
+}
+
+/// Whether to act on a describe answer, judged by the daemon incarnation it
+/// carries. `seen` is the incarnation of the previous answer. An answer from
+/// another incarnation than the previous one means the daemon restarted in
+/// between, so an answer from the old daemon may still be in flight or the
+/// new daemon may not have its owners' scope sets yet: it is not acted on,
+/// and the scope is described again on a later pass.
+fn same_incarnation(seen: &mut Option<String>, reply: &ModuleControlResponseToModule) -> bool {
+    let ModuleControlResponseToModule::ScopeDescribe {
+        daemon_incarnation, ..
+    } = reply
+    else {
+        return false;
     };
+    match seen {
+        Some(previous) if previous == daemon_incarnation => true,
+        Some(previous) => {
+            *previous = daemon_incarnation.clone();
+            false
+        }
+        None => {
+            *seen = Some(daemon_incarnation.clone());
+            true
+        }
+    }
+}
+
+/// Describe up to `limit` scopes from one page and end those the daemon
+/// confirms ended. `skip` names scopes another mechanism owns: they are
+/// neither described nor ended, and it is checked again after the describe.
+async fn tick_page<F, Fut, C>(
+    db: Db,
+    paging: Paging,
+    cursor: &mut Option<store::ScopeKey>,
+    limit: usize,
+    incarnation: &mut Option<String>,
+    describe: F,
+    skip: C,
+) -> Stats
+where
+    F: Fn(ScopeStamp) -> Fut,
+    C: Fn(&ScopeStamp) -> bool,
+    Fut: std::future::Future<
+        Output = Result<ModuleControlResponseToModule, readiness::ControlError>,
+    >,
+{
+    let mut stats = Stats::default();
     let after = cursor.clone();
     let read_db = db.clone();
     let batch = tokio::task::spawn_blocking(move || {
         let conn = read_db
             .lock()
             .map_err(|_| "grant database lock poisoned".to_string())?;
-        store::saved_scope_batch(&conn, after.as_ref(), PER_TICK).map_err(|error| error.to_string())
+        match paging {
+            Paging::Grants => store::saved_scope_batch(&conn, after.as_ref(), limit),
+            Paging::Unended => store::unended_scope_batch(&conn, after.as_ref(), limit),
+        }
+        .map_err(|error| error.to_string())
     })
     .await;
     let keys = match batch {
@@ -121,7 +196,7 @@ where
             }
         };
         let reference = (key.owner.clone(), key.scope_ref.clone());
-        if covered(&request) {
+        if skip(&request) {
             continue;
         }
         if !replies.contains_key(&reference) {
@@ -132,9 +207,13 @@ where
             )
             .await
             .unwrap_or(Err(readiness::ControlError::Timeout));
-            let ends = reply
+            let current = reply
                 .as_ref()
-                .is_ok_and(scope_describe::describe_answer_ends_scope);
+                .is_ok_and(|reply| same_incarnation(incarnation, reply));
+            let ends = current
+                && reply
+                    .as_ref()
+                    .is_ok_and(scope_describe::describe_answer_ends_scope);
             match &reply {
                 Ok(_) if ends => stats.ended += 1,
                 Ok(ModuleControlResponseToModule::ScopeDescribe {
@@ -150,7 +229,7 @@ where
         // A watch may have taken over while the describe was in flight. Its
         // cleanup must settle earlier admissions on the CallLedger lane;
         // the saved-grant transaction does not run on that lane.
-        if replies[&reference] && !covered(&request) {
+        if replies[&reference] && !skip(&request) {
             let db = db.clone();
             match tokio::task::spawn_blocking(move || {
                 let conn = db
@@ -168,19 +247,62 @@ where
     stats
 }
 
+/// Scopes the never-ended paging leaves alone, by scope reference: those
+/// under a live route, and those in the lifecycle census (live shells, parked
+/// runs, pending consent, saved grants and held calls), which have their own
+/// scope watch and cleanup. `census` is `None` until the scope worker has
+/// read the census once; until then the paging does not run, so it cannot
+/// end a scope whose watch would have settled its calls.
+#[derive(Clone)]
+pub(in crate::subc) struct Protected {
+    pub(in crate::subc) census: Arc<Mutex<Option<Arc<HashSet<Key>>>>>,
+    /// The scope keys of the connection's live routes.
+    pub(in crate::subc) routed: Arc<dyn Fn() -> Arc<HashSet<Key>> + Send + Sync>,
+}
+
+impl Protected {
+    fn ready(&self) -> bool {
+        self.census
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    fn covers_reference(&self, stamp: &ScopeStamp) -> bool {
+        let (owner, scope_ref, _) = scope_describe::stamp_key(stamp);
+        let same = |key: &Key| key.0 == owner && key.1 == scope_ref;
+        let census = self
+            .census
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        // Fail closed: an unread census protects everything.
+        let Some(census) = census else {
+            return true;
+        };
+        census.iter().any(same) || (self.routed)().iter().any(same)
+    }
+}
+
 /// Owned by the connection's scope worker: cancellation stops the sweep too.
 pub(in crate::subc) async fn run(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
-    mut covered: tokio::sync::watch::Receiver<super::super::scope_watch::Coverage>,
+    covered: tokio::sync::watch::Receiver<super::super::scope_watch::Coverage>,
+    protected: Protected,
 ) {
-    let mut cursors = HashMap::new();
+    let mut cursors: HashMap<String, (Option<store::ScopeKey>, Option<store::ScopeKey>)> =
+        HashMap::new();
+    let mut incarnation = None;
     let mut database = 0usize;
     loop {
-        while covered.borrow_and_update().all {
-            if covered.changed().await.is_err() {
-                return;
-            }
+        // Saved grants of watched scopes are the watch's to clean up; the
+        // never-ended paging runs whether or not every watch is healthy.
+        let grants_covered = covered.borrow().all;
+        let unended = protected.ready();
+        if grants_covered && !unended {
+            tokio::time::sleep(INTERVAL).await;
+            continue;
         }
         let executor = executor.clone();
         let dbs = tokio::task::spawn_blocking(move || {
@@ -203,21 +325,53 @@ pub(in crate::subc) async fn run(
             Ok(dbs) if !dbs.is_empty() => {
                 let (path, db) = &dbs[database % dbs.len()];
                 database = database.wrapping_add(1);
-                let stats = tick_unwatched(
-                    db.clone(),
-                    cursors.entry(path.clone()).or_default(),
-                    |stamp| {
-                        let control = control.clone();
-                        async move { control.describe(&stamp).await }
-                    },
-                    |stamp| {
-                        // A snapshot may arrive while the database batch is
-                        // being read. Check coverage at the actual RPC boundary.
-                        let latest = covered.borrow();
-                        latest.covers_reference(stamp)
-                    },
-                )
-                .await;
+                let (grant_cursor, unended_cursor) = cursors.entry(path.clone()).or_default();
+                let describe = |stamp: ScopeStamp| {
+                    let control = control.clone();
+                    async move { control.describe(&stamp).await }
+                };
+                let mut stats = Stats {
+                    ticks: 1,
+                    ..Stats::default()
+                };
+                if !grants_covered {
+                    stats.add(
+                        tick_page(
+                            db.clone(),
+                            Paging::Grants,
+                            grant_cursor,
+                            PER_TICK,
+                            &mut incarnation,
+                            describe,
+                            |stamp| {
+                                // A snapshot may arrive while the database batch is
+                                // being read. Check coverage at the actual RPC boundary.
+                                let latest = covered.borrow();
+                                latest.covers_reference(stamp)
+                            },
+                        )
+                        .await,
+                    );
+                }
+                // Both pagings share one describe budget per pass.
+                let remaining = PER_TICK.saturating_sub(stats.described as usize);
+                if unended && remaining > 0 {
+                    stats.add(
+                        tick_page(
+                            db.clone(),
+                            Paging::Unended,
+                            unended_cursor,
+                            remaining,
+                            &mut incarnation,
+                            describe,
+                            |stamp| {
+                                covered.borrow().covers_reference(stamp)
+                                    || protected.covers_reference(stamp)
+                            },
+                        )
+                        .await,
+                    );
+                }
                 report(&control.metrics, stats);
             }
             Err(_) => report(
