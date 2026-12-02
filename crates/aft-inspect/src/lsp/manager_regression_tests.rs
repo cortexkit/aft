@@ -1088,6 +1088,114 @@ fn diagnostic_authority_delayed_older_push_does_not_replace_current_report() {
     assert!(manager.report_content_hash(&key, &file).is_some());
 }
 
+fn versionless_push_fixture() -> (tempfile::TempDir, LspManager, ServerKey, PathBuf) {
+    let (tmp, mut manager, key) = progress_overflow_client(ServerKind::TypeScript(None));
+    let file = key.root.join("main.ts");
+    let text = "const n = 2;\n";
+    std::fs::write(&file, text).unwrap();
+    let snapshot = DiskSnapshot::for_content(&file, text, Instant::now()).with_sync_order(Some(10));
+    manager
+        .documents
+        .entry(key.clone())
+        .or_default()
+        .sync_at_version(file.clone(), 2, &snapshot);
+    assert!(!manager.clients[&key].uses_document_pull(Some(&file)));
+    (tmp, manager, key, file)
+}
+
+fn ordered_versionless_publish(
+    manager: &LspManager,
+    key: &ServerKey,
+    file: &Path,
+    order: u64,
+    diagnostics: serde_json::Value,
+) {
+    send_progress_fixture_event(
+        manager,
+        key,
+        order,
+        LspEvent::Notification {
+            server_kind: key.kind.clone(),
+            root: key.root.clone(),
+            method: "textDocument/publishDiagnostics".into(),
+            params: Some(json!({"uri": uri_for_path(file).unwrap(), "diagnostics": diagnostics})),
+        },
+    );
+}
+
+#[test]
+fn versionless_push_waits_for_the_newest_publication_in_the_settle_window() {
+    let (_tmp, mut manager, key, file) = versionless_push_fixture();
+    let pre = manager.snapshot_pre_edit_state(&file);
+    let expected = [(key.clone(), 2)];
+    ordered_versionless_publish(&manager, &key, &file, 11, new_closed_diagnostics());
+
+    let immediate = manager.wait_for_post_edit_diagnostics(
+        &file,
+        &Config::default(),
+        &expected,
+        &pre,
+        Duration::ZERO,
+    );
+    assert!(
+        !immediate.complete(),
+        "old publication answered before it settled: {immediate:?}"
+    );
+    ordered_versionless_publish(&manager, &key, &file, 12, json!([]));
+    let started = Instant::now();
+    let settled = manager.wait_for_post_edit_diagnostics(
+        &file,
+        &Config::default(),
+        &expected,
+        &pre,
+        Duration::from_secs(2),
+    );
+    let elapsed = started.elapsed();
+    eprintln!("TypeScript versionless post-edit wait: {elapsed:?}");
+
+    assert!(
+        settled.complete() && settled.diagnostics.is_empty(),
+        "{settled:?}"
+    );
+    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+}
+
+#[test]
+fn versionless_push_stays_provisional_after_a_versioned_report_for_this_document() {
+    let (_tmp, mut manager, key, file) = versionless_push_fixture();
+    queue_scoped_publish(&manager, &key, &file, Some(2), json!([]));
+    manager.drain_events();
+    assert!(manager.report_content_hash(&key, &file).is_some());
+
+    ordered_versionless_publish(&manager, &key, &file, 11, new_closed_diagnostics());
+    manager.drain_events();
+    let report = manager
+        .diagnostics
+        .report_for_server_file(&key, &file)
+        .unwrap();
+    assert!(
+        report.provisional && report.content_hash.is_none(),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn versionless_push_stays_incomplete_when_the_budget_expires_mid_window() {
+    let (_tmp, mut manager, key, file) = versionless_push_fixture();
+    let pre = manager.snapshot_pre_edit_state(&file);
+    ordered_versionless_publish(&manager, &key, &file, 11, json!([]));
+    let outcome = manager.wait_for_post_edit_diagnostics(
+        &file,
+        &Config::default(),
+        &[(key.clone(), 2)],
+        &pre,
+        Duration::from_millis(40),
+    );
+    assert_eq!(outcome.pending_servers, [key], "{outcome:?}");
+    assert!(outcome.accepted_snapshots.is_empty(), "{outcome:?}");
+}
+
 #[test]
 fn diagnostic_authority_quiet_post_edit_wait_keeps_syncing_text() {
     let tmp = tempfile::tempdir().unwrap();
