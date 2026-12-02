@@ -16,6 +16,8 @@ pub(crate) struct CertifyHook {
     pub(crate) elapsed: Duration,
     /// Make the capture fail, as if the inputs could not be fingerprinted.
     pub(crate) fail: bool,
+    /// Make the capture panic.
+    pub(crate) panic: bool,
 }
 
 impl CertifyHook {
@@ -28,6 +30,7 @@ impl CertifyHook {
         if let Some(release) = &self.release {
             let _ = release.recv();
         }
+        assert!(!self.panic, "the certification capture panicked");
         deadline
             .checked_sub(self.elapsed)
             .unwrap_or_else(Instant::now)

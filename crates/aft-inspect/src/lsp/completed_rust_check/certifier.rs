@@ -315,19 +315,41 @@ enum Job {
     Certify(Box<Ticket>, Option<Fingerprint>),
 }
 
-/// Marks the worker stopped if a capture panics, so later jobs start a new one.
-struct RunningGuard(Arc<Shared>);
+/// If a capture panics, record the ticket it was certifying as refused at
+/// once, so the check does not wait for the ticket to expire, and start a
+/// new worker for the jobs still queued.
+struct RunningGuard {
+    shared: Arc<Shared>,
+    in_flight: Option<(u64, Option<Notify>)>,
+}
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.state.lock().running = false;
+        if !std::thread::panicking() {
+            return;
+        }
+        let queued = {
+            let mut state = self.shared.state.lock();
+            state.running = false;
+            if let Some((generation, _)) = &self.in_flight {
+                state.result = Some((*generation, None));
+            }
+            state.seed_job.is_some() || state.ticket.is_some()
+        };
+        if let Some((_, Some(notify))) = &self.in_flight {
+            notify();
+        }
+        if queued {
+            ensure_running(&self.shared);
         }
     }
 }
 
 fn run(shared: Arc<Shared>) {
-    let _guard = RunningGuard(Arc::clone(&shared));
+    let mut guard = RunningGuard {
+        shared: Arc::clone(&shared),
+        in_flight: None,
+    };
     loop {
         let job = {
             let mut state = shared.state.lock();
@@ -383,6 +405,7 @@ fn run(shared: Arc<Shared>) {
                 shared.state.lock().seed = Some((job.generation, fingerprint));
             }
             Job::Certify(ticket, pending) => {
+                guard.in_flight = Some((ticket.generation, ticket.notify.clone()));
                 let outcome = match pending {
                     Some(pending) => ticket.certify(pending),
                     None => {
@@ -394,6 +417,7 @@ fn run(shared: Arc<Shared>) {
                         None
                     }
                 };
+                guard.in_flight = None;
                 shared.state.lock().result = Some((ticket.generation, outcome));
                 if let Some(notify) = &ticket.notify {
                     notify();

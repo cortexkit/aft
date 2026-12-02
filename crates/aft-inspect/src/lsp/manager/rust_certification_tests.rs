@@ -566,3 +566,36 @@ fn superseded_queued_certification_never_runs_its_capture() {
     );
     assert!(!fixture.record_saved());
 }
+
+#[test]
+fn panicking_certification_capture_is_refused_at_once() {
+    let mut fixture = Fixture::new(&[]);
+    fixture.begin();
+    fixture.publish_compiler_error(None);
+    fixture.end();
+    fixture.install(CertifyHook {
+        panic: true,
+        ..CertifyHook::default()
+    });
+    fixture.settle();
+    fixture.owner.lock().drain_events();
+    // Well inside the capture budget and its grace period: only a refusal
+    // recorded when the capture panicked ends the wait this early.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let mut manager = fixture.owner.lock();
+            manager.drain_events();
+            if manager.rust_check_state(&fixture.key) == RustCheckState::Current {
+                assert!(!fixture.certified_rows_applied(&manager));
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a panicked capture left the check waiting for certification"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!fixture.record_saved());
+}
