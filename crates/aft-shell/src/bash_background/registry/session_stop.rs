@@ -8,6 +8,7 @@ pub enum SessionStopKind {
     RemoteBuild,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionStopOutcome {
     Stopped,
     AlreadyFinished,
@@ -104,6 +105,9 @@ impl SessionStopTask {
             .kill(&self.task.task_id, &self.task.session_id);
         match killed {
             Ok(snapshot) => {
+                if let Some(proof) = snapshot.stop_evidence {
+                    return proof;
+                }
                 #[cfg(unix)]
                 if self.display.kind == SessionStopKind::RemoteBuild
                     && self.task.lock_state().is_ok_and(|state| {
@@ -138,6 +142,24 @@ impl SessionStopTask {
             }
         }
     }
+}
+
+/// The remote cancellation outcome `bash.kill_scope` reports for a stopped
+/// task, or `None` for a local one.
+pub(super) fn scope_remote_cancel(task: &BgTask) -> Option<ScopeRemoteCancel> {
+    task.lock_state().ok().and_then(|state| {
+        state
+            .metadata
+            .remote
+            .as_ref()
+            .map(|remote| ScopeRemoteCancel {
+                job_id: remote.job_id.map(|id| id.to_string()),
+                cancel: remote
+                    .owner_pause_cancel
+                    .clone()
+                    .unwrap_or_else(|| "failed: cancellation outcome unavailable".into()),
+            })
+    })
 }
 
 fn owns(metadata: &PersistedTask, owner: &TaskIdentity, raw_harness: &str) -> bool {

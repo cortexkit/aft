@@ -87,6 +87,7 @@ mod git_blob;
 mod recovered_output;
 mod saved_delivery;
 mod session_stop;
+use session_stop::scope_remote_cancel;
 pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, SessionStopTask};
 mod terminal_preview;
 use saved_delivery::list_delivery_gaps;
@@ -728,6 +729,9 @@ pub struct BgTaskSnapshot {
     /// Result of probing cancellation of a finished task whose outcome is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_cancel: Option<String>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub stop_evidence: Option<SessionStopOutcome>,
     /// The task's own kill deadline, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hard_kill: Option<HardKillDeadline>,
@@ -15539,24 +15543,6 @@ fn task_scope_cleanup_slots() -> &'static Mutex<HashMap<PathBuf, TaskScopeCleanu
     SLOTS.get_or_init(Default::default)
 }
 
-/// The remote cancellation outcome `bash.kill_scope` reports for a stopped
-/// task, or `None` for a local one.
-fn scope_remote_cancel(task: &BgTask) -> Option<ScopeRemoteCancel> {
-    task.lock_state().ok().and_then(|state| {
-        state
-            .metadata
-            .remote
-            .as_ref()
-            .map(|remote| ScopeRemoteCancel {
-                job_id: remote.job_id.map(|id| id.to_string()),
-                cancel: remote
-                    .owner_pause_cancel
-                    .clone()
-                    .unwrap_or_else(|| "failed: cancellation outcome unavailable".into()),
-            })
-    })
-}
-
 /// Where a registry sends a task's completion and cancelled-call notices.
 enum NoticeTarget {
     /// This registry's own queue and index.
@@ -16061,6 +16047,7 @@ fn terminal_metadata_snapshot(metadata: PersistedTask) -> BgTaskSnapshot {
         kill_reached: 0,
         kill_state_warning: None,
         remote_cancel: None,
+        stop_evidence: None,
         hard_kill,
         elapsed_ms: None,
         remote_job_id,
@@ -16245,6 +16232,7 @@ impl BgTask {
             kill_reached: 0,
             kill_state_warning: None,
             remote_cancel: None,
+            stop_evidence: None,
             hard_kill: if metadata.remote.is_none() {
                 HardKillDeadline::reported(metadata, self.hard_kill_renewable)
             } else {
