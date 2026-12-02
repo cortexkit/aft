@@ -1388,6 +1388,27 @@ fn lsp_inbox_overflow_requeues_diagnostic_pulls_for_open_files() {
 }
 
 #[test]
+fn diagnostic_authority_overflow_resyncs_unchanged_push_file_on_demand() {
+    let (_tmp, mut manager, key) = progress_overflow_client(ServerKind::Biome);
+    let file = key.root.join("main.ts");
+    std::fs::write(&file, "export const n = 1;\n").unwrap();
+    let keys = std::slice::from_ref(&key);
+    assert!(!manager.clients[&key].uses_document_pull(Some(&file)));
+    manager.open_document_for_servers(&file, keys).unwrap();
+    let version = manager.documents[&key].version(&file).unwrap();
+
+    let dropped = fill_progress_queue(&manager, &key, 100);
+    publish_for_progress(&manager, &key, dropped, &file);
+    manager.drain_events();
+    assert_eq!(manager.documents[&key].version(&file), Some(version));
+
+    manager.resync_drifted_document(&file, keys).unwrap();
+    assert_eq!(manager.documents[&key].version(&file), Some(version + 1));
+    manager.resync_drifted_document(&file, keys).unwrap();
+    assert_eq!(manager.documents[&key].version(&file), Some(version + 1));
+}
+
+#[test]
 fn flycheck_overflow_leaves_no_running_or_completed_check_and_rearms() {
     let tmp = tempfile::tempdir().unwrap();
     let key = ServerKey {
