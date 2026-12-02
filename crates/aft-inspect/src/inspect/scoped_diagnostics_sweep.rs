@@ -183,6 +183,7 @@ pub(crate) fn sweep_scoped_files(
     project_root: &Path,
     candidates: &[PathBuf],
     producers: &[ServerKey],
+    covered_by_saved_check: impl Fn(&ServerKey, &Path) -> bool,
     deadline: Instant,
 ) -> ScopedSweep {
     let manager = ctx.lsp_manager();
@@ -203,6 +204,7 @@ pub(crate) fn sweep_scoped_files(
             .into_iter()
             .filter(|key| {
                 producers.contains(key)
+                    && !covered_by_saved_check(key, file)
                     && (!matches!(key.kind, ServerKind::TypeScript(_))
                         || !tsconfig_membership.should_skip_diagnostics(file))
             })
