@@ -118,8 +118,10 @@ fn keyed_read(corr: u64, call_key: &str) -> DecodedFrame {
             42,
             1,
             corr,
-            serde_json::to_vec(&json!({"name":"read", "arguments":{"filePath":"README.md"}, "call_key":call_key}))
-                .unwrap(),
+            serde_json::to_vec(
+                &json!({"name":"read", "arguments":{"filePath":"README.md"}, "call_key":call_key}),
+            )
+            .unwrap(),
         )
         .unwrap(),
         phase_trace: PhaseTrace::new(Instant::now()),
@@ -205,7 +207,10 @@ fn recorded(text: &str) -> RecordedFrame {
 #[tokio::test]
 async fn connection_close_settles_admitted_undispatched_calls_not_started() {
     let mut call = admitted_call("close-undispatched").await;
-    assert_eq!(row(&call.ctx, &call.key).unwrap().state, State::DispatchStarted);
+    assert_eq!(
+        row(&call.ctx, &call.key).unwrap().state,
+        State::DispatchStarted
+    );
     call.edge.close();
     let settled = wait_for_settled(&call.ctx, &call.key).await;
     assert_eq!(settled.outcome.as_deref(), Some("not_started"));
@@ -249,7 +254,9 @@ async fn detached_terminal_whose_projection_fails_still_settles_its_row() {
     let metrics = Arc::new(DispatchPathMetrics::new());
     let (actual, mut socket) = tokio::sync::mpsc::channel(8);
     let (writer, proxy) = edge.proxy(actual, executor.clone(), metrics.clone());
-    send_reliable_writer_frame(&writer, &metrics, outgoing, "test").await.unwrap();
+    send_reliable_writer_frame(&writer, &metrics, outgoing, "test")
+        .await
+        .unwrap();
     let settled = wait_for_settled(&ctx, &key).await;
     let frame = settled.frame.unwrap();
     let recorded: Value = serde_json::from_slice(&frame.body).unwrap();
@@ -290,7 +297,9 @@ async fn detached_terminal_does_not_hold_other_routes_behind_a_running_read() {
         "request detached",
     )
     .unwrap();
-    send_reliable_writer_frame(&writer, &metrics, detached, "test").await.unwrap();
+    send_reliable_writer_frame(&writer, &metrics, detached, "test")
+        .await
+        .unwrap();
     send_reliable_writer_frame(&writer, &metrics, response(50, 1, 9, json!({})), "test")
         .await
         .unwrap();
@@ -317,10 +326,10 @@ async fn route_goodbye_waits_for_its_keyed_terminal_settlement() {
     let key = fixture_key("reclaimed");
     admit_running(&ctx, &key);
     let (edge, _) = LedgerEdge::new();
-    edge.calls
-        .lock()
-        .unwrap()
-        .insert((route_key(42, 3), 7), ledger_call(&root, &key, false, false));
+    edge.calls.lock().unwrap().insert(
+        (route_key(42, 3), 7),
+        ledger_call(&root, &key, false, false),
+    );
     // Hold the CallLedger lane so the terminal's settlement stays pending.
     let (release, held) = hold_lane(&executor, &root, Lane::CallLedger).await;
     let metrics = Arc::new(DispatchPathMetrics::new());
@@ -336,9 +345,13 @@ async fn route_goodbye_waits_for_its_keyed_terminal_settlement() {
         "root reclaimed",
     )
     .unwrap();
-    send_reliable_writer_frame(&writer, &metrics, terminal, "test").await.unwrap();
+    send_reliable_writer_frame(&writer, &metrics, terminal, "test")
+        .await
+        .unwrap();
     let goodbye = build_goodbye_frame(PROTOCOL_VERSION, 42, 3, 0).unwrap();
-    send_reliable_writer_frame(&writer, &metrics, goodbye, "test").await.unwrap();
+    send_reliable_writer_frame(&writer, &metrics, goodbye, "test")
+        .await
+        .unwrap();
     send_reliable_writer_frame(&writer, &metrics, response(42, 3, 8, json!({})), "test")
         .await
         .unwrap();
@@ -379,7 +392,12 @@ async fn route_goodbye_waits_for_its_keyed_terminal_settlement() {
 #[tokio::test]
 async fn attached_repeat_whose_row_is_gone_or_reused_answers_not_retained() {
     for reuse in [false, true] {
-        let mut call = admitted_call(if reuse { "attach-reused" } else { "attach-gone" }).await;
+        let mut call = admitted_call(if reuse {
+            "attach-reused"
+        } else {
+            "attach-gone"
+        })
+        .await;
         call.attach(8);
         // Let the repeat read its running row once before the row changes.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -398,7 +416,10 @@ async fn attached_repeat_whose_row_is_gone_or_reused_answers_not_retained() {
         assert_eq!((reply.header.corr, reply.header.ty), (8, FrameType::Error));
         let body: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(body["code"], "result_not_retained", "reuse={reuse}: {body}");
-        assert_eq!(body["detail"]["outcome"], "unknown", "reuse={reuse}: {body}");
+        assert_eq!(
+            body["detail"]["outcome"], "unknown",
+            "reuse={reuse}: {body}"
+        );
         assert!(call.replies.try_recv().is_err(), "one terminal per request");
     }
 }
@@ -415,7 +436,10 @@ async fn attached_repeat_wakes_on_settlement_instead_of_polling() {
     });
     let reply = next_frame(&mut call.replies).await;
     let waited = settled_at.elapsed();
-    assert_eq!((reply.header.corr, reply.header.ty), (8, FrameType::Response));
+    assert_eq!(
+        (reply.header.corr, reply.header.ty),
+        (8, FrameType::Response)
+    );
     assert!(String::from_utf8_lossy(&reply.body).contains("ORIGINAL"));
     assert!(
         waited < Duration::from_millis(150),
@@ -430,12 +454,80 @@ async fn attached_repeats_per_key_are_capped_with_a_retryable_refusal() {
         call.attach(corr);
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(call.replies.try_recv().is_err(), "16 repeats may wait together");
+    assert!(
+        call.replies.try_recv().is_err(),
+        "16 repeats may wait together"
+    );
     call.attach(100);
     let reply = next_frame(&mut call.replies).await;
-    assert_eq!((reply.header.corr, reply.header.ty), (100, FrameType::Error));
+    assert_eq!(
+        (reply.header.corr, reply.header.ty),
+        (100, FrameType::Error)
+    );
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
     assert_eq!(body["code"], "database_unavailable", "{body}");
     assert_eq!(body["detail"]["retryable"], true, "{body}");
     assert!(call.replies.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn proxy_parses_each_body_at_most_once_and_never_a_flagged_hold() {
+    let (dir, root) = test_support::test_root("proxy-parses");
+    let ctx = ledger_ctx(&dir);
+    let executor = Arc::new(crate::context::Executor::new());
+    executor.register_actor(root.clone(), ctx.clone());
+    let held_key = fixture_key("held");
+    let done_key = fixture_key("done");
+    admit_running(&ctx, &done_key);
+    let (edge, _) = LedgerEdge::new();
+    {
+        let mut calls = edge.calls.lock().unwrap();
+        calls.insert(
+            (route_key(42, 3), 7),
+            ledger_call(&root, &held_key, false, false),
+        );
+        calls.insert(
+            (route_key(42, 3), 11),
+            ledger_call(&root, &done_key, false, false),
+        );
+    }
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+    let (writer, proxy) = edge.proxy(actual, executor.clone(), metrics.clone());
+    PROXY_BODY_PARSES.with(|parses| parses.set(0));
+    let hold = consent::held_frame(PROTOCOL_VERSION, route_key(42, 3), 7, control_flags()).unwrap();
+    send_reliable_writer_frame(&writer, &metrics, hold, "test")
+        .await
+        .unwrap();
+    let forwarded = next_frame(&mut socket).await;
+    assert!(forwarded.held_reply);
+    assert_eq!(PROXY_BODY_PARSES.with(|parses| parses.get()), 0);
+    assert!(
+        edge.calls.lock().unwrap()[&(route_key(42, 3), 7)].detached,
+        "a permission hold still detaches its call"
+    );
+    let plain = response(
+        50,
+        1,
+        9,
+        json!({"content":[{"type":"text","text":"plain"}]}),
+    );
+    send_reliable_writer_frame(&writer, &metrics, plain, "test")
+        .await
+        .unwrap();
+    next_frame(&mut socket).await;
+    assert_eq!(PROXY_BODY_PARSES.with(|parses| parses.get()), 0);
+    let terminal = response(
+        42,
+        3,
+        11,
+        json!({"content":[{"type":"text","text":"done"}]}),
+    );
+    send_reliable_writer_frame(&writer, &metrics, terminal, "test")
+        .await
+        .unwrap();
+    assert_eq!(next_frame(&mut socket).await.header.corr, 11);
+    assert_eq!(PROXY_BODY_PARSES.with(|parses| parses.get()), 1);
+    drop(writer);
+    proxy.await.unwrap();
 }

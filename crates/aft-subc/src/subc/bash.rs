@@ -59,7 +59,7 @@ pub(super) struct BashDeferredCompletion {
     root: ProjectRootId,
     request_id: String,
     result: Option<ToolCallResult>,
-    held_frame: Option<Frame>,
+    held_frame: Option<WriterFrame>,
     fatal: bool,
     /// True for the completion that removes the held request and decrements its
     /// root and route wait counts. A panic observed after a deadline reply sets
@@ -1015,13 +1015,14 @@ async fn running_hold_frame(
     route: RouteChannel,
     corr: u64,
     include_structured: bool,
-) -> Result<Option<Frame>, SubcError> {
+) -> Result<Option<WriterFrame>, SubcError> {
+    use cortexkit_role_tool_provider::result::held_reasons::RUNNING;
     let frame = wire::build_held_frame(
         target.ver,
         route,
         corr,
         target.flags,
-        cortexkit_role_tool_provider::result::held_reasons::RUNNING,
+        RUNNING,
         Some(json!({"task_id": target.task_id})),
     )?;
     let registry = target.registry.clone();
@@ -1032,7 +1033,7 @@ async fn running_hold_frame(
     })
     .await;
     match persisted {
-        Ok(Ok(publish)) => Ok(publish.then_some(frame)),
+        Ok(Ok(publish)) => Ok(publish.then(|| WriterFrame::held(frame, RUNNING, false))),
         error => {
             let registry = target.registry.clone();
             let task = target.task_id.clone();
@@ -1117,7 +1118,6 @@ pub(super) async fn answer_held_bash_calls_from_module_loop(
                     !matches!(identity.trust, BindTrust::Untrusted),
                 )
                 .await?
-                .map(WriterFrame::plain)
             }
             (drain::BashLoopAnswer::Drain, Some(_)) if target.server_completion => {
                 Some(build_detached_frame(&target, route.channel, route.epoch, corr)?.into())
@@ -1296,6 +1296,7 @@ pub(super) async fn answer_yielded_bash_call(
                     unknown.body,
                 )
                 .map_err(SubcError::FrameBuild)?
+                .into()
             }
         };
         // Keep the task foreground to avoid a session notice that would

@@ -1982,6 +1982,59 @@ fn copy_call_json(value: &Value, kind: usize) -> Value {
     value.clone()
 }
 
+#[cfg(test)]
+thread_local! {
+    // Counts the ledger proxy's JSON parses of outgoing frame bodies.
+    static PROXY_BODY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An outgoing body as the ledger proxy reads it, parsed on first use and at
+/// most once per frame (`Null` when it is not JSON).
+fn proxy_body<'a>(parsed: &'a mut Option<Value>, body: &[u8]) -> &'a Value {
+    parsed.get_or_insert_with(|| {
+        #[cfg(test)]
+        PROXY_BODY_PARSES.with(|parses| parses.set(parses.get() + 1));
+        serde_json::from_slice(body).unwrap_or(Value::Null)
+    })
+}
+
+/// The hold in `outgoing` when it is a held reply. The code that builds a
+/// held reply marks it; an unmarked body is still checked, but parsed only
+/// when the `"held"` key appears in its bytes.
+fn held_mark(
+    outgoing: &super::WriterFrame,
+    parsed: &mut Option<Value>,
+) -> Option<super::wire::HeldMark> {
+    if outgoing.header.ty != subc_protocol::FrameType::Response {
+        return None;
+    }
+    if let Some(mark) = &outgoing.held_mark {
+        return Some(mark.clone());
+    }
+    if !outgoing.body.windows(6).any(|bytes| bytes == b"\"held\"") {
+        return None;
+    }
+    let body = proxy_body(parsed, &outgoing.body);
+    if body.get("held").is_none() || body.get("isError").is_some() {
+        return None;
+    }
+    let mark = super::wire::HeldMark {
+        reason: body["held"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        yielded: body["held"]["yielded"] == true,
+    };
+    log::warn!(
+        "held reply channel={} epoch={} corr={} reason={:?} reached the ledger proxy without the mark its producer sets",
+        outgoing.header.channel,
+        outgoing.header.epoch,
+        outgoing.header.corr,
+        mark.reason
+    );
+    Some(mark)
+}
+
 fn copy_terminal_body(body: &[u8]) -> Vec<u8> {
     #[cfg(test)]
     KEYED_COPY_BYTES.with(|work| {
@@ -3012,8 +3065,8 @@ impl LedgerEdge {
                                 "call ledger attachment is unavailable",
                             );
                             let error = error.with_detail(json!({"retryable":true}));
-                            let _ = send_provider_error(&writer, &metrics, &decoded.frame, error)
-                                .await;
+                            let _ =
+                                send_provider_error(&writer, &metrics, &decoded.frame, error).await;
                         }
                         return;
                     };
@@ -3994,69 +4047,41 @@ impl LedgerEdge {
         let task = tokio::spawn(async move {
             while let Some(mut outgoing) = receiver.recv().await {
                 let route = route_key(outgoing.header.channel, outgoing.header.epoch);
+                let corr = outgoing.header.corr;
                 let terminal = matches!(
                     outgoing.header.ty,
                     FrameType::Response | FrameType::Error | FrameType::StreamEnd
                 );
                 if terminal {
-                    edge.received
-                        .lock()
-                        .unwrap()
-                        .remove(&(route, outgoing.header.corr));
+                    edge.received.lock().unwrap().remove(&(route, corr));
                 }
-                let permission_hold = outgoing.header.ty == FrameType::Response
-                    && serde_json::from_slice::<Value>(&outgoing.body).is_ok_and(|body| {
-                        body.get("held").is_some() && body.get("isError").is_none()
-                    });
-                if terminal && !permission_hold && !outgoing.held_reply {
-                    metrics
-                        .step_order
-                        .terminal_reply(route, outgoing.header.corr);
+                // Each body is parsed at most once, and only when needed.
+                let mut parsed = None;
+                let hold = held_mark(&outgoing, &mut parsed);
+                if terminal && hold.is_none() && !outgoing.held_reply {
+                    metrics.step_order.terminal_reply(route, corr);
                 }
-                if permission_hold {
-                    outgoing.held_reply = true;
-                    if let Some(call) = edge
-                        .calls
-                        .lock()
-                        .unwrap()
-                        .get(&(route, outgoing.header.corr))
-                    {
-                        let body =
-                            serde_json::from_slice::<Value>(&outgoing.body).unwrap_or(Value::Null);
-                        super::rich_ui::display::reply(
-                            &call.key,
-                            true,
-                            false,
-                            body["held"]["reason"].as_str(),
-                        );
-                    }
-                    let running = serde_json::from_slice::<Value>(&outgoing.body)
-                        .is_ok_and(|body| body["held"]["reason"] == "running");
-                    {
+                let call = match &hold {
+                    Some(hold) => {
+                        outgoing.held_reply = true;
                         let mut calls = edge.calls.lock().unwrap();
-                        let yielded = serde_json::from_slice::<Value>(&outgoing.body)
-                            .is_ok_and(|body| body["held"]["yielded"] == true);
-                        if running && !yielded {
-                            calls.remove(&(route, outgoing.header.corr));
-                        } else if let Some(call) = calls.get_mut(&(route, outgoing.header.corr)) {
+                        if let Some(call) = calls.get(&(route, corr)) {
+                            super::rich_ui::display::reply(
+                                &call.key,
+                                true,
+                                false,
+                                Some(&hold.reason),
+                            );
+                        }
+                        if hold.reason == "running" && !hold.yielded {
+                            calls.remove(&(route, corr));
+                        } else if let Some(call) = calls.get_mut(&(route, corr)) {
                             call.detached = true;
                         }
+                        None
                     }
-                    let Some(outgoing) = order.admit(route, outgoing) else {
-                        continue;
-                    };
-                    if actual.send(outgoing).await.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                let call = if terminal {
-                    edge.calls
-                        .lock()
-                        .unwrap()
-                        .remove(&(route, outgoing.header.corr))
-                } else {
-                    None
+                    None if terminal => edge.calls.lock().unwrap().remove(&(route, corr)),
+                    None => None,
                 };
                 let Some(mut call) = call else {
                     // A route's Goodbye, and frames after it, may wait behind
@@ -4070,8 +4095,7 @@ impl LedgerEdge {
                     continue;
                 };
                 if outgoing.header.ty == FrameType::Error
-                    && serde_json::from_slice::<Value>(&outgoing.body)
-                        .is_ok_and(|body| body["code"] == "detached")
+                    && proxy_body(&mut parsed, &outgoing.body)["code"] == "detached"
                 {
                     // ERROR detached ends the waiting request, not the running
                     // command. A terminal task write will record its real result.
@@ -4094,8 +4118,7 @@ impl LedgerEdge {
                     });
                     continue;
                 }
-                let display_result =
-                    serde_json::from_slice::<Value>(&outgoing.body).unwrap_or(Value::Null);
+                let display_result = proxy_body(&mut parsed, &outgoing.body);
                 super::rich_ui::display::reply(
                     &call.key,
                     false,

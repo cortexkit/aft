@@ -81,11 +81,12 @@ pub(super) fn held_frame(
     route: RouteChannel,
     corr: u64,
     flags: Flags,
-) -> Result<Frame, SubcError> {
+) -> Result<WriterFrame, SubcError> {
     use cortexkit_role_tool_provider::result::held_reasons;
     // The permission hold has no tool output yet. Empty text keeps a valid
     // content part without giving the runner instructions to retry the call.
-    wire::build_held_frame(ver, route, corr, flags, held_reasons::CONSENT, None)
+    let frame = wire::build_held_frame(ver, route, corr, flags, held_reasons::CONSENT, None)?;
+    Ok(WriterFrame::held(frame, held_reasons::CONSENT, false))
 }
 
 async fn approved_command_started(call: &HeldCall, approval_key: &str) -> Result<(), String> {
@@ -1200,6 +1201,7 @@ pub(super) async fn persist_permission_hold(call: &HeldCall) -> Result<(), Strin
     };
     let body = held_frame(PROTOCOL_VERSION, call.route, call.corr, control_flags())
         .map_err(|error| error.to_string())?
+        .frame
         .body;
     let include_structured = !matches!(call.identity.trust, BindTrust::Untrusted);
     with_db(call, move |conn, _| {

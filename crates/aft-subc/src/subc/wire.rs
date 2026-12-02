@@ -133,12 +133,22 @@ enum WriterFrameBody {
     SharedPush(Arc<Vec<u8>>),
 }
 
+/// A held reply's reason and whether a yield produced it, recorded by the code
+/// that built the reply so the ledger proxy need not parse the body.
+#[derive(Clone, Debug)]
+pub(super) struct HeldMark {
+    pub(super) reason: String,
+    pub(super) yielded: bool,
+}
+
 pub(super) struct WriterFrame {
     /// The route-specific header. Shared Push bodies remain outside this frame.
     pub(super) frame: Frame,
     body_storage: WriterFrameBody,
     pub(super) tool_response_trace: Option<ToolResponseWriteTrace>,
     pub(super) held_reply: bool,
+    /// Set with `held_reply` by [`WriterFrame::held`].
+    pub(super) held_mark: Option<HeldMark>,
     /// Keep the recipient policy after retention consumes result_projection.
     response_policy: Option<ToolResponsePolicy>,
     result_projection: Option<(ToolResponsePolicy, usize, Option<ToolCallResult>)>,
@@ -172,6 +182,7 @@ impl WriterFrame {
             body_storage: WriterFrameBody::Owned,
             tool_response_trace: None,
             held_reply: false,
+            held_mark: None,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
@@ -181,6 +192,17 @@ impl WriterFrame {
         }
     }
 
+    /// A held reply built by [`build_held_frame`] with this `reason`.
+    pub(super) fn held(frame: Frame, reason: &str, yielded: bool) -> Self {
+        let mut outgoing = Self::plain(frame);
+        outgoing.held_reply = true;
+        outgoing.held_mark = Some(HeldMark {
+            reason: reason.to_owned(),
+            yielded,
+        });
+        outgoing
+    }
+
     pub(super) fn shared_push(frame: Frame, body: Arc<Vec<u8>>) -> Self {
         debug_assert_eq!(frame.header.len as usize, body.len());
         Self {
@@ -188,6 +210,7 @@ impl WriterFrame {
             body_storage: WriterFrameBody::SharedPush(body),
             tool_response_trace: None,
             held_reply: false,
+            held_mark: None,
             response_policy: None,
             result_projection: None,
             prepared_projection: None,
