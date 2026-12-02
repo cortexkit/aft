@@ -3,6 +3,17 @@
 use super::{Checkout, CheckoutStatus, CheckoutView, DataError, Live, PlaneStatus, SliceSource};
 use std::sync::Arc;
 
+impl CheckoutView {
+    /// The records the graph was last resolved against. Unlike current_state,
+    /// they do not include edits the graph still has to resolve.
+    #[doc(hidden)]
+    pub fn callgraph_state(&self) -> &aft_store::checkout::CheckoutState {
+        self.refreshed
+            .as_deref()
+            .map_or(&self.published.state, |refreshed| &refreshed.state)
+    }
+}
+
 impl Checkout {
     /// The checkout's data as queries see it now: the last publication with
     /// the changes made since laid over it. `None` until the first build

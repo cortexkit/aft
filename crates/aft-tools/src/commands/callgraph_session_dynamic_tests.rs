@@ -254,6 +254,64 @@ fn session_callgraph_failure_text_omits_denied_paths() {
     assert!(!names(&denied, "private.rs"), "{denied:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn session_callgraph_failed_refresh_hides_a_deleted_denied_member() {
+    use crate::callgraph_store::CallGraphStoreError;
+    use crate::data_layer::checkout::PlaneStatus;
+
+    let f = Fixture::new();
+    let (public, private) = read_deny_graph(&f.main);
+    let ctx = f.context();
+    settled(|| callers(&ctx, &public));
+    let checkout = ctx.data_checkout().expect("session checkout");
+    checkout.set_background_refresh(false);
+
+    let req = super::callgraph_side_copies_tests::request("callers", json!({}));
+    let failed = |reason: &str, names_no_member| {
+        super::data_callgraph::failed_build(
+            &req,
+            &ctx,
+            "callers",
+            CallGraphStoreError::Unavailable(format!("the call graph is unavailable: {reason}")),
+            names_no_member,
+            checkout.view(),
+        )
+    };
+
+    // An in-place edit keeps its file's identity; a pending view can still
+    // prove the graph's members readable and show the usual diagnostic.
+    let mut text = std::fs::read(&public).unwrap();
+    text.extend_from_slice(b"\n// An in-place edit.\n");
+    std::fs::write(&public, text).unwrap();
+    checkout.note_paths(&[public]);
+    assert!(matches!(
+        checkout.view().unwrap().status().callgraph,
+        PlaneStatus::Building { .. }
+    ));
+    let readable = failed("src/private.rs: no space left", false);
+    assert!(names(&readable, "private.rs"), "{readable:?}");
+    assert!(readable.data.get("complete").is_none(), "{readable:?}");
+
+    deny(&ctx, &private);
+    std::fs::remove_file(&private).unwrap();
+    checkout.note_paths(&[private]);
+    let view = checkout.view().expect("previous graph publication");
+    assert!(matches!(
+        view.status().callgraph,
+        PlaneStatus::Building { .. }
+    ));
+    assert!(view.callgraph_has_file("src/private.rs"));
+    assert!(view.current_state().get(b"src/private.rs").is_none());
+
+    let response = failed("src/private.rs: no space left", false);
+    assert_eq!(response.data["code"], "callgraph_unavailable");
+    assert!(!names(&response, "private.rs"), "{response:?}");
+    assert_eq!(response.data["complete"], false, "{response:?}");
+    let member_free = failed("the index is busy", true);
+    assert!(names(&member_free, "the index is busy"), "{member_free:?}");
+}
+
 /// A build that failed before any view was published has no members to
 /// check its reason against. The reason is shown only when the failure names
 /// no file of the checkout; any other failure gets the opaque diagnostic,

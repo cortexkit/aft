@@ -1,4 +1,4 @@
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -13,7 +13,7 @@ use super::DataGraph;
 use crate::callgraph_store::CallGraphRead;
 use crate::commands::callgraph_store_adapter::{response_with_admitted_view, serialized_response};
 use crate::context::AppContext;
-use crate::data_layer::checkout::CheckoutView;
+use crate::data_layer::checkout::{CheckoutView, PlaneStatus};
 use crate::data_layer::query::{AdmittedSlices, SliceReader, SliceSource};
 use crate::protocol::{RawRequest, Response};
 
@@ -36,12 +36,14 @@ struct ResultPolicy<'a> {
     ctx: &'a AppContext,
     root: PathBuf,
     view: CheckoutView,
+    ready: bool,
     counts: Arc<ReadCountCache>,
     admission: OnceCell<Arc<ViewAdmission>>,
     /// Registered live database names inside the checkout, relative to it.
     registered: OnceCell<HashSet<String>>,
     /// Live checks this request made, by the path the graph names.
     live: RefCell<HashMap<String, Decision>>,
+    unsettled_live_check: Cell<bool>,
     tally: OnceCell<Tally>,
 }
 
@@ -157,6 +159,9 @@ pub(super) fn live_decision(
 
 impl ResultPolicy<'_> {
     fn admits(&self, path: &str) -> bool {
+        if !self.ready && self.tally().unsettled {
+            return false;
+        }
         if self.registered().contains(path) {
             return self.live(path).admitted;
         }
@@ -170,25 +175,55 @@ impl ResultPolicy<'_> {
         if let Some(decision) = self.live.borrow().get(path) {
             return *decision;
         }
-        let graph_member = self
-            .view
-            .callgraph_has_file(path)
+        let graph_has_file = self.view.callgraph_has_file(path);
+        let graph_member = graph_has_file
             .then(|| {
                 self.view
-                    .current_state()
+                    .callgraph_state()
                     .get(path.as_bytes())
-                    .map(|record| (record.stat.device, record.stat.file_id))
+                    .map(file_identity)
             })
             .flatten();
-        let decision = live_decision(
-            self.ctx,
-            &self.req.id,
-            self.req.session(),
-            &self.root.join(path),
-            graph_member,
-        );
+        let decision = if graph_has_file && graph_member.is_none() {
+            Decision {
+                admitted: false,
+                settled: false,
+            }
+        } else {
+            live_decision(
+                self.ctx,
+                &self.req.id,
+                self.req.session(),
+                &self.root.join(path),
+                graph_member,
+            )
+        };
+        if !decision.settled {
+            self.unsettled_live_check.set(true);
+        }
         self.live.borrow_mut().insert(path.to_owned(), decision);
         decision
+    }
+
+    /// The normal tally checks every current path. A graph with unapplied
+    /// edits can name a different file under a current path, or a name absent
+    /// from that tally altogether. Require matching identity evidence before
+    /// treating the current checks as proof that the graph's names are safe.
+    fn pending_members_match(&self) -> bool {
+        if self.view.rescanning() || !self.view.status().callgraph_published {
+            return false;
+        }
+        let current = self.view.current_state();
+        let resolved = self.view.callgraph_state();
+        self.view.callgraph().member_files().iter().all(|path| {
+            let path = path.as_bytes();
+            current
+                .get(path)
+                .zip(resolved.get(path))
+                .is_some_and(|(current, resolved)| {
+                    file_identity(current) == file_identity(resolved)
+                })
+        })
     }
 
     fn registered(&self) -> &HashSet<String> {
@@ -360,9 +395,16 @@ impl ResultPolicy<'_> {
                     tally.denied_graph += 1;
                 }
             }
+            if !self.ready {
+                tally.unsettled |= tally.denied != 0 || !self.pending_members_match();
+            }
             tally
         })
     }
+}
+
+fn file_identity(record: &PathRecord) -> (u64, u64) {
+    (record.stat.device, record.stat.file_id)
 }
 
 impl<'a> OpsGraph<'a> {
@@ -376,19 +418,26 @@ impl<'a> OpsGraph<'a> {
         operation: &str,
     ) -> Self {
         let policy = request.map(|(req, ctx)| {
-            let counts = match &side {
-                Some(handle) => Arc::clone(&handle.read_counts),
-                None => ctx.session_callgraph_read_counts(),
+            let ready = view.status().callgraph == PlaneStatus::Ready;
+            let counts = match (&side, ready) {
+                // A refresh can change graph membership without changing the
+                // text generation. Do not cache a pending view's counts for
+                // a later Ready view of the same text.
+                (_, false) => Arc::default(),
+                (Some(handle), true) => Arc::clone(&handle.read_counts),
+                (None, true) => ctx.session_callgraph_read_counts(),
             };
             Rc::new(ResultPolicy {
                 req,
                 ctx,
                 root: view.root().to_path_buf(),
+                ready,
                 view: view.clone(),
                 counts,
                 admission: OnceCell::new(),
                 registered: OnceCell::new(),
                 live: RefCell::default(),
+                unsettled_live_check: Cell::new(false),
                 tally: OnceCell::new(),
             })
         });
@@ -439,7 +488,7 @@ impl<'a> OpsGraph<'a> {
             let tally = policy
                 .ctx
                 .with_read_policy_snapshot(&policy.req.id, || policy.tally());
-            tally.denied == 0 && !tally.unsettled
+            tally.denied == 0 && !tally.unsettled && !policy.unsettled_live_check.get()
         })
     }
 
@@ -476,7 +525,7 @@ impl<'a> OpsGraph<'a> {
             }
             response.data["skipped_denied"] = tally.denied.into();
         }
-        if tally.unsettled {
+        if tally.unsettled || policy.unsettled_live_check.get() {
             response.data["complete"] = false.into();
         }
         response

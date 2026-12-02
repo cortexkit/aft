@@ -263,15 +263,20 @@ pub(super) fn failed_build(
     names_no_member: bool,
     view: Option<CheckoutView>,
 ) -> crate::protocol::Response {
-    let discloses = match view {
-        Some(view) => {
-            let reader = view.callgraph();
-            let request = (!fence_switched_off()).then_some((req, ctx));
-            answer::OpsGraph::new(reader, view, request, None, operation).discloses_member_paths()
-        }
-        None => fence_switched_off() || names_no_member,
+    let fence_off = fence_switched_off();
+    let Some(view) = view else {
+        return graph_read_error(&req.id, operation, error, !fence_off && !names_no_member);
     };
-    graph_read_error(&req.id, operation, error, !discloses)
+    let ready = view.status().callgraph == crate::data_layer::checkout::PlaneStatus::Ready;
+    let reader = view.callgraph();
+    let request = (!fence_off).then_some((req, ctx));
+    let graph = answer::OpsGraph::new(reader, view, request, None, operation);
+    let discloses = graph.discloses_member_paths();
+    let mut response = graph_read_error(&req.id, operation, error, !names_no_member && !discloses);
+    if !ready && !discloses {
+        response.data["complete"] = false.into();
+    }
+    response
 }
 
 #[cfg(test)]

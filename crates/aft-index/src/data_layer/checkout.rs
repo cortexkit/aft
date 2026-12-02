@@ -4170,10 +4170,7 @@ impl CheckoutView {
         ViewGraphFiles {
             published: &self.published.graph,
             refreshed: self.refreshed.as_deref(),
-            state: self
-                .refreshed
-                .as_deref()
-                .map_or(&self.published.state, |refreshed| &refreshed.state),
+            state: self.callgraph_state(),
         }
     }
 
