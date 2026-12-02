@@ -7828,6 +7828,22 @@ mod tests {
         let executor = Executor::new();
         let (_dir, root) = test_root("fixture-owned-process-rows");
         assert!(executor.register_actor(root.clone(), test_ctx()));
+        // The registration wake can hold the scheduler lock during the fixture's
+        // root lookup and release it before the report checks for a busy
+        // scheduler. Wait for the wake to finish and the root to be readable.
+        let dispatch_loop = executor.dispatch_loop_liveness();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while dispatch_loop.has_pending_work()
+            || !executor
+                .try_actor_entries()
+                .is_some_and(|entries| entries.iter().any(|(actor_root, _)| actor_root == &root))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the fixture could not read its registered root from the scheduler"
+            );
+            std::thread::yield_now();
+        }
         // Another test's job, registered in the same process-wide registry.
         let foreign = tempfile::tempdir().unwrap();
         let _foreign = crate::cold_build_limiter::progress::start(

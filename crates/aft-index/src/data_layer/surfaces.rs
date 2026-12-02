@@ -1067,6 +1067,8 @@ pub struct DiskMeasurement {
     family: aft_store::ids::FamilyId,
     sample: std::sync::Mutex<DiskSample>,
     listeners: std::sync::Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    walk_budget_for_test: std::sync::OnceLock<Duration>,
     #[cfg(test)]
     gate: std::sync::Mutex<Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>>,
 }
@@ -1078,6 +1080,12 @@ impl std::fmt::Debug for DiskMeasurement {
 }
 
 impl DiskMeasurement {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_walk_budget_for_test(&self, budget: Duration) {
+        self.walk_budget_for_test.set(budget).unwrap();
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn expire_for_test(&self) {
@@ -1102,6 +1110,8 @@ impl DiskMeasurement {
             family,
             sample: Default::default(),
             listeners: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            walk_budget_for_test: Default::default(),
             #[cfg(test)]
             gate: Default::default(),
         });
@@ -1211,12 +1221,15 @@ impl DiskMeasurement {
         dir: &Path,
         previous: Option<aft_store::family::DiskUsage>,
     ) -> Option<aft_store::family::DiskUsage> {
+        let budget = DISK_WALK_BUDGET;
+        #[cfg(any(test, feature = "test-support"))]
+        let budget = self.walk_budget_for_test.get().copied().unwrap_or(budget);
         let usage = aft_store::family::measure_disk_usage(
             dir,
             self.family,
             previous,
             DISK_ENTRY_CAP,
-            Instant::now() + DISK_WALK_BUDGET,
+            Instant::now() + budget,
         )?;
         #[cfg(any(test, feature = "test-support"))]
         STATUS_DISK_WALKS.with(|count| count.set(count.get() + 1));
