@@ -2,7 +2,7 @@
 //! until native identity lookup, the daemon session fence and crash-atomic
 //! lifecycle publication are implemented; missing dependencies refuse access.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 
 use super::door::{read_verified_cut, SessionDoor, VerifiedStream, PAGE_LIMIT};
 use super::snapshot::{MOVE_LIMIT, SESSION_LIMIT};
-use super::{DropCounts, ProjectRegistry, SessionSnapshot, SnapshotGroup};
+use super::{DropCounts, GroupKey, ProjectRegistry, SessionSnapshot, SnapshotGroup};
+use crate::backup::BackupStore;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedSession {
@@ -105,6 +106,14 @@ pub trait SessionStores: Send + Sync {
         session: &ResolvedSession,
         drops: &mut DropCounts,
     ) -> Result<SessionSnapshot, String>;
+    /// Every absolute path the session's stores hold, grouped by the undo
+    /// operation or checkpoint it belongs to, in the form
+    /// `BackupStore::path_key` gives. Unlike `snapshot`, nothing is left out
+    /// and nothing passes through the registry.
+    fn held_paths(
+        &self,
+        session: &ResolvedSession,
+    ) -> Result<BTreeMap<GroupKey, BTreeSet<PathBuf>>, String>;
     fn publish(
         &self,
         session: &ResolvedSession,
@@ -686,18 +695,33 @@ impl Participant {
         Ok(Some((source.to_owned(), closed.streams)))
     }
 
-    /// Whether the session's stores, read again through the registry as it is
-    /// now, give exactly `staged`. The stores hold absolute paths; read back,
-    /// each one maps to the portable path the snapshot names only while it
-    /// still lies at that place in a registered checkout. After the checkout
-    /// moved, the old paths map elsewhere or not at all, so the history they
-    /// hold would not follow the checkout. A failed read counts as moved:
+    /// Whether the session's stores hold `staged` where the registry places
+    /// it now. The stores key history by absolute path; the staged snapshot
+    /// names portable paths. For each staged undo operation or checkpoint,
+    /// its portable paths must resolve through the current registry to
+    /// exactly the absolute paths the stores hold for it. After the checkout
+    /// moved, they resolve to the new place or not at all, so the history
+    /// held at the old paths would not follow the checkout. This compares
+    /// path mappings, not encoded snapshots: one read of the stores can list
+    /// a checkpoint's files in another order, and number them differently,
+    /// than the read that made `staged`. A failed read counts as moved:
     /// publishing the staged history is then the safe answer.
     fn stores_hold_in_place(&self, session: &ResolvedSession, staged: &SessionSnapshot) -> bool {
-        let Ok(local) = self.stores.snapshot(session, &mut DropCounts::default()) else {
+        let (Ok(held), Ok(roots)) = (self.stores.held_paths(session), self.registry.enumerate())
+        else {
             return false;
         };
-        matches!((local.encode(), staged.encode()), (Ok(local), Ok(staged)) if local == staged)
+        staged.groups.iter().all(|group| {
+            let resolved: Result<BTreeSet<PathBuf>, _> = group
+                .files()
+                .iter()
+                .map(|file| {
+                    super::registry::import_path(&file.path, &roots)
+                        .map(|path| BackupStore::path_key(&path))
+                })
+                .collect();
+            resolved.is_ok_and(|paths| held.get(&group.key()) == Some(&paths))
+        })
     }
 
     fn read_local_prefix(&self, session: &str, end: u64, op: Op) -> Result<Vec<u8>, ErrorBody> {

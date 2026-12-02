@@ -18,6 +18,7 @@ use super::participant::{
 };
 use super::tests::{FixtureResolver, Registry};
 use crate::backup::BackupStore;
+use crate::checkpoint::CheckpointStore;
 use crate::harness::Harness;
 
 /// The cut the agent was archived under; a restore names it as `sourceCutId`.
@@ -124,6 +125,44 @@ impl Computer {
         Self::open(root, storage, door)
     }
 
+    /// Like `new` with history, plus what an archive leaves out and a
+    /// checkpoint of many files. `file.txt`'s undo stack starts with a
+    /// hard-link entry, a kind export skips, below the portable entry.
+    /// The checkpoint lists its files from a hash map, so two reads of the
+    /// stores give them in different orders and numbers.
+    fn layered(temp: &Path, name: &str, door: &MemoryDoor) -> Self {
+        let root = temp.join(format!("{name}-repo"));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let storage = temp.join(format!("{name}-storage"));
+        let file = root.join("file.txt");
+        std::fs::write(&file, "old bytes").unwrap();
+        let mut backups = BackupStore::new();
+        backups.set_storage_dir_for_harness(storage.clone(), Harness::Pi, 0);
+        backups
+            .snapshot_hard_link_with_op("session", &file, &root.join("link.txt"), "link", "zero")
+            .unwrap()
+            .unwrap();
+        backups
+            .snapshot_with_op("session", &file, "edit", Some("one"))
+            .unwrap();
+        std::fs::write(&file, "baseline").unwrap();
+        backups.record_post_mutation_states();
+        let parts = (0..12)
+            .map(|index| {
+                let part = root.join(format!("part-{index}.txt"));
+                std::fs::write(&part, format!("part {index}")).unwrap();
+                part
+            })
+            .collect();
+        let mut checkpoints = CheckpointStore::new();
+        checkpoints.set_storage_dir_for_harness(storage.clone(), Harness::Pi);
+        checkpoints
+            .create_for_files("session", "parts", parts)
+            .unwrap();
+        Self::open(root, storage, door)
+    }
+
     /// This computer after its checkout moved to `{name}-repo`. The history
     /// storage, closed copies included, stays where it was, and the registry
     /// now lists the checkout at its new place under the same root key.
@@ -185,6 +224,13 @@ impl Computer {
         backups.set_portable_registry(self.registry.clone());
         backups.restore_latest("session", &self.file).unwrap();
         std::fs::read(&self.file).unwrap()
+    }
+
+    /// How many undo entries the stores hold for `path`.
+    fn undo_depth(&self, path: &Path) -> usize {
+        let mut backups = BackupStore::new();
+        backups.set_storage_dir_for_harness(self.storage.clone(), Harness::Pi, 0);
+        backups.history("session", path).len()
     }
 
     fn closed_copy_dir(&self) -> PathBuf {
@@ -346,8 +392,9 @@ fn restore_with_source_cut_reopens_the_closed_copy() {
 fn restore_after_the_checkout_moved_publishes_history_at_the_new_paths() {
     let temp = tempfile::tempdir().unwrap();
     let door = MemoryDoor::aft();
-    let source = Computer::new(temp.path(), "source", &door, true);
+    let source = Computer::layered(temp.path(), "source", &door);
     let prepared = archive(&source, &door);
+    let old_file = source.file.clone();
     let source = source.moved(temp.path(), "relocated", &door);
     let before = source.generation();
 
@@ -364,6 +411,36 @@ fn restore_after_the_checkout_moved_publishes_history_at_the_new_paths() {
     // The stores held the history under the old checkout's paths, so
     // activation published it again at the new ones, and undo works there.
     assert_ne!(source.generation(), before);
+    assert_eq!(source.undo_depth(&source.file), 1);
+    assert_eq!(source.undo_latest(), b"old bytes");
+    // Publishing writes only the new paths: the full stack held at the old
+    // path, the entry export skipped included, is still there.
+    assert_eq!(source.undo_depth(&old_file), 2);
+}
+
+#[test]
+fn restore_in_place_keeps_history_however_the_stores_list_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let door = MemoryDoor::aft();
+    let source = Computer::layered(temp.path(), "source", &door);
+    let prepared = archive(&source, &door);
+    let before = source.generation();
+    assert_eq!(source.undo_depth(&source.file), 2);
+
+    let imported = source
+        .call("agent_data.import", &restore(RESTORE_CUT, ARCHIVE_CUT))
+        .unwrap();
+    assert_item_matches_cut(&imported, &prepared);
+    source
+        .call("agent_data.activate", &restore(RESTORE_CUT, ARCHIVE_CUT))
+        .unwrap();
+    // Activation reads the stores again, and that read lists the
+    // checkpoint's files in another order than the archived one did. Nothing
+    // moved, so nothing is published: publishing would have replaced
+    // `file.txt`'s stack with only its portable entry, losing the older
+    // entry export skipped.
+    assert_eq!(source.generation(), before);
+    assert_eq!(source.undo_depth(&source.file), 2);
     assert_eq!(source.undo_latest(), b"old bytes");
 }
 

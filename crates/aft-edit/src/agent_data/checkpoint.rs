@@ -5,6 +5,7 @@ use crate::agent_data::registry::ExportPaths;
 use crate::agent_data::{
     DropCounts, ExpectedState, FileRecord, ImportedGuard, ProjectRegistry, SnapshotGroup,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 impl CheckpointStore {
     pub fn set_portable_registry(&mut self, registry: Arc<dyn ProjectRegistry>) {
@@ -20,12 +21,31 @@ impl CheckpointStore {
         self.export_portable_checkpoints_with_paths(session, &mut ExportPaths::new(registry), drops)
     }
 
-    pub(crate) fn export_portable_checkpoints_with_paths(
+    /// The absolute paths each of the session's checkpoints holds, by
+    /// checkpoint name. Every checkpoint counts, including those export
+    /// leaves out.
+    pub(crate) fn held_checkpoint_paths(
         &mut self,
         session: &str,
-        registry: &mut ExportPaths<'_>,
-        drops: &mut DropCounts,
-    ) -> Result<Vec<SnapshotGroup>, String> {
+    ) -> Result<BTreeMap<String, BTreeSet<PathBuf>>, String> {
+        self.hydrate_bounded(session)?;
+        Ok(self
+            .checkpoints
+            .get(session)
+            .into_iter()
+            .flat_map(|checkpoints| checkpoints.values())
+            .map(|checkpoint| {
+                (
+                    checkpoint.name.clone(),
+                    checkpoint.file_contents.keys().cloned().collect(),
+                )
+            })
+            .collect())
+    }
+
+    /// Loads the session's checkpoints, refusing a session larger than one
+    /// snapshot may carry.
+    fn hydrate_bounded(&mut self, session: &str) -> Result<(), String> {
         let lock = self
             .acquire_mutation_lock()
             .map_err(|error| error.to_string())?;
@@ -89,8 +109,18 @@ impl CheckpointStore {
         self.hydrate_session_locked(session)
             .map_err(|error| error.to_string())?;
         // Hydration owns its bytes and finishes under the lock; another process
-        // may replace the persisted state but cannot change this snapshot.
+        // may replace the persisted state but cannot change what was loaded.
         drop(lock);
+        Ok(())
+    }
+
+    pub(crate) fn export_portable_checkpoints_with_paths(
+        &mut self,
+        session: &str,
+        registry: &mut ExportPaths<'_>,
+        drops: &mut DropCounts,
+    ) -> Result<Vec<SnapshotGroup>, String> {
+        self.hydrate_bounded(session)?;
         let mut groups = Vec::new();
         let mut bytes = 0u64;
         let mut entries = 0usize;

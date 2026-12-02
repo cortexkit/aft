@@ -9,7 +9,9 @@ pub(crate) mod snapshot;
 pub mod transport;
 
 pub use snapshot::ImportedGuard;
-pub use snapshot::{DropCounts, ExpectedState, FileRecord, SessionSnapshot, SnapshotGroup};
+pub use snapshot::{
+    DropCounts, ExpectedState, FileRecord, GroupKey, SessionSnapshot, SnapshotGroup,
+};
 
 use cortexkit_project_identity::{EnumerateReply, ResolveReply};
 use std::path::Path;

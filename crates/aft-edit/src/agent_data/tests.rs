@@ -505,6 +505,15 @@ impl super::participant::SessionStores for NeverStores {
     ) -> Result<super::SessionSnapshot, String> {
         panic!("state read before admission")
     }
+    fn held_paths(
+        &self,
+        _: &super::participant::ResolvedSession,
+    ) -> Result<
+        std::collections::BTreeMap<super::GroupKey, std::collections::BTreeSet<std::path::PathBuf>>,
+        String,
+    > {
+        panic!("state read before admission")
+    }
     fn publish(
         &self,
         _: &super::participant::ResolvedSession,
