@@ -74,7 +74,16 @@ impl Checkout {
         )
         .map_err(|error| DataError::Scan(error.to_string()))?;
         let changed = changed_members(&published.state, &scanned.state);
-        let (generation, replaced_state) = {
+        #[cfg(test)]
+        publication_tests::observe_adoption_view(self);
+        let scan = PreparedScan::new(
+            &published.state,
+            scanned.state,
+            &changed,
+            None,
+            sink.finish(),
+        );
+        let replaced_state = {
             let mut live = self.write_live();
             if only_newer && !self.needs_adoption(&live, &published._snapshot) {
                 // A concurrent publication may have finished during the scan.
@@ -92,7 +101,7 @@ impl Checkout {
                     && (!published.graph_built
                         || published.state.skipped_parses().contains_key(path))
                     && changed.binary_search(path).is_err()
-                    && scanned
+                    && scan
                         .state
                         .get(path)
                         .zip(change.record.as_ref())
@@ -108,9 +117,8 @@ impl Checkout {
                 }
             }
             live.unparsed = Arc::new(unparsed);
-            live.published = Some(Arc::clone(&published));
+            live.published = Some(published);
             live.early.clear();
-            live.state = None;
             if kept.is_empty() {
                 live.text = Arc::default();
             } else {
@@ -121,21 +129,11 @@ impl Checkout {
             live.graph = None;
             live.refreshed = None;
             live.generation += 1;
+            // Readers must see the new base and its scan-derived changes together.
+            scan.install(&mut live);
             self.touch_memory();
-            (live.generation, replaced_state)
+            replaced_state
         };
-        let applied = self.apply_scan(
-            &published.state,
-            generation,
-            scanned.state,
-            &changed,
-            None,
-            sink.finish(),
-        );
-        debug_assert!(
-            only_newer || applied,
-            "the recording lock keeps the publication"
-        );
         self.notify_readiness_change();
         Ok(replaced_state)
     }
@@ -161,19 +159,11 @@ impl Checkout {
         &self,
         base: &CheckoutState,
         generation: u64,
-        mut state: CheckoutState,
+        state: CheckoutState,
         changed: &[Vec<u8>],
         updated: Option<&[Vec<u8>]>,
-        mut read: HashMap<Vec<u8>, Vec<u8>>,
+        read: HashMap<Vec<u8>, Vec<u8>>,
     ) -> bool {
-        // A record the scan read again keeps its language when its content
-        // did not change; a changed text file gets the language its path and
-        // bytes choose. Only changed paths get a language anew: a file read
-        // again only because its stat moved (a touch, a copied checkout) has
-        // the content it had.
-        // Choosing a language reads the path, and only for a C header parses
-        // the bytes; the changed files' extraction waits for the call graph
-        // (see `ChangeContent`).
         if changed.is_empty()
             && updated.is_some_and(<[_]>::is_empty)
             && state.skipped_directories() == base.skipped_directories()
@@ -185,6 +175,45 @@ impl Checkout {
                 .generation
                 == generation;
         }
+        let scan = PreparedScan::new(base, state, changed, updated, read);
+        let mut live = self.write_live();
+        if live.generation != generation {
+            return false;
+        }
+        scan.install(&mut live);
+        self.touch_memory();
+        true
+    }
+}
+
+struct ScannedChange {
+    path: Vec<u8>,
+    text: OverlayEntry,
+    record: Option<PathRecord>,
+    content: Arc<ChangeContent>,
+}
+
+struct PreparedScan {
+    state: CheckoutState,
+    entries: Vec<ScannedChange>,
+}
+
+impl PreparedScan {
+    fn new(
+        base: &CheckoutState,
+        mut state: CheckoutState,
+        changed: &[Vec<u8>],
+        updated: Option<&[Vec<u8>]>,
+        mut read: HashMap<Vec<u8>, Vec<u8>>,
+    ) -> Self {
+        // A record the scan read again keeps its language when its content
+        // did not change; a changed text file gets the language its path and
+        // bytes choose. Only changed paths get a language anew: a file read
+        // again only because its stat moved (a touch, a copied checkout) has
+        // the content it had.
+        // Choosing a language reads the path, and only for a C header parses
+        // the bytes; the changed files' extraction waits for the call graph
+        // (see `ChangeContent`).
         if let Some(updated) = updated {
             // A scoped scan already kept all untouched records. Restoring
             // languages by point lookup avoids flattening its path overlay.
@@ -265,22 +294,13 @@ impl Checkout {
         state = state
             .with_skipped_parses(gaps)
             .expect("unchanged gap members");
-        if changed.is_empty() {
-            let mut live = self.write_live();
-            if live.generation != generation {
-                return false;
-            }
-            live.state = Some(Arc::new(state));
-            self.touch_memory();
-            return true;
-        }
         let mut entries = Vec::with_capacity(changed.len());
         for path in changed {
             let record = state.get(path).cloned();
             // Text queries read the new trigrams at once; what the call graph
             // reads is extracted from the same bytes when it first needs it.
             let bytes = read.remove(path);
-            let entry = match (&record, &bytes) {
+            let text = match (&record, &bytes) {
                 (None, _) => OverlayEntry::Deleted,
                 (Some(record), Some(bytes)) if record.kind == PathKind::Text => {
                     OverlayEntry::Content(Arc::new(ContentTrigrams::of(bytes)))
@@ -291,22 +311,35 @@ impl Checkout {
                 (Some(record), Some(bytes)) => ChangeContent::recorded(record, bytes),
                 _ => ChangeContent::nothing(),
             };
-            entries.push((path.clone(), entry, record, content));
+            entries.push(ScannedChange {
+                path: path.clone(),
+                text,
+                record,
+                content,
+            });
         }
-        let mut guard = self.write_live();
-        let live = &mut *guard;
-        if live.generation != generation {
-            return false;
+        Self { state, entries }
+    }
+
+    fn install(self, live: &mut Live) {
+        live.state = Some(Arc::new(self.state));
+        if self.entries.is_empty() {
+            return;
         }
         live.sequence += 1;
-        self.touch_memory();
         let sequence = live.sequence;
         // Each set is copied only when a view still holds it; otherwise the
         // changed paths are set in place.
         let text = Arc::make_mut(&mut live.text);
         let pending = Arc::make_mut(&mut live.callgraph_pending);
         let unparsed = Arc::make_mut(&mut live.unparsed);
-        for (path, entry, record, content) in entries {
+        for ScannedChange {
+            path,
+            text: entry,
+            record,
+            content,
+        } in self.entries
+        {
             pending.insert(path.clone());
             let change = Change {
                 sequence,
@@ -322,7 +355,5 @@ impl Checkout {
             live.changes.insert(path, change);
         }
         live.text_members = Arc::default();
-        live.state = Some(Arc::new(state));
-        true
     }
 }
