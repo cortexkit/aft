@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "CI only: the Intel macOS grammar-loader leg builds without debug info, reuses one package set, and samples memory. No search code or ranking input changes."
+}
