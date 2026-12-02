@@ -109,6 +109,7 @@ struct Call {
     writes: bool,
     background_shell: bool,
     handed_off: bool,
+    gate_checked: bool,
 }
 
 struct Waiter {
@@ -305,6 +306,7 @@ impl Registry {
 
     fn take_pending(
         &mut self,
+        keep_position: bool,
         matches: impl Fn(&RouteIdentity, Request, Option<&LedgerCall>) -> bool,
     ) -> Vec<(DecodedFrame, Option<LedgerCall>)> {
         let waiting: Vec<_> = self
@@ -323,7 +325,18 @@ impl Registry {
             .collect();
         let mut removed = Vec::with_capacity(waiting.len() + checking.len());
         for request in waiting {
-            let waiter = self.remove_waiter(request).expect("claimed step waiter");
+            let waiter = if keep_position {
+                self.waiters.remove(&request)
+            } else {
+                self.remove_waiter(request)
+            }
+            .expect("claimed step waiter");
+            if keep_position {
+                self.calls
+                    .get_mut(&request)
+                    .expect("claimed step position")
+                    .gate_checked = false;
+            }
             removed.push((waiter.frame, waiter.ledger));
         }
         for request in checking {
@@ -331,7 +344,13 @@ impl Registry {
                 .checks
                 .remove(&request)
                 .expect("claimed step key check");
-            removed.push((check.frame, Some(check.ledger)));
+            if keep_position {
+                let ledger = check.ledger.clone();
+                let frame = StepOrder::observe_check(self, check);
+                removed.push((frame, Some(ledger)));
+            } else {
+                removed.push((check.frame, Some(check.ledger)));
+            }
         }
         removed
     }
@@ -396,6 +415,7 @@ impl StepOrder {
             writes,
             background_shell,
             None,
+            true,
         );
         self.changed.notify_one();
         admission
@@ -409,21 +429,24 @@ impl StepOrder {
         writes: bool,
         background_shell: bool,
         ledger: Option<LedgerCall>,
+        gate: bool,
     ) -> Admission {
         let request = request(&frame.frame);
         let now = Instant::now();
         let until = Instant::from_std(frame.phase_trace.received_at()) + MAX_WAIT;
-        if registry.calls.contains_key(&request) {
+        registry.expire(now);
+        let existing = registry.calls.get(&request);
+        if existing.is_some_and(|call| call.gate_checked || !gate) {
             return Admission::Ready(frame);
         }
-        registry.expire(now);
         let key = StepKey(SessionKey::of(owner), step.message_id);
         let earlier: Vec<_> = step
             .earlier
             .into_iter()
             .filter(|index| step.done.binary_search(index).is_err())
             .collect();
-        let ready = now >= until
+        let ready = !gate
+            || now >= until
             || registry.steps.get(&key).map_or_else(
                 || {
                     earlier.iter().all(|index| {
@@ -435,7 +458,7 @@ impl StepOrder {
                 },
                 |active| active.ready(&earlier, writes),
             );
-        if !registry.can_track(&key)
+        if (existing.is_none() && !registry.can_track(&key))
             || (!ready && !registry.can_wait(&key.0, frame.frame.body.len()))
         {
             return Admission::Ready(frame);
@@ -447,19 +470,25 @@ impl StepOrder {
             touched: now,
         });
         active.touched = now;
-        let position = active.active.entry(step.index).or_default();
-        position.calls += 1;
-        position.writers += usize::from(writes);
-        registry.calls.insert(
-            request,
-            Call {
-                step: key,
-                index: step.index,
-                writes,
-                background_shell,
-                handed_off: false,
-            },
-        );
+        if let Some(call) = registry.calls.get_mut(&request) {
+            call.gate_checked = gate;
+            call.background_shell = background_shell;
+        } else {
+            let position = active.active.entry(step.index).or_default();
+            position.calls += 1;
+            position.writers += usize::from(writes);
+            registry.calls.insert(
+                request,
+                Call {
+                    step: key,
+                    index: step.index,
+                    writes,
+                    background_shell,
+                    handed_off: false,
+                    gate_checked: gate,
+                },
+            );
+        }
         let admission = if ready {
             Admission::Ready(frame)
         } else {
@@ -478,6 +507,37 @@ impl StepOrder {
         admission
     }
 
+    fn register_check(registry: &mut Registry, check: KeyCheck, gate: bool) -> Admission {
+        let body = check.frame.body().expect("validated tool call");
+        let step = call::step(body)
+            .expect("validated step")
+            .expect("keyed step");
+        let name = body["name"].as_str().unwrap_or_default();
+        let args = body.get("arguments").unwrap_or(&Value::Null);
+        let writes = changes_files(name, args).unwrap_or(false);
+        let background =
+            gate && matches!(name, "bash" | "powershell") && shell_starts_in_background(args);
+        Self::register(
+            registry,
+            check.frame,
+            &check.owner,
+            step,
+            writes,
+            background,
+            Some(check.ledger),
+            gate,
+        )
+    }
+
+    // A replay or a claimed withdrawal does not wait for dependencies, but
+    // its actual terminal reply still settles a position for later calls.
+    fn observe_check(registry: &mut Registry, check: KeyCheck) -> DecodedFrame {
+        let Admission::Ready(frame) = Self::register_check(registry, check, false) else {
+            unreachable!("observing a keyed position cannot park it")
+        };
+        frame
+    }
+
     pub(super) fn begin_key_check(
         &self,
         frame: DecodedFrame,
@@ -486,9 +546,7 @@ impl StepOrder {
     ) -> Result<Arc<KeyCheckResult>, DecodedFrame> {
         let until = Instant::from_std(frame.phase_trace.received_at()) + MAX_WAIT;
         let mut registry = self.registry.lock().unwrap();
-        if Instant::now() >= until
-            || !registry.can_wait(&SessionKey::of(owner), frame.frame.body.len())
-        {
+        if !registry.can_wait(&SessionKey::of(owner), frame.frame.body.len()) {
             return Err(frame);
         }
         let outcome = Arc::new(KeyCheckResult::default());
@@ -550,35 +608,19 @@ impl StepOrder {
                         .checks
                         .remove(&request)
                         .expect("checked step request");
-                    match check.outcome.0.lock().unwrap().take() {
+                    let result = check.outcome.0.lock().unwrap().take();
+                    match result {
                         None | Some(Ok(None)) => {}
                         Some(result) => {
                             return ReadyFrame {
-                                frame: check.frame,
+                                frame: Self::observe_check(&mut registry, check),
                                 resume: Resume::Replay(Box::new(
                                     result.map(|admission| admission.expect("checked ledger row")),
                                 )),
                             }
                         }
                     }
-                    let body = check.frame.body().expect("validated tool call");
-                    let step = call::step(body)
-                        .expect("validated step")
-                        .expect("keyed step");
-                    let name = body["name"].as_str().unwrap_or_default();
-                    let args = body.get("arguments").unwrap_or(&Value::Null);
-                    let writes = changes_files(name, args).unwrap_or(false);
-                    let background =
-                        matches!(name, "bash" | "powershell") && shell_starts_in_background(args);
-                    match Self::register(
-                        &mut registry,
-                        check.frame,
-                        &check.owner,
-                        step,
-                        writes,
-                        background,
-                        Some(check.ledger),
-                    ) {
+                    match Self::register_check(&mut registry, check, true) {
                         Admission::Ready(frame) => {
                             return ReadyFrame {
                                 frame,
@@ -700,7 +742,7 @@ impl StepOrder {
     ) -> Vec<Withdrawal> {
         let mut registry = self.registry.lock().unwrap();
         let mut claims: Vec<_> = registry
-            .take_pending(|owner, _, ledger| {
+            .take_pending(true, |owner, _, ledger| {
                 &owner.root == root
                     && ledger
                         .is_some_and(|ledger| &ledger.key == key && ledger.scope.as_ref() == scope)
@@ -769,7 +811,7 @@ impl StepOrder {
             .registry
             .lock()
             .unwrap()
-            .take_pending(|_, request, _| request.0 == route);
+            .take_pending(false, |_, request, _| request.0 == route);
         self.changed.notify_one();
         frames
             .into_iter()
@@ -781,14 +823,18 @@ impl StepOrder {
 
     pub(super) fn end_scope(&self, stamp: &subc_protocol::scope::ScopeStamp) -> Vec<Frame> {
         let stamp = super::scope_describe::stamp_key(stamp);
-        let frames = self.registry.lock().unwrap().take_pending(|owner, _, _| {
-            owner
-                .scope
-                .as_ref()
-                .map(super::scope_describe::stamp_key)
-                .as_ref()
-                == Some(&stamp)
-        });
+        let frames = self
+            .registry
+            .lock()
+            .unwrap()
+            .take_pending(false, |owner, _, _| {
+                owner
+                    .scope
+                    .as_ref()
+                    .map(super::scope_describe::stamp_key)
+                    .as_ref()
+                    == Some(&stamp)
+            });
         self.changed.notify_one();
         frames
             .into_iter()
@@ -804,7 +850,11 @@ impl StepOrder {
     }
 
     pub(super) fn drain(&self) -> Result<Vec<Frame>, SubcError> {
-        let frames = self.registry.lock().unwrap().take_pending(|_, _, _| true);
+        let frames = self
+            .registry
+            .lock()
+            .unwrap()
+            .take_pending(false, |_, _, _| true);
         self.changed.notify_one();
         frames
             .into_iter()

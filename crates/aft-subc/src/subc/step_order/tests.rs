@@ -305,7 +305,8 @@ async fn bound_releases_a_read_missing_an_earlier_position_while_a_write_overlap
             CallStep::new("msg", 0, vec![], vec![]),
             true,
             false,
-            None
+            None,
+            true
         ),
         Admission::Ready(_)
     ));
@@ -318,7 +319,8 @@ async fn bound_releases_a_read_missing_an_earlier_position_while_a_write_overlap
             CallStep::new("msg", 2, vec![0, 1], vec![]),
             false,
             false,
-            None
+            None,
+            true
         ),
         Admission::Wait
     ));
