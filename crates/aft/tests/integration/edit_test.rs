@@ -31,7 +31,7 @@ fn path_with_node_bin(dir: &std::path::Path) -> std::ffi::OsString {
     std::env::join_paths(paths).unwrap()
 }
 
-fn inline_lsp_diagnostics_fixture(
+pub(super) fn inline_lsp_diagnostics_fixture(
     package_name: &str,
     configure_id: &str,
 ) -> (tempfile::TempDir, PathBuf, AftProcess) {
@@ -42,6 +42,18 @@ fn inline_lsp_diagnostics_fixture_with_status(
     package_name: &str,
     configure_id: &str,
     server_status: Option<&str>,
+) -> (tempfile::TempDir, PathBuf, AftProcess) {
+    let status_env =
+        server_status.map(|status| ("AFT_FAKE_LSP_SERVER_STATUS", std::ffi::OsStr::new(status)));
+    inline_lsp_diagnostics_fixture_with_env(package_name, configure_id, status_env.as_slice())
+}
+
+/// Same fixture as `inline_lsp_diagnostics_fixture`, with extra environment
+/// variables passed to the fake language server (for example a log path).
+pub(super) fn inline_lsp_diagnostics_fixture_with_env(
+    package_name: &str,
+    configure_id: &str,
+    extra_env: &[(&str, &std::ffi::OsStr)],
 ) -> (tempfile::TempDir, PathBuf, AftProcess) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
@@ -59,12 +71,7 @@ fn inline_lsp_diagnostics_fixture_with_status(
 
     let fake_server = fake_server_path();
     let mut env = vec![("AFT_LSP_RUST_BINARY", fake_server.as_os_str())];
-    if let Some(server_status) = server_status {
-        env.push((
-            "AFT_FAKE_LSP_SERVER_STATUS",
-            std::ffi::OsStr::new(server_status),
-        ));
-    }
+    env.extend_from_slice(extra_env);
     let mut aft = AftProcess::spawn_with_env(&env);
     let configure = aft.send(&format!(
         r#"{{"id":"{configure_id}","command":"configure","harness":"opencode","project_root":{}}}"#,

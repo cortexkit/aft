@@ -77,6 +77,137 @@ fn preview(aft: &mut AftProcess, id: &str, patch_text: &str) -> Value {
 }
 
 #[test]
+fn apply_patch_reports_incomplete_diagnostics_with_zero_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "package.json", "{}\n");
+    write_file(dir.path(), "source.ts", "export const value = 1;\n");
+    let mut aft = configured_aft(dir.path());
+    let response = aft.send(
+        &json!({
+            "id": "apply-diagnostics",
+            "command": "apply_patch",
+            "params": {
+                "patch_text": "*** Begin Patch\n*** Update File: source.ts\n@@\n-export const value = 1;\n+export const value = 2;\n*** End Patch",
+                "diagnostics": true,
+                "wait_ms": 0,
+            },
+        })
+        .to_string(),
+    );
+    assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(response["lsp_complete"], false, "{response:#}");
+    assert_eq!(response["lsp_diagnostics"], json!([]));
+    assert_eq!(
+        response["lsp_status"],
+        "diagnostics unknown (no authoritative response within the diagnostics budget)"
+    );
+}
+
+#[test]
+fn apply_patch_rejects_wide_directory_without_listing_it() {
+    use aft_base::write_intent::{register_listener, tests::Listener, WriteIntentListener};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wide = dir.path().join("wide");
+    for index in 0..128 {
+        write_file(&wide, &format!("file-{index}.txt"), "not a patch target\n");
+    }
+    let ctx = aft::context::AppContext::new(
+        Box::new(aft::parser::TreeSitterProvider::new()),
+        aft::config::Config::default(),
+    );
+    let intents = Arc::default();
+    let listener: Arc<dyn WriteIntentListener> = Arc::new(Listener {
+        root: crate::helpers::canonicalize_like_product(&wide),
+        events: Arc::clone(&intents),
+    });
+    register_listener(&listener);
+    let request = aft::protocol::RawRequest {
+        id: "delete-directory".into(),
+        command: "apply_patch".into(),
+        params: json!({"patch_text": format!("*** Begin Patch\n*** Delete File: {}\n*** End Patch", wide.display())}),
+        lsp_hints: None,
+        session_id: None,
+    };
+    let (response, reads) =
+        aft_engine::runtime_drain::capture_mutation_directory_reads_for_test(|| {
+            aft::commands::apply_patch::handle_apply_patch(&request, &ctx)
+        });
+    assert!(!response.success, "{:#}", response.data);
+    assert_eq!(response.data["failures"][0]["error"], "not a regular file");
+    assert!(
+        reads.is_empty(),
+        "patch listed these directories: {reads:?}"
+    );
+    let intents = intents.lock().unwrap();
+    assert!(
+        intents.is_empty(),
+        "patch asked the index to scan: {intents:?}"
+    );
+}
+
+#[test]
+fn apply_patch_returns_fresh_diagnostics_for_each_final_written_file() {
+    // The fake server logs each didChange so the test can check which text
+    // the server last analyzed for every patched file.
+    let log_dir = tempfile::tempdir().unwrap();
+    let change_log = log_dir.path().join("did-change.jsonl");
+    let (dir, first, mut aft) = super::edit_test::inline_lsp_diagnostics_fixture_with_env(
+        "patch-diag",
+        "cfg-patch-diag",
+        &[("AFT_FAKE_LSP_DID_CHANGE_LOG", change_log.as_os_str())],
+    );
+    let second = write_file(dir.path(), "second.rs", "fn main() {}\n");
+    let patch = "*** Begin Patch\n*** Update File: main.rs\n@@\n-fn main() { let value = 1; println!(\"{}\", value); }\n+fn main() { let answer = 1; println!(\"{}\", answer); }\n*** Update File: second.rs\n@@\n-fn main() {}\n+fn main() { let _answer = 2; }\n*** End Patch";
+    let response = aft.send(
+        &json!({"id": "patch-diag", "command": "apply_patch", "patch_text": patch, "diagnostics": true})
+            .to_string(),
+    );
+    assert_eq!(response["success"], true, "{response:#}");
+    assert_eq!(response["lsp_complete"], true, "{response:#}");
+    assert_eq!(response["metadata"]["lsp_file_count"], 2, "{response:#}");
+    let items = response["lsp_diagnostics"]
+        .as_array()
+        .expect("diagnostics array");
+    let changes: Vec<Value> = fs::read_to_string(&change_log)
+        .expect("read didChange log")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("parse didChange log line"))
+        .collect();
+    for path in [first, second] {
+        let canonical = crate::helpers::canonicalize_like_product(&path);
+        let file = canonical.to_string_lossy();
+        // Patch first opens every file with its final text, then re-sends
+        // each one as a didChange so a push-only server re-analyzes it once
+        // all files are in place. The diagnostics returned are the ones the
+        // fake server publishes for that didChange.
+        assert!(
+            items.iter().any(|item| item["file"] == file.as_ref()
+                && item["severity"] == "error"
+                && item["message"] == "test diagnostic after change"),
+            "{response:#}"
+        );
+        let name = format!("/{}", path.file_name().unwrap().to_string_lossy());
+        let last_text = changes
+            .iter()
+            .rev()
+            .find(|change| {
+                change["textDocument"]["uri"]
+                    .as_str()
+                    .is_some_and(|uri| uri.ends_with(&name))
+            })
+            .and_then(|change| change["contentChanges"].as_array()?.last()?["text"].as_str())
+            .unwrap_or_else(|| panic!("no didChange for {name}: {changes:#?}"));
+        assert_eq!(
+            last_text,
+            fs::read_to_string(&path).unwrap(),
+            "server's last text for {name} is not the patched file"
+        );
+    }
+}
+
+#[test]
 fn apply_patch_full_multifile_and_single_undo_reverts_all() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

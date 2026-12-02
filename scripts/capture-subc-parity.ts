@@ -218,12 +218,16 @@ function translateAftMoveToolCall(rawArgs: Record<string, unknown>): BridgeCall 
 
 function translateApplyPatchToolCall(
   rawArgs: Record<string, unknown>,
+  diagnosticsOnEdit: boolean,
   options?: ToolCallOptions,
 ): BridgeCall {
   return {
     command: "apply_patch",
     params: {
       patch_text: rawArgs.patchText,
+      // Mirrors the native translator: patch reports diagnostics under the
+      // same `lsp.diagnostics_on_edit` opt-in as edit and write.
+      diagnostics: diagnosticsOnEdit,
       ...(options?.preview === true ? { preview: true } : {}),
     },
   };
@@ -255,7 +259,7 @@ function makeCtx(
               return responseForCall(translated.command, translated.params);
             }
             if (name === "apply_patch") {
-              const translated = translateApplyPatchToolCall(rawArgs, options);
+              const translated = translateApplyPatchToolCall(rawArgs, diagnosticsOnEdit, options);
               calls.push(translated);
               return responseForCall(translated.command, translated.params);
             }

@@ -194,7 +194,7 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             fault: None,
         };
         let _mutation = (!preview).then(|| {
-            crate::runtime_drain::record_file_mutation(
+            crate::runtime_drain::record_leaf_file_mutation(
                 ctx,
                 inputs.iter().flat_map(|input| {
                     std::iter::once(input.canonical_path).chain(

@@ -3846,6 +3846,8 @@ fn forwarded_changes(root: &std::path::Path, params: &serde_json::Value) -> Vec<
     changes
 }
 
+mod patch_delivery;
+
 mod mutation_events {
     use super::*;
 
