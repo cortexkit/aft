@@ -4197,9 +4197,9 @@ fn scoped_blocking_inspect_waits_to_pull_native_rust_diagnostics_until_current_c
 #[path = "inspect_command_test/sweep_cap.rs"]
 mod sweep_cap;
 
-/// When `cargo check` is still running at the end of the budget, the Rust
-/// files are named as incomplete with that cause instead of being certified
-/// from reports that lack the compiler's errors.
+/// When `cargo check` is still running at the end of the budget, the Rust files
+/// are named as incomplete with that cause first (a slow runner may add a
+/// freshness gap after it), not certified from reports lacking compiler errors.
 #[test]
 fn scoped_blocking_inspect_names_an_unfinished_cargo_check() {
     let (_temp_dir, root, _lib) = single_crate_fixture("sweep-flycheck-slow");
@@ -4218,16 +4218,10 @@ fn scoped_blocking_inspect_names_an_unfinished_cargo_check() {
         "response: {response:#}"
     );
     let text = response["text"].as_str().expect("rendered text");
-    // A slow runner can also run out of time verifying file freshness, which
-    // adds its own named gap after the cargo check one. Either way the reply
-    // must lead with the unfinished check and stay PARTIAL.
-    assert!(
-        text.starts_with(
-            "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running (1 file);"
-        ),
-        "{text}"
-    );
-    assert!(text.contains("retry aft_inspect."), "{text}");
+    let lead =
+        "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running (1 file);";
+    let ok = text.starts_with(lead) && text.contains("retry aft_inspect.");
+    assert!(ok, "{text}");
 }
 
 /// A TypeScript server started for an earlier request keeps its runtime note
