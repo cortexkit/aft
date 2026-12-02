@@ -1338,7 +1338,11 @@ impl CompletedRustCheck {
         report.receive_order = order.or(report.receive_order);
     }
 
-    #[cfg(test)]
+    pub(crate) fn report_rows(&self) -> impl Iterator<Item = &StoredDiagnostic> {
+        self.reports.values().flat_map(|report| &report.rows)
+    }
+
+    #[cfg(any(test, all(unix, feature = "test-support")))]
     pub(crate) fn report_rows_for_test(&self, file: &Path) -> Option<&[StoredDiagnostic]> {
         self.reports.get(file).map(|report| report.rows.as_slice())
     }

@@ -92,7 +92,7 @@ pub fn start_inspect_rust_checks(
                                         .is_some_and(|token| token.cancel_requested_before_commit())
                             });
                             let reports = if result.is_err() {
-                                check.reports.values().flatten().cloned().collect()
+                                check.report_rows().cloned().collect()
                             } else {
                                 Vec::new()
                             };
