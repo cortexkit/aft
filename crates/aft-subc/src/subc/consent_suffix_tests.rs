@@ -66,6 +66,41 @@ async fn consent_worker_read_suggests_unique_longest_indexed_suffix_without_aski
     assert!(f.asks().is_empty());
 }
 
+#[tokio::test]
+async fn consent_worker_read_ignores_denied_suffix_matches() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = suffix_fixture();
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    let counterpart = worker_suffix_file(&f, "crates/broca-session-loop/src/run.rs");
+    worker_suffix_file(&f, "guarded-vault/branch/broca-session-loop/src/run.rs");
+    build_suffix_inventory(&f);
+    let vault = f.worker.project_root.join("guarded-vault");
+    f.ctx
+        .update_config(|config| config.sandbox.read_deny.push(vault.clone()));
+
+    // Neither a denied match of the same length nor a longer one should
+    // hide the only readable suggestion.
+    for (id, suffix) in [
+        (7, "broca-session-loop/src/run.rs"),
+        (8, "branch/broca-session-loop/src/run.rs"),
+    ] {
+        let requested: PathBuf = f.dir.path().join(suffix).components().collect();
+        assert!(!requested.exists());
+        let reply = f.read(&f.worker, &requested, id).await;
+        assert_eq!(code(&reply), "path_not_found_did_you_mean", "{reply}");
+        assert_eq!(
+            text(&reply),
+            format!(
+                "path not found: {}; did you mean {}?",
+                requested.display(),
+                counterpart.display()
+            )
+        );
+    }
+    assert!(f.fake.calls("consent.request").is_empty());
+    assert!(f.asks().is_empty());
+}
+
 /// A correction names a checkout file only when the request may read it:
 /// naming a file in a denied folder would tell whether it exists. A missing
 /// spelling gets the same answer whether or not its counterpart exists.
