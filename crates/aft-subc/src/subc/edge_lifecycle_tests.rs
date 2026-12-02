@@ -18,6 +18,17 @@ impl Daemon {
         dispatch: DispatchFn,
         manage_settings: bool,
     ) -> Self {
+        Self::start_with_hooks(root, ctx, ack, dispatch, manage_settings, None).await
+    }
+
+    async fn start_with_hooks(
+        root: &Path,
+        ctx: &Arc<AppContext>,
+        ack: Value,
+        dispatch: DispatchFn,
+        manage_settings: bool,
+        hooks: Option<stall_watchdog::FrameLoopTestHooks>,
+    ) -> Self {
         let executor = Arc::new(Executor::new());
         assert!(executor.register_actor(ProjectRootId::from_path(root).unwrap(), ctx.clone()));
         let (socket, module) = tokio::io::duplex(128 * 1024);
@@ -53,7 +64,7 @@ impl Daemon {
                     None,
                     false,
                     None,
-                    None,
+                    hooks,
                 ))
             })
             .unwrap();
@@ -165,6 +176,109 @@ fn dispatch(request: RawRequest, ctx: &AppContext) -> Response {
         "bash" => crate::commands::bash::handle(&request, ctx),
         _ => panic!("unexpected tool dispatch: {}", request.command),
     }
+}
+
+#[tokio::test]
+async fn deferred_reply_on_full_writer_does_not_block_another_route() {
+    let _serial = crate::tools_test_support::deferred_inspect_test_lock();
+    let (_dir, root) = test_support::test_root("deferred-writer-backpressure");
+    std::fs::write(root.as_path().join("README.md"), "# Fixture\n").unwrap();
+    let ctx = test_support::test_ctx();
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel();
+    let hooks = stall_watchdog::FrameLoopTestHooks {
+        before_turn_work: None,
+        metrics: metrics.clone(),
+        config: None,
+        before_speech_open: None,
+        before_frame: Arc::new(|| {}),
+        writer_setup: Some(Arc::new(move |writer| writer_tx.send(writer).unwrap())),
+    };
+    let mut daemon = Daemon::start_with_hooks(
+        root.as_path(),
+        &ctx,
+        json!({}),
+        |request, ctx| {
+            if request.command == "read" {
+                std::fs::write(
+                    ctx.config()
+                        .project_root
+                        .as_ref()
+                        .unwrap()
+                        .join("dispatched"),
+                    &request.id,
+                )
+                .unwrap();
+                Response::success(request.id, json!({}))
+            } else {
+                dispatch(request, ctx)
+            }
+        },
+        false,
+        Some(hooks),
+    )
+    .await;
+    daemon.bind(root.as_path(), 1).await;
+    daemon.bind(root.as_path(), 2).await;
+
+    let (started, release) =
+        crate::tools_test_support::install_deferred_inspect_body_gate_for_request_for_test(
+            "subc-1-10",
+        );
+    daemon
+        .send(
+            FrameType::Request,
+            1,
+            10,
+            json!({"name":"inspect", "arguments":{"scope":"README.md", "sections":"diagnostics"}}),
+        )
+        .await;
+    started
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the inspect producer must defer before the writer fills");
+
+    let writer = writer_rx.recv().await.unwrap();
+    // Reserve all slots so a writer task cannot make room during the assertion.
+    let held = writer.try_reserve_many(WRITER_QUEUE_CAPACITY).unwrap();
+    let saturations = metrics.writer_saturation_count.load(Ordering::Relaxed);
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while metrics.writer_saturation_count.load(Ordering::Relaxed) == saturations {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the resolved inspect must hit writer backpressure");
+
+    daemon
+        .send(
+            FrameType::Request,
+            2,
+            20,
+            json!({"name":"read", "arguments":{"filePath":"README.md"}}),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !root.as_path().join("dispatched").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("another route must dispatch while the deferred reply is waiting on the full writer");
+    assert_eq!(writer.capacity(), 0);
+
+    drop(held);
+    drop(writer);
+    let mut terminals = HashSet::new();
+    while terminals.len() < 2 {
+        let frame = daemon.recv().await;
+        let request = (frame.header.channel, frame.header.corr);
+        if matches!(request, (1, 10) | (2, 20)) {
+            assert_eq!(frame.header.ty, FrameType::Response);
+            assert!(terminals.insert(request), "duplicate terminal: {request:?}");
+        }
+    }
+    daemon.finish().await;
 }
 
 #[tokio::test]
