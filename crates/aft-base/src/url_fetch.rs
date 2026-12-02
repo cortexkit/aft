@@ -35,6 +35,8 @@ use zeroize::Zeroizing;
 
 use crate::lang_id::language_by_extension;
 
+#[path = "url_html_refresh.rs"]
+mod html_refresh;
 #[path = "url_fetch_sensitive.rs"]
 #[cfg(not(any(test, feature = "test-support")))]
 mod sensitive;
@@ -264,8 +266,8 @@ impl FetchDeadline {
         let ceiling = now + URL_FETCH_CEILING;
         let at = match crate::bounded_io::current() {
             Some(budget) => budget
-                .deadline
-                .checked_sub(URL_REPLY_MARGIN + URL_READ_BACK_RESERVE)
+                .deadline_before_reply(URL_REPLY_MARGIN)
+                .checked_sub(URL_READ_BACK_RESERVE)
                 .unwrap_or(now)
                 .clamp(now, ceiling),
             None => ceiling,
@@ -330,6 +332,8 @@ struct CacheMeta {
     // Missing on entries from before the cache recorded whether it converted HTML.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     html_converted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    html_refresh_target: Option<String>,
     #[serde(rename = "fetchedAt")]
     fetched_at: u64,
     #[serde(default)]
@@ -567,9 +571,7 @@ fn cache_check_deadline() -> Instant {
     let ceiling = now + URL_FETCH_CEILING;
     match crate::bounded_io::current() {
         Some(budget) => budget
-            .deadline
-            .checked_sub(URL_REPLY_MARGIN)
-            .unwrap_or(now)
+            .deadline_before_reply(URL_REPLY_MARGIN)
             .clamp(now, ceiling),
         None => ceiling,
     }
@@ -715,6 +717,7 @@ fn download_to_cache(
         })?;
     let content_type = content_type.unwrap_or("text/plain").to_owned();
 
+    let response_url = response.url().clone();
     let total_bytes = response.content_length();
     let (mut body, download_truncated) = read_response_body(response, url, &deadline)?;
     check_document_work_deadline()?;
@@ -734,16 +737,19 @@ fn download_to_cache(
         )));
     }
     let html_converted = extension == ".html";
-    let (body, content_type, response_content_type, extension) = if html_converted {
-        (
-            convert_html_body_to_markdown(&body, url)?,
-            CONVERTED_MARKDOWN_CONTENT_TYPE.to_string(),
-            Some(content_type),
-            ".md",
-        )
-    } else {
-        (body, content_type, None, extension)
-    };
+    let (body, content_type, response_content_type, extension, html_refresh_target) =
+        if html_converted {
+            let (markdown, target) = convert_html_body_to_markdown(&body, url, &response_url)?;
+            (
+                markdown,
+                CONVERTED_MARKDOWN_CONTENT_TYPE.to_string(),
+                Some(content_type),
+                ".md",
+                target.map(String::from),
+            )
+        } else {
+            (body, content_type, None, extension, None)
+        };
 
     let content_file = content_path(storage_dir, &hash, extension);
     atomic_write(&content_file, &body, &options)?;
@@ -754,6 +760,7 @@ fn download_to_cache(
         response_content_type,
         extension: extension.to_string(),
         html_converted: Some(html_converted),
+        html_refresh_target,
         fetched_at: now_ms(),
         download_truncated,
         downloaded_bytes,
@@ -1279,17 +1286,18 @@ fn fetch_with_secrets(
             "Binary content detected for source URL {logical_url}"
         )));
     }
-    let (body, content_type, extension) = if is_html {
+    let (body, content_type, extension, html_refresh_target) = if is_html {
         // Converting HTML can decode entities into new text, so the converted
         // document is scrubbed again before it is written.
-        let markdown = convert_html_body_to_markdown(&body, logical_url)?;
+        let (markdown, target) = convert_html_body_to_markdown(&body, logical_url, &current)?;
         (
             held.scrub(&markdown).map_err(scrub_refusal(logical_url))?,
             CONVERTED_MARKDOWN_CONTENT_TYPE.to_string(),
             ".md",
+            target.map(String::from),
         )
     } else {
-        (body, content_type, extension)
+        (body, content_type, extension, None)
     };
 
     // The scrub replaced every spelling it recognised, but conversion and
@@ -1310,6 +1318,15 @@ fn fetch_with_secrets(
         "document_discloses_key",
         logical_url,
     )?;
+    if let Some(target) = &html_refresh_target {
+        // Entity decoding and URL normalization can reassemble a held key.
+        // Never expose or follow a target that has not passed the same scan.
+        refuse_unless_clean(
+            held.reveal(target.as_bytes(), scan_deadline),
+            "redirect_discloses_key",
+            logical_url,
+        )?;
+    }
     let content_file = document_dir.join(format!("document{extension}"));
     write_secret_document(&content_file, &body)?;
     // The metadata sits where `download_notice` looks for it, so a truncated
@@ -1320,6 +1337,7 @@ fn fetch_with_secrets(
         response_content_type: None,
         extension: extension.to_string(),
         html_converted: Some(is_html),
+        html_refresh_target,
         fetched_at: now_ms(),
         download_truncated,
         downloaded_bytes,
@@ -2015,6 +2033,15 @@ pub fn cache_content_path_for_url(storage_dir: &Path, url: &str, extension: &str
 #[doc(hidden)]
 pub fn cache_meta_path_for_url(storage_dir: &Path, url: &str) -> PathBuf {
     meta_path(storage_dir, &hash_url(url))
+}
+
+/// A checked HTML redirect target recorded before conversion removed the tag.
+/// The metadata travels with both cached and private downloaded documents.
+pub fn html_refresh_target(path: &Path) -> Option<String> {
+    let contents = crate::bounded_io::read_to_string(&path.with_extension("meta.json")).ok()?;
+    serde_json::from_str::<CacheMeta>(&contents)
+        .ok()?
+        .html_refresh_target
 }
 
 /// Disclose a partial download separately from any later rendering cut. Keys
@@ -3056,15 +3083,34 @@ fn extension_for_media_type(media_type: &str) -> Option<&'static str> {
     }
 }
 
-fn convert_html_body_to_markdown(body: &[u8], url: &str) -> Result<Vec<u8>, UrlFetchError> {
+fn convert_html_body_to_markdown(
+    body: &[u8],
+    url: &str,
+    base: &Url,
+) -> Result<(Vec<u8>, Option<Url>), UrlFetchError> {
     check_document_work_deadline()?;
     // htmd cannot be interrupted during convert. The download has an 8 MiB
     // ceiling; on Linux, converting a 3,890,543-byte source viewer took 604 ms.
     // Check again before writing or parsing a result that arrived too late.
     let started = Instant::now();
-    let result = html_body_to_markdown(body, url);
-    let elapsed = started.elapsed();
-    timing::record(|times| times.convert += elapsed);
+    let html = String::from_utf8_lossy(body);
+    let converter = html_to_markdown_converter();
+    let result = converter
+        .html_to_tree(&html)
+        .map(|tree| {
+            let target = html_refresh::find_target(&tree, base);
+            let mut markdown = converter.tree_to_markdown(&tree);
+            if !markdown.ends_with('\n') {
+                markdown.push('\n');
+            }
+            (markdown.into_bytes(), target)
+        })
+        .map_err(|error| {
+            UrlFetchError::new(format!(
+                "Failed to convert HTML from {url} to Markdown: {error}"
+            ))
+        });
+    timing::record(|times| times.convert += started.elapsed());
     check_document_work_deadline()?;
     result
 }
@@ -3076,22 +3122,6 @@ fn check_document_work_deadline() -> Result<(), UrlFetchError> {
         ));
     }
     Ok(())
-}
-
-/// [`convert_html_body_to_markdown`] without its timing.
-fn html_body_to_markdown(body: &[u8], url: &str) -> Result<Vec<u8>, UrlFetchError> {
-    let html = String::from_utf8_lossy(body);
-    let mut markdown = html_to_markdown_converter()
-        .convert(&html)
-        .map_err(|error| {
-            UrlFetchError::new(format!(
-                "Failed to convert HTML from {url} to Markdown: {error}"
-            ))
-        })?;
-    if !markdown.ends_with('\n') {
-        markdown.push('\n');
-    }
-    Ok(markdown.into_bytes())
 }
 
 /// Page chrome dropped from the converted Markdown. The `<pre>` text walker
@@ -3825,6 +3855,7 @@ mod tests {
             response_content_type: None,
             extension: ".md".to_string(),
             html_converted: None,
+            html_refresh_target: None,
             fetched_at,
             download_truncated: false,
             downloaded_bytes: 4,
@@ -4024,6 +4055,7 @@ mod tests {
                 response_content_type,
                 extension: format.into(),
                 html_converted: converted,
+                html_refresh_target: None,
                 fetched_at: now_ms(),
                 download_truncated: false,
                 downloaded_bytes: 3,
@@ -4298,8 +4330,9 @@ mod tests {
     /// the byte matchers alone do not recognise.
     #[test]
     fn html_conversion_markdown_escapes_an_entity_decoded_character() {
-        let markdown =
-            convert_html_body_to_markdown(b"<p>abcdef&#42;1234567890</p>", "https://example.test/")
+        let url = Url::parse("https://example.test/").unwrap();
+        let (markdown, _) =
+            convert_html_body_to_markdown(b"<p>abcdef&#42;1234567890</p>", url.as_str(), &url)
                 .unwrap();
         let text = String::from_utf8(markdown).unwrap();
         assert!(text.contains("abcdef\\*1234567890"), "{text}");

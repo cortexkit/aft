@@ -20,8 +20,18 @@ pub(super) fn resolve_file_or_url(
     req: &RawRequest,
     ctx: &AppContext,
     file: &str,
-) -> Result<PathBuf, Response> {
-    resolve_with_fetch(req, ctx, file, fetch_url_to_cache)
+) -> Result<(PathBuf, Option<String>), Response> {
+    let path = resolve_with_fetch(req, ctx, file, fetch_url_to_cache)?;
+    if is_http_url(file) && path.extension().is_some_and(|ext| ext == "md") {
+        if let Some(target) = crate::url_fetch::html_refresh_target(&path) {
+            // Use the entire resolver again so the second document is subject
+            // to the same cache, deadline, and authorization checks. Do not
+            // inspect that document for another HTML redirect.
+            let path = resolve_with_fetch(req, ctx, &target, fetch_url_to_cache)?;
+            return Ok((path, Some(target)));
+        }
+    }
+    Ok((path, None))
 }
 
 /// Trusted configuration sets the private-network ceiling; a request can
