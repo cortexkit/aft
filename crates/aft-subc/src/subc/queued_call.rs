@@ -34,8 +34,10 @@ fn lane_for(
     let config = ctx.config();
     if config.indexes.trigram {
         if let Some(DataCheckoutProbe::Bound(checkout)) = ctx.probe_data_checkout() {
-            // Parent sessions don't bind a checkout of their own. A checkout
-            // left over from a different root or index configuration is cold.
+            // A session opened on a parent folder (one that holds several
+            // repositories) has no checkout of its own, so the bound checkout
+            // must be this root's. One left over from a different root or
+            // index configuration counts as cold.
             if config.project_root.as_deref() == Some(checkout.root())
                 && checkout.checkout().planes().callgraph == config.indexes.callgraph
                 && checkout.search_views_are_warm(config.indexes.semantic)
