@@ -26,11 +26,9 @@ impl LspManager {
             return true;
         }
         self.record_compiler_push(key, file, rows, order);
-        version.is_none()
-            && self
-                .documents
-                .get(key)
-                .is_some_and(|store| store.needs_explicit_diagnostic_proof(file))
+        self.documents.get_mut(key).is_some_and(|store| {
+            store.rejects_push_after_removal(file, version.is_none(), !rows.is_empty(), order)
+        })
     }
 
     pub(super) fn note_accepted_push_receipt(

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
@@ -80,20 +80,26 @@ impl DocumentEntry {
 #[derive(Debug)]
 pub struct DocumentStore {
     entries: HashMap<PathBuf, DocumentEntry>,
-    // Keep retired URIs until this server instance exits. Only documents it
-    // opened (including startup replay) can add tombstones.
-    removed_uris: HashSet<PathBuf>,
+    // Keep a fence for retired URIs until a publication identifies the reopened
+    // lifetime or the server exits. Only documents the server opened add one.
+    removed_uris: HashMap<PathBuf, ReopenFence>,
     entry_bytes: u64,
     /// Higher than every version of a closed document. A scalar floor avoids
     /// retaining one path forever for every file an inspect briefly opened.
     reopen_version_floor: i32,
 }
 
+#[derive(Debug, Default)]
+struct ReopenFence {
+    open_order: Option<u64>,
+    first_receipt: Option<u64>,
+}
+
 impl Default for DocumentStore {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
-            removed_uris: HashSet::new(),
+            removed_uris: HashMap::new(),
             entry_bytes: 0,
             reopen_version_floor: FIRST_VERSION,
         }
@@ -119,7 +125,7 @@ impl DocumentStore {
                 .saturating_add(std::mem::size_of::<DocumentEntry>() as u64)
                 .saturating_add(crate::memory::path_bytes(path))
         });
-        let bytes = self.removed_uris.iter().fold(bytes, |bytes, file| {
+        let bytes = self.removed_uris.keys().fold(bytes, |bytes, file| {
             bytes.saturating_add(Self::tombstone_bytes(file))
         });
         crate::memory::MemoryEstimate::estimated(bytes)
@@ -147,6 +153,12 @@ impl DocumentStore {
     /// opened in several servers reads and hashes the file once.
     pub fn open_with(&mut self, path: PathBuf, snapshot: &DiskSnapshot) -> i32 {
         let version = self.next_open_version();
+        if let Some(fence) = self.removed_uris.get_mut(&path) {
+            *fence = ReopenFence {
+                open_order: snapshot.sync_order,
+                first_receipt: None,
+            };
+        }
         let entry = DocumentEntry {
             version,
             first_version: version,
@@ -184,6 +196,9 @@ impl DocumentStore {
     pub fn bump_version_with(&mut self, path: &Path, snapshot: &DiskSnapshot) -> Option<i32> {
         let content_hash = snapshot.content_hash(path);
         let entry = self.entries.get_mut(path)?;
+        if let Some(fence) = self.removed_uris.get_mut(path) {
+            fence.open_order = fence.open_order.or(snapshot.sync_order);
+        }
         entry.version += 1;
         entry.mtime = snapshot.mtime;
         entry.size = snapshot.size;
@@ -258,17 +273,50 @@ impl DocumentStore {
     }
 
     pub(super) fn note_removed_uri(&mut self, path: &Path) {
-        if self.removed_uris.insert(path.to_path_buf()) {
+        if self
+            .removed_uris
+            .insert(path.to_path_buf(), ReopenFence::default())
+            .is_none()
+        {
             self.entry_bytes = self.entry_bytes.saturating_add(Self::tombstone_bytes(path));
         }
     }
 
     pub(super) fn needs_explicit_diagnostic_proof(&self, path: &Path) -> bool {
-        self.removed_uris.contains(path)
+        self.removed_uris.contains_key(path)
+    }
+
+    pub(super) fn rejects_push_after_removal(
+        &mut self,
+        path: &Path,
+        versionless: bool,
+        nonempty: bool,
+        receive_order: Option<u64>,
+    ) -> bool {
+        let Some(fence) = self.removed_uris.get_mut(path) else {
+            return false;
+        };
+        let since_reopen =
+            receive_order.filter(|order| fence.open_order.is_some_and(|open| *order > open));
+        if let Some((entry, order)) = self.entries.get_mut(path).zip(since_reopen) {
+            // The server processes didClose before didOpen, so a delayed empty
+            // close reply precedes publications for the reopened lifetime. A
+            // non-empty report cannot be that reply. After the first receipt
+            // since reopen, any later receipt also belongs to the new lifetime.
+            if (versionless && nonempty) || fence.first_receipt.is_some_and(|first| order > first) {
+                entry.last_diagnostic_receive_order = Some(order);
+                self.removed_uris.remove(path);
+                self.entry_bytes = self.entry_bytes.saturating_sub(Self::tombstone_bytes(path));
+                return false;
+            }
+            fence.first_receipt.get_or_insert(order);
+        }
+        versionless
     }
 
     fn tombstone_bytes(path: &Path) -> u64 {
-        (std::mem::size_of::<PathBuf>() as u64).saturating_add(crate::memory::path_bytes(path))
+        (std::mem::size_of::<(PathBuf, ReopenFence)>() as u64)
+            .saturating_add(crate::memory::path_bytes(path))
     }
 
     /// Close a document and remove from tracking. Returns the last known
