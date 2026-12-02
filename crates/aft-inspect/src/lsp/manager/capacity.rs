@@ -35,29 +35,30 @@ impl LspManager {
         // A project's stricter budget applies only to that root, not its peers.
         self.retiring_capacity_slots
             .retain(|slot| slot.strong_count() > 0);
-        if self.server_count() + self.retiring_capacity_slots.len() >= max_servers {
-            if self.retiring_capacity_slots.is_empty() {
-                if let Some((_, key)) = self.oldest_idle_client() {
-                    let client = self.detach_idle_client(&key);
-                    Self::spawn_idle_lsp_reap(vec![(key, client)]);
-                }
-            }
-            return Err(Self::capacity_failure(max_servers));
-        }
         let shared = Arc::clone(&self.capacity);
         let mut capacity = shared.lock();
         capacity.slots.retain(|slot| slot.strong_count() > 0);
         capacity
             .managers
             .retain(|manager| manager.strong_count() > 0);
-        if capacity.slots.len() >= process_limit {
-            // Repeated admission attempts must not evict more clients while
-            // an earlier retiree is still using a process slot.
+        let local_full = self.server_count() + self.retiring_capacity_slots.len() >= max_servers;
+        let shared_full = capacity.slots.len() >= process_limit;
+        if local_full || shared_full {
+            let limit = if local_full { max_servers } else { process_limit };
+            // Both limit paths must see an earlier admission's retirement
+            // before starting another shutdown, even across project roots.
             if capacity.slots.iter().any(|slot| {
                 slot.upgrade()
                     .is_some_and(|slot| slot.retiring.load(Ordering::Acquire))
             }) {
-                return Err(Self::capacity_failure(process_limit));
+                return Err(Self::capacity_failure(limit));
+            }
+            if local_full {
+                if let Some((_, key)) = self.oldest_idle_client() {
+                    let client = self.detach_idle_client(&key);
+                    Self::spawn_idle_lsp_reap(vec![(key, client)]);
+                }
+                return Err(Self::capacity_failure(limit));
             }
             let mut oldest = self
                 .oldest_idle_client()
