@@ -909,6 +909,46 @@ fn stage2_single_line_over_ceiling_is_named_and_skipped() {
 }
 
 #[test]
+fn long_match_records_keep_grep_and_search_replies_small() {
+    let matched = format!("needle{}", "🦀".repeat(1024 * 1024));
+    let project = setup_project(&[("long.txt", &format!("abc {matched}\n"))]);
+    let mut aft = AftProcess::spawn();
+    configure_with_index(&mut aft, project.path());
+    wait_for_index_ready(
+        &mut aft,
+        || json!({"id":"ready", "command":"grep", "pattern":"needle"}),
+    );
+
+    for (command, key) in [("grep", "matches"), ("semantic_search", "results")] {
+        let response = send(
+            &mut aft,
+            json!({"id":command, "command":command, "pattern":"needle.*"}),
+        );
+        assert_eq!(response["success"], true, "{command} failed");
+        let row = &response[key][0];
+        let returned_match = row["match_text"].as_str().expect("match_text");
+        assert!(returned_match.starts_with("needle"));
+        assert!(
+            returned_match.len() < 2048,
+            "{command}: {} bytes",
+            returned_match.len()
+        );
+        assert_eq!(row["line"], 1);
+        assert_eq!(row["column"], 5);
+        assert!(row["file"].as_str().unwrap().ends_with("long.txt"));
+        assert_eq!(row["match_original_bytes"], matched.len());
+        assert_eq!(row["match_truncated"], true);
+        if command == "semantic_search" {
+            let nested = &row["lines"][0];
+            assert_eq!(nested["match_text"], returned_match);
+            assert_eq!(nested["match_original_bytes"], matched.len());
+            assert_eq!(nested["match_truncated"], true);
+        }
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn grep_text_uses_relative_paths_and_compact_format() {
     let project = setup_project(&[
         ("src/one.rs", "fn alpha() { println!(\"alpha\"); }\n"),

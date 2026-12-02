@@ -10154,7 +10154,7 @@ fn result_to_json(result: &HybridResult) -> serde_json::Value {
         )
     };
 
-    serde_json::json!({
+    let mut row = serde_json::json!({
         "file": result.file.display().to_string(),
         "name": result.name,
         "kind": result.kind,
@@ -10167,8 +10167,9 @@ fn result_to_json(result: &HybridResult) -> serde_json::Value {
         "lexical_score": result.lexical_score,
         "hybrid_boosted": result.hybrid_boosted,
         "exact": result.exact,
-        "snippet": result.snippet,
-    })
+    });
+    snippet_bounds::set_structured_snippet(&mut row, &result.snippet);
+    row
 }
 
 /// One ranked file as a search result: its first listed line in the
@@ -10181,14 +10182,7 @@ fn ranked_file_to_json(file: &regex_route::RankedFile, source: &'static str) -> 
             serde_json::Value::Array(
                 file.lines
                     .iter()
-                    .map(|line| {
-                        serde_json::json!({
-                            "line": line.line,
-                            "column": line.column,
-                            "line_text": line.line_text,
-                            "match_text": line.match_text,
-                        })
-                    })
+                    .map(crate::commands::grep::match_fields)
                     .collect(),
             ),
         );
@@ -10201,15 +10195,10 @@ fn ranked_file_to_json(file: &regex_route::RankedFile, source: &'static str) -> 
 }
 
 fn grep_match_to_json(grep_match: &GrepMatch, source: &'static str) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "GrepLine",
-        "source": source,
-        "file": grep_match.file.display().to_string(),
-        "line": grep_match.line,
-        "column": grep_match.column,
-        "line_text": grep_match.line_text,
-        "match_text": grep_match.match_text,
-    })
+    let mut row = crate::commands::grep::match_to_json(grep_match);
+    row["kind"] = serde_json::json!("GrepLine");
+    row["source"] = serde_json::json!(source);
+    row
 }
 
 fn display_line_number(line: u32) -> u32 {

@@ -396,11 +396,16 @@ impl WriterFrame {
                     "retained tool reply could not be decoded",
                 )
             }
-            Ok(rendered) => super::result_body::too_large(
-                "response_too_large",
-                rendered.size,
-                "narrow the call with paths, pattern, or offset/limit",
-            ),
+            Ok(rendered) => {
+                let action = super::retained_result::oversized_match_action(&source);
+                super::result_body::too_large(
+                    "response_too_large",
+                    rendered.size,
+                    action
+                        .as_deref()
+                        .unwrap_or("narrow the call with paths, pattern, or offset/limit"),
+                )
+            }
             Err(_) => Response::error(
                 "retained-tool-reply",
                 super::result_body::FALLBACK_ERROR_CODE,
@@ -436,10 +441,13 @@ impl WriterFrame {
         let mut source = super::retained_result::encode(&result, &self.frame.body, limit)
             .map_err(SubcError::Json)?;
         if source.size >= limit {
+            let action = super::result_body::oversized_match_action(&result.response.data);
             let response = super::result_body::too_large(
                 "response_too_large",
                 source.size,
-                "narrow the call with paths, pattern, or offset/limit",
+                action
+                    .as_deref()
+                    .unwrap_or("narrow the call with paths, pattern, or offset/limit"),
             );
             let fallback = ToolCallResult {
                 text: response.data["message"].as_str().unwrap().into(),
@@ -1237,7 +1245,12 @@ fn response_too_large_frame(
     tool_result_body: bool,
     source: &Value,
 ) -> Frame {
-    let message = transport_limit_message(body_len, max_body_len);
+    let message = super::result_body::oversized_match_action(source)
+        .filter(|action| action.len() < max_body_len / 8)
+        .map_or_else(
+            || transport_limit_message(body_len, max_body_len),
+            |action| format!("tool response serialized to {body_len} bytes, exceeding the daemon transport limit of {max_body_len} bytes; {action}"),
+        );
     let response = Response::error_with_data(
         format!("subc-{}-{corr}", route.channel),
         RESPONSE_TOO_LARGE_CODE,
@@ -1855,10 +1868,13 @@ fn build_result_body_frame(
             .map_err(SubcError::Json)?;
     // The result contract is strictly below 3 MiB, independently of the transport cap.
     if body.len() >= super::result_body::MAX_RESULT_BYTES || body.len() > max_body_len {
+        let action = super::result_body::oversized_match_action(&result.response.data);
         let mut response = super::result_body::too_large(
             "response_too_large",
             body.len(),
-            "narrow the call with paths, pattern, or offset/limit",
+            action
+                .as_deref()
+                .unwrap_or("narrow the call with paths, pattern, or offset/limit"),
         );
         if result.response.data["task_id"].is_string() {
             if let (Value::Object(fields), Some(data)) = (

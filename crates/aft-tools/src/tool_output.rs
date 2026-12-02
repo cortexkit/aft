@@ -17,6 +17,25 @@ pub const TEXT_LIMIT: usize = 50 * 1024;
 /// Existing list producers reserve 10 KiB for their envelope, disclosures,
 /// reminders and status bar rather than spending the final transport budget.
 pub(crate) const LIST_BODY_BYTES: usize = TEXT_LIMIT - 10 * 1024;
+
+/// Bound text inside one structured record without cutting any records or
+/// changing rendered text. Only changed fields gain a length and cut flag.
+pub(crate) fn bounded_record_field(
+    row: &mut serde_json::Value,
+    key: &str,
+    metadata_prefix: &str,
+    text: &str,
+    max_bytes: usize,
+) {
+    if text.len() <= max_bytes {
+        row[key] = serde_json::Value::from(text);
+        return;
+    }
+    let end = text.floor_char_boundary(max_bytes - '…'.len_utf8());
+    row[key] = serde_json::json!(format!("{}…", &text[..end]));
+    row[format!("{metadata_prefix}_original_bytes")] = serde_json::json!(text.len());
+    row[format!("{metadata_prefix}_truncated")] = serde_json::Value::Bool(true);
+}
 const CUT_TRAILER: &str = "[output cut at 50 KB of <total> KB; full result saved to <path>; read it with read and a line range]";
 // Agents see this trailer, and the project owner approved its exact wording;
 // keep it byte-identical, and get the owner's approval before changing it.
