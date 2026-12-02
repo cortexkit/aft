@@ -298,6 +298,14 @@ impl BgTaskRegistry {
         self.record_remote_cancel_with_saves(task, owed, &mut KillStateSave::default())
     }
 
+    pub(in crate::bash_background::registry) fn claim_session_stop_cancel(
+        &self,
+        task: &Arc<BgTask>,
+    ) -> Result<bool, String> {
+        self.reserve_remote_cancel(task, true, &mut KillStateSave::default(), false, false)
+            .map(|claim| claim.is_some_and(|(_, first)| first))
+    }
+
     pub(super) fn record_remote_cancel_with_saves(
         &self,
         task: &Arc<BgTask>,
@@ -315,8 +323,9 @@ impl BgTaskRegistry {
         saves: &mut KillStateSave,
         reply_kill: bool,
         bound_kill_wait: bool,
-    ) -> Result<Option<bool>, String> {
+    ) -> Result<Option<(bool, bool)>, String> {
         let mut reply_reserved = false;
+        let mut first = false;
         {
             let mut db = DeferredDbWrites::new(self, task);
             let mut state = task.state.lock().map_err(|_| "task lock poisoned")?;
@@ -327,7 +336,7 @@ impl BgTaskRegistry {
                 let Some(remote) = state.metadata.remote.as_mut() else {
                     return Ok(None);
                 };
-                let first = !remote.cancel_requested;
+                first = !remote.cancel_requested;
                 request_cancel(remote, &task.paths, owed);
                 if let Some(deadline) = deadline {
                     remote.kill_deadline_ms.get_or_insert(deadline);
@@ -344,7 +353,7 @@ impl BgTaskRegistry {
         }
         task.remote_cancel_notify.notify_waiters();
         task.remote_cancel_notify.notify_one();
-        Ok(Some(reply_reserved))
+        Ok(Some((reply_reserved, first)))
     }
 
     #[cfg(test)]
@@ -421,7 +430,7 @@ impl BgTaskRegistry {
             let _ = reply_built.send(());
             return Ok(snapshot);
         }
-        let Some(reply_reserved) =
+        let Some((reply_reserved, _)) =
             self.reserve_remote_cancel(task, false, &mut saves, reply_kill, true)?
         else {
             return self.kill(&task.task_id, &task.session_id);

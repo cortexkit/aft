@@ -347,38 +347,6 @@ enum PtyOutputDrainPoll {
     Incomplete(&'static str),
 }
 
-/// What a kill does after it releases the task's state lock. See
-/// [`BgTaskRegistry::kill_with_status_reason`].
-enum KillSignalPlan {
-    /// Nothing to signal; the locked step already settled the task.
-    Nothing,
-    /// Another kill is signaling this task; wait for its outcome.
-    AwaitOtherKill,
-    /// The task is already terminal and its process group is evidently still
-    /// its own: the leader or a member a check found is still running in it.
-    TerminalSurvivors { pgid: i32, live_count: usize },
-    /// Signal a piped task's process group and reap its direct child.
-    Piped {
-        pgid: Option<i32>,
-        child_pid: Option<u32>,
-        child: Option<Child>,
-    },
-    /// The task had already exited; close its retired PTY runtime, if any.
-    RetirePty(Option<PtyRuntime>),
-    /// A Windows PTY has an exit marker, but its reader must drain before a
-    /// natural completion can be published, even when observed by a kill.
-    #[cfg(any(windows, test, feature = "test-support"))]
-    DrainPty,
-    /// Signal a PTY task's process group, then close its pseudoterminal so
-    /// the PTY reader reaches end-of-file.
-    Pty {
-        pid: Option<u32>,
-        master: Option<Box<dyn portable_pty::MasterPty + Send>>,
-        /// What proves the group, gathered before the leader was hung up.
-        evidence: Option<verified_kill::GroupEvidence>,
-    },
-}
-
 /// Longest a completion notice waits for a process-group check another caller
 /// has started. The check is one listing of the group, normally milliseconds.
 const FIRST_GROUP_SAMPLE_WAIT: Duration = Duration::from_secs(2);
@@ -13436,6 +13404,10 @@ impl BgTaskRegistry {
         let mut scope_kill_attempted = false;
         let mut coverage_note = None;
         let mut deferred_error = None;
+        let owns_command_stop = matches!(
+            &plan,
+            KillSignalPlan::Piped { .. } | KillSignalPlan::Pty { .. }
+        );
         match plan {
             KillSignalPlan::Nothing => {}
             #[cfg(any(windows, test, feature = "test-support"))]
@@ -13712,6 +13684,9 @@ impl BgTaskRegistry {
             aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
         }
         snapshot.kill_signaled = kill_signaled;
+        if owns_command_stop && snapshot.info.status == BgTaskStatus::Killed {
+            snapshot.stop_evidence = Some(SessionStopOutcome::Stopped);
+        }
         snapshot.kill_reached = kill_reached;
         snapshot.kill_state_warning =
             verified_kill::join_kill_warnings(saves.into_warning(), coverage_note);
@@ -16765,7 +16740,7 @@ mod pty_input_write;
 mod adopted_identity;
 mod kill_state;
 mod pty_capture;
-use kill_state::KillStateSave;
+use kill_state::{KillSignalPlan, KillStateSave};
 
 #[path = "awaited_work.rs"]
 #[doc(hidden)]

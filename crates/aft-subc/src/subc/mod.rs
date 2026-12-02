@@ -216,7 +216,7 @@ pub(crate) mod call_yield;
 mod carrier_read_only;
 pub(crate) mod lower_hooks;
 mod stop_session;
-use stop_session::cancel_active_tool_call;
+use stop_session::{cancel_active_tool_call, end_withdrawn_bash_ask};
 #[cfg(test)]
 mod straddling_tests;
 #[cfg(test)]
@@ -3452,52 +3452,6 @@ async fn cancel_pending_bash_ask_for_tool_call(
             )
             .await?;
         }
-    }
-    Ok(())
-}
-
-/// Ends a held bash call that `tool.withdraw` settled while its permission
-/// question was pending. The question is already removed, so a later answer
-/// finds nothing to act on; the request gets the `not_started` frame recorded
-/// on its ledger row.
-#[allow(clippy::too_many_arguments)]
-async fn end_withdrawn_bash_ask(
-    tx: &WriterSender,
-    ledger_edge: &tool_provider::LedgerEdge,
-    pending: PendingBashAsk,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    live_roots: &mut HashMap<ProjectRootId, RootMeta>,
-    route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
-    shutdown: &Arc<Notify>,
-    metrics: &DispatchPathMetrics,
-) -> Result<(), SubcError> {
-    let route = pending.route;
-    let withdrawn = ledger_edge.withdrawn_frame(
-        pending.route,
-        pending.tool_corr,
-        pending.tool_ver,
-        pending.tool_flags,
-    );
-    bash::handle_bash_deferred_completion(
-        tx,
-        bash::bash_withdrawn_completion(
-            pending.route,
-            pending.tool_corr,
-            pending.tool_flags,
-            pending.tool_ver,
-            pending.root,
-            pending.request_id,
-        ),
-        routes,
-        live_roots,
-        route_bash_cancels,
-        shutdown,
-        metrics,
-    )
-    .await?;
-    if let Some(frame) = withdrawn.filter(|_| routes.contains_key(&route)) {
-        let frame = frame.map_err(SubcError::FrameBuild)?;
-        send_reliable_writer_frame(tx, metrics, frame, "withdrawn held call").await?;
     }
     Ok(())
 }

@@ -77,6 +77,10 @@ pub struct SessionStopTask {
 
 impl SessionStopTask {
     pub fn stop(self) -> SessionStopOutcome {
+        self.stop_with_remote_claim(false)
+    }
+
+    pub fn stop_with_remote_claim(self, preclaimed: bool) -> SessionStopOutcome {
         use SessionStopOutcome::*;
         if self
             .task
@@ -85,28 +89,20 @@ impl SessionStopTask {
         {
             return Unconfirmed;
         }
-        if self.already_finished {
+        if self.already_finished && !preclaimed {
             return AlreadyFinished;
         }
         let _owner = crate::bash_background::task_identity_scope(Some(self.owner));
-        #[cfg(unix)]
-        if self.display.kind == SessionStopKind::RemoteBuild {
-            // Save the owed cancel before the runner confirms it, so a new
-            // AFT process can retry even if the project never opens again.
-            if let Err(error) = self.registry.record_remote_cancel_owed(&self.task, true) {
-                log::warn!(
-                    "session stop could not record remote cancel for {}: {error}",
-                    self.task.task_id
-                );
-            }
-        }
+        let owns_remote_cancel = preclaimed || self.claim_remote_cancel();
         let killed = self
             .registry
             .kill(&self.task.task_id, &self.task.session_id);
         match killed {
             Ok(snapshot) => {
-                if let Some(proof) = snapshot.stop_evidence {
-                    return proof;
+                if self.display.kind == SessionStopKind::RemoteBuild {
+                    if let Some(proof) = snapshot.stop_evidence {
+                        return proof;
+                    }
                 }
                 #[cfg(unix)]
                 if self.display.kind == SessionStopKind::RemoteBuild
@@ -128,7 +124,10 @@ impl SessionStopTask {
                         .is_some_and(|members| !members.is_empty())
                 {
                     Unconfirmed
-                } else if snapshot.info.status == BgTaskStatus::Killed || snapshot.kill_signaled {
+                } else if snapshot.stop_evidence == Some(Stopped)
+                    || snapshot.kill_signaled
+                    || owns_remote_cancel && snapshot.info.status == BgTaskStatus::Killed
+                {
                     Stopped
                 } else if snapshot.info.status.is_terminal() {
                     AlreadyFinished
@@ -141,6 +140,25 @@ impl SessionStopTask {
                 Unconfirmed
             }
         }
+    }
+
+    fn claim_remote_cancel(&self) -> bool {
+        #[cfg(unix)]
+        if self.display.kind == SessionStopKind::RemoteBuild {
+            // Save the owed cancel before the runner confirms it, so a new
+            // AFT process can retry even if the project never opens again.
+            return match self.registry.claim_session_stop_cancel(&self.task) {
+                Ok(first) => first,
+                Err(error) => {
+                    log::warn!(
+                        "session stop could not record remote cancel for {}: {error}",
+                        self.task.task_id
+                    );
+                    false
+                }
+            };
+        }
+        false
     }
 }
 
@@ -279,6 +297,7 @@ impl BgTaskRegistry {
         Vec<BgTaskRegistry>,
         Vec<(SessionStopEntry, String)>,
         Vec<SessionStopEntry>,
+        HashSet<String>,
     ) {
         let _owner = crate::bash_background::task_identity_scope(Some(owner.clone()));
         let mut uncertain = Vec::new();
@@ -302,16 +321,22 @@ impl BgTaskRegistry {
                 true
             },
         );
+        #[allow(unused_mut)]
+        let mut claimed = HashSet::new();
         for registry in &recovered {
             #[cfg(unix)]
             for task in registry.task_arcs() {
-                if let Err(error) = registry.record_remote_cancel_owed(&task, true) {
-                    log::warn!("saved session task {}: {error}", task.task_id);
-                }
+                match registry.claim_session_stop_cancel(&task) {
+                    Ok(true) => {
+                        claimed.insert(task.task_id.clone());
+                    }
+                    Err(error) => log::warn!("saved session task {}: {error}", task.task_id),
+                    Ok(false) => {}
+                };
             }
             registry.start_held_remote_workers();
         }
-        (recovered, errors, uncertain)
+        (recovered, errors, uncertain, claimed)
     }
 
     fn recover_saved_stop_tasks(
@@ -454,7 +479,7 @@ mod tests {
         let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
         let id = local_task(&registry, &dir, "runner", BgTaskStatus::FateUnknown);
         registry.detach();
-        let (recovered, errors, uncertain) = BgTaskRegistry::recover_saved_session_tasks(
+        let (recovered, errors, uncertain, _) = BgTaskRegistry::recover_saved_session_tasks(
             dir.path(),
             &owner(),
             "runner",

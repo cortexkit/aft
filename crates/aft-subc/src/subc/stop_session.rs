@@ -362,7 +362,7 @@ pub(super) async fn stop_shells(
             .collect();
         let mut seen = HashSet::new();
         let mut kills = Vec::new();
-        let mut schedule = |registries: &[BgTaskRegistry]| {
+        let mut schedule = |registries: &[BgTaskRegistry], claimed: &HashSet<String>| {
             for task in registries
                 .iter()
                 .flat_map(|registry| registry.session_stop_tasks(&owner, &key.harness, cutoff))
@@ -371,10 +371,11 @@ pub(super) async fn stop_shells(
                     continue;
                 }
                 let mut item = unconfirmed_task(&task.display, None);
+                let preclaimed = claimed.contains(&task.display.id);
                 let _ = progress.send(Progress::Task(item.clone()));
                 let progress = progress.clone();
                 kills.push(runtime.spawn_blocking(move || {
-                    let outcome = match task.stop() {
+                    let outcome = match task.stop_with_remote_claim(preclaimed) {
                         SessionStopOutcome::Stopped => outcomes::STOPPED,
                         SessionStopOutcome::AlreadyFinished => outcomes::ALREADY_FINISHED,
                         SessionStopOutcome::Unconfirmed => return,
@@ -385,15 +386,15 @@ pub(super) async fn stop_shells(
                 }));
             }
         };
-        schedule(&live);
-        let (saved, failures, uncertain) = BgTaskRegistry::recover_saved_session_tasks(
+        schedule(&live, &HashSet::new());
+        let (saved, failures, uncertain, claimed) = BgTaskRegistry::recover_saved_session_tasks(
             &storage_dir,
             &owner,
             &key.harness,
             cutoff,
             &live,
         );
-        schedule(&saved);
+        schedule(&saved, &claimed);
         for task in uncertain {
             let _ = progress.send(Progress::Task(unconfirmed_task(&task, None)));
         }
@@ -534,15 +535,17 @@ pub(super) fn stop_calls(
     }
     for (route, corr, stopped) in metrics.held_bash_calls.stop_startups(key, executor) {
         seen.insert((route, corr));
-        items.push(if stopped {
-            call_item(route, corr, outcomes::STOPPED, None)
-        } else {
-            call_item(
+        items.push(match stopped {
+            SessionStopOutcome::Stopped => call_item(route, corr, outcomes::STOPPED, None),
+            SessionStopOutcome::AlreadyFinished => {
+                call_item(route, corr, outcomes::ALREADY_FINISHED, None)
+            }
+            SessionStopOutcome::Unconfirmed => call_item(
                 route,
                 corr,
                 outcomes::COULD_NOT_STOP,
                 Some("The tool call has not confirmed that it stopped."),
-            )
+            ),
         });
     }
     for (route, corr) in ledger.stop_waiting_for_routes(&owned) {
@@ -657,6 +660,52 @@ pub(super) fn stop_calls(
             outcomes::COULD_NOT_STOP,
             Some(reason),
         ));
+    }
+    Ok(())
+}
+
+/// Ends a held bash call that `tool.withdraw` settled while its permission
+/// question was pending. The question is already removed, so a later answer
+/// finds nothing to act on; the request gets the `not_started` frame recorded
+/// on its ledger row.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn end_withdrawn_bash_ask(
+    tx: &WriterSender,
+    ledger_edge: &tool_provider::LedgerEdge,
+    pending: PendingBashAsk,
+    routes: &HashMap<RouteChannel, RouteIdentity>,
+    live_roots: &mut HashMap<ProjectRootId, RootMeta>,
+    route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
+    shutdown: &Arc<Notify>,
+    metrics: &DispatchPathMetrics,
+) -> Result<(), SubcError> {
+    let route = pending.route;
+    let withdrawn = ledger_edge.withdrawn_frame(
+        pending.route,
+        pending.tool_corr,
+        pending.tool_ver,
+        pending.tool_flags,
+    );
+    bash::handle_bash_deferred_completion(
+        tx,
+        bash::bash_withdrawn_completion(
+            pending.route,
+            pending.tool_corr,
+            pending.tool_flags,
+            pending.tool_ver,
+            pending.root,
+            pending.request_id,
+        ),
+        routes,
+        live_roots,
+        route_bash_cancels,
+        shutdown,
+        metrics,
+    )
+    .await?;
+    if let Some(frame) = withdrawn.filter(|_| routes.contains_key(&route)) {
+        let frame = frame.map_err(SubcError::FrameBuild)?;
+        send_reliable_writer_frame(tx, metrics, frame, "withdrawn held call").await?;
     }
     Ok(())
 }

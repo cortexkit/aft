@@ -381,7 +381,12 @@ impl HeldBashCalls {
         &self,
         session: &cortexkit_role_tool_provider::stop_session::SessionKey,
         executor: &Executor,
-    ) -> Vec<(RouteChannel, u64, bool)> {
+    ) -> Vec<(
+        RouteChannel,
+        u64,
+        crate::bash_background::registry::SessionStopOutcome,
+    )> {
+        use crate::bash_background::registry::SessionStopOutcome;
         use crate::bash_background::StartupOutcome;
         let starting: Vec<_> = self
             .lock()
@@ -398,12 +403,15 @@ impl HeldBashCalls {
                 // Expiring the existing startup receipt prevents a queued shell
                 // from publishing a task after the registry scan. A committed task
                 // instead belongs to the registry's process-kill path.
-                let stopped = match startup.receipt.expire() {
-                    StartupOutcome::Task(_) => return None,
-                    StartupOutcome::Refused => true,
-                    StartupOutcome::Inline => false,
+                let stopped = match startup.receipt.expire_with_claim() {
+                    (StartupOutcome::Task(_), _) => return None,
+                    (StartupOutcome::Refused, true) => SessionStopOutcome::Stopped,
+                    (StartupOutcome::Refused, false) => SessionStopOutcome::AlreadyFinished,
+                    (StartupOutcome::Inline, _) => SessionStopOutcome::Unconfirmed,
                 };
-                executor.cancel_job(&startup.root, &startup.cancel);
+                if stopped != SessionStopOutcome::AlreadyFinished {
+                    executor.cancel_job(&startup.root, &startup.cancel);
+                }
                 Some((route, corr, stopped))
             })
             .collect()

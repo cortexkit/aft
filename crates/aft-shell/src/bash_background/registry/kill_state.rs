@@ -1,6 +1,38 @@
 use super::*;
 use crate::bash_background::buffer::{running_disk_limit_bytes, OUTPUT_LIMIT_REASON};
 
+/// What a kill does after it releases the task's state lock. See
+/// [`BgTaskRegistry::kill_with_status_reason`].
+pub(super) enum KillSignalPlan {
+    /// Nothing to signal; the locked step already settled the task.
+    Nothing,
+    /// Another kill is signaling this task; wait for its outcome.
+    AwaitOtherKill,
+    /// The task is already terminal and its process group is evidently still
+    /// its own: the leader or a member a check found is still running in it.
+    TerminalSurvivors { pgid: i32, live_count: usize },
+    /// Signal a piped task's process group and reap its direct child.
+    Piped {
+        pgid: Option<i32>,
+        child_pid: Option<u32>,
+        child: Option<Child>,
+    },
+    /// The task had already exited; close its retired PTY runtime, if any.
+    RetirePty(Option<PtyRuntime>),
+    /// A Windows PTY has an exit marker, but its reader must drain before a
+    /// natural completion can be published, even when observed by a kill.
+    #[cfg(any(windows, test, feature = "test-support"))]
+    DrainPty,
+    /// Signal a PTY task's process group, then close its pseudoterminal so
+    /// the PTY reader reaches end-of-file.
+    Pty {
+        pid: Option<u32>,
+        master: Option<Box<dyn portable_pty::MasterPty + Send>>,
+        /// What proves the group, gathered before the leader was hung up.
+        evidence: Option<verified_kill::GroupEvidence>,
+    },
+}
+
 #[derive(Default)]
 pub(in crate::bash_background) struct KillStateSave(Option<String>);
 
