@@ -38,6 +38,8 @@ use tokio::{
 mod aft_binary;
 #[path = "tool_provider_conformance/versions.rs"]
 mod versions;
+#[path = "tool_provider_conformance/stop_session.rs"]
+mod stop_session;
 #[cfg(feature = "test-hooks")]
 #[path = "tool_provider_conformance/yield_fixture.rs"]
 mod yield_fixture;
