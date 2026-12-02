@@ -2551,6 +2551,7 @@ impl LedgerEdge {
         Self::with_yield_admission_wait(yield_admission_wait)
     }
 
+    // Checking a stepped call's key and later admitting it share this per-root 250 ms throttle.
     fn sweep_due(
         &self,
         root: &crate::path_identity::ProjectRootId,
