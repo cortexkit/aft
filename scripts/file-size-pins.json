@@ -48,7 +48,7 @@
     "reason": "Split consent tests by policy scenario pending; AFT crate split lane."
   },
   "crates/aft/tests/integration/inspect_command_test.rs": {
-    "lines": 7711,
+    "lines": 7709,
     "reason": "Split inspect integration tests by diagnostic area pending; AFT crate split lane."
   },
   "crates/aft-inspect/src/inspect/scanners/dead_code.rs": {
@@ -76,7 +76,7 @@
     "reason": "Split callgraph storage operations pending; AFT crate split lane."
   },
   "crates/aft-tools/src/commands/inspect.rs": {
-    "lines": 5277,
+    "lines": 5243,
     "reason": "Split inspect command assembly by area pending; AFT crate split lane."
   },
   "crates/aft-subc/src/subc/health.rs": {

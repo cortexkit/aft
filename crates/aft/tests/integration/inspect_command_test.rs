@@ -839,15 +839,16 @@ fn scoped_inspect_does_not_wait_for_blocked_tier2() {
                 ctx.lsp()
                     .override_binary(ServerKind::TypeScript(None), fake_server_path());
                 ctx.lsp().set_extra_env("AFT_FAKE_LSP_PULL", "1");
-                for sections in [json!("diagnostics"), Value::Null] {
+                for diagnostics_only in [true, false] {
                     let response = handle_inspect_tool_call(
                         &request(json!({
                             "id": "scoped-blocked-tier2", "command": "inspect",
-                            "scope": "src/foo.ts", "sections": sections,
+                            "scope": "src/foo.ts", "sections": diagnostics_only.then_some("diagnostics"),
                         })),
                         ctx,
                     );
-                    tx.send(serde_json::to_value(response).unwrap()).unwrap();
+                    tx.send((diagnostics_only, serde_json::to_value(response).unwrap()))
+                        .unwrap();
                 }
             }
         });
@@ -864,7 +865,7 @@ fn scoped_inspect_does_not_wait_for_blocked_tier2() {
         fs::write(&gate_release, b"release").expect("release Tier-2");
         tier2_worker.join().expect("Tier-2 worker finished");
         for response in responses {
-            let response = response.expect("scoped inspect waited for blocked Tier-2");
+            let (diagnostics_only, response) = response.expect("scoped inspect waited for Tier-2");
             assert_eq!(response["success"], true, "{response:#}");
             assert!(
                 response["summary"]["diagnostics"].is_object(),
@@ -898,13 +899,10 @@ fn scoped_inspect_does_not_wait_for_blocked_tier2() {
                 "{response:#}"
             );
             let text = response["text"].as_str().unwrap();
-            assert!(
-                text.contains("duplicates")
-                    && text.contains(
-                        "not computed for scoped inspects; run aft_inspect without scope"
-                    ),
-                "{text}"
-            );
+            let skip =
+                text.contains("not computed for scoped inspects; run aft_inspect without scope");
+            assert_eq!(skip, !diagnostics_only, "{text}");
+            assert!(diagnostics_only || text.contains("duplicates"), "{text}");
             assert!(
                 !text.contains("Duplicates: 0") && !text.contains("Dead code: 0"),
                 "{text}"

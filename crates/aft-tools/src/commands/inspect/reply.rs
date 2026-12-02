@@ -4,8 +4,57 @@ use serde_json::{Map, Value};
 
 use crate::list_surfaces::inspect::{attach_inspect_page_envelope, trailer_from_details};
 
+use super::{compact_inspect_reason, Sections};
+
 const MACRO_DISABLED: &str = "proc-macro expansion is disabled";
 const ANALYZER_WARMING_SUFFIX: &str = " (analyzer warming)";
+
+pub(super) fn render_skipped_categories(
+    lines: &mut Vec<String>,
+    summary: &Map<String, Value>,
+    sections: &Sections,
+) {
+    let skipped = summary
+        .iter()
+        .filter(|(category, value)| {
+            value["not_computed"] == true
+                && (sections.detail_categories.is_empty()
+                    || category
+                        .parse()
+                        .is_ok_and(|category| sections.includes(category)))
+        })
+        .collect::<Vec<_>>();
+    if skipped.is_empty() {
+        return;
+    }
+    let labels = skipped
+        .iter()
+        .map(|(category, _)| category.replace('_', " "))
+        .collect::<Vec<_>>();
+    let mut line = format!(
+        "{}: not computed for scoped inspects; run aft_inspect without scope",
+        labels.join(", ")
+    );
+    let background = skipped
+        .iter()
+        .filter_map(|(category, value)| {
+            value["background_reason"].as_str().map(|reason| {
+                format!(
+                    "{}: {}",
+                    category.replace('_', " "),
+                    compact_inspect_reason(reason)
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    if !background.is_empty() {
+        line.push_str(&format!(
+            " (background analysis: {})",
+            background.join("; ")
+        ));
+    }
+    lines.push(line);
+}
 
 pub(super) fn attach_diagnostics_page(
     payload: &Value,

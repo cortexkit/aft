@@ -3613,39 +3613,7 @@ fn render_inspect_text(
         ));
     }
 
-    let skipped = summary
-        .iter()
-        .filter(|(_, value)| value["not_computed"] == true)
-        .collect::<Vec<_>>();
-    if !skipped.is_empty() {
-        let labels = skipped
-            .iter()
-            .map(|(category, _)| category.replace('_', " "))
-            .collect::<Vec<_>>();
-        let mut line = format!(
-            "{}: not computed for scoped inspects; run aft_inspect without scope",
-            labels.join(", ")
-        );
-        let background = skipped
-            .iter()
-            .filter_map(|(category, value)| {
-                value["background_reason"].as_str().map(|reason| {
-                    format!(
-                        "{}: {}",
-                        category.replace('_', " "),
-                        compact_inspect_reason(reason)
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        if !background.is_empty() {
-            line.push_str(&format!(
-                " (background analysis: {})",
-                background.join("; ")
-            ));
-        }
-        lines.push(line);
-    }
+    reply::render_skipped_categories(&mut lines, summary, sections);
 
     // Counts are emitted only from verified producer results. A failed producer
     // is rendered separately so the remaining findings cannot read as all-clear.
@@ -3658,8 +3626,6 @@ fn render_inspect_text(
             ));
         }
     }
-    // Uncomputed categories have no counts, so the incomplete-category notice
-    // is their only output.
     let available_summary = summary
         .iter()
         .filter(|(_, value)| {
@@ -6161,6 +6127,41 @@ mod fresh_payload_tests {
     use super::*;
     use crate::config::Config;
     use crate::parser::SymbolCache;
+
+    #[test]
+    fn inspect_reply_skips_only_selected_categories_in_drilldowns() {
+        let summary = serde_json::json!({
+            "dead_code": {"not_computed": true},
+            "unused_exports": {"not_computed": true},
+            "diagnostics": {"complete": true, "errors": 0, "warnings": 0, "info": 0, "hints": 0}
+        });
+        let sections = [
+            (serde_json::json!("diagnostics"), None),
+            (serde_json::json!(["diagnostics"]), None),
+            (
+                serde_json::json!(["diagnostics", "dead_code"]),
+                Some("dead code"),
+            ),
+            (serde_json::json!("all"), Some("dead code, unused exports")),
+            (Value::Null, Some("dead code, unused exports")),
+        ];
+        for (requested, expected) in sections {
+            let sections = parse_sections(Some(&requested)).unwrap();
+            let text =
+                render_inspect_text(summary.as_object().unwrap(), &Map::new(), None, &sections);
+            assert_eq!(
+                text.lines()
+                    .find(|line| line.contains("not computed for scoped inspects")),
+                expected
+                    .map(|labels| format!(
+                        "{labels}: not computed for scoped inspects; run aft_inspect without scope"
+                    ))
+                    .as_deref(),
+                "{text}"
+            );
+            assert!(text.contains("diagnostics: 0 errors"), "{text}");
+        }
+    }
 
     #[test]
     fn inspect_reply_macro_hints_do_not_take_diagnostic_slots() {
