@@ -1192,6 +1192,88 @@ fn ineligible_pushes_leave_current_versioned_and_pulled_diagnostics_in_place() {
 }
 
 #[test]
+fn diagnostics_clears_drop_only_matching_merge_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let rust = ServerKey {
+        kind: ServerKind::Rust,
+        root: root.into(),
+    };
+    let other = ServerKey {
+        kind: ServerKind::Rust,
+        root: root.join("other"),
+    };
+    let first = root.join("first.rs");
+    let second = root.join("second.rs");
+    for clear in ["pair", "file", "server"] {
+        let pairs = [
+            (rust.clone(), first.clone()),
+            (rust.clone(), second.clone()),
+            (other.clone(), first.clone()),
+        ];
+        let mut store = DiagnosticsStore::new();
+        for (key, file) in &pairs {
+            store.publish_full(key.clone(), file.clone(), vec![], None, None);
+            store
+                .latest_push_for_pull_servers
+                .insert((key.clone(), file.clone()), vec![]);
+            store
+                .latest_pull_for_rust
+                .insert((key.clone(), file.clone()), vec![]);
+        }
+        match clear {
+            "pair" => store.clear_for_server_file(&rust, &first),
+            "file" => assert!(store.clear_for_file(&first)),
+            "server" => store.clear_for_server(&rust),
+            _ => unreachable!(),
+        }
+        for (key, file) in pairs {
+            let expected = store.report_for_server_file(&key, &file).is_some();
+            let pair = (key, file);
+            assert_eq!(
+                store.latest_push_for_pull_servers.contains_key(&pair),
+                expected,
+                "{clear}: push {pair:?}"
+            );
+            assert_eq!(
+                store.latest_pull_for_rust.contains_key(&pair),
+                expected,
+                "{clear}: pull {pair:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn disabling_worker_cargo_discards_merge_inputs_for_the_retired_instance() {
+    let (_tmp, mut lsp, rust) = progress_overflow_client(ServerKind::Rust);
+    let file = rust.root.join("lib.rs");
+    let pair = (rust.clone(), file.clone());
+    lsp.diagnostics
+        .publish_full(rust.clone(), file, vec![], None, None);
+    lsp.diagnostics
+        .latest_push_for_pull_servers
+        .insert(pair.clone(), vec![]);
+    lsp.diagnostics
+        .latest_pull_for_rust
+        .insert(pair.clone(), vec![]);
+    lsp.unproven_rust_compiler_reports
+        .insert(pair.clone(), None);
+
+    lsp.disable_rust_cargo_for_worker();
+    assert!(!lsp.clients.contains_key(&rust));
+    assert!(
+        !lsp.unproven_rust_compiler_reports.contains_key(&pair),
+        "the worker's client must not inherit the retired client's compiler retry state"
+    );
+    assert!(!lsp
+        .diagnostics
+        .latest_push_for_pull_servers
+        .contains_key(&pair));
+    assert!(!lsp.diagnostics.latest_pull_for_rust.contains_key(&pair));
+}
+
+#[test]
 fn diagnostics_lru_drops_both_merge_inputs_on_insert_and_shrink() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
