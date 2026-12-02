@@ -129,17 +129,7 @@ fn measure_with_stamps(
         }
         Err(stop) => (Some(stop), None),
     };
-    // I/O failures may be transient even when the directory stamps don't move.
-    let reuse = match stop {
-        None | Some(DiskUsageStop::EntryCap | DiskUsageStop::Deadline) => reuse,
-        _ => None,
-    };
-    Some(DiskUsage {
-        bytes: scan.bytes,
-        examined: scan.examined,
-        stop,
-        reuse,
-    })
+    Some(scan.finish(stop, reuse))
 }
 
 struct Scan {
@@ -155,6 +145,20 @@ struct RootEntries {
 }
 
 impl Scan {
+    fn finish(self, stop: Option<DiskUsageStop>, reuse: Option<ReuseKey>) -> DiskUsage {
+        // I/O failures may be transient even when the directory stamps don't move.
+        let reuse = match stop {
+            None | Some(DiskUsageStop::EntryCap | DiskUsageStop::Deadline) => reuse,
+            _ => None,
+        };
+        DiskUsage {
+            bytes: self.bytes,
+            examined: self.examined,
+            stop,
+            reuse,
+        }
+    }
+
     fn read_root(&mut self, layout: &Layout) -> Result<RootEntries, DiskUsageStop> {
         let mut entries = self.open_dir(&layout.dir)?;
         let mut root = Vec::new();
@@ -375,5 +379,38 @@ mod tests {
         let next = sample(Some(previous));
         assert_eq!(next.stop, None);
         assert_eq!(next.bytes, record.len() as u64);
+    }
+
+    #[test]
+    fn disk_usage_retries_after_a_deadline_stop_with_unchanged_stamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = FamilyId::from_digest(Digest128::of(b"disk usage test"));
+        let layout = Layout::new(dir.path());
+        fs::write(layout.dir.join("scratch"), b"scratch bytes").unwrap();
+        let mut scan = Scan {
+            bytes: 0,
+            examined: 0,
+            entry_cap: 16,
+            deadline: Instant::now() + std::time::Duration::from_secs(60),
+        };
+        let root = scan.read_root(&layout).unwrap();
+        let reuse = ReuseKey {
+            generation: Generation::EMPTY,
+            root_entries: root.entries.len(),
+            stamps: DirectoryStamps::read(&layout).unwrap(),
+        };
+        let (manifest, manifest_bytes) = scan.manifest(id, root.manifests).unwrap();
+
+        // Expire only after discovery, when there is a matching key to reuse.
+        scan.deadline = Instant::now();
+        let stop = scan.walk(&layout, root.entries, &manifest, manifest_bytes).err();
+        assert_eq!(stop, Some(DiskUsageStop::Deadline));
+        let previous = scan.finish(stop, Some(reuse));
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let next = measure_disk_usage(dir.path(), id, Some(previous), 16, deadline)
+            .expect("an unchanged directory can still finish on a fresh deadline");
+        assert_eq!(next.stop, None);
+        assert_eq!(next.bytes, 13);
     }
 }

@@ -2473,6 +2473,60 @@ mod status_disk_tests {
     }
 
     #[test]
+    fn status_disk_measurement_publishes_a_large_manifest_and_counts_a_stray() {
+        use aft_store::family::{Family, Publication};
+        use std::fs;
+
+        const SEGMENT_COUNT: usize = 10_000;
+        let dir = tempfile::tempdir().unwrap();
+        let family = Family::open(dir.path(), family_id()).unwrap();
+        let mut writer = family.try_write().unwrap().unwrap();
+        let add_segments = (0..SEGMENT_COUNT)
+            .map(|_| {
+                let pending = writer.create_segment().unwrap();
+                writer.finish_segment(pending).unwrap()
+            })
+            .collect();
+        writer
+            .publish(&Publication {
+                add_segments,
+                ..Publication::default()
+            })
+            .unwrap();
+        drop(writer);
+
+        let segments = dir.path().join("segments");
+        let stray = segments.join(format!("{}.seg", SEGMENT_COUNT + 1));
+        fs::write(stray, b"unpublished segment").unwrap();
+        let expected = [dir.path(), segments.as_path()]
+            .into_iter()
+            .flat_map(|path| fs::read_dir(path).unwrap())
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| entry.metadata().unwrap().len())
+            .sum::<u64>();
+
+        let start = Instant::now();
+        let usage = measure_disk_usage(
+            dir.path(),
+            family_id(),
+            None,
+            DISK_ENTRY_CAP,
+            start + Duration::from_secs(60),
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        let payload = status_for_disk_usage(dir.path(), usage);
+        eprintln!(
+            "{SEGMENT_COUNT} published segments plus one stray: expected {expected} bytes; \
+             examined {}; stop {:?}; walk {elapsed:?}; status {}",
+            usage.examined, usage.stop, payload["disk"]
+        );
+        assert_eq!(payload["disk"]["data_store_bytes"], expected);
+        assert_eq!(payload["disk"]["data_store_bytes_stale"], false);
+    }
+
+    #[test]
     fn status_disk_measurement_marks_a_capped_scratch_scan_as_partial() {
         let dir = tempfile::tempdir().unwrap();
         let builds = dir.path().join("builds");
@@ -2492,7 +2546,13 @@ mod status_disk_tests {
         assert_eq!(usage.examined, 16);
         assert_eq!(usage.bytes, 15 * 7);
 
-        let measurement = DiskMeasurement::for_family(dir.path(), family_id());
+        let payload = status_for_disk_usage(dir.path(), usage);
+        assert_eq!(payload["disk"]["data_store_bytes"], Value::Null);
+        assert_eq!(payload["disk"]["data_store_bytes_stale"], true);
+    }
+
+    fn status_for_disk_usage(dir: &Path, usage: aft_store::family::DiskUsage) -> Value {
+        let measurement = DiskMeasurement::for_family(dir, family_id());
         let now = std::time::Instant::now();
         *measurement.sample.lock().unwrap() = DiskSample {
             last_walk: Some(DiskWalk {
@@ -2504,12 +2564,11 @@ mod status_disk_tests {
             ..DiskSample::default()
         };
         let mut report = DataStoreReport::both(PlaneReport::of(READY));
-        report.family_dir = Some(dir.path().to_path_buf());
+        report.family_dir = Some(dir.to_path_buf());
         report.disk_measurement = Some(measurement);
         let mut payload = json!({"disk":{}});
         apply_to_status_operator(&mut payload, &report);
-        assert_eq!(payload["disk"]["data_store_bytes"], Value::Null);
-        assert_eq!(payload["disk"]["data_store_bytes_stale"], true);
+        payload
     }
 
     #[test]
