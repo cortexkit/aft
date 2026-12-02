@@ -215,6 +215,7 @@ impl LspManager {
                 server_key: key.clone(),
                 outcome,
                 opened_for_pull,
+                watched_epoch: None,
             }],
         );
         if !successful || !uninterrupted || opened_for_pull.is_none() {

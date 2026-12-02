@@ -133,6 +133,7 @@ pub struct DiagnosticEntry {
     /// sufficient if that server later registers document pulls.
     pub from_receive_order: bool,
     pub(super) push_settles_at: Option<Instant>,
+    pub(super) last_receive_order: Option<u64>,
     notify_on_push_settle: bool,
     /// A certified report preceded this row; repeated unverified reports must
     /// not erase the status bar's knowledge that this file needs a new proof.
@@ -350,6 +351,17 @@ impl DiagnosticsStore {
     ) {
         if let Some(entry) = self.entries.get_mut(&(server.clone(), file.to_path_buf())) {
             entry.content_hash = hash;
+        }
+    }
+
+    pub(super) fn note_push_receipt(
+        &mut self,
+        server: &ServerKey,
+        file: &Path,
+        order: Option<u64>,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&(server.clone(), file.to_path_buf())) {
+            entry.last_receive_order = order;
         }
     }
 
@@ -642,6 +654,7 @@ impl DiagnosticsStore {
             from_receive_order: false,
             push_settles_at: None,
             notify_on_push_settle: false,
+            last_receive_order: None,
             replaced_certified: false,
         };
 

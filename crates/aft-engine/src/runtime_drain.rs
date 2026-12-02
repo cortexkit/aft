@@ -2495,7 +2495,12 @@ pub(crate) mod tests {
         })
         .unwrap();
         std::fs::write(&file, "n = 1\n").unwrap();
-        while drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP).has_more {}
+        for slice in 0..64 {
+            if !drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP).has_more {
+                break;
+            }
+            assert_ne!(slice, 63, "the watcher did not finish applying the removal");
+        }
 
         let reopened =
             crate::lsp::manager::ensure_file_open_unlocked(|| ctx.lsp(), &file, &config).unwrap();

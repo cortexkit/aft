@@ -6092,11 +6092,7 @@ impl LspManager {
         );
         let stored = from_lsp_diagnostics(file.clone(), publish_params.diagnostics, &server);
         let key = ServerKey { kind: server, root };
-        if self
-            .documents
-            .get(&key)
-            .is_some_and(|store| store.diagnostic_receipt_is_older(&file, receive_order))
-        {
+        if self.rejects_push_receipt(&key, &file, version, receive_order) {
             return None;
         }
         if self
@@ -6112,15 +6108,6 @@ impl LspManager {
         let from_receive_order = version.is_none();
         let proven_version =
             version.or_else(|| self.version_for_unversioned_push(&key, &file, receive_order));
-        // Preserve the full compiler result independently of the working-set
-        // LRU and document-close exceptions, which must not turn errors clean.
-        if let Some(cache) = self
-            .clients
-            .get_mut(&key)
-            .and_then(|c| c.completed_rust_check.as_mut())
-        {
-            cache.reports.insert(file.clone(), stored.clone());
-        }
         let mut stored = stored;
         if let Some(version) = version {
             self.versioned_publish_servers.insert(key.clone());
@@ -6138,6 +6125,7 @@ impl LspManager {
                 }
             }
         }
+        self.record_compiler_push(&key, &file, &stored);
         if self.is_late_close_reply(&key, &file, version.is_some(), stored.is_empty()) {
             if key.kind == ServerKind::Rust
                 && self.rust_check_state(&key) != RustCheckState::Current
@@ -6228,9 +6216,7 @@ impl LspManager {
             proven_version,
             provisional,
         );
-        if let Some(store) = self.documents.get_mut(&key) {
-            store.note_diagnostic_receipt(&file, receive_order);
-        }
+        self.note_accepted_push_receipt(&key, &file, receive_order);
         self.certify_report_content(&key, &file, proven_version);
         if from_receive_order && proven_version.is_some() {
             self.begin_versionless_push_settle(&key, &file);

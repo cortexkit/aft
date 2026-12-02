@@ -49,7 +49,7 @@ impl LspManager {
             } else {
                 process_limit
             };
-            // Both limit paths must see an earlier admission's retirement
+            // Both limit paths must detect a client already shutting down
             // before starting another shutdown, even across project roots.
             if capacity.slots.iter().any(|slot| {
                 slot.upgrade()

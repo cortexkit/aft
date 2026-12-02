@@ -201,7 +201,7 @@ pub enum WatcherDispatchEvent {
     Paths(Vec<PathBuf>),
     /// Every path had only explicit data modifications, never topology events.
     ContentOnlyPaths(Vec<PathBuf>),
-    /// A removal or rename-from was observed, even if the path exists again.
+    /// A removal or the source side of a rename was observed, even if the path exists again.
     PathsWithRemovals {
         paths: Vec<PathBuf>,
         removed: BTreeSet<PathBuf>,

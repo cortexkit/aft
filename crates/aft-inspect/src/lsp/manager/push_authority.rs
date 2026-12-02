@@ -3,6 +3,54 @@ use super::*;
 const VERSIONLESS_PUSH_SETTLE: Duration = Duration::from_millis(300);
 
 impl LspManager {
+    pub(super) fn rejects_push_receipt(
+        &self,
+        key: &ServerKey,
+        file: &Path,
+        version: Option<i32>,
+        order: Option<u64>,
+    ) -> bool {
+        self.documents.get(key).is_some_and(|store| {
+            (version.is_none() && store.needs_explicit_diagnostic_proof(file))
+                || store.diagnostic_receipt_is_older(file, order)
+        }) || order
+            .zip(
+                self.diagnostics
+                    .report_for_server_file(key, file)
+                    .and_then(|entry| entry.last_receive_order),
+            )
+            .is_some_and(|(received, accepted)| received <= accepted)
+    }
+
+    pub(super) fn note_accepted_push_receipt(
+        &mut self,
+        key: &ServerKey,
+        file: &Path,
+        order: Option<u64>,
+    ) {
+        if let Some(store) = self.documents.get_mut(key) {
+            store.note_diagnostic_receipt(file, order);
+        }
+        self.diagnostics.note_push_receipt(key, file, order);
+    }
+
+    pub(super) fn record_compiler_push(
+        &mut self,
+        key: &ServerKey,
+        file: &Path,
+        rows: &[StoredDiagnostic],
+    ) {
+        // The completed-check cache tracks the full result independently of
+        // the working-set LRU and the document report that may already be current.
+        if let Some(cache) = self
+            .clients
+            .get_mut(key)
+            .and_then(|client| client.completed_rust_check.as_mut())
+        {
+            cache.reports.insert(file.to_path_buf(), rows.to_vec());
+        }
+    }
+
     pub(super) fn has_current_push_or_pull_certificate(
         &self,
         key: &ServerKey,

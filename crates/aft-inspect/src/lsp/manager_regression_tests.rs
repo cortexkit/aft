@@ -355,7 +355,7 @@ fn local_capacity_does_not_retire_another_client_while_shared_retirement_is_pend
     }
     let mut peer = peer.lock();
     let mut owner = owner.lock();
-    // Holding the peer's lock restricts the shared-ceiling attempt to its own client.
+    // Holding the peer's lock means the shared limit can retire only the owner's client.
     let retiring_child = Arc::clone(owner.capacity_slots.values().next().unwrap());
     assert_eq!(
         owner.make_server_capacity(2, 2).unwrap_err().durability,
@@ -2470,6 +2470,7 @@ fn per_file_pulls_close_temporary_documents_at_each_open_version() {
         .map(|pull| PullFileResult {
             server_key: pull.key.clone(),
             opened_for_pull: pull.opened_for_pull,
+            watched_epoch: pull.watched_epoch,
             outcome: manager.finish_document_pull(pull),
         })
         .collect::<Vec<_>>();
