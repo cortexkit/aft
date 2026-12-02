@@ -1,10 +1,11 @@
 use std::mem::size_of;
 use std::path::PathBuf;
 
+#[cfg(test)]
+use super::StoredDiagnostic;
 use super::{
     AcceptedDiagnosticSnapshot, DocumentStore, LspClient, LspManager, PendingWatchedChange,
     PendingWatchedChanges, ReceivedLspEvent, ServerKey, StartReservation, StartupEventDelivery,
-    StoredDiagnostic,
 };
 use crate::memory::{usize_to_u64, MemoryEstimate};
 
