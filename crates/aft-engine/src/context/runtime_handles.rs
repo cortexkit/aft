@@ -81,8 +81,20 @@ impl AppContext {
         }
         let gap = Arc::clone(&self.watcher_gap);
         let generation = Arc::clone(&self.configure_generation);
+        let notify_status = self.status_completion_notifier();
+        let counters = self.index_watcher_counters();
+        let pending_native_loss = counters.pending_native_watch_loss();
+        if pending_native_loss.is_some_and(|sequence| {
+            counters.native_watch_loss_covered_by_attachment(&self.gitignore_generation())
+                != Some(sequence)
+        }) {
+            // Only a replacement watcher that registered after this loss can
+            // skip repairing individually watched directories.
+            return;
+        }
         let clear = move || {
             if generation.load(Ordering::Acquire) == expected_generation
+                && counters.pending_native_watch_loss() == pending_native_loss
                 && gap
                     .epoch
                     .compare_exchange(
@@ -93,8 +105,12 @@ impl AppContext {
                     )
                     .is_ok()
             {
+                if let Some(sequence) = pending_native_loss {
+                    counters.finish_native_watch_repair(sequence);
+                }
                 #[cfg(any(test, feature = "test-support"))]
                 gap.cleared.notify_waiters();
+                notify_status();
             }
         };
         let mut checkouts = self.data_children.bound();
@@ -108,8 +124,7 @@ impl AppContext {
         for checkout in checkouts {
             let remaining = remaining.clone();
             let clear = clear.clone();
-            // A failed or refused rescan leaves the gap open, rather than
-            // treating incomplete coverage as a fresh view.
+            // A failed or refused scan retries without clearing the gap.
             checkout.rescan_watcher_gap(move |scanned| {
                 if scanned && remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                     clear();

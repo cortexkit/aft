@@ -297,9 +297,38 @@ impl WatcherCounters {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        if self.pending_native_watch_loss().is_some() {
+            return super::watch_repair::WatchRepair::unavailable();
+        }
         // Recursive native watches need no per-directory repair.
         let _ = generation;
         super::watch_repair::WatchRepair::default()
+    }
+
+    #[doc(hidden)]
+    pub fn native_watch_loss_covered_by_attachment(
+        &self,
+        generation: &Arc<AtomicU64>,
+    ) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        return self
+            .matcher_wakes
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|wake| {
+                (wake.generation.as_ptr() == Arc::as_ptr(generation))
+                    .then(|| wake.repair.upgrade())
+                    .flatten()
+            })
+            .and_then(|repair| repair.attached_after_loss);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = generation;
+            None
+        }
     }
 
     pub(crate) fn note_directory_arrival(&self) {
@@ -604,6 +633,18 @@ impl WatcherCounters {
             recovery.rescan_state = WATCHER_RESCAN_IDLE;
         }
         None
+    }
+
+    #[doc(hidden)]
+    pub fn abandon_rescan_walk(&self) {
+        let mut recovery = self
+            .loss_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Leave the loss sequence uncovered. The next overflow can admit a new
+        // scan instead of deferring behind this abandoned attempt forever.
+        recovery.rescan_state = WATCHER_RESCAN_IDLE;
+        recovery.rescan_again_reason = None;
     }
 
     #[cfg(any(test, feature = "test-support"))]

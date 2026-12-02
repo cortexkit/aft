@@ -23,6 +23,9 @@ pub trait IndexHost: Send + Sync {
     fn probe_data_checkout(&self) -> Option<DataCheckoutProbe>;
     fn data_checkout(&self) -> Option<Arc<DataCheckout>>;
     fn text_view(&self) -> TextView;
+    fn watcher_gap_pending(&self) -> bool {
+        false
+    }
     fn data_meaning_config(&self) -> Option<SemanticBackendConfig>;
     fn data_layer_withheld(&self) -> Option<Withheld>;
     fn data_layer_serves_meaning(&self) -> bool;
@@ -62,6 +65,9 @@ impl<T: IndexHost + ?Sized> IndexHost for Arc<T> {
     }
     fn text_view(&self) -> TextView {
         (**self).text_view()
+    }
+    fn watcher_gap_pending(&self) -> bool {
+        (**self).watcher_gap_pending()
     }
     fn data_meaning_config(&self) -> Option<SemanticBackendConfig> {
         (**self).data_meaning_config()

@@ -19,6 +19,7 @@ use crate::watcher_filter::{
 
 const PENDING_WORK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const REPAIR_RETRY_DELAY: Duration = Duration::from_millis(250);
+const REPAIR_RETRY_MAX: Duration = Duration::from_secs(8);
 /// Most files reported for one batch of newly watched directories. Past it
 /// the backend asks for a rescan instead of a partial list.
 const NEW_DIRECTORY_FILE_CAP: usize = 4_096;
@@ -110,7 +111,9 @@ impl ProjectWatcher {
         // observed" and the rebuild it requires would never run.
         let (backend_tx, backend_rx, wake) = mailbox::channel();
         let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
-        let repair = Arc::new(BackendWatchRepair::default());
+        let repair = Arc::new(BackendWatchRepair::new(
+            counters.pending_native_watch_loss(),
+        ));
         let generation = counters.register_matcher_wake(&matcher_generation, &wake, &repair);
         let mut planning = crate::watcher_filter::WatcherExclusionRetry::default();
         let outcome = planning
@@ -254,7 +257,7 @@ impl ProjectWatcher {
                 let mut new_directory_files = PendingNewDirectoryFiles::default();
                 let mut pending_rebuild: Option<PendingWatchRebuild> = None;
                 let mut rebuild_needed = false;
-                let mut repair_retry_at = None;
+                let mut repair_retry = RepairRetry::default();
                 let mut retained_before_loss = 0usize;
                 let mut native_loss_after_request = None;
 
@@ -332,12 +335,12 @@ impl ProjectWatcher {
                                     // A loss during the walk needs a new walk; acknowledge
                                     // only what was pending when this walk started.
                                     repair.acknowledge(sequence);
-                                    repair_retry_at = None;
+                                    repair_retry = RepairRetry::default();
                                 }
                             }
                             Err(reason) => {
                                 if work.repair_sequence.is_some() {
-                                    repair_retry_at = Some(Instant::now() + REPAIR_RETRY_DELAY);
+                                    repair_retry.failed(Instant::now());
                                 }
                                 if work.from_plan {
                                     planning.walk_unavailable(&root, generation, &counters, reason);
@@ -398,11 +401,13 @@ impl ProjectWatcher {
                         }
                         exclusion_paths = replacement_paths;
                     }
-                    let repair_sequence = repair
-                        .pending()
+                    let pending_repair = repair.pending();
+                    let repair_sequence = pending_repair
                         .filter(|_| {
                             retained_before_loss == 0
-                                && repair_retry_at.is_none_or(|deadline| Instant::now() >= deadline)
+                                && repair_retry
+                                    .at
+                                    .is_none_or(|deadline| Instant::now() >= deadline)
                         })
                         .filter(|sequence| {
                             native_loss_after_request.is_none_or(|previous| *sequence > previous)
@@ -412,7 +417,8 @@ impl ProjectWatcher {
                     // walk in the interval between publication and request.
                     let from_plan = attempted
                         && rebuild_needed
-                        && (native_loss_after_request.is_none() || repair_sequence.is_some());
+                        && ((native_loss_after_request.is_none() && pending_repair.is_none())
+                            || repair_sequence.is_some());
                     if pending_rebuild.is_none() && (repair_sequence.is_some() || from_plan) {
                         if matcher_generation.load(Ordering::Acquire) != generation {
                             continue;
@@ -447,7 +453,7 @@ impl ProjectWatcher {
                             }
                             Err(reason) => {
                                 if repair_sequence.is_some() {
-                                    repair_retry_at = Some(Instant::now() + REPAIR_RETRY_DELAY);
+                                    repair_retry.failed(Instant::now());
                                 }
                                 if from_plan {
                                     planning.walk_unavailable(&root, generation, &counters, reason);
@@ -466,7 +472,7 @@ impl ProjectWatcher {
                             planning
                                 .retry_deadline()
                                 .into_iter()
-                                .chain(repair_retry_at)
+                                .chain(repair_retry.at)
                                 .min()
                         };
                     let message = if retained_before_loss == 0 {
@@ -652,6 +658,22 @@ struct PendingWatchRebuild {
     installed: BTreeSet<PathBuf>,
     repair_sequence: Option<u64>,
     from_plan: bool,
+}
+
+#[derive(Default)]
+struct RepairRetry {
+    failures: u32,
+    at: Option<Instant>,
+}
+
+impl RepairRetry {
+    fn failed(&mut self, now: Instant) {
+        let delay = REPAIR_RETRY_DELAY
+            .saturating_mul(1 << self.failures.min(16))
+            .min(REPAIR_RETRY_MAX);
+        self.failures = self.failures.saturating_add(1);
+        self.at = Some(now + delay);
+    }
 }
 
 impl PendingWatchRebuild {
@@ -1436,6 +1458,16 @@ pub(super) mod tests {
         fn drop(&mut self) {
             self.release();
             walk_gates().lock().unwrap().remove(&self.path);
+        }
+    }
+
+    #[test]
+    fn watcher_review_repair_retry_backs_off_to_a_bounded_delay() {
+        let now = Instant::now();
+        let mut retry = RepairRetry::default();
+        for millis in [250, 500, 1000, 2000, 4000, 8000, 8000] {
+            retry.failed(now);
+            assert_eq!(retry.at, Some(now + Duration::from_millis(millis)));
         }
     }
 
