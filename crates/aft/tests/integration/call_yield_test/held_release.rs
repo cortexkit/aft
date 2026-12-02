@@ -2,6 +2,9 @@ use super::*;
 
 #[path = "held_release/ordering.rs"]
 mod ordering;
+#[cfg(unix)]
+#[path = "held_release/restart.rs"]
+mod restart;
 
 const RELEASE_CONSUMER: [&str; 4] = [
     "tool-result/v1",
@@ -417,55 +420,65 @@ async fn serve_runner_notices(
             let Ok(Some(open)) = crate::subc_fake::read_frame(&mut stream).await else {
                 return;
             };
-            let open_body = body(&open);
-            if open_body["op"] != "route.open" || open_body["target"]["module_id"] != "broca" {
-                crate::subc_fake::serve_without_modules(stream, open).await;
-                return;
-            }
-            assert_eq!(
-                open_body["consumer_identity"],
-                json!({"module_id":"aft", "launch_nonce":"test-launch-nonce"})
-            );
-            let session = open_body["identity"]["session"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            respond(
-                &mut stream,
-                &open,
-                json!({"op":"route.open","route_channel":42,"route_epoch":1})
-                    .to_string()
-                    .into_bytes(),
-            )
-            .await;
-            while let Ok(Some(request)) = crate::subc_fake::read_frame(&mut stream).await {
-                if request.header.ty != FrameType::Request {
-                    continue;
-                }
-                let message = body(&request);
-                let response = match message["method"].as_str() {
-                    Some("role.describe") => cortexkit_role_llm_runner::wire::reply_body(
-                        &json!({"capabilities":["delivery_order"]}),
-                    )
-                    .unwrap(),
-                    Some("session.send") => {
-                        let send_id = message["params"]["send_id"].as_str().unwrap();
-                        let result = cortexkit_role_llm_runner::send::SendReply::new("active")
-                            .with_delivered(
-                                cortexkit_role_llm_runner::send::Delivered::new("step")
-                                    .with_ref(send_id),
-                            );
-                        if session == NOTICE_SESSION {
-                            let _ = notices.send((session.clone(), message));
-                        }
-                        cortexkit_role_llm_runner::wire::reply_body(&result).unwrap()
-                    }
-                    _ if message["op"] == "route.close" => return,
-                    _ => panic!("unexpected runner request: {message}"),
-                };
-                respond(&mut stream, &request, response).await;
-            }
+            serve_runner_stream(stream, open, notices).await;
         });
+    }
+}
+
+/// Serve one authenticated daemon connection whose first frame is `open`. A
+/// `route.open` to Broca becomes a runner that records every notice sent to
+/// [`NOTICE_SESSION`]; anything else gets the fake daemon's refusals.
+async fn serve_runner_stream(
+    mut stream: tokio::net::TcpStream,
+    open: Frame,
+    notices: mpsc::UnboundedSender<(String, Value)>,
+) {
+    let open_body = body(&open);
+    if open_body["op"] != "route.open" || open_body["target"]["module_id"] != "broca" {
+        crate::subc_fake::serve_without_modules(stream, open).await;
+        return;
+    }
+    assert_eq!(
+        open_body["consumer_identity"],
+        json!({"module_id":"aft", "launch_nonce":"test-launch-nonce"})
+    );
+    let session = open_body["identity"]["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    respond(
+        &mut stream,
+        &open,
+        json!({"op":"route.open","route_channel":42,"route_epoch":1})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    while let Ok(Some(request)) = crate::subc_fake::read_frame(&mut stream).await {
+        if request.header.ty != FrameType::Request {
+            continue;
+        }
+        let message = body(&request);
+        let response = match message["method"].as_str() {
+            Some("role.describe") => cortexkit_role_llm_runner::wire::reply_body(
+                &json!({"capabilities":["delivery_order"]}),
+            )
+            .unwrap(),
+            Some("session.send") => {
+                let send_id = message["params"]["send_id"].as_str().unwrap();
+                let result = cortexkit_role_llm_runner::send::SendReply::new("active")
+                    .with_delivered(
+                        cortexkit_role_llm_runner::send::Delivered::new("step").with_ref(send_id),
+                    );
+                if session == NOTICE_SESSION {
+                    let _ = notices.send((session.clone(), message));
+                }
+                cortexkit_role_llm_runner::wire::reply_body(&result).unwrap()
+            }
+            _ if message["op"] == "route.close" => return,
+            _ => panic!("unexpected runner request: {message}"),
+        };
+        respond(&mut stream, &request, response).await;
     }
 }
 

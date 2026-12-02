@@ -616,8 +616,13 @@ fn open_release(
     if first_reply_held == Some(false) {
         return Ok(None);
     }
-    // AFT only sets held.yielded for runner_restart. The live person and urgent
-    // yields already finish with a plain result rather than creating a hold.
+    // Any running hold with a task qualifies here, whether or not it is marked
+    // held.yielded. AFT sets held.yielded only for a runner_restart hold; live
+    // person and urgent yields finish with a plain result and leave no hold.
+    // AFT's own drain hold is not yielded but still passes this check. That is
+    // fine: AFT makes drain holds only for code-mode runs and ephemeral scopes,
+    // and the release route check (`call_yield::route_refusal`) accepts only a
+    // head route with no run owner or run scope, so such a release is refused.
     let target = if row.state == State::DispatchStarted && body["held"]["reason"] == "running" {
         if let Some(task) = &row.task_id {
             HeldReleaseTarget::Bash {

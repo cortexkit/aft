@@ -187,8 +187,10 @@ pub(super) fn build_manifest() -> ModuleManifest {
     build_manifest_for_host(crate::bash_background::powershell_available())
 }
 
-/// The capabilities AFT's manifest declares in `capabilities.provides`, for
-/// harnesses that must state what the module promises before launching it.
+/// The capabilities AFT's manifest declares in `capabilities.provides`.
+/// It exists for conformance harnesses, which must state what the module
+/// promises before launching it.
+#[doc(hidden)]
 pub fn provided_capabilities() -> Vec<String> {
     build_manifest()
         .capabilities
