@@ -9,11 +9,15 @@ use cortexkit_role_tool_provider::stop_session::{
     self as stop_contract, outcomes, SessionKey, StopItem, StopSessionReply, MAX_ITEMS,
     MAX_LABEL_CHARS,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use tokio::sync::watch;
 
 const STOP_BUDGET: Duration = Duration::from_secs(3);
 const RECEIPT_RETENTION: Duration = Duration::from_secs(10 * 60);
 const MAX_SESSION_RECEIPTS: usize = 4096;
+const MAX_PROVIDER_RECEIPTS: usize = 16_384;
+const MAX_PROVIDER_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
+const EMPTY_RECEIPT: &[u8] = br#"{"items":[]}"#;
 
 pub(super) fn key(principal: Option<String>, harness: &str, session: &str) -> Option<SessionKey> {
     let principal = principal.filter(|principal| principal != "unverified")?;
@@ -42,22 +46,90 @@ pub(super) fn is_request(body: &Value) -> bool {
     body.get("name").and_then(Value::as_str) == Some(TOOL_STOP_SESSION)
 }
 
+type ReceiptId = (SessionKey, String);
+type ReceiptBody = Arc<[u8]>;
+
+enum Receipt {
+    Pending(watch::Sender<Option<ReceiptBody>>),
+    Ready(ReceiptBody),
+    Uncached,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Requests(Arc<StdMutex<ReceiptCache>>);
+
 #[derive(Default)]
-pub(super) struct Requests {
-    seen: BTreeSet<(SessionKey, String)>,
+struct ReceiptCache {
+    seen: BTreeMap<ReceiptId, Receipt>,
     counts: BTreeMap<SessionKey, usize>,
-    expiry: VecDeque<(Instant, (SessionKey, String))>,
+    expiry: VecDeque<(Instant, ReceiptId)>,
+    bytes: usize,
+}
+
+pub(super) enum Start {
+    First(FirstReceipt),
+    Replay(Replay),
+}
+
+impl Start {
+    pub(super) fn session_key(&self) -> Option<&SessionKey> {
+        match self {
+            Self::First(first) => Some(&first.id.0),
+            Self::Replay(_) => None,
+        }
+    }
+}
+
+pub(super) struct FirstReceipt {
+    requests: Requests,
+    id: ReceiptId,
+}
+
+pub(super) enum Replay {
+    Pending(watch::Receiver<Option<ReceiptBody>>),
+    Ready(ReceiptBody),
+    Uncached,
+}
+
+impl Replay {
+    async fn body(self) -> ReceiptBody {
+        match self {
+            Self::Pending(mut reply) => reply
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|body| body.clone())
+                .unwrap_or_else(|| EMPTY_RECEIPT.into()),
+            Self::Ready(body) => body,
+            Self::Uncached => EMPTY_RECEIPT.into(),
+        }
+    }
 }
 
 impl Requests {
+    pub(super) fn new() -> Self {
+        let requests = Self::default();
+        let weak = Arc::downgrade(&requests.0);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let Some(cache) = weak.upgrade() else {
+                    break;
+                };
+                cache.lock().unwrap().expire(Instant::now());
+            }
+        });
+        requests
+    }
+
     /// Tool-provider §5.1 requires remembering a stop ID for at least 10 minutes
     /// from its first request within one AFT process. Repeats never select work
     /// during that window, even while the first request is still in progress.
     pub(super) fn begin(
-        &mut self,
+        &self,
         body: &Value,
         key: Option<SessionKey>,
-    ) -> Result<Option<SessionKey>, subc_protocol::ErrorBody> {
+    ) -> Result<Start, subc_protocol::ErrorBody> {
         if key.is_some() && body.get("call_key").is_some_and(Value::is_null) {
             return Err(cortexkit_role_tool_provider::errors::invalid_request(
                 "call_key",
@@ -81,40 +153,79 @@ impl Requests {
     }
 
     fn record(
-        &mut self,
+        &self,
         key: SessionKey,
         request_id: String,
         now: Instant,
-    ) -> Result<Option<SessionKey>, subc_protocol::ErrorBody> {
+    ) -> Result<Start, subc_protocol::ErrorBody> {
+        let mut cache = self.0.lock().unwrap();
+        cache.expire(now);
+        let id = (key.clone(), request_id);
+        if let Some(receipt) = cache.seen.get(&id) {
+            return Ok(Start::Replay(match receipt {
+                Receipt::Pending(sender) => Replay::Pending(sender.subscribe()),
+                Receipt::Ready(body) => Replay::Ready(body.clone()),
+                Receipt::Uncached => Replay::Uncached,
+            }));
+        }
+        if cache.seen.len() >= MAX_PROVIDER_RECEIPTS
+            || cache.counts.get(&key).copied().unwrap_or_default() >= MAX_SESSION_RECEIPTS
+        {
+            return Err(subc_protocol::ErrorBody::new(
+                "busy",
+                "AFT has received too many stop requests for this session. Try again later.",
+            ));
+        }
+        *cache.counts.entry(key).or_default() += 1;
+        cache
+            .seen
+            .insert(id.clone(), Receipt::Pending(watch::channel(None).0));
+        cache
+            .expiry
+            .push_back((now + RECEIPT_RETENTION, id.clone()));
+        Ok(Start::First(FirstReceipt {
+            requests: self.clone(),
+            id,
+        }))
+    }
+}
+
+impl ReceiptCache {
+    fn expire(&mut self, now: Instant) {
         while self
             .expiry
             .front()
             .is_some_and(|(expires, _)| *expires <= now)
         {
             let (_, id) = self.expiry.pop_front().expect("expired receipt");
-            self.seen.remove(&id);
+            if let Some(Receipt::Ready(body)) = self.seen.remove(&id) {
+                self.bytes -= body.len();
+            }
             let count = self.counts.get_mut(&id.0).expect("session has a receipt");
             *count -= 1;
             if *count == 0 {
                 self.counts.remove(&id.0);
             }
         }
-        let id = (key.clone(), request_id);
-        if self.seen.contains(&id) {
-            return Ok(None);
-        }
-        let count = self.counts.entry(key.clone()).or_default();
-        if *count == MAX_SESSION_RECEIPTS {
-            // Refuse a new ID at capacity rather than evicting an ID early.
-            return Err(subc_protocol::ErrorBody::new(
-                "busy",
-                "AFT has received too many stop requests for this session. Try again later.",
-            ));
-        }
-        *count += 1;
-        self.seen.insert(id.clone());
-        self.expiry.push_back((now + RECEIPT_RETENTION, id));
-        Ok(Some(key))
+    }
+}
+
+impl FirstReceipt {
+    fn complete(self, body: ReceiptBody) {
+        let mut cache = self.requests.0.lock().unwrap();
+        let Some(Receipt::Pending(sender)) = cache.seen.remove(&self.id) else {
+            return;
+        };
+        sender.send_replace(Some(body.clone()));
+        // Even when the byte limit prevents storing the body, keep the ID so
+        // a later repeat answers empty rather than stopping new work.
+        let receipt = if cache.bytes + body.len() <= MAX_PROVIDER_RECEIPT_BYTES {
+            cache.bytes += body.len();
+            Receipt::Ready(body)
+        } else {
+            Receipt::Uncached
+        };
+        cache.seen.insert(self.id, receipt);
     }
 }
 
@@ -124,7 +235,7 @@ pub(super) fn spawn(
     frame: &Frame,
     executor: &Arc<Executor>,
     storage_dir: &Path,
-    key: Option<SessionKey>,
+    start: Start,
     calls: Vec<StopItem>,
 ) {
     let writer = writer.clone();
@@ -136,12 +247,25 @@ pub(super) fn spawn(
     let deadline = tokio::time::Instant::now() + STOP_BUDGET;
     tokio::spawn(async move {
         let _response = ResponseTaskGuard::new(&metrics);
-        let reply = if let Some(key) = key {
-            stop_shells(executor, storage_dir, key, cutoff, deadline, calls).await
-        } else {
-            StopSessionReply::new(Vec::new())
+        let body = match start {
+            Start::First(receipt) => {
+                let reply = stop_shells(
+                    executor,
+                    storage_dir,
+                    receipt.id.0.clone(),
+                    cutoff,
+                    deadline,
+                    calls,
+                )
+                .await;
+                let body: ReceiptBody = serde_json::to_vec(&reply)
+                    .expect("session stop reply serializes")
+                    .into();
+                receipt.complete(body.clone());
+                body
+            }
+            Start::Replay(replay) => replay.body().await,
         };
-        let body = serde_json::to_vec(&reply).expect("session stop reply serializes");
         let result = Frame::build_with_version(
             frame.header.ver,
             FrameType::Response,
@@ -149,7 +273,7 @@ pub(super) fn spawn(
             frame.header.channel,
             frame.header.epoch,
             frame.header.corr,
-            body,
+            body.to_vec(),
         );
         if let Ok(frame) = result {
             let _ =
@@ -585,36 +709,93 @@ mod tests {
 
     #[test]
     fn stop_session_receipts_expire_from_first_request_without_evicting_early() {
-        let mut requests = Requests::default();
+        let requests = Requests::default();
         let key = SessionKey::new("direct", "runner", "session");
         let other = SessionKey::new("reserved:other", "runner", "session");
         let now = Instant::now();
         for id in 0..MAX_SESSION_RECEIPTS {
-            assert!(requests
-                .record(key.clone(), id.to_string(), now)
-                .unwrap()
-                .is_some());
+            assert!(matches!(
+                requests.record(key.clone(), id.to_string(), now),
+                Ok(Start::First(_))
+            ));
         }
         let before_expiry = now + RECEIPT_RETENTION - Duration::from_secs(1);
         assert_eq!(
             requests
                 .record(key.clone(), "fresh".into(), before_expiry)
-                .unwrap_err()
+                .err()
+                .expect("full session cannot admit another ID")
                 .code,
             "busy"
         );
-        assert!(requests
-            .record(key.clone(), "0".into(), before_expiry)
-            .unwrap()
-            .is_none());
-        assert!(requests
-            .record(other, "0".into(), before_expiry)
-            .unwrap()
-            .is_some());
-        assert!(requests
-            .record(key, "0".into(), now + RECEIPT_RETENTION)
-            .unwrap()
-            .is_some());
+        assert!(matches!(
+            requests.record(key.clone(), "0".into(), before_expiry),
+            Ok(Start::Replay(_))
+        ));
+        assert!(matches!(
+            requests.record(other, "0".into(), before_expiry),
+            Ok(Start::First(_))
+        ));
+        assert!(matches!(
+            requests.record(key, "0".into(), now + RECEIPT_RETENTION),
+            Ok(Start::First(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stop_session_pending_duplicate_waits_for_exact_receipt() {
+        let requests = Requests::default();
+        let key = SessionKey::new("direct", "runner", "session");
+        let now = Instant::now();
+        let Start::First(first) = requests.record(key.clone(), "1".into(), now).unwrap() else {
+            panic!("first request")
+        };
+        let Start::Replay(replay) = requests.record(key.clone(), "1".into(), now).unwrap() else {
+            panic!("duplicate request")
+        };
+        let mut waiting = Box::pin(replay.body());
+        assert!(tokio::time::timeout(Duration::from_millis(5), &mut waiting)
+            .await
+            .is_err());
+        let bytes: ReceiptBody =
+            br#"{"items":[{"kind":"shell","label":"Sleep","outcome":"stopped"}]}"#
+                .as_slice()
+                .into();
+        first.complete(bytes.clone());
+        assert_eq!(waiting.await, bytes);
+        let Start::Replay(replay) = requests.record(key, "1".into(), now).unwrap() else {
+            panic!("completed duplicate")
+        };
+        assert_eq!(replay.body().await, bytes);
+    }
+
+    #[tokio::test]
+    async fn stop_session_global_bounds_keep_deduplication_when_payload_is_uncached() {
+        let requests = Requests::default();
+        let now = Instant::now();
+        let key = SessionKey::new("direct", "runner", "original");
+        let Start::First(first) = requests.record(key.clone(), "1".into(), now).unwrap() else {
+            panic!("first request")
+        };
+        first.complete(vec![0; MAX_PROVIDER_RECEIPT_BYTES + 1].into());
+        let Start::Replay(replay) = requests.record(key, "1".into(), now).unwrap() else {
+            panic!("duplicate stayed reserved")
+        };
+        assert_eq!(replay.body().await.as_ref(), EMPTY_RECEIPT);
+        for id in 1..MAX_PROVIDER_RECEIPTS {
+            let other = SessionKey::new("direct", "runner", id.to_string());
+            assert!(matches!(
+                requests.record(other, "1".into(), now),
+                Ok(Start::First(_))
+            ));
+        }
+        let key = SessionKey::new("direct", "runner", "next");
+        assert_eq!(
+            requests.record(key, "1".into(), now).err().unwrap().code,
+            "busy"
+        );
+        requests.0.lock().unwrap().expire(now + RECEIPT_RETENTION);
+        assert!(requests.0.lock().unwrap().seen.is_empty());
     }
 
     #[test]

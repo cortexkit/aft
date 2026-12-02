@@ -4784,7 +4784,7 @@ where
     let mut live_roots: HashMap<ProjectRootId, RootMeta> = HashMap::new();
     let mut pending_binds: HashMap<RouteChannel, PendingBind> = HashMap::new();
     let mut pending_bash_asks: HashMap<ReverseCorrKey, PendingBashAsk> = HashMap::new();
-    let mut session_stops = stop_session::Requests::default();
+    let session_stops = stop_session::Requests::new();
     let mut next_bash_ask_corr: u64 = 1;
     let mut route_bash_cancels: HashMap<RouteChannel, bash::RouteBashCancel> = HashMap::new();
     let active_tool_calls: ActiveToolCalls = Arc::new(StdMutex::new(HashMap::new()));
@@ -5423,8 +5423,8 @@ where
                                     .and_then(stop_session::key_for_route)
                                     .or_else(|| management_routes.get(&route).and_then(|identity| identity.stop_session.clone()));
                                 match session_stops.begin(body, key) {
-                                    Ok(key) => {
-                                        let calls = if let Some(key) = &key {
+                                     Ok(start) => {
+                                         let calls = if let Some(key) = start.session_key() {
                                             let mut calls = remote_calls.stop_session(key);
                                             match stop_session::stop_calls(key, &writer_tx, &dispatch_path_metrics,
                                                 &routes, &executor, &active_tool_calls, &pending_responses, &ledger_edge,
@@ -5435,7 +5435,7 @@ where
                                             }
                                             calls
                                         } else { Vec::new() };
-                                        stop_session::spawn(&writer_tx, &dispatch_path_metrics, &decoded.frame, &executor, storage_dir, key, calls);
+                                         stop_session::spawn(&writer_tx, &dispatch_path_metrics, &decoded.frame, &executor, storage_dir, start, calls);
                                     }
                                     Err(refusal) => {
                                         if let Err(error) = send_provider_error(&writer_tx, &dispatch_path_metrics, &decoded.frame, refusal).await {
