@@ -669,6 +669,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "Keyset pagination bounds background lifecycle probes, not permissions.list; every live grant and registered scope remains stored and later maintenance ticks continue after the saved cursor.",
     },
     ExclusionEntry {
+        file: "db/access_scope_ends.rs",
+        enclosing_item: "sweep",
+        location_or_primitive: "BATCH (256), SQL LIMIT",
+        reason: "Bounds how many scope-end tombstones one maintenance pass stamps or prunes; later passes continue with the rest, and no tool returns this list.",
+    },
+    ExclusionEntry {
         file: "db/codemode_owners.rs",
         enclosing_item: "save",
         location_or_primitive: "MAX_ROWS (4,096), SQL LIMIT/OFFSET",
