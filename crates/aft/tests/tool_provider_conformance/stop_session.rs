@@ -361,11 +361,18 @@ async fn stop_session_recovers_saved_tasks_without_rebinding_the_project() {
     .await
     .unwrap();
     let reply = stop(&project_free, "stop-without-project").await;
-    assert_eq!(
-        reply["items"],
-        json!([{
-            "id":task, "kind":"shell", "label":"Stop a recovered shell", "outcome":"stopped"
-        }]),
+    let items = reply["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{reply}");
+    assert_eq!(items[0]["id"], task, "{reply}");
+    assert_eq!(items[0]["kind"], "shell", "{reply}");
+    assert_eq!(items[0]["outcome"], "stopped", "{reply}");
+    // The restarted provider may not have the secret values needed to mask
+    // the saved description. A fixed label is safe in either environment.
+    assert!(
+        matches!(
+            items[0]["label"].as_str(),
+            Some("Stop a recovered shell" | "Shell command")
+        ),
         "{reply}"
     );
     let route = task_route(&process, "stop-saved", RUNNER).await.unwrap();
