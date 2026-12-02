@@ -39,7 +39,8 @@ fn summary(samples: &mut [Duration]) -> String {
     )
 }
 
-/// Warm latency of `callers` and `trace_to_symbol` on this repository's own
+/// Warm latency of `callers`, `trace_to_symbol`, `trace_data` and
+/// `call_tree` on this repository's own
 /// call graph, and the time from an edit to the next answer, without and then
 /// with one denied caller file. The file stays self-contained so the same
 /// measurement can run against an older tree. Run explicitly:
@@ -84,6 +85,8 @@ fn session_callgraph_warm_latency() {
         let request = request(op, params);
         match op {
             "callers" => super::callers::handle_callers(&request, &ctx),
+            "trace_data" => super::trace_data::handle_trace_data(&request, &ctx),
+            "call_tree" => super::call_tree::handle_call_tree(&request, &ctx),
             _ => super::trace_to_symbol::handle_trace_to_symbol(&request, &ctx),
         }
     };
@@ -103,6 +106,16 @@ fn session_callgraph_warm_latency() {
             "trace_to_symbol",
             json!({"file": source, "symbol": "handle_callers",
                    "toSymbol": "validate_search_path", "toFile": target}),
+        ),
+        (
+            "trace_data",
+            "trace_data",
+            json!({"file": source, "symbol": "handle_callers", "expression": "req"}),
+        ),
+        (
+            "call_tree",
+            "call_tree",
+            json!({"file": source, "symbol": "handle_callers"}),
         ),
     ];
     let settled = |op: &str, params: &Value| {
