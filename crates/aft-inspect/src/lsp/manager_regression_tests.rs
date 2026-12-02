@@ -1110,6 +1110,33 @@ fn scoped_publish_preserves_certified_history_for_a_stale_replacement() {
 }
 
 #[test]
+fn ineligible_pushes_leave_current_versioned_and_pulled_diagnostics_in_place() {
+    let (_tmp, mut manager, key, file) = versionless_push_fixture();
+    queue_scoped_publish(&manager, &key, &file, Some(2), new_closed_diagnostics());
+    manager.drain_events();
+    let versioned_epoch = manager.diagnostic_epoch(&key, &file).unwrap();
+    queue_scoped_publish(&manager, &key, &file, Some(3), json!([]));
+    manager.drain_events();
+    assert_eq!(manager.diagnostic_epoch(&key, &file), Some(versioned_epoch));
+    ordered_versionless_publish(&manager, &key, &file, 11, json!([]));
+    manager.drain_events();
+    assert_eq!(manager.diagnostic_epoch(&key, &file), Some(versioned_epoch));
+
+    manager.ingest_document_report(
+        &key,
+        &file,
+        Some(2),
+        None,
+        serde_json::from_value(json!({"kind":"full", "items":new_closed_diagnostics()})).unwrap(),
+    );
+    let pulled_epoch = manager.diagnostic_epoch(&key, &file).unwrap();
+    ordered_versionless_publish(&manager, &key, &file, 12, json!([]));
+    manager.drain_events();
+    assert_eq!(manager.diagnostic_epoch(&key, &file), Some(pulled_epoch));
+    assert_eq!(manager.get_diagnostics_for_file(&file).len(), 1);
+}
+
+#[test]
 fn diagnostic_authority_delayed_older_push_does_not_replace_current_report() {
     let (_tmp, mut manager, key, file) = scoped_publish_fixture();
     manager.sync_document_version_for_test(&key, &file, 2);
