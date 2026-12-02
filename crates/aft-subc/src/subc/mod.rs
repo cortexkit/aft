@@ -22038,7 +22038,12 @@ mod compile_fence_tests {
             !branch.contains('?'),
             "cancelled admissions must leave through loop_result, not return early"
         );
-        assert_eq!(branch.matches("break Err(error)").count(), 2);
+        assert_eq!(branch.matches("break Err(error)").count(), 1);
+        assert!(branch.contains("wire::spawn_reliable_writer_frame"));
+        assert!(
+            !branch.contains(".await"),
+            "delivery of a cancelled admission must not park the receive loop"
+        );
     }
 
     #[test]
