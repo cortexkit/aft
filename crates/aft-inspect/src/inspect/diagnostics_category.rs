@@ -516,47 +516,7 @@ pub fn run_diagnostics_category(
         {
             continue;
         }
-        let producer = (server_id(&key), key.root.clone());
-        collection.servers_pending.remove(&producer);
-        collection.indexing_gaps.remove(&producer);
-        collection.checking_producers.remove(&producer);
-        collection
-            .authoritative_empty_producers
-            .insert(server_id(&key));
-        collection.producers_settled = collection.servers_pending.is_empty();
-        collection.server_ran = true;
-        collection.producer_notes.insert(check.note());
-        collection
-            .producer_reports
-            .retain(|(id, file, _)| !(id == "rust" && check.covers(file)));
-        collection
-            .diagnostics
-            .retain(|row| !check.covers(&row.diagnostic.file));
-        collection
-            .scope_coverage_gaps
-            .retain(|gap| !check.covers(&gap.file));
-        if let Some((candidates, _)) = &scoped {
-            collection.saved_files.extend(
-                candidates
-                    .files
-                    .iter()
-                    .filter(|file| check.covers(file))
-                    .cloned(),
-            );
-        }
-        for (file, diagnostics) in check.diagnostics {
-            let rows = diagnostics
-                .into_iter()
-                .map(|diagnostic| CollectedDiagnostic {
-                    diagnostic,
-                    provisional: false,
-                })
-                .collect::<Vec<_>>();
-            collection.diagnostics.extend(rows.clone());
-            collection
-                .producer_reports
-                .push((server_id(&key), file, rows));
-        }
+        collection.apply_saved_check(&key, check, scoped.as_ref().map(|(files, _)| &*files.files));
     }
 
     for (key, reason) in explicit_check_reasons {
@@ -1097,6 +1057,43 @@ pub fn scope_producer_keys(snapshot: &InspectSnapshot, scope: &JobScope) -> Hash
 }
 
 impl DiagnosticsCollection {
+    fn apply_saved_check(
+        &mut self,
+        key: &ServerKey,
+        check: crate::lsp::completed_rust_check::SavedCheck,
+        scoped_files: Option<&[PathBuf]>,
+    ) {
+        let producer = (server_id(key), key.root.clone());
+        self.servers_pending.remove(&producer);
+        self.indexing_gaps.remove(&producer);
+        self.checking_producers.remove(&producer);
+        self.authoritative_empty_producers.insert(server_id(key));
+        self.producers_settled = self.servers_pending.is_empty();
+        self.server_ran = true;
+        self.producer_notes.insert(check.note());
+        self.producer_reports
+            .retain(|(id, file, _)| !(id == "rust" && check.covers(file)));
+        self.diagnostics
+            .retain(|row| !check.covers(&row.diagnostic.file));
+        self.scope_coverage_gaps
+            .retain(|gap| !check.covers(&gap.file));
+        if let Some(files) = scoped_files {
+            self.saved_files
+                .extend(files.iter().filter(|file| check.covers(file)).cloned());
+        }
+        for (file, diagnostics) in check.diagnostics {
+            let rows = diagnostics
+                .into_iter()
+                .map(|diagnostic| CollectedDiagnostic {
+                    diagnostic,
+                    provisional: false,
+                })
+                .collect::<Vec<_>>();
+            self.diagnostics.extend(rows.clone());
+            self.producer_reports.push((server_id(key), file, rows));
+        }
+    }
+
     fn record_producer_failures(
         &mut self,
         failures: &[ApplicableServerFailure],
@@ -1887,6 +1884,117 @@ mod payload_count_tests {
         assert_eq!(
             inspect_request_timeout(&config),
             std::time::Duration::from_millis(15_000)
+        );
+    }
+
+    fn saved_rust_fixture() -> (tempfile::TempDir, InspectSnapshot, PathBuf, [ServerKey; 2]) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::path_identity::canonicalize_normalized(temp.path());
+        let file = root.join("src/lib.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "pub fn f() {}\n").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'fixture'\nversion = '0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+        std::fs::write(root.join("lint.toml"), "").unwrap();
+        let config = Config {
+            lsp_servers: vec![crate::config::UserServerDef {
+                id: "custom-lint".into(),
+                extensions: vec!["rs".into()],
+                binary: "not-started-by-this-test".into(),
+                root_markers: vec!["lint.toml".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let keys =
+            [ServerKind::Rust, ServerKind::Custom("custom-lint".into())].map(|kind| ServerKey {
+                kind,
+                root: root.clone(),
+            });
+        let snapshot = InspectSnapshot::new(
+            root.clone(),
+            root.join(".aft"),
+            Arc::new(config),
+            Arc::new(RwLock::new(SymbolCache::new())),
+        );
+        (temp, snapshot, file, keys)
+    }
+
+    #[test]
+    fn diagnostic_authority_saved_rust_check_replaces_only_its_producer_rows_and_gaps() {
+        let (_temp, snapshot, file, [rust, custom]) = saved_rust_fixture();
+        let ctx = super::super::test_support::DiagnosticsFixture::default();
+        let other_rust = ServerKey {
+            kind: ServerKind::Rust,
+            root: rust.root.join("other"),
+        };
+        for (key, message) in [
+            (&rust, "replaced compiler error"),
+            (&custom, "custom lint error"),
+            (&other_rust, "other workspace error"),
+        ] {
+            let mut diagnostic = collection().diagnostics.remove(0).diagnostic;
+            diagnostic.file = file.clone();
+            diagnostic.message = message.into();
+            ctx.lsp().diagnostics_store_mut_for_test().publish(
+                key.clone(),
+                file.clone(),
+                vec![diagnostic],
+            );
+        }
+        let mut collected = super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None);
+        assert_eq!(collected.diagnostics.len(), 3);
+        for key in [&rust, &custom, &other_rust] {
+            collected.scope_coverage_gaps.push(ScopedCoverageGap {
+                file: file.clone(),
+                reason: super::CURRENT_CONTENT_UNVERIFIED_REASON,
+                cause: CoverageCause {
+                    producer: Some(super::server_id(key)),
+                    root: Some(key.root.clone()),
+                    reason: super::CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+                },
+            });
+        }
+        let check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
+        assert!(check.covers(&file));
+        collected.apply_saved_check(&rust, check, None);
+
+        let payload = collected.into_payload(&snapshot);
+        assert_eq!(payload["items"].as_array().unwrap().len(), 2, "{payload:#}");
+        assert_eq!(
+            payload["by_producer"]["custom-lint"]["errors"], 1,
+            "{payload:#}"
+        );
+        assert_eq!(payload["by_producer"]["rust"]["errors"], 1, "{payload:#}");
+        let gaps = payload["gaps"].as_array().unwrap();
+        assert_eq!(gaps.len(), 2, "{payload:#}");
+        assert_eq!(gaps[0]["cause"]["producer"], "custom-lint");
+        assert_eq!(gaps[1]["cause"]["root"], "other");
+    }
+
+    #[test]
+    fn diagnostic_authority_saved_rust_check_does_not_cover_an_unanswered_custom_producer() {
+        let (_temp, snapshot, file, [rust, custom]) = saved_rust_fixture();
+        let ctx = super::super::test_support::DiagnosticsFixture::default();
+        let files = [file];
+        assert!(
+            super::producer_keys_for_file(&files[0], &snapshot.config, &snapshot.project_root)
+                .contains(&custom)
+        );
+        let check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
+        assert!(check.covers(&files[0]));
+        let mut collected = DiagnosticsCollection::default();
+        collected.apply_saved_check(&rust, check, Some(&files));
+        collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, None);
+        let payload = collected.into_payload(&snapshot);
+        assert_eq!(payload["complete"], false, "{payload:#}");
+        assert_eq!(
+            payload["gaps"][0]["cause"]["producer"], "custom-lint",
+            "{payload:#}"
         );
     }
 

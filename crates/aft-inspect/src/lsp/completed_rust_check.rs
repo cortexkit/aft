@@ -1104,6 +1104,20 @@ impl TryFrom<DiskCheck> for SavedCheck {
 }
 
 impl SavedCheck {
+    #[cfg(test)]
+    pub(crate) fn fixture(root: &Path) -> Self {
+        Self {
+            schema: RECORD_SCHEMA,
+            root: root.to_path_buf(),
+            checkout: root.to_path_buf(),
+            fingerprint: fingerprint(root, "test".into(), None, Instant::now() + BUDGET, None)
+                .expect("fingerprint test workspace"),
+            diagnostics: BTreeMap::new(),
+            completed_seconds: 0,
+            duration_seconds: 0,
+        }
+    }
+
     pub(crate) fn note(&self) -> String {
         // UTC is explicit, so a restart or a timezone change cannot silently
         // change the interpretation of the saved completion timestamp.
