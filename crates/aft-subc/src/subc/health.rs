@@ -619,6 +619,7 @@ pub(super) struct DispatchPathMetrics {
     pub(super) deferred_bash_waits_in_flight: AtomicUsize,
     /// Bash calls whose route request is still waiting for a terminal frame.
     pub(super) held_bash_calls: super::drain::HeldBashCalls,
+    pub(super) step_order: super::step_order::StepOrder,
     /// `bash_watch` calls a `tool.yield` can end early.
     pub(super) watch_yields: super::call_yield::WatchYields,
     /// Test-only probe that learns when a bash call reaches its foreground
@@ -651,15 +652,6 @@ pub(super) struct DispatchPathMetrics {
 }
 
 impl DispatchPathMetrics {
-    pub(super) fn in_flight_route_requests(&self) -> Vec<(RouteChannel, u64)> {
-        self.unanswered_tools
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .keys()
-            .copied()
-            .collect()
-    }
-
     pub(super) fn new() -> Self {
         Self {
             watch_delivery: Arc::default(),
@@ -688,6 +680,7 @@ impl DispatchPathMetrics {
             bash_poll_touch_queued: AtomicUsize::new(0),
             deferred_bash_waits_in_flight: AtomicUsize::new(0),
             held_bash_calls: super::drain::HeldBashCalls::default(),
+            step_order: Default::default(),
             watch_yields: Default::default(),
             lifecycle_probe: StdMutex::new(None),
             reliable_push_budget_deferrals: AtomicU64::new(0),

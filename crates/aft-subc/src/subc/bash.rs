@@ -2744,6 +2744,7 @@ pub(super) fn submit_deferred_bash(
     let submit_request_id = request_id.clone();
     let awaited_for_spawn = awaited.clone();
     let identity_for_reply = task_identity.clone();
+    let step_metrics = settings.background.then(|| Arc::clone(metrics));
     // Even submission can wait for a scheduler lock. The reply timer below
     // lives on the frame runtime; submission and every spawn syscall do not.
     let spawn_submission = tokio::task::spawn_blocking(move || {
@@ -2976,7 +2977,12 @@ pub(super) fn submit_deferred_bash(
                             })
                             })
                         });
-                    if let (Some(key), Some(db)) = (&ledger_key, ctx.db()) {
+                     if response.success && response.data["task_id"].is_string() {
+                         if let Some(metrics) = &step_metrics {
+                             metrics.step_order.shell_started(route, corr);
+                         }
+                     }
+                     if let (Some(key), Some(db)) = (&ledger_key, ctx.db()) {
                         if let Ok(conn) = db.lock() {
                             if let Err(error) =
                                 crate::db::call_ledger::note_native_outcome(&conn, key, &response)

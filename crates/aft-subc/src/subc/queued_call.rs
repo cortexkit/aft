@@ -91,6 +91,9 @@ pub(super) async fn close_admissions(
     ledger: Option<&tool_provider::LedgerEdge>,
     runs: Option<&run_scope::RunScopes>,
 ) -> Result<(), SubcError> {
+    for frame in metrics.step_order.close_route(route)? {
+        send_reliable_writer_frame(writer, metrics, frame, "released step call").await?;
+    }
     if let Some(ledger) = ledger {
         ledger.close_route(route, writer, metrics).await?;
     }

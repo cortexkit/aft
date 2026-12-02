@@ -3158,6 +3158,31 @@ impl LedgerEdge {
                 return;
             }
         };
+        if let Custody::Withdraw { key, .. } = &custody {
+            if let Some(ended) = metrics.step_order.withdraw(key, &identity) {
+                tokio::spawn(async move {
+                    let _ =
+                        send_reliable_writer_frame(&writer, &metrics, ended, "withdrawn step call")
+                            .await;
+                    let body =
+                        cortexkit_role_tool_provider::withdraw::WithdrawAnswer::Withdrawn.encode();
+                    if let Ok(frame) = Frame::build_with_version(
+                        request.header.ver,
+                        FrameType::Response,
+                        request.header.flags,
+                        request.header.channel,
+                        request.header.epoch,
+                        request.header.corr,
+                        serde_json::to_vec(&body).expect("withdraw answers are JSON"),
+                    ) {
+                        let _ =
+                            send_reliable_writer_frame(&writer, &metrics, frame, "custody reply")
+                                .await;
+                    }
+                });
+                return;
+            }
+        }
         let custodian = route_principal(&identity);
         let stamp = identity.scope.as_ref().map(ledger_scope);
         let request_id = format!("{op}-{}-{}", request.header.channel, request.header.corr);
@@ -3813,7 +3838,7 @@ impl LedgerEdge {
         self: &std::sync::Arc<Self>,
         actual: super::WriterSender,
         executor: std::sync::Arc<crate::context::Executor>,
-        _metrics: std::sync::Arc<super::DispatchPathMetrics>,
+        metrics: std::sync::Arc<super::DispatchPathMetrics>,
     ) -> (super::WriterSender, tokio::task::JoinHandle<()>) {
         use super::*;
         use crate::db::call_ledger::{self as ledger, RecordedFrame, State};
@@ -3836,6 +3861,9 @@ impl LedgerEdge {
                     && serde_json::from_slice::<Value>(&outgoing.body).is_ok_and(|body| {
                         body.get("held").is_some() && body.get("isError").is_none()
                     });
+                if terminal && !permission_hold && !outgoing.held_reply {
+                    metrics.step_order.finish(route, outgoing.header.corr);
+                }
                 if permission_hold {
                     outgoing.held_reply = true;
                     if let Some(call) = edge
