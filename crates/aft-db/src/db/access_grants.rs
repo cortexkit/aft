@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
 mod prefrontal_owner;
-pub(crate) use prefrontal_owner::migrate_prefrontal_owner;
+pub(crate) use prefrontal_owner::{migrate_prefrontal_owner, LEGACY_PARENT_INDEX};
 
 pub fn owner_key(principal: &subc_protocol::Principal) -> String {
     serde_json::to_string(principal).expect("scope owner serializes")
@@ -1448,6 +1448,53 @@ mod tests {
         );
         assert!(live.3.iter().all(|(call_key, _, _)| call_key != "started"));
         assert_eq!(sweep, live);
+    }
+
+    #[test]
+    fn scope_end_deletes_search_by_scope_instead_of_scanning() {
+        use crate::db::bash_tasks::query_plan_tests::{explain, record};
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+        let key = scope("worker", 7);
+        register_scope(&conn, &key, None, &Config::default()).unwrap();
+        // Other scopes' rows, so a scan and a search differ in work done.
+        for table in [
+            "access_launch_params",
+            "remote_exec_policies",
+            "catalog_edit_modes",
+        ] {
+            let extra = if table == "catalog_edit_modes" {
+                "hashline,recorded_at) SELECT '/p','h','s','pr','owner','other'||i,'1','w',0,0"
+            } else if table == "remote_exec_policies" {
+                "params,last_used) SELECT '/p','h','s','pr','owner','other'||i,'1','w','[]',0"
+            } else {
+                "params) SELECT '/p','h','s','pr','owner','other'||i,'1','w','[]'"
+            };
+            conn.execute_batch(&format!(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512)
+                 INSERT INTO {table}(project_root,harness,session,principal,owner,scope_ref,epoch,preset,{extra} FROM n;"
+            ))
+            .unwrap();
+        }
+        let ((), statements) = record(&mut conn, |conn| end_scope_grants(conn, &key).unwrap());
+        for table in [
+            "access_launch_params",
+            "remote_exec_policies",
+            "catalog_edit_modes",
+        ] {
+            let delete = statements
+                .iter()
+                .find(|s| s.sql.starts_with(&format!("DELETE FROM {table} ")))
+                .unwrap_or_else(|| panic!("scope end did not delete from {table}"));
+            let plan = explain(&conn, &delete.sql);
+            assert!(
+                plan.contains(&format!("SEARCH {table} USING"))
+                    && plan.contains(&format!("idx_{table}_scope"))
+                    && !plan.contains("SCAN"),
+                "{table}: {plan}"
+            );
+            assert!(delete.vm_steps < 100, "{table}: {delete:?}");
+        }
     }
 
     #[test]

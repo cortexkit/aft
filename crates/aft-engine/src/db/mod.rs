@@ -153,6 +153,16 @@ mod tests {
             floor_before
         );
         assert!(sqlite_names(&conn, "index").contains(&"idx_bash_tasks_task_owner".to_string()));
+        // Scope-end indexes follow their tables: v18 has launch params and
+        // remote-exec policies, but edit modes first exist at v26.
+        let indexes = sqlite_names(&conn, "index");
+        for index in [
+            "idx_access_launch_params_scope",
+            "idx_remote_exec_policies_scope",
+        ] {
+            assert!(indexes.contains(&index.to_string()), "{index}");
+        }
+        assert!(!indexes.contains(&"idx_catalog_edit_modes_scope".to_string()));
         assert_eq!(table_schema(&conn), v18_tables);
         assert_eq!(
             conn.query_row(
@@ -172,6 +182,88 @@ mod tests {
         assert_eq!(table_schema(&legacy), v18_tables);
         for (table, _) in v18_tables {
             let mut statement = legacy
+                .prepare(&format!("SELECT * FROM \"{table}\" LIMIT 0"))
+                .unwrap();
+            assert!(statement.query([]).unwrap().next().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn scope_end_indexes_keep_current_schema_and_reader_floor() {
+        const TABLES: [&str; 3] = [
+            "access_launch_params",
+            "remote_exec_policies",
+            "catalog_edit_modes",
+        ];
+        let table_schema = |conn: &Connection| {
+            conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let plan = |conn: &Connection, table: &str| {
+            conn.prepare(&format!(
+                "EXPLAIN QUERY PLAN DELETE FROM {table} WHERE owner=?1 AND scope_ref=?2 AND epoch=?3"
+            ))
+            .unwrap()
+            .query_map(["o", "s", "1"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("; ")
+        };
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        drop(open(&path).unwrap());
+        // Model the file as the build without these indexes left it.
+        let conn = Connection::open(&path).unwrap();
+        for table in TABLES {
+            conn.execute(&format!("DROP INDEX IF EXISTS idx_{table}_scope"), [])
+                .unwrap();
+            assert!(plan(&conn, table).contains(&format!("SCAN {table}")));
+        }
+        let tables_before = table_schema(&conn);
+        drop(conn);
+        // The running build writes today's formats as the reader floor.
+        assert!(crate::reader_floor::prepare(dir.path()).is_empty());
+        let floor_path = crate::reader_floor::floor_path(dir.path());
+        let floor_before = std::fs::read(&floor_path).unwrap();
+
+        let conn = open(&path).unwrap();
+        assert_eq!(schema_version(&conn), CURRENT_SCHEMA_VERSION);
+        assert_eq!(std::fs::read(&floor_path).unwrap(), floor_before);
+        assert_eq!(table_schema(&conn), tables_before);
+        for table in TABLES {
+            let plan = plan(&conn, table);
+            assert!(
+                plan.contains(&format!("SEARCH {table} USING INDEX idx_{table}_scope"))
+                    && !plan.contains("SCAN"),
+                "{table}: {plan}"
+            );
+        }
+        drop(conn);
+
+        // A rolled-back build at the same schema version and floor opens the
+        // file without migrating, and reads every table it knows.
+        assert!(crate::reader_floor::prepare(dir.path()).is_empty());
+        assert_eq!(
+            crate::reader_floor::read(dir.path())
+                .unwrap()
+                .unwrap()
+                .get(crate::persisted_format::PersistedStore::AftDb),
+            Some(u64::from(CURRENT_SCHEMA_VERSION))
+        );
+        let mut previous = Connection::open(&path).unwrap();
+        assert_eq!(
+            run_migrations_supported(&mut previous, CURRENT_SCHEMA_VERSION).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        for (table, _) in table_schema(&previous) {
+            let mut statement = previous
                 .prepare(&format!("SELECT * FROM \"{table}\" LIMIT 0"))
                 .unwrap();
             assert!(statement.query([]).unwrap().next().unwrap().is_none());
