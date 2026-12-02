@@ -1137,6 +1137,59 @@ fn ineligible_pushes_leave_current_versioned_and_pulled_diagnostics_in_place() {
 }
 
 #[test]
+fn diagnostics_lru_drops_both_merge_inputs_on_insert_and_shrink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let file = root.join("main.rs");
+    let rust = ServerKey {
+        kind: ServerKind::Rust,
+        root: root.into(),
+    };
+    let other = ServerKey {
+        kind: ServerKind::Custom("other".into()),
+        root: root.into(),
+    };
+    for (first, last) in [(2, 2), (3, 2)] {
+        let mut manager = LspManager::new();
+        manager.diagnostics.set_capacity(first);
+        let more = root.join(format!("extra-{first}.rs"));
+        for key in [&rust, &other] {
+            manager
+                .diagnostics
+                .publish_full(key.clone(), file.clone(), vec![], None, None);
+            let pair = (key.clone(), file.clone());
+            manager
+                .latest_push_for_pull_servers
+                .insert(pair.clone(), vec![]);
+            manager.latest_pull_for_rust.insert(pair, vec![]);
+        }
+        manager
+            .diagnostics
+            .publish_full(rust.clone(), more, vec![], None, None);
+        manager.diagnostics.set_capacity(last);
+        let evicted = (rust.clone(), file.clone());
+        let retained = (other.clone(), file.clone());
+        assert!(manager
+            .diagnostics
+            .report_for_server_file(&rust, &file)
+            .is_none());
+        for cache in [
+            &manager.latest_push_for_pull_servers,
+            &manager.latest_pull_for_rust,
+        ] {
+            assert!(
+                cache.get(&evicted).is_none(),
+                "eviction did not drop the merge input"
+            );
+            assert!(
+                cache.get(&retained).is_some(),
+                "eviction dropped another producer's merge input"
+            );
+        }
+    }
+}
+
+#[test]
 fn diagnostic_authority_delayed_older_push_does_not_replace_current_report() {
     let (_tmp, mut manager, key, file) = scoped_publish_fixture();
     manager.sync_document_version_for_test(&key, &file, 2);
