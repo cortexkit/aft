@@ -5536,9 +5536,7 @@ fn run_engine_ranking(
     let key = CanonicalListKey {
         project_root: project_root.to_path_buf(),
         search_folder: folder_scope::folder().as_deref().map(Path::to_path_buf),
-        snapshot_generation: folder_scope::memo_generation(generation.clone())
-            .as_str()
-            .to_string(),
+        snapshot_generation: generation.as_str().to_string(),
         normalized_query: exact_lane::normalize_exact_phrase(query),
         include_tests,
         split: split.map(|split| split.identity.clone()),
