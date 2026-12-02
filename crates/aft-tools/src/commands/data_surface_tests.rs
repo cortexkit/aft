@@ -120,6 +120,80 @@ mod tests {
         assert!(response.data["text"].as_str().unwrap().contains(&paused));
     }
 
+    #[test]
+    fn a_text_index_paused_for_disk_space_never_certifies_pattern_coverage() {
+        const COVERAGE: &str = "pattern coverage complete";
+        let dir = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(
+            &root,
+            "src/needle.rs",
+            "// scheduler drains the work queue\npub fn needle_one() {}\n",
+        );
+        let ctx = context_with(&root, storage.path(), |config| {
+            config.indexes.trigram = true;
+            config.indexes.semantic = false;
+        });
+        let _space =
+            aft_base::disk_full::free_bytes_for_test(storage.path(), Some(100 + (1 << 30)));
+        aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+        let req: RawRequest = serde_json::from_value(json!({
+            "id": "paused-coverage", "command": "semantic_search",
+            "query": "scheduler drains the work queue", "pattern": "needle_one",
+        }))
+        .unwrap();
+        let search = || {
+            let response = crate::commands::semantic_search::handle_semantic_search(&req, &ctx);
+            assert!(response.success, "{:?}", response.data);
+            assert_eq!(
+                response.data["pattern_summary"]["files_matched"], 1,
+                "{:?}",
+                response.data
+            );
+            let rendered = crate::subc_format::format_response("search", &response, false);
+            (response, rendered)
+        };
+
+        // With the text index current, the same search certifies the pattern.
+        let (serving, rendered) = search();
+        assert_eq!(
+            serving.data["pattern_coverage_complete"], true,
+            "{rendered}"
+        );
+        assert!(rendered.contains(COVERAGE), "{rendered}");
+
+        // A refresh that runs out of disk leaves the older publication serving.
+        let _full = aft_base::disk_full::fail_write_for_test(storage.path(), "scratch");
+        let checkout = ctx.data_checkout().unwrap();
+        assert!(matches!(
+            checkout.checkout().build(),
+            Err(DataError::DiskFull)
+        ));
+        assert_eq!(report(&ctx).unwrap().text.status, READY);
+
+        let (paused, rendered) = search();
+        assert_eq!(paused.data["lanes"]["trigram"]["reason"], "disk_full");
+        assert_eq!(paused.data["complete"], false, "{rendered}");
+        assert!(
+            paused.data.get("pattern_coverage_complete").is_none(),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(COVERAGE), "{rendered}");
+        for line in [
+            "trigram: paused (disk full)",
+            &DataError::DiskFull.to_string(),
+        ] {
+            assert!(rendered.lines().any(|actual| actual == line), "{rendered}");
+        }
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.starts_with("Search status:") && line.contains("partial")),
+            "{rendered}"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn unreadable_folders_publish_with_health_and_query_gaps_then_rescan_recovers() {

@@ -32,6 +32,7 @@ pub mod split_query;
 pub mod telemetry;
 pub mod trailer;
 pub use crate::search_state::waits;
+use trailer::fallback_search_envelope;
 
 pub use comparator::{r3_cmp, score_free_r3_cmp, CandidateResult, RankedTuple, SymbolOffsetRange};
 pub use evidence_descriptor::{
@@ -613,22 +614,9 @@ pub(crate) fn handle_child_search(
             config.indexes.trigram || config.indexes.semantic,
             pattern_page,
         );
-        disclose_skipped_folders(req, ctx, &mut response);
+        entry::disclose_skipped_folders(req, ctx, &mut response);
         response
     })
-}
-
-fn disclose_skipped_folders(req: &RawRequest, ctx: &AppContext, response: &mut Response) {
-    let Some(root) = ctx.config().project_root.clone() else {
-        return;
-    };
-    let scope = req
-        .params
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .map_or_else(|| root.clone(), |path| root.join(path));
-    let scope = std::fs::canonicalize(&scope).unwrap_or(scope);
-    crate::data_layer::surfaces::disclose_index_gaps(ctx, &[scope], response);
 }
 
 thread_local! {
@@ -841,7 +829,7 @@ fn handle_semantic_search_with_disk_fallback(
             &project_root,
         );
         if external_root.is_none() {
-            SearchLaneStatus::observe_current(ctx).attach_labels(&mut response, ctx);
+            SearchLaneStatus::observe_current(ctx).attach_labels(&mut response, ctx, req);
         }
     }
     response
@@ -1007,7 +995,7 @@ fn handle_pattern_request(
     if response.success {
         let embedding_counts = crate::search_b2::embed_counter::read(&req.id);
         attach_search_execution_metadata(&mut response, &plan, embedding_counts);
-        SearchLaneStatus::observe_current(ctx).attach_labels(&mut response, ctx);
+        SearchLaneStatus::observe_current(ctx).attach_labels(&mut response, ctx, req);
     }
     response
 }
@@ -1617,6 +1605,8 @@ fn handle_split_search<'a>(
                 .collect::<Vec<_>>(),
         }),
     );
+    let project_index = external.is_none();
+    trailer::certify_pattern_coverage(ctx, patterns.coverage_complete, project_index, &mut extras);
     disclose_missing_on_disk(ranked.missing_on_disk, &mut text, &mut extras);
     disclose_index_gaps(&ranked.index_disclosures, &mut text, &mut extras);
     if let Some(gaps) = &semantic.checkout_gaps {
@@ -1722,7 +1712,7 @@ impl SearchLaneStatus {
         })
     }
 
-    fn text(&self, ctx: &AppContext) -> String {
+    fn text(&self, ctx: &AppContext, worker: bool) -> String {
         [("trigram", &self.trigram), ("semantic", &self.semantic)]
             .into_iter()
             .map(|(name, lane)| {
@@ -1742,7 +1732,7 @@ impl SearchLaneStatus {
                     && lane.unavailable_reason.as_deref()
                         == Some(crate::feature_status::cause::RUNTIME_NOT_OBSERVED)
                 {
-                    return "semantic: no index ready or building for this project; open it in a main session or use grep".into();
+                    return trailer::semantic_not_observed(worker).into();
                 }
                 let state = lane.readiness_label();
                 let state = if name == "semantic" {
@@ -1800,7 +1790,7 @@ impl SearchLaneStatus {
 
     /// The refusal when no lane is ready: `no_search_lanes_enabled` when both
     /// indexes are configured off, otherwise `search_lanes_unavailable`.
-    fn refusal(&self, req_id: &str, ctx: &AppContext) -> Option<Response> {
+    fn refusal(&self, req: &RawRequest, ctx: &AppContext) -> Option<Response> {
         if self.trigram.is_ready() || self.semantic.is_ready() {
             return None;
         }
@@ -1831,9 +1821,12 @@ impl SearchLaneStatus {
         } else {
             "\nUse grep, or inspect the unavailable lane's configuration."
         };
-        let message = format!("{message}\n{}{advice}", self.text(ctx));
+        let message = format!(
+            "{message}\n{}{advice}",
+            self.text(ctx, req.worker_session())
+        );
         Some(Response::error_with_data(
-            req_id,
+            &req.id,
             code,
             message,
             serde_json::json!({
@@ -1845,7 +1838,7 @@ impl SearchLaneStatus {
         ))
     }
 
-    fn attach_labels(&self, response: &mut Response, ctx: &AppContext) {
+    fn attach_labels(&self, response: &mut Response, ctx: &AppContext, req: &RawRequest) {
         let Some(data) = response.data.as_object_mut() else {
             return;
         };
@@ -1916,7 +1909,7 @@ impl SearchLaneStatus {
                     .unwrap_or_else(|| "semantic: partial (checkout coverage gaps)".to_string())
             })
         });
-        let labels = lanes.text(ctx);
+        let labels = lanes.text(ctx, req.worker_session());
         let labels = labels
             .lines()
             .map(|line| {
@@ -1936,6 +1929,7 @@ impl SearchLaneStatus {
             }
         }
         data.insert("lanes".to_string(), lanes.lanes_json());
+        trailer::withhold_paused_coverage(data, &lanes.trigram);
         data.insert(
             "omitted_lanes".to_string(),
             serde_json::json!(lanes.omitted_lanes()),
@@ -2181,7 +2175,7 @@ fn handle_semantic_search_inner(
     // the existing bounded exact/lexical fallback instead.
     let lanes = SearchLaneStatus::observe(ctx, lexical_ready);
     if !allow_disk_fallback {
-        if let Some(refusal) = lanes.refusal(&req.id, ctx) {
+        if let Some(refusal) = lanes.refusal(req, ctx) {
             return refusal;
         }
     }
@@ -2894,11 +2888,13 @@ fn handle_grep_search(
             .collect::<Vec<_>>(),
     };
     let interpreted_as = interpreted_as_label(effective_mode);
-    let trigram_index_building = semantic_status == "building"
+    let bounded_walk = ranked_total.is_none() && regex_route::walk_hit_limit(&result);
+    let building_fallback = semantic_status == "building"
         && matches!(
             result.index_status,
             IndexStatus::Building | IndexStatus::Fallback
-        );
+        )
+        && (!explicit_pattern || bounded_walk);
     let display_root = external.map(|_| absolute_display_root(project_root));
     let render_root = display_root.as_deref().unwrap_or(project_root);
     let mut text = regex_route::format_search_page(
@@ -2914,7 +2910,7 @@ fn handle_grep_search(
     );
     let mut extras = serde_json::Map::new();
     disclose_index_gaps(&result.index_read_gaps, &mut text, &mut extras);
-    if trigram_index_building {
+    if building_fallback {
         let envelope = fallback_search_envelope(
             result_values.len(),
             interval_has_more,
@@ -2924,7 +2920,9 @@ fn handle_grep_search(
         // The trailer is not rendered here: the shared formatters append it
         // from the wire envelope below, and the contract keeps every trailer
         // on that one path so no tool can print it twice or word it differently.
-        text = format!("{TRIGRAM_BUILDING_BOUNDED_WALK_DISCLOSURE}\n\n{text}");
+        if result.index_status == IndexStatus::Building && bounded_walk {
+            text = format!("{TRIGRAM_BUILDING_BOUNDED_WALK_DISCLOSURE}\n\n{text}");
+        }
         if let Some(envelope) = envelope {
             extras.insert(
                 crate::list_surfaces::search::SEARCH_WIRE_KEY.to_string(),
@@ -2958,13 +2956,14 @@ fn handle_grep_search(
             interpreted_as,
             query_kind: query_kind_label(shape.kind),
             semantic_status,
-            status: if trigram_index_building || !result.index_read_gaps.is_empty() {
+            status: if building_fallback || !result.index_read_gaps.is_empty() {
                 "partial"
             } else {
                 "ready"
             },
-            complete: !trigram_index_building
-                && !(explicit_pattern && result.engine_capped)
+            complete: !building_fallback
+                && !(explicit_pattern
+                    && (result.engine_capped || bounded_walk || result.skipped_foreign_mounts > 0))
                 && result.index_read_gaps.is_empty(),
             text,
             results: result_values,
@@ -7127,7 +7126,11 @@ fn semantic_unavailable_grep_fallback_response(
 
     let mut text =
         format_grep_lexical_unavailable_text(&detail, result, project_root, footer_reason);
-    if trigram_loading {
+    if trigram_loading
+        && (fallback.file_cap_reached
+            || fallback.walk_budget_reached
+            || regex_route::walk_hit_limit(result))
+    {
         // The trigram index was still loading when the plan was made, so these
         // results come from a capped file walk, not the index. Lead with that,
         // and with any cap the walk hit, so a short list is not read as every
@@ -7161,20 +7164,6 @@ fn semantic_unavailable_grep_fallback_response(
             warnings,
             extras,
         },
-    )
-}
-
-fn fallback_search_envelope(
-    shown: usize,
-    more_available: bool,
-    engine_capped: bool,
-    walk_limited: bool,
-) -> Option<crate::list_envelope::ListEnvelope> {
-    crate::list_surfaces::search::build_fallback_search_envelope(
-        shown,
-        walk_limited,
-        more_available,
-        engine_capped,
     )
 }
 
@@ -8965,9 +8954,12 @@ fn semantic_lane_disclosure(
         SemanticIndexStatus::Building { .. } if semantic_artifact_persisted(ctx) => {
             Some(SemanticLaneDisclosure::new("Semantic index is rebuilding"))
         }
-        SemanticIndexStatus::Building { .. } => {
-            Some(SemanticLaneDisclosure::new("Semantic index is building"))
-        }
+        SemanticIndexStatus::Building { .. } => Some(SemanticLaneDisclosure {
+            text:
+                "Semantic index was building when this search ran; lexical fallback results follow."
+                    .to_string(),
+            ..SemanticLaneDisclosure::new("Semantic index is building")
+        }),
     }
 }
 
@@ -10425,6 +10417,278 @@ mod tests {
         )
     }
 
+    const STATUS_PATTERN: &str = "needle_(one|two)";
+    const STATUS_PROSE: &str = "scheduler drains the work queue";
+    const SCAN_STATUS: &str = "Search status: answered by a filesystem scan.";
+    const SPLIT_STATUS: &str = "Search status: ranked results partial; pattern coverage complete.";
+    const BUILDING_HEADER: &str =
+        "Semantic index was building when this search ran; lexical fallback results follow.";
+    const PARTIAL_STATUS: &str = "Search status: partial/incomplete.";
+    const PAGE_TRAILER: &str = "shown 1 of 2 ranked results (cap)";
+
+    fn search_status_fixture() -> (tempfile::TempDir, PathBuf, AppContext) {
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        for (file, suffix) in [("a.rs", "one"), ("b.rs", "two")] {
+            std::fs::write(
+                root.join(file),
+                format!("// {STATUS_PROSE}\npub fn needle_{suffix}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("other.rs"), "pub fn unrelated() {}\n").unwrap();
+        let ctx = test_context(&root);
+        ctx.update_config(|config| {
+            config.indexes.trigram = true;
+            config.indexes.semantic = true;
+        });
+        (project, root, ctx)
+    }
+
+    fn search_status_building(ctx: &AppContext) {
+        *ctx.semantic_index_status().write().unwrap() = SemanticIndexStatus::Building {
+            stage: "embedding".into(),
+            files: None,
+            entries_done: None,
+            entries_total: None,
+        };
+    }
+
+    fn search_status_request(pattern: &str, top_k: usize, query: Option<&str>) -> RawRequest {
+        let mut req = semantic_request("", top_k);
+        req.params["pattern"] = serde_json::json!(pattern);
+        if let Some(query) = query {
+            req.params["query"] = serde_json::json!(query);
+        }
+        req
+    }
+
+    fn search_status_render(response: &Response, complete: bool) -> String {
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["complete"], complete, "{response:?}");
+        let text = crate::subc_format::format_response("search", response, false);
+        if complete {
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| line.starts_with("Search status:") && line.contains("partial")),
+                "{text}"
+            );
+        }
+        text
+    }
+
+    fn assert_status_line(text: &str, expected: &str) {
+        assert!(text.lines().any(|line| line == expected), "{text}");
+    }
+
+    #[test]
+    fn search_status_unobserved_pattern_can_complete_on_disk_and_from_index() {
+        let (_project, root, ctx) = search_status_fixture();
+        let response =
+            handle_semantic_search(&search_status_request(STATUS_PATTERN, 10, None), &ctx);
+        assert_eq!(response.data["result_count"], 2);
+        assert_eq!(
+            response.data["lanes"]["semantic"]["reason"],
+            "runtime_not_observed"
+        );
+        assert_status_line(&search_status_render(&response, true), SCAN_STATUS);
+
+        install_ready_search_index(&ctx, &root);
+        let response =
+            handle_semantic_search(&search_status_request(STATUS_PATTERN, 1, None), &ctx);
+        assert_eq!(response.data["result_count"], 1);
+        assert_eq!(
+            response.data["lanes"]["semantic"]["reason"],
+            "runtime_not_observed"
+        );
+        let text = search_status_render(&response, true);
+        assert_status_line(&text, "trigram: ready");
+        assert!(text.contains(PAGE_TRAILER), "{text}");
+    }
+
+    #[test]
+    fn search_status_cold_pattern_absence_is_complete_while_meaning_builds() {
+        let (_project, _root, ctx) = search_status_fixture();
+        ctx.update_config(|config| config.indexes.trigram = false);
+        search_status_building(&ctx);
+        let request = search_status_request("missing_(one|two)", 10, None);
+        let response = handle_semantic_search(&request, &ctx);
+        assert_eq!(response.data["semantic_status"], "building");
+        assert_eq!(response.data["result_count"], 0);
+        let text = search_status_render(&response, true);
+        assert_status_line(&text, "[pattern: no match]");
+        assert_status_line(&text, SCAN_STATUS);
+        assert_status_line(&text, "trigram: unavailable: disabled");
+        assert!(
+            !text.contains(TRIGRAM_BUILDING_BOUNDED_WALK_DISCLOSURE),
+            "{text}"
+        );
+
+        let request = search_status_request(STATUS_PATTERN, 1, None);
+        let response = handle_semantic_search(&request, &ctx);
+        let text = search_status_render(&response, false);
+        assert!(
+            !text.contains(TRIGRAM_BUILDING_BOUNDED_WALK_DISCLOSURE),
+            "{text}"
+        );
+    }
+
+    fn search_status_publish_meaning(ctx: &AppContext, root: &Path) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started, _) = std::sync::mpsc::channel();
+        *ctx.semantic_embedding_model().lock() = Some(from_local_provider_for_test(
+            Box::new(BlockingLocalProvider {
+                calls: Arc::clone(&calls),
+                started,
+                gate: Arc::new((Mutex::new(true), Condvar::new())),
+            }),
+            root.to_path_buf(),
+        ));
+        *ctx.semantic_index().write().unwrap() = Some(SemanticIndex::new(root.to_path_buf(), 3));
+        *ctx.semantic_index_status().write().unwrap() = SemanticIndexStatus::ready();
+        calls
+    }
+
+    fn assert_pattern_examined(response: &Response, examined: usize, capped: bool) {
+        let summary = &response.data["pattern_summary"];
+        assert_eq!(summary["candidate_files"], 2, "{summary}");
+        assert_eq!(summary["files_examined"], examined, "{summary}");
+        assert_eq!(summary["examination_capped"], capped, "{summary}");
+    }
+
+    #[test]
+    fn search_status_split_header_reports_when_meaning_was_building() {
+        let (_project, root, ctx) = search_status_fixture();
+        install_ready_search_index(&ctx, &root);
+        search_status_building(&ctx);
+        let req = search_status_request(STATUS_PATTERN, 1, Some(STATUS_PROSE));
+        let response = handle_semantic_search(&req, &ctx);
+        assert_pattern_examined(&response, 2, false);
+        assert_eq!(response.data["pattern_summary"]["files_matched"], 2);
+        let text = search_status_render(&response, false);
+        assert_status_line(&text, BUILDING_HEADER);
+        assert_status_line(&text, "semantic: building");
+        assert_status_line(&text, SPLIT_STATUS);
+    }
+
+    #[test]
+    fn search_status_split_coverage_survives_meaning_building_to_ready_transition() {
+        let (_project, root, ctx) = search_status_fixture();
+        install_ready_search_index(&ctx, &root);
+        search_status_building(&ctx);
+        let req = search_status_request(STATUS_PATTERN, 1, Some(STATUS_PROSE));
+        let (_, Some((pattern, compiled))) = entry::SearchInput::parse(&req)
+            .map(|input| (input.query, input.pattern))
+            .unwrap()
+        else {
+            panic!("expected a compiled pattern")
+        };
+        let extensions = crate::commands::semantic_search::planner::install_defaults();
+        let source = RuntimeReadinessSource { ctx: &ctx };
+        let readiness = extensions.sample_readiness(&extensions::Root::new(
+            &root,
+            &source as &dyn extensions::ReadinessSource,
+        ));
+        let plan = split_query_plan(extensions, STATUS_PROSE, &readiness);
+        let (_, mut response) = handle_split_search(
+            &req,
+            &ctx,
+            paging::parse_public_page_request(&req.params).unwrap(),
+            extensions,
+            plan,
+            &root,
+            STATUS_PROSE,
+            pattern,
+            &compiled,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(response.data["semantic_status"], "building");
+        assert_eq!(response.data["engine_capped"], false);
+
+        // The labels sample readiness after ranking finished.
+        search_status_publish_meaning(&ctx, &root);
+        SearchLaneStatus::observe_current(&ctx).attach_labels(&mut response, &ctx, &req);
+        assert_pattern_examined(&response, 2, false);
+        assert_eq!(response.data["lanes"]["semantic"]["status"], "ready");
+        let text = search_status_render(&response, false);
+        assert_status_line(&text, SPLIT_STATUS);
+        assert_status_line(&text, BUILDING_HEADER);
+        assert_status_line(&text, "semantic: ready");
+        assert!(text.contains(PAGE_TRAILER), "{text}");
+    }
+
+    #[test]
+    fn search_status_split_distinguishes_display_cut_from_examination_limit() {
+        let (_project, root, ctx) = search_status_fixture();
+        install_ready_search_index(&ctx, &root);
+        let calls = search_status_publish_meaning(&ctx, &root);
+        let req = search_status_request(STATUS_PATTERN, 1, Some(STATUS_PROSE));
+        let response = handle_semantic_search(&req, &ctx);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_pattern_examined(&response, 2, false);
+        let text = search_status_render(&response, true);
+        assert_status_line(&text, "trigram: ready");
+        assert_status_line(&text, "semantic: ready");
+        assert!(text.contains(PAGE_TRAILER), "{text}");
+
+        regex_route::MAX_EXAMINED_FILES_OVERRIDE.set(Some(1));
+        let response = handle_semantic_search(&req, &ctx);
+        regex_route::MAX_EXAMINED_FILES_OVERRIDE.set(None);
+        assert_pattern_examined(&response, 1, true);
+        assert_eq!(response.data["status"], "ready");
+        let text = search_status_render(&response, false);
+        assert_status_line(&text, PARTIAL_STATUS);
+        assert!(text.contains("examined 1 of 2 candidate files"), "{text}");
+        assert!(text.contains("shown 1 of ≥2 results (budget)"), "{text}");
+        assert!(!text.contains(SPLIT_STATUS), "{text}");
+    }
+
+    #[test]
+    fn search_status_split_does_not_certify_an_unverified_candidate() {
+        let (_project, root, ctx) = search_status_fixture();
+        install_ready_search_index(&ctx, &root);
+        search_status_building(&ctx);
+        // The text index still admits this path, but the file is no longer text.
+        std::fs::write(root.join("b.rs"), b"\x00needle_two").unwrap();
+        let req = search_status_request(STATUS_PATTERN, 1, Some(STATUS_PROSE));
+        let response = handle_semantic_search(&req, &ctx);
+        assert_pattern_examined(&response, 2, false);
+        assert_eq!(response.data["pattern_summary"]["files_matched"], 1);
+        let text = search_status_render(&response, false);
+        assert_status_line(&text, PARTIAL_STATUS);
+        assert!(!text.contains(SPLIT_STATUS), "{text}");
+    }
+
+    #[test]
+    fn search_status_worker_scope_and_head_scope_explain_unobserved_meaning_differently() {
+        use crate::run_tool_call::{prepare_tool_call, ToolCallContext};
+
+        let (_project, root, ctx) = search_status_fixture();
+        install_ready_search_index(&ctx, &root);
+        for (worker_session, expected) in [
+            (true, "semantic: unavailable (meaning search runs only for projects a main agent has open)"),
+            (false, "semantic: no index ready or building for this project; open it in a main session or use grep"),
+        ] {
+            // The route resolves the caller's role before passing it to tool dispatch.
+            let route = ToolCallContext {
+                project_root: root.clone(),
+                request_id: format!("search-scope-{worker_session}"),
+                worker_session,
+                ..ToolCallContext::default()
+            };
+            let args = serde_json::json!({"pattern": STATUS_PATTERN, "topK": 1});
+            let format = crate::subc_format::FormatContext::from_tool_call("search", &args, &root);
+            let prepared = prepare_tool_call("search", args, &format, &route, &ctx, None)
+                .unwrap_or_else(|_| panic!("expected a search request for worker_session={worker_session}"));
+            let response = handle_semantic_search(prepared.request(), &ctx);
+            assert_eq!(response.data["lanes"]["semantic"]["reason"], "runtime_not_observed");
+            assert_status_line(&search_status_render(&response, true), expected);
+        }
+    }
+
     fn first_text_index_fixture() -> (tempfile::TempDir, PathBuf, Arc<AppContext>) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
@@ -10496,7 +10760,7 @@ mod tests {
         aft_engine::test_bridge::display_data::surfaces::bind_for_test(&ctx);
         let req = semantic_request("first_index_needle", 5);
         let expected = SearchLaneStatus::observe_current(&ctx)
-            .refusal(&req.id, &ctx)
+            .refusal(&req, &ctx)
             .unwrap();
         let started = Instant::now();
         let response = handle_semantic_search(&req, &ctx);
@@ -13044,7 +13308,7 @@ mod tests {
             semantic: IndexObservation::unavailable("semantic_backend_unavailable"),
             semantic_reload_started: false,
         };
-        let response = lanes.refusal("lane-text", &ctx).unwrap();
+        let response = lanes.refusal(&semantic_request("", 1), &ctx).unwrap();
         let rendered = crate::subc_format::format_response("search", &response, false);
         assert!(
             rendered.lines().any(|line| line == "trigram: building"),
@@ -13068,7 +13332,7 @@ mod tests {
             semantic: IndexObservation::building(),
             semantic_reload_started: false,
         };
-        let response = lanes.refusal("progress-text", &ctx).unwrap();
+        let response = lanes.refusal(&semantic_request("", 1), &ctx).unwrap();
         let rendered = crate::subc_format::format_response("search", &response, false);
         assert!(
             rendered.contains("trigram: unavailable: disabled"),
@@ -13081,7 +13345,7 @@ mod tests {
             entries_done: None,
             entries_total: None,
         };
-        let response = lanes.refusal("loading-text", &ctx).unwrap();
+        let response = lanes.refusal(&semantic_request("", 1), &ctx).unwrap();
         let rendered = crate::subc_format::format_response("search", &response, false);
         assert!(rendered.contains("semantic: loading"), "{rendered}");
     }
@@ -13095,7 +13359,7 @@ mod tests {
             semantic: IndexObservation::unavailable("runtime_not_observed"),
             semantic_reload_started: false,
         };
-        let response = lanes.refusal("lane-text", &ctx).unwrap();
+        let response = lanes.refusal(&semantic_request("", 1), &ctx).unwrap();
         assert_eq!(
             response.data["lanes"]["semantic"]["reason"],
             "runtime_not_observed"
@@ -13121,7 +13385,7 @@ mod tests {
                 entries_done,
                 entries_total,
             };
-            let response = lanes.refusal("onnx-download-text", &ctx).unwrap();
+            let response = lanes.refusal(&semantic_request("", 1), &ctx).unwrap();
             let rendered = crate::subc_format::format_response("search", &response, false);
             assert!(
                 rendered

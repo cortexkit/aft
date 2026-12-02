@@ -80,7 +80,12 @@ pub(super) async fn check_route(harness: &str, worker: bool) {
     .expect("search through the daemon route");
     let search = String::from_utf8(search).expect("search reply is text or JSON");
     if worker {
-        assert!(search.contains("semantic: no index ready or building for this project; open it in a main session or use grep"), "{search}");
+        assert!(
+            search.contains(
+                "semantic: unavailable (meaning search runs only for projects a main agent has open)"
+            ),
+            "{search}"
+        );
         assert_eq!(mock.calls.embeds.load(Ordering::Relaxed), 0, "{search}");
     } else {
         assert!(

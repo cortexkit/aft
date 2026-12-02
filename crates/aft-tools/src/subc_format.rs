@@ -2697,6 +2697,11 @@ fn format_search(data: &Value) -> String {
     // with its own list trailer; do not append the same partial-status notice.
     let note = if data.get("skipped_files_list_envelope").is_some() {
         semantic_honesty_note_with_partial(data, false)
+    } else if data["complete"] == false
+        && data["pattern_coverage_complete"] == true
+        && data["skipped_folders"].as_u64().unwrap_or(0) == 0
+    {
+        Some("Search status: ranked results partial; pattern coverage complete.".into())
     } else if envelope.is_some() {
         search_status_only_note(data)
     } else {

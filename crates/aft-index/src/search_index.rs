@@ -883,8 +883,10 @@ pub struct GrepFileCollection {
     pub files: Vec<GrepFileMatches>,
     /// Candidate files the trigram index admitted inside the search scope.
     pub candidate_files: usize,
-    /// Candidate files actually read and verified.
+    /// Candidate files for which examination finished or a read failed.
     pub files_examined: usize,
+    /// Candidate files read through to the end and checked against the pattern.
+    pub files_verified: usize,
     /// True when the file-count bound, the time budget or a cancellation left
     /// candidate files unexamined.
     pub examination_capped: bool,
@@ -2032,6 +2034,7 @@ impl SearchIndexSnapshot {
         let io_budget = crate::bounded_io::capture();
         let alloc_label = crate::alloc_trace::carry();
         let files_examined = AtomicUsize::new(0);
+        let files_verified = AtomicUsize::new(0);
         let missing_on_disk = AtomicUsize::new(0);
         // Rayon tasks run on other threads, where the request's file set is
         // not current: take it here and hand it to them.
@@ -2095,6 +2098,9 @@ impl SearchIndexSnapshot {
                         // earlier, complete lines and discloses the missing tail.
                         files_examined.fetch_add(1, Ordering::Relaxed);
                         match end {
+                            Ok(crate::large_read::ScanEnd::Finished) => {
+                                files_verified.fetch_add(1, Ordering::Relaxed);
+                            }
                             Ok(crate::large_read::ScanEnd::Interrupted(_)) => {
                                 stopped_early.store(true, Ordering::Relaxed);
                                 return None;
@@ -2157,6 +2163,7 @@ impl SearchIndexSnapshot {
                         limits.max_lines_per_file,
                         keep_past_limit,
                     );
+                    files_verified.fetch_add(1, Ordering::Relaxed);
                     if matched_lines == 0 {
                         release();
                     }
@@ -2175,6 +2182,7 @@ impl SearchIndexSnapshot {
             files,
             candidate_files,
             files_examined: files_examined.load(Ordering::Relaxed),
+            files_verified: files_verified.load(Ordering::Relaxed),
             examination_capped: candidate_files > examined_slice.len()
                 || stopped_early.load(Ordering::Relaxed),
             fully_degraded,
