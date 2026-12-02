@@ -1165,6 +1165,19 @@ fn ordered_versionless_publish(
 }
 
 #[test]
+fn versionless_push_dequeued_by_waiter_cannot_replace_a_newer_receipt() {
+    let (_tmp, mut manager, key, file) = versionless_push_fixture();
+    ordered_versionless_publish(&manager, &key, &file, 11, new_closed_diagnostics());
+    let older = manager.event_rx.try_recv().unwrap();
+    ordered_versionless_publish(&manager, &key, &file, 12, json!([]));
+    manager.drain_events();
+    let newer_epoch = manager.diagnostic_epoch(&key, &file).unwrap();
+    manager.handle_waited_event(Some(older));
+    assert_eq!(manager.diagnostic_epoch(&key, &file), Some(newer_epoch));
+    assert!(manager.get_diagnostics_for_file(&file).is_empty());
+}
+
+#[test]
 fn versionless_push_waits_for_the_newest_publication_in_the_settle_window() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture();
     let pre = manager.snapshot_pre_edit_state(&file);
