@@ -1262,7 +1262,9 @@ fn ordered_versionless_publish(
 fn versionless_push_dequeued_by_waiter_cannot_replace_a_newer_receipt() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture();
     ordered_versionless_publish(&manager, &key, &file, 11, new_closed_diagnostics());
-    let older = manager.event_rx.try_recv().unwrap();
+    let older = manager.event_rx.try_iter().find(|receipt| {
+        receipt.receive_order == Some(11) && matches!(&receipt.event, LspEvent::Notification { method, .. } if method == "textDocument/publishDiagnostics")
+    }).expect("publication A must be held by the waiter");
     ordered_versionless_publish(&manager, &key, &file, 12, json!([]));
     manager.drain_events();
     let newer_epoch = manager.diagnostic_epoch(&key, &file).unwrap();
