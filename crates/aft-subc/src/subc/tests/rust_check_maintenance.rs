@@ -3,6 +3,7 @@ use crate::lsp::manager::RetryClock;
 use aft_engine::test_bridge::search_misc::lsp::manager::regression_tests::{
     drain_flycheck_end_for_maintenance_test, finish_flycheck_for_maintenance_test,
     overflow_flycheck_inbox_for_maintenance_test,
+    rust_certifications_requested_for_maintenance_test,
     FLYCHECK_PUBLISH_SETTLE_FOR_TEST as FLYCHECK_PUBLISH_SETTLE,
 };
 
@@ -77,8 +78,15 @@ async fn assert_idle_flycheck_persistence(overflow: bool) {
         );
         *clock.lock() = settle_at;
         assert!(probe(&mut live_roots).is_empty());
-        // Even an explicit drain must not persist the invalidated check.
+        // Even an explicit drain must not certify the invalidated check. A
+        // drain only hands certification to a worker that saves later, so
+        // assert that no certification was requested at all.
         ctx.lsp().drain_events();
+        assert_eq!(
+            rust_certifications_requested_for_maintenance_test(&ctx.lsp(), &key),
+            0,
+            "the invalidated check was handed to certification"
+        );
         assert!(
             persisted_record().is_none(),
             "the invalidated check was saved"

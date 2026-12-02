@@ -1346,6 +1346,8 @@ pub(crate) struct CompletedRustCheck {
     /// as refused if no result has arrived.
     ticket: Option<(u64, Instant)>,
     certifier: certifier::Certifier,
+    #[cfg(any(test, feature = "test-support"))]
+    certifications_requested: u64,
     #[cfg(test)]
     certify_hook: Option<Arc<test_hook::CertifyHook>>,
 }
@@ -1389,6 +1391,8 @@ impl CompletedRustCheck {
             seed_generation: None,
             ticket: None,
             certifier: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            certifications_requested: 0,
             #[cfg(test)]
             certify_hook: None,
         })
@@ -1657,6 +1661,8 @@ impl CompletedRustCheck {
             seed_generation: None,
             ticket: None,
             certifier: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            certifications_requested: 0,
             #[cfg(test)]
             certify_hook: None,
         })
@@ -1792,9 +1798,26 @@ impl CompletedRustCheck {
         let Some(ticket) = self.ticket_for_end(deadline, false, cfg!(not(unix)), notify) else {
             return false;
         };
-        self.ticket = Some((ticket.generation, deadline + CERTIFY_GRACE));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.certifications_requested += 1;
+        }
+        let expires = deadline + CERTIFY_GRACE;
+        #[cfg(test)]
+        let expires = self
+            .certify_hook
+            .as_ref()
+            .and_then(|hook| hook.expires_after)
+            .map_or(expires, |after| Instant::now() + after);
+        self.ticket = Some((ticket.generation, expires));
         self.certifier.certify(ticket);
         true
+    }
+
+    /// How many certifications this cache has handed to its worker.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn certifications_requested_for_test(&self) -> u64 {
+        self.certifications_requested
     }
 
     /// The record certified for the latest ended check, saved like a check

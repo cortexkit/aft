@@ -462,6 +462,18 @@ fn scoped_sweep_returns_rows_once_a_pending_certification_finishes() {
     let (fixture, release) = pending_certification_with_open_file();
     let sweep = std::thread::scope(|scope| {
         let sweeping = scope.spawn(|| scoped_sweep(&fixture, WAIT));
+        // Release the capture only once the sweep has seen the server still
+        // checking, so the rows below prove that it waited for them.
+        let looked = Instant::now() + WAIT;
+        while crate::inspect::scoped_diagnostics_sweep::test_observer::rust_waits(&fixture.key.root)
+            == 0
+        {
+            assert!(
+                Instant::now() < looked,
+                "the sweep never waited for the check"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(release);
         sweeping.join().unwrap()
     });
@@ -597,5 +609,109 @@ fn panicking_certification_capture_is_refused_at_once() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(!fixture.record_saved());
+}
+
+#[test]
+fn certification_superseded_by_an_abort_never_applies() {
+    let mut fixture = Fixture::new(&[]);
+    fixture.begin();
+    fixture.publish_compiler_error(None);
+    fixture.end();
+    let (release, entered) = hold_capture(&fixture);
+    fixture.settle();
+    fixture.owner.lock().drain_events();
+    entered
+        .recv_timeout(WAIT)
+        .expect("the settled check started its certification capture");
+    // Lost server events invalidate the ended check while it certifies.
+    fixture
+        .owner
+        .lock()
+        .invalidate_server_diagnostics(&fixture.key);
+    drop(release);
+    wait_until_worker_idle(&fixture);
+    fixture.owner.lock().drain_events();
+    assert!(!fixture.certified_rows_applied(&fixture.owner.lock()));
+    assert!(!fixture.record_saved(), "the invalidated check was saved");
+}
+
+#[test]
+fn certification_for_a_replaced_server_applies_nothing() {
+    let mut fixture = Fixture::new(&[]);
+    fixture.begin();
+    fixture.publish_compiler_error(None);
+    fixture.end();
+    let (release, entered) = hold_capture(&fixture);
+    fixture.settle();
+    fixture.owner.lock().drain_events();
+    entered
+        .recv_timeout(WAIT)
+        .expect("the settled check started its certification capture");
+    // The server restarts while its old instance's check certifies. Keep the
+    // old client to watch its worker finish.
+    let old = {
+        let mut manager = fixture.owner.lock();
+        let old = manager.clients.remove(&fixture.key).unwrap();
+        let replacement = rust_client(&manager, &fixture.key, fixture.storage.path(), &[]);
+        manager.clients.insert(fixture.key.clone(), replacement);
+        old
+    };
+    drop(release);
+    let finished = Instant::now() + WAIT;
+    while !old
+        .completed_rust_check
+        .as_ref()
+        .unwrap()
+        .certifier_idle_for_test()
+    {
+        assert!(Instant::now() < finished, "the old worker never finished");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut manager = fixture.owner.lock();
+    manager.drain_events();
+    assert!(!fixture.certified_rows_applied(&manager));
+    assert!(
+        !fixture.record_saved(),
+        "the old instance's check was saved"
+    );
+    assert_eq!(
+        fixture.cache(&manager).certifications_requested_for_test(),
+        0,
+        "the replacement has not ended a check"
+    );
+}
+
+#[test]
+fn certification_past_its_expiry_counts_as_refused() {
+    let mut fixture = Fixture::new(&[]);
+    fixture.begin();
+    fixture.publish_compiler_error(None);
+    fixture.end();
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (release, release_rx) = crossbeam_channel::bounded::<()>(1);
+    fixture.install(CertifyHook {
+        entered: Some(entered_tx),
+        release: Some(release_rx),
+        expires_after: Some(Duration::from_millis(200)),
+        ..CertifyHook::default()
+    });
+    fixture.settle();
+    fixture.owner.lock().drain_events();
+    entered_rx
+        .recv_timeout(WAIT)
+        .expect("the settled check started its certification capture");
+    assert!(
+        fixture.wait_for(|manager| {
+            manager.rust_check_state(&fixture.key) == RustCheckState::Current
+                && fixture.cache(manager).certification_deadline().is_none()
+        }),
+        "an expired certification must stop the check waiting"
+    );
+    // The capture finishing late must not apply what the expiry refused.
+    drop(release);
+    wait_until_worker_idle(&fixture);
+    fixture.owner.lock().drain_events();
+    assert!(!fixture.certified_rows_applied(&fixture.owner.lock()));
     assert!(!fixture.record_saved());
 }

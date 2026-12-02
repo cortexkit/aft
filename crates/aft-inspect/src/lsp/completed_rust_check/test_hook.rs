@@ -18,6 +18,9 @@ pub(crate) struct CertifyHook {
     pub(crate) fail: bool,
     /// Make the capture panic.
     pub(crate) panic: bool,
+    /// When set, a certification counts as refused this long after it was
+    /// requested instead of after the capture budget and its grace period.
+    pub(crate) expires_after: Option<Duration>,
 }
 
 impl CertifyHook {
