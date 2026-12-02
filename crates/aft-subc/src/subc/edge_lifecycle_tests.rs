@@ -432,6 +432,65 @@ async fn step_order_retransmitting_a_withdrawn_key_never_runs() {
 }
 
 #[tokio::test]
+async fn step_order_withdrawal_claims_a_call_during_durable_preflight() {
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+    let (_dir, root) = test_support::test_root("step-order-withdraw-preflight");
+    let path = root.as_path().join("file.txt");
+    std::fs::write(&path, "before-needle\n").unwrap();
+    let ctx = test_support::test_ctx();
+    let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
+    daemon.bind(root.as_path(), 1).await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+        .await;
+    let release = hold_lane(&daemon.executor, &root, Lane::CallLedger).await;
+    let edit = step_body(
+        custody_step_edit(),
+        &CallStep::new("msg", 1, vec![0], vec![]),
+    )
+    .unwrap();
+    daemon.send(FrameType::Request, 1, 21, edit).await;
+    withdraw_custody_step(&mut daemon, 22).await;
+    daemon.send(FrameType::Ping, 0, 1000, Value::Null).await;
+    let mut received = HashMap::new();
+    loop {
+        let frame = daemon.recv().await;
+        if frame.header.ty == FrameType::Pong && frame.header.corr == 1000 {
+            break;
+        }
+        if frame.header.channel == 1 {
+            received.insert(frame.header.corr, frame);
+        }
+    }
+    release.send(()).unwrap();
+    while ![21, 22].iter().all(|corr| received.contains_key(corr)) {
+        let frame = daemon.recv().await;
+        if frame.header.channel == 1 {
+            received.insert(frame.header.corr, frame);
+        }
+    }
+    let terminal = &received[&21];
+    let answer = &received[&22];
+    assert_eq!(
+        serde_json::from_slice::<Value>(&terminal.body).unwrap()["code"],
+        "not_started"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&answer.body).unwrap()["answer"],
+        "withdrawn"
+    );
+    daemon
+        .send(FrameType::Request, 1, 23, custody_step_edit())
+        .await;
+    let retransmit = daemon.reply(1, 23).await;
+    assert_eq!(
+        retransmit.body, terminal.body,
+        "the preflight cancellation must survive retransmission"
+    );
+    daemon.finish().await;
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "before-needle\n");
+}
+
+#[tokio::test]
 async fn step_order_settled_key_replay_bypasses_the_gate() {
     use cortexkit_role_tool_provider::call::{step_body, CallStep};
 

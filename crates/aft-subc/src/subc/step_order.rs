@@ -4,11 +4,12 @@ use super::tool_provider::RouteRole;
 use super::{
     queued_call, route_key, DecodedFrame, RequestFrameMeta, RouteChannel, RouteIdentity, SubcError,
 };
-use crate::db::call_ledger::Key as LedgerKey;
+use crate::db::call_ledger::{Key as LedgerKey, ScopeIdentity};
 use cortexkit_role_tool_provider::call::{self, CallStep};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_protocol::{ErrorBody, Frame};
 use tokio::sync::Notify;
@@ -114,7 +115,31 @@ struct Waiter {
     earlier: Vec<u32>,
     until: Instant,
     owner: RouteIdentity,
-    ledger_key: Option<LedgerKey>,
+    ledger: Option<LedgerCall>,
+}
+
+#[derive(Clone)]
+pub(super) struct LedgerCall {
+    pub key: LedgerKey,
+    pub digest: String,
+    pub scope: Option<ScopeIdentity>,
+}
+
+struct KeyCheck {
+    frame: DecodedFrame,
+    owner: RouteIdentity,
+    ledger: LedgerCall,
+    until: Instant,
+    outcome: Arc<AtomicU8>,
+}
+
+const CHECKING: u8 = 0;
+const FRESH: u8 = 1;
+const BYPASS: u8 = 2;
+
+pub(super) struct Withdrawal {
+    pub digest: String,
+    pub request: DecodedFrame,
 }
 
 #[derive(Default)]
@@ -123,6 +148,9 @@ struct Registry {
     recent: HashMap<StepKey, Recent>,
     calls: HashMap<Request, Call>,
     waiters: HashMap<Request, Waiter>,
+    checks: HashMap<Request, KeyCheck>,
+    replays: VecDeque<DecodedFrame>,
+    withdrawing: HashSet<(super::ProjectRootId, LedgerKey)>,
 }
 
 impl Step {
@@ -155,7 +183,7 @@ impl Registry {
     }
 
     fn can_wait(&self, session: &SessionKey, size: usize) -> bool {
-        if self.waiters.len() >= WAITERS || size > WAITER_BYTES_PER_SESSION {
+        if self.waiters.len() + self.checks.len() >= WAITERS || size > WAITER_BYTES_PER_SESSION {
             return false;
         }
         let (mut count, mut local_bytes, mut total_bytes) = (0, size, size);
@@ -163,6 +191,14 @@ impl Registry {
             let bytes = waiter.frame.frame.body.len();
             total_bytes += bytes;
             if &self.calls[request].step.0 == session {
+                count += 1;
+                local_bytes += bytes;
+            }
+        }
+        for check in self.checks.values() {
+            let bytes = check.frame.frame.body.len();
+            total_bytes += bytes;
+            if &SessionKey::of(&check.owner) == session {
                 count += 1;
                 local_bytes += bytes;
             }
@@ -213,6 +249,7 @@ impl Registry {
         shrink_sparse(&mut self.calls);
         shrink_sparse(&mut self.waiters);
         shrink_sparse(&mut self.recent);
+        shrink_sparse(&mut self.checks);
     }
 
     fn finish(&mut self, request: Request, now: Instant) -> bool {
@@ -254,6 +291,39 @@ impl Registry {
         self.finish(request, Instant::now());
         Some(waiter)
     }
+
+    fn take_pending(
+        &mut self,
+        matches: impl Fn(&RouteIdentity, Request, Option<&LedgerCall>) -> bool,
+    ) -> Vec<(DecodedFrame, Option<LedgerCall>)> {
+        let waiting: Vec<_> = self
+            .waiters
+            .iter()
+            .filter_map(|(&request, waiter)| {
+                matches(&waiter.owner, request, waiter.ledger.as_ref()).then_some(request)
+            })
+            .collect();
+        let checking: Vec<_> = self
+            .checks
+            .iter()
+            .filter_map(|(&request, check)| {
+                matches(&check.owner, request, Some(&check.ledger)).then_some(request)
+            })
+            .collect();
+        let mut removed = Vec::with_capacity(waiting.len() + checking.len());
+        for request in waiting {
+            let waiter = self.remove_waiter(request).expect("claimed step waiter");
+            removed.push((waiter.frame, waiter.ledger));
+        }
+        for request in checking {
+            let check = self
+                .checks
+                .remove(&request)
+                .expect("claimed step key check");
+            removed.push((check.frame, Some(check.ledger)));
+        }
+        removed
+    }
 }
 
 fn shrink_sparse<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
@@ -275,12 +345,7 @@ pub(super) enum Admission {
 }
 
 impl StepOrder {
-    pub(super) fn admit(
-        &self,
-        frame: DecodedFrame,
-        owner: Option<&RouteIdentity>,
-        live_key: impl FnOnce(&LedgerKey) -> bool,
-    ) -> Admission {
+    pub(super) fn admit(&self, frame: DecodedFrame, owner: Option<&RouteIdentity>) -> Admission {
         let Some(owner) = owner.filter(|owner| owner.role == RouteRole::ToolProviderV1) else {
             return Admission::Ready(frame);
         };
@@ -305,32 +370,36 @@ impl StepOrder {
         let writes = changes_files(name, args).unwrap_or(false);
         let background_shell =
             matches!(name, "bash" | "powershell") && shell_starts_in_background(args);
-        let ledger_key = body
-            .get("call_key")
-            .and_then(Value::as_str)
-            .filter(|key| call::validate_call_key(key).is_ok())
-            .map(|key| super::tool_provider::LedgerEdge::key(owner, key));
-        // A retransmission observes the original call's ledger result. It
-        // cannot hold up that call or become a new execution in the step.
-        if ledger_key.as_ref().is_some_and(live_key) {
+        // Keyed calls are ordered only after normal admission validation and
+        // a durable check that there is no existing execution to replay.
+        if body.get("call_key").is_some() {
             return Admission::Ready(frame);
         }
-        self.register(frame, owner, step, writes, background_shell, ledger_key)
+        let admission = Self::register(
+            &mut self.registry.lock().unwrap(),
+            frame,
+            owner,
+            step,
+            writes,
+            background_shell,
+            None,
+        );
+        self.changed.notify_one();
+        admission
     }
 
     fn register(
-        &self,
+        registry: &mut Registry,
         frame: DecodedFrame,
         owner: &RouteIdentity,
         step: CallStep,
         writes: bool,
         background_shell: bool,
-        ledger_key: Option<LedgerKey>,
+        ledger: Option<LedgerCall>,
     ) -> Admission {
         let request = request(&frame.frame);
         let now = Instant::now();
         let until = Instant::from_std(frame.phase_trace.received_at()) + MAX_WAIT;
-        let mut registry = self.registry.lock().unwrap();
         if registry.calls.contains_key(&request) {
             return Admission::Ready(frame);
         }
@@ -387,14 +456,55 @@ impl StepOrder {
                     earlier,
                     until,
                     owner: owner.clone(),
-                    ledger_key,
+                    ledger,
                 },
             );
             Admission::Wait
         };
-        // Arrival alone is enough to release a read waiting on another read.
-        self.changed.notify_one();
         admission
+    }
+
+    pub(super) fn begin_key_check(
+        &self,
+        frame: DecodedFrame,
+        owner: &RouteIdentity,
+        ledger: LedgerCall,
+    ) -> Result<Arc<AtomicU8>, DecodedFrame> {
+        let until = Instant::from_std(frame.phase_trace.received_at()) + MAX_WAIT;
+        let mut registry = self.registry.lock().unwrap();
+        if Instant::now() >= until
+            || !registry.can_wait(&SessionKey::of(owner), frame.frame.body.len())
+        {
+            return Err(frame);
+        }
+        let outcome = Arc::new(AtomicU8::new(CHECKING));
+        registry.checks.insert(
+            request(&frame.frame),
+            KeyCheck {
+                frame,
+                owner: owner.clone(),
+                ledger,
+                until,
+                outcome: outcome.clone(),
+            },
+        );
+        self.changed.notify_one();
+        Ok(outcome)
+    }
+
+    pub(super) fn key_checked(&self, outcome: &AtomicU8, fresh: bool) {
+        outcome.store(if fresh { FRESH } else { BYPASS }, Ordering::Release);
+        self.changed.notify_one();
+    }
+
+    pub(super) fn owns(&self, request: Request) -> bool {
+        let registry = self.registry.lock().unwrap();
+        registry.checks.contains_key(&request) || registry.waiters.contains_key(&request)
+    }
+
+    pub(super) fn replay(&self, requests: impl IntoIterator<Item = DecodedFrame>) {
+        self.registry.lock().unwrap().replays.extend(requests);
+        self.changed.notify_one();
     }
 
     pub(super) async fn next_ready(&self) -> DecodedFrame {
@@ -404,6 +514,49 @@ impl StepOrder {
                 let mut registry = self.registry.lock().unwrap();
                 let now = Instant::now();
                 registry.expire(now);
+                if let Some(frame) = registry.replays.pop_front() {
+                    return frame;
+                }
+                if let Some((&request, result)) =
+                    registry.checks.iter().find_map(|(request, check)| {
+                        let result = if now >= check.until {
+                            BYPASS
+                        } else {
+                            check.outcome.load(Ordering::Acquire)
+                        };
+                        (result != CHECKING).then_some((request, result))
+                    })
+                {
+                    let check = registry
+                        .checks
+                        .remove(&request)
+                        .expect("checked step request");
+                    if result != FRESH {
+                        return check.frame;
+                    }
+                    let body = check.frame.body().expect("validated tool call");
+                    let step = call::step(body)
+                        .expect("validated step")
+                        .expect("keyed step");
+                    let name = body["name"].as_str().unwrap_or_default();
+                    let args = body.get("arguments").unwrap_or(&Value::Null);
+                    let writes = changes_files(name, args).unwrap_or(false);
+                    let background =
+                        matches!(name, "bash" | "powershell") && shell_starts_in_background(args);
+                    match Self::register(
+                        &mut registry,
+                        check.frame,
+                        &check.owner,
+                        step,
+                        writes,
+                        background,
+                        Some(check.ledger),
+                    ) {
+                        Admission::Ready(frame) => return frame,
+                        Admission::Wait => continue,
+                        Admission::Invalid(_, _) => unreachable!("registered a validated step"),
+                    }
+                }
                 let ready = registry.waiters.iter().find_map(|(&request, waiter)| {
                     let call = &registry.calls[&request];
                     (now >= waiter.until
@@ -423,6 +576,7 @@ impl StepOrder {
                     .waiters
                     .values()
                     .map(|waiter| waiter.until)
+                    .chain(registry.checks.values().map(|check| check.until))
                     .chain(
                         registry
                             .recent
@@ -469,41 +623,62 @@ impl StepOrder {
     }
 
     pub(super) fn cancel(&self, route: RouteChannel, corr: u64) -> Option<RequestFrameMeta> {
-        let waiter = self.registry.lock().unwrap().remove_waiter((route, corr))?;
+        let request = (route, corr);
+        let mut registry = self.registry.lock().unwrap();
+        let frame = registry
+            .remove_waiter(request)
+            .map(|w| w.frame)
+            .or_else(|| registry.checks.remove(&request).map(|c| c.frame))?;
         self.changed.notify_one();
-        Some(waiter.meta())
+        Some(meta(&frame))
     }
 
-    pub(super) fn withdraw(&self, key: &LedgerKey, owner: &RouteIdentity) -> Vec<Frame> {
+    pub(super) fn withdraw(
+        &self,
+        key: &LedgerKey,
+        root: &super::ProjectRootId,
+        scope: Option<&ScopeIdentity>,
+    ) -> Vec<Withdrawal> {
         let mut registry = self.registry.lock().unwrap();
-        let scope = owner.scope.as_ref().map(super::scope_describe::stamp_key);
-        let requests: Vec<_> = registry
-            .waiters
-            .iter()
-            .filter_map(|(&request, waiter)| {
-                (waiter.ledger_key.as_ref() == Some(key)
-                    && waiter
-                        .owner
-                        .scope
-                        .as_ref()
-                        .map(super::scope_describe::stamp_key)
-                        == scope)
-                    .then_some(request)
+        let mut claims: Vec<_> = registry
+            .take_pending(|owner, _, ledger| {
+                &owner.root == root
+                    && ledger
+                        .is_some_and(|ledger| &ledger.key == key && ledger.scope.as_ref() == scope)
             })
-            .collect();
-        let frames: Vec<_> = requests
             .into_iter()
-            .map(|request| {
-                registry
-                    .remove_waiter(request)
-                    .expect("withdrawn step waiter")
-                    .not_started(key, "withdrawn")
+            .map(|(request, ledger)| Withdrawal {
+                digest: ledger.expect("keyed step claim").digest,
+                request,
             })
             .collect();
-        if !frames.is_empty() {
+        if !claims.is_empty() {
+            registry.withdrawing.insert((root.clone(), key.clone()));
+            claims.sort_by_key(|claim| {
+                (
+                    claim.request.phase_trace.received_at(),
+                    claim.request.frame.header.corr,
+                )
+            });
             self.changed.notify_one();
         }
-        frames
+        claims
+    }
+
+    pub(super) fn withdrawing(&self, root: &super::ProjectRootId, key: &LedgerKey) -> bool {
+        self.registry
+            .lock()
+            .unwrap()
+            .withdrawing
+            .contains(&(root.clone(), key.clone()))
+    }
+
+    pub(super) fn finish_withdrawal(&self, root: &super::ProjectRootId, key: &LedgerKey) {
+        self.registry
+            .lock()
+            .unwrap()
+            .withdrawing
+            .remove(&(root.clone(), key.clone()));
     }
 
     #[cfg(test)]
@@ -520,103 +695,81 @@ impl StepOrder {
     }
 
     pub(super) fn close_route(&self, route: RouteChannel) -> Result<Vec<Frame>, SubcError> {
-        let mut registry = self.registry.lock().unwrap();
-        let requests: Vec<_> = registry
-            .waiters
-            .keys()
-            .filter(|(channel, _)| *channel == route)
-            .copied()
-            .collect();
-        let mut frames = Vec::new();
-        for request in requests {
-            let waiter = registry
-                .remove_waiter(request)
-                .expect("closed route step waiter");
-            frames.push(queued_call::released_frame(
-                route,
-                request.1,
-                waiter.meta(),
-            )?);
-        }
+        let frames = self
+            .registry
+            .lock()
+            .unwrap()
+            .take_pending(|_, request, _| request.0 == route);
         self.changed.notify_one();
-        Ok(frames)
+        frames
+            .into_iter()
+            .map(|(frame, _)| {
+                queued_call::released_frame(route, frame.frame.header.corr, meta(&frame))
+            })
+            .collect()
     }
 
     pub(super) fn end_scope(&self, stamp: &subc_protocol::scope::ScopeStamp) -> Vec<Frame> {
-        let mut registry = self.registry.lock().unwrap();
         let stamp = super::scope_describe::stamp_key(stamp);
-        let requests: Vec<_> = registry
-            .waiters
-            .iter()
-            .filter_map(|(&request, waiter)| {
-                (waiter
-                    .owner
-                    .scope
-                    .as_ref()
-                    .map(super::scope_describe::stamp_key)
-                    .as_ref()
-                    == Some(&stamp))
-                .then_some(request)
-            })
-            .collect();
-        let mut frames = Vec::new();
-        for request in requests {
-            let waiter = registry.remove_waiter(request).expect("ended step waiter");
-            frames.push(match waiter.ledger_key.as_ref() {
-                Some(key) => waiter.not_started(key, "scope_ended"),
-                None => queued_call::cancelled_frame(request.0, request.1, waiter.meta())
-                    .expect("valid cancelled reply"),
-            });
-        }
+        let frames = self.registry.lock().unwrap().take_pending(|owner, _, _| {
+            owner
+                .scope
+                .as_ref()
+                .map(super::scope_describe::stamp_key)
+                .as_ref()
+                == Some(&stamp)
+        });
         self.changed.notify_one();
         frames
+            .into_iter()
+            .map(|(frame, ledger)| match ledger {
+                Some(ledger) => not_started(&frame, &ledger.key, "scope_ended"),
+                None => {
+                    let (route, corr) = request(&frame.frame);
+                    queued_call::cancelled_frame(route, corr, meta(&frame))
+                        .expect("valid cancelled reply")
+                }
+            })
+            .collect()
     }
 
     pub(super) fn drain(&self) -> Result<Vec<Frame>, SubcError> {
-        let mut registry = self.registry.lock().unwrap();
-        let requests: Vec<_> = registry.waiters.keys().copied().collect();
-        let mut frames = Vec::new();
-        for request in requests {
-            let waiter = registry
-                .remove_waiter(request)
-                .expect("drained step waiter");
-            let name = waiter
-                .frame
-                .body()
-                .ok()
-                .and_then(|body| body.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            frames.push(
-                queued_call::AdmissionWait::from_decoded(&waiter.frame, name).draining_frame()?,
-            );
-        }
+        let frames = self.registry.lock().unwrap().take_pending(|_, _, _| true);
         self.changed.notify_one();
-        Ok(frames)
+        frames
+            .into_iter()
+            .map(|(frame, _)| {
+                let name = frame
+                    .body()
+                    .ok()
+                    .and_then(|body| body.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                queued_call::AdmissionWait::from_decoded(&frame, name).draining_frame()
+            })
+            .collect()
     }
 }
 
-impl Waiter {
-    fn meta(&self) -> RequestFrameMeta {
-        RequestFrameMeta {
-            ver: self.frame.frame.header.ver,
-            flags: self.frame.frame.header.flags,
-            deadline: None,
-        }
+fn meta(frame: &DecodedFrame) -> RequestFrameMeta {
+    RequestFrameMeta {
+        ver: frame.frame.header.ver,
+        flags: frame.frame.header.flags,
+        deadline: None,
     }
+}
 
-    fn not_started(&self, key: &LedgerKey, reason: &str) -> Frame {
-        let header = &self.frame.frame.header;
-        let recorded = crate::db::call_ledger::not_started(key, reason);
-        Frame::build_with_version(
-            header.ver,
-            recorded.ty,
-            header.flags,
-            header.channel,
-            header.epoch,
-            header.corr,
-            recorded.body,
-        )
-        .expect("bounded not_started reply uses the withdrawn call's header")
-    }
+pub(super) fn not_started(frame: &DecodedFrame, key: &LedgerKey, reason: &str) -> Frame {
+    let header = &frame.frame.header;
+    let recorded = crate::db::call_ledger::not_started(key, reason);
+    Frame::build_with_version(
+        header.ver,
+        recorded.ty,
+        header.flags,
+        header.channel,
+        header.epoch,
+        header.corr,
+        recorded.body,
+    )
+    .expect("bounded not_started reply uses the withdrawn call's header")
 }

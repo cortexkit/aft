@@ -5455,7 +5455,7 @@ where
                         let decoded = if step_waited || ledger_waited || database_waited {
                             decoded
                         } else {
-                            match step_order.admit(decoded, routes.get(&route), |key| ledger_edge.has_live_key(key)) {
+                            match step_order.admit(decoded, routes.get(&route)) {
                                 step_order::Admission::Ready(decoded) => decoded,
                                 step_order::Admission::Wait => continue,
                                 step_order::Admission::Invalid(decoded, error) => {
@@ -5651,7 +5651,7 @@ where
                         // Path checks refuse grant-dependent access; shells disclose
                         // the missing grants and use only currently effective authority.
                         let decoded = if !ledger_waited && !management_routes.contains_key(&route) {
-                            match ledger_edge.defer(decoded, routes_for_call, &executor, &writer_tx, &dispatch_path_metrics) {
+                            match ledger_edge.defer_after_step(decoded, routes_for_call, &executor, &writer_tx, &dispatch_path_metrics, step_waited) {
                                 Ok(()) => continue,
                                 Err(decoded) => decoded,
                             }

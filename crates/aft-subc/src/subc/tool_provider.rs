@@ -2058,6 +2058,7 @@ enum Custody {
         /// The scope's owner named no carrier and is treated as the carrier;
         /// finding no record of its own is then a refusal, not `unknown_call`.
         owner_as_carrier: bool,
+        waiter_digest: Option<String>,
     },
     Late(LateCustody),
 }
@@ -2118,6 +2119,7 @@ fn custody_request(
                     call_key: arguments.call_key,
                 },
                 owner_as_carrier,
+                waiter_digest: None,
             })
         }
         _ => late_custody_request(op, arguments()).map(Custody::Late),
@@ -2346,6 +2348,7 @@ fn run_custody(
     stamp: Option<&crate::db::call_ledger::ScopeIdentity>,
     request_id: &str,
     held_updates: bool,
+    new_step_record: &mut bool,
 ) -> Result<CustodyReply, ErrorBody> {
     use crate::db::call_ledger::{self as ledger, Withdrawal};
     use cortexkit_role_tool_provider::withdraw::{CallerProblem, WithdrawAnswer};
@@ -2371,13 +2374,23 @@ fn run_custody(
         Custody::Withdraw {
             key,
             owner_as_carrier,
+            waiter_digest,
         } => {
             let found = {
                 let conn = db
                     .lock()
                     .map_err(|_| unavailable("call ledger database mutex is poisoned".into()))?;
-                ledger::withdraw(&conn, &key, stamp, now, ROLE_REPLY_BODY_LIMIT)
-                    .map_err(|error| unavailable(error.to_string()))?
+                let (withdrawal, inserted) = ledger::withdraw_with_waiter(
+                    &conn,
+                    &key,
+                    stamp,
+                    now,
+                    ROLE_REPLY_BODY_LIMIT,
+                    waiter_digest.as_deref(),
+                )
+                .map_err(|error| unavailable(error.to_string()))?;
+                *new_step_record = inserted;
+                withdrawal
             };
             match found {
                 Withdrawal::UnknownCall if owner_as_carrier => {
@@ -2629,13 +2642,20 @@ impl LedgerEdge {
             });
     }
 
-    pub(super) fn has_live_key(&self, key: &crate::db::call_ledger::Key) -> bool {
+    fn has_live_key(
+        &self,
+        key: &crate::db::call_ledger::Key,
+        except: Option<(super::RouteChannel, u64)>,
+        step: &super::step_order::StepOrder,
+    ) -> bool {
         if self
             .received
             .lock()
             .unwrap()
-            .values()
-            .any(|call| &call.key == key)
+            .iter()
+            .any(|(&request, call)| {
+                Some(request) != except && &call.key == key && !step.owns(request)
+            })
         {
             return true;
         }
@@ -2648,6 +2668,7 @@ impl LedgerEdge {
 
     /// Returns the frame unchanged for keyless, legacy and refused calls.
     /// A refused admission never consumes a key or writes a row.
+    #[cfg(test)]
     pub(super) fn defer(
         self: &std::sync::Arc<Self>,
         decoded: super::DecodedFrame,
@@ -2655,6 +2676,18 @@ impl LedgerEdge {
         executor: &std::sync::Arc<crate::context::Executor>,
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
+    ) -> Result<(), super::DecodedFrame> {
+        self.defer_after_step(decoded, routes, executor, writer, metrics, false)
+    }
+
+    pub(super) fn defer_after_step(
+        self: &std::sync::Arc<Self>,
+        decoded: super::DecodedFrame,
+        routes: &std::collections::HashMap<super::RouteChannel, super::RouteIdentity>,
+        executor: &std::sync::Arc<crate::context::Executor>,
+        writer: &super::WriterSender,
+        metrics: &std::sync::Arc<super::DispatchPathMetrics>,
+        step_checked: bool,
     ) -> Result<(), super::DecodedFrame> {
         use super::*;
         use crate::db::call_ledger::{self as ledger, Admission, State};
@@ -2795,6 +2828,54 @@ impl LedgerEdge {
             &json!({"name":call.name,"schema_pin":call.schema_pin,"arguments":call.arguments}),
         )
         .expect("admitted JSON has canonical bytes");
+        let decoded = if !step_checked
+            && body.get("step").is_some()
+            && !self.has_live_key(
+                &key,
+                Some((route, decoded.frame.header.corr)),
+                &metrics.step_order,
+            ) {
+            let id = format!("step-key-{}-{}", route.channel, decoded.frame.header.corr);
+            let candidate = step_order::LedgerCall {
+                key: key.clone(),
+                digest: digest.clone(),
+                scope: scope.clone(),
+            };
+            match metrics
+                .step_order
+                .begin_key_check(decoded, &identity, candidate)
+            {
+                Ok(check) => {
+                    let key = key.clone();
+                    let rx = executor.submit_async(
+                        identity.root.clone(),
+                        Lane::CallLedger,
+                        id.clone(),
+                        Box::new(move |ctx| {
+                            let fresh = ctx
+                                .db()
+                                .and_then(|db| {
+                                    let conn = db.lock().ok()?;
+                                    ledger::contains_key(&conn, &key).ok().map(|exists| !exists)
+                                })
+                                .unwrap_or(false);
+                            Response::success(id, json!({"fresh": fresh}))
+                        }),
+                    );
+                    let metrics = metrics.clone();
+                    tokio::spawn(async move {
+                        let fresh = rx
+                            .await
+                            .is_ok_and(|response| response.data["fresh"] == true);
+                        metrics.step_order.key_checked(&check, fresh);
+                    });
+                    return Ok(());
+                }
+                Err(decoded) => decoded,
+            }
+        } else {
+            decoded
+        };
         let edge = self.clone();
         let repeat_executor = executor.clone();
         let writer = writer.clone();
@@ -3166,7 +3247,7 @@ impl LedgerEdge {
         let request = decoded.frame;
         let writer = writer.clone();
         let metrics = metrics.clone();
-        let custody = match custody_request(op, body, &identity) {
+        let mut custody = match custody_request(op, body, &identity) {
             Ok(custody) => custody,
             Err(error) => {
                 tokio::spawn(async move {
@@ -3175,62 +3256,57 @@ impl LedgerEdge {
                 return;
             }
         };
-        if let Custody::Withdraw { key, .. } = &custody {
-            let ended = (!self.has_live_key(key))
-                .then(|| metrics.step_order.withdraw(key, &identity))
-                .unwrap_or_default();
-            if !ended.is_empty() {
-                tokio::spawn(async move {
-                    for frame in ended {
-                        if send_reliable_writer_frame(
-                            &writer,
-                            &metrics,
-                            frame,
-                            "withdrawn step call",
-                        )
-                        .await
-                        .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    let body =
-                        cortexkit_role_tool_provider::withdraw::WithdrawAnswer::Withdrawn.encode();
-                    if let Ok(frame) = Frame::build_with_version(
-                        request.header.ver,
-                        FrameType::Response,
-                        request.header.flags,
-                        request.header.channel,
-                        request.header.epoch,
-                        request.header.corr,
-                        serde_json::to_vec(&body).expect("withdraw answers are JSON"),
-                    ) {
-                        let _ =
-                            send_reliable_writer_frame(&writer, &metrics, frame, "custody reply")
-                                .await;
-                    }
-                });
-                return;
-            }
-        }
         let custodian = route_principal(&identity);
         let stamp = identity.scope.as_ref().map(ledger_scope);
+        let claims = match &mut custody {
+            Custody::Withdraw {
+                key, waiter_digest, ..
+            } if !self.has_live_key(key, None, &metrics.step_order) => {
+                let pending = metrics
+                    .step_order
+                    .withdraw(key, &identity.root, stamp.as_ref());
+                *waiter_digest = pending.first().map(|call| call.digest.clone());
+                pending
+            }
+            _ => Vec::new(),
+        };
+        let effect = match &custody {
+            Custody::Withdraw {
+                key,
+                waiter_digest: Some(digest),
+                ..
+            } => Some((key.clone(), digest.clone())),
+            _ => None,
+        };
+        // A retransmission of the withdrawal must queue behind the durable
+        // claim, on the same ledger lane as a retransmission of the tool.
+        let ledger_lane = match &custody {
+            Custody::Withdraw { key, .. } => metrics.step_order.withdrawing(&identity.root, key),
+            _ => false,
+        };
         let request_id = format!("{op}-{}-{}", request.header.channel, request.header.corr);
         let held_updates = identity.held_update;
         let (result_tx, result_rx) = oneshot::channel();
         let rx = executor.submit_async(
             identity.root.clone(),
-            Lane::Mutating,
+            if ledger_lane {
+                Lane::CallLedger
+            } else {
+                Lane::Mutating
+            },
             request_id.clone(),
             Box::new(move |ctx| {
-                let _ = result_tx.send(run_custody(
+                let mut new_step_record = false;
+                let result = run_custody(
                     ctx,
                     custody,
                     &custodian,
                     stamp.as_ref(),
                     &request_id,
                     held_updates,
-                ));
+                    &mut new_step_record,
+                );
+                let _ = result_tx.send((result, new_step_record));
                 Response::success(request_id, json!({}))
             }),
         );
@@ -3240,12 +3316,18 @@ impl LedgerEdge {
         let custody_root = identity.root.clone();
         tokio::spawn(async move {
             let response = await_executor_response(rx, op.clone()).await;
-            let result = result_rx.await.unwrap_or_else(|_| {
-                Err(
-                    ErrorBody::new("executor_failure", format!("{op} did not complete"))
-                        .with_detail(response.data),
+            let (result, new_step_record) = result_rx.await.unwrap_or_else(|_| {
+                (
+                    Err(
+                        ErrorBody::new("executor_failure", format!("{op} did not complete"))
+                            .with_detail(response.data),
+                    ),
+                    false,
                 )
             });
+            if let Some((key, _)) = &effect {
+                metrics.step_order.finish_withdrawal(&custody_root, key);
+            }
             let result = match result {
                 Ok(CustodyReply {
                     kill_elsewhere: Some(kill),
@@ -3262,6 +3344,25 @@ impl LedgerEdge {
             };
             match result {
                 Ok(reply) => {
+                    if let Some((key, digest)) = effect {
+                        for claim in claims {
+                            if new_step_record && claim.digest == digest {
+                                let frame =
+                                    step_order::not_started(&claim.request, &key, "withdrawn");
+                                let _ = send_reliable_writer_frame(
+                                    &writer,
+                                    &metrics,
+                                    frame,
+                                    "withdrawn step call",
+                                )
+                                .await;
+                            } else {
+                                // A row won admission before the withdrawal transaction.
+                                // Replay that row normally, including digest and scope checks.
+                                metrics.step_order.replay([claim.request]);
+                            }
+                        }
+                    }
                     if let Some(key) = reply.withdrawn_key {
                         edge.end_withdrawn_held_calls(&key, "withdrawn");
                     }
@@ -3296,6 +3397,15 @@ impl LedgerEdge {
                     }
                 }
                 Err(error) => {
+                    for claim in claims {
+                        let _ = send_provider_error(
+                            &writer,
+                            &metrics,
+                            &claim.request.frame,
+                            error.clone(),
+                        )
+                        .await;
+                    }
                     let _ = send_provider_error(&writer, &metrics, &request, error).await;
                 }
             }
@@ -3892,7 +4002,9 @@ impl LedgerEdge {
                         body.get("held").is_some() && body.get("isError").is_none()
                     });
                 if terminal && !permission_hold && !outgoing.held_reply {
-                    metrics.step_order.finish(route, outgoing.header.corr);
+                    metrics
+                        .step_order
+                        .finish(route, outgoing.header.corr);
                 }
                 if permission_hold {
                     outgoing.held_reply = true;

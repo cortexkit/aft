@@ -3,7 +3,6 @@ use crate::subc::{control_flags, test_support, FrameType, PhaseTrace};
 use serde_json::json;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 fn identity(session: &str) -> RouteIdentity {
@@ -44,7 +43,7 @@ fn admit(
     args: Value,
     step: CallStep,
 ) -> Admission {
-    order.admit(frame(corr, body(name, args, &step)), Some(owner), |_| false)
+    order.admit(frame(corr, body(name, args, &step)), Some(owner))
 }
 
 fn poll_ready(order: &StepOrder) -> Poll<u64> {
@@ -232,8 +231,7 @@ async fn done_skips_even_an_active_writer_and_no_step_bypasses_the_gate() {
     assert!(matches!(
         order.admit(
             frame(3, json!({"name":"read", "arguments":{}})),
-            Some(&owner),
-            |_| false
+            Some(&owner)
         ),
         Admission::Ready(_)
     ));
@@ -300,7 +298,8 @@ async fn bound_releases_a_read_missing_an_earlier_position_while_a_write_overlap
     ));
     let writer = frame(1, json!({}));
     assert!(matches!(
-        order.register(
+        StepOrder::register(
+            &mut order.registry.lock().unwrap(),
             writer,
             &owner,
             CallStep::new("msg", 0, vec![], vec![]),
@@ -312,7 +311,8 @@ async fn bound_releases_a_read_missing_an_earlier_position_while_a_write_overlap
     ));
     let reader = frame(3, json!({}));
     assert!(matches!(
-        order.register(
+        StepOrder::register(
+            &mut order.registry.lock().unwrap(),
             reader,
             &owner,
             CallStep::new("msg", 2, vec![0, 1], vec![]),
@@ -716,29 +716,31 @@ async fn withdraw_claims_only_waiters_not_released_by_the_gate() {
         frame(corr, call)
     };
     let key = super::super::tool_provider::LedgerEdge::key(&owner, "target");
-    assert!(matches!(
-        order.admit(keyed_frame(2), Some(&owner), |_| false),
-        Admission::Wait
-    ));
-    assert!(matches!(
-        order.admit(keyed_frame(5), Some(&owner), |_| false),
-        Admission::Wait
-    ));
+    let ledger = LedgerCall {
+        key: key.clone(),
+        digest: "digest".into(),
+        scope: None,
+    };
+    let checking = order
+        .begin_key_check(keyed_frame(2), &owner, ledger.clone())
+        .ok()
+        .unwrap();
+    let fresh = order
+        .begin_key_check(keyed_frame(5), &owner, ledger.clone())
+        .ok()
+        .unwrap();
+    order.key_checked(&fresh, true);
     assert!(poll_ready(&order).is_pending());
-    let mut withdrawn = order.withdraw(&key, &owner);
-    withdrawn.sort_by_key(|frame| frame.header.corr);
+    let mut withdrawn = order.withdraw(&key, &owner.root, None);
+    order.key_checked(&checking, true);
+    withdrawn.sort_by_key(|claim| claim.request.frame.header.corr);
     assert_eq!(
         withdrawn
             .iter()
-            .map(|frame| frame.header.corr)
+            .map(|claim| claim.request.frame.header.corr)
             .collect::<Vec<_>>(),
         [2, 5]
     );
-    for frame in withdrawn {
-        let error = serde_json::from_slice::<Value>(&frame.body).unwrap();
-        assert_eq!(error["code"], "not_started");
-        assert_eq!(error["detail"]["reason"], "withdrawn");
-    }
     assert!(matches!(
         admit(
             &order,
@@ -759,10 +761,12 @@ async fn withdraw_claims_only_waiters_not_released_by_the_gate() {
         &CallStep::new("next", 1, vec![0], vec![]),
     );
     call["call_key"] = json!("target");
-    assert!(matches!(
-        order.admit(frame(4, call), Some(&owner), |_| false),
-        Admission::Wait
-    ));
+    let checked = order
+        .begin_key_check(frame(4, call), &owner, ledger)
+        .ok()
+        .unwrap();
+    order.key_checked(&checked, true);
+    assert!(poll_ready(&order).is_pending());
     assert!(matches!(
         admit(
             &order,
@@ -777,7 +781,7 @@ async fn withdraw_claims_only_waiters_not_released_by_the_gate() {
     order.finish(route_key(1, 1), 3);
     assert_eq!(poll_ready(&order), Poll::Ready(4));
     assert!(
-        order.withdraw(&key, &owner).is_empty(),
+        order.withdraw(&key, &owner.root, None).is_empty(),
         "released call belongs to the ledger path"
     );
 }
@@ -790,8 +794,7 @@ fn malformed_step_uses_wire_contract_error() {
         json!({"message_id":"msg", "index":0, "earlier":[]}),
     ] {
         let incoming = frame(1, json!({"name":"read", "arguments":{}, "step":step}));
-        let Admission::Invalid(_, error) =
-            StepOrder::default().admit(incoming, Some(&owner), |_| false)
+        let Admission::Invalid(_, error) = StepOrder::default().admit(incoming, Some(&owner))
         else {
             panic!("malformed step must be rejected")
         };
