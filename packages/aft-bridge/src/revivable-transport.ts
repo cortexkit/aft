@@ -35,7 +35,7 @@ export class RevivableTransportPool implements AftTransportPool {
   private revivalRetryDelayMs = REVIVAL_RETRY_FLOOR_MS;
   private revivalRetryNotBefore = 0;
   private shutdownReason: string | null = null;
-  private readonly statusTransports = new Set<RevivableProjectTransport>();
+  private readonly statusTransports = new Map<string, RevivableProjectTransport>();
   private readonly evictionListeners = new Set<(root: string) => void>();
   private unsubscribeEvictions: (() => void) | undefined;
   private cancelRevivalDelay: (() => void) | undefined;
@@ -66,7 +66,9 @@ export class RevivableTransportPool implements AftTransportPool {
     if (this.activePool && !this.activePool.isShutdown()) this.onDemand?.(this.activePool, key);
     let transport = this.transports.get(key);
     if (!transport) {
-      transport = new RevivableProjectTransport(this, key);
+      // Consumers can key their subscriptions by facade identity. A concrete
+      // eviction detaches the listener, but must not give them a new facade.
+      transport = this.statusTransports.get(key) ?? new RevivableProjectTransport(this, key);
       this.transports.set(key, transport);
     }
     return transport;
@@ -94,16 +96,20 @@ export class RevivableTransportPool implements AftTransportPool {
     for (const listener of this.evictionListeners) listener(root);
   }
 
-  trackStatusFacade(transport: RevivableProjectTransport, tracked: boolean): void {
-    if (tracked) this.statusTransports.add(transport);
-    else this.statusTransports.delete(transport);
+  statusFacadeFor(transport: RevivableProjectTransport): RevivableProjectTransport {
+    const root = transport.getCwd();
+    const owner = this.statusTransports.get(root) ?? this.transports.get(root) ?? transport;
+    this.statusTransports.set(root, owner);
+    return owner;
+  }
+
+  releaseStatusFacade(transport: RevivableProjectTransport): void {
+    const root = transport.getCwd();
+    if (this.statusTransports.get(root) === transport) this.statusTransports.delete(root);
   }
 
   private refreshRootStatus(root: string, bridge: AftProjectTransport | null): void {
-    this.transports.get(root)?.refreshStatusSubscription(bridge);
-    for (const transport of this.statusTransports) {
-      if (transport.getCwd() === root) transport.refreshStatusSubscription(bridge);
-    }
+    this.statusTransports.get(root)?.refreshStatusSubscription(bridge);
   }
 
   observeSessionStart(projectRoot: string, session: string): void {
@@ -202,7 +208,7 @@ export class RevivableTransportPool implements AftTransportPool {
 
   async replaceBinary(path: string): Promise<string> {
     const replaced = this.activePool ? await this.activePool.replaceBinary(path) : path;
-    for (const transport of new Set([...this.transports.values(), ...this.statusTransports])) {
+    for (const transport of this.statusTransports.values()) {
       transport.refreshStatusSubscription(this.currentBridge(transport.getCwd()));
     }
     this.onBinaryReplaced?.(replaced);
@@ -221,7 +227,7 @@ export class RevivableTransportPool implements AftTransportPool {
     }
     this.shutdownReason = reason;
     await this.activePool?.shutdown(reason);
-    for (const transport of new Set([...this.transports.values(), ...this.statusTransports])) {
+    for (const transport of this.statusTransports.values()) {
       transport.refreshStatusSubscription(null);
     }
   }
@@ -280,7 +286,7 @@ export class RevivableTransportPool implements AftTransportPool {
         this.shutdownReason = null;
         this.revivalRetryDelayMs = REVIVAL_RETRY_FLOOR_MS;
         this.revivalRetryNotBefore = 0;
-        for (const transport of new Set([...this.transports.values(), ...this.statusTransports])) {
+        for (const transport of this.statusTransports.values()) {
           transport.refreshStatusSubscription(pool.getActiveBridgeForRoot(transport.getCwd()));
         }
         return pool;
@@ -441,9 +447,10 @@ class RevivableProjectTransport implements AftProjectTransport {
   }
 
   subscribeStatus(listener: StatusListener): () => void {
+    const facade = this.owner.statusFacadeFor(this);
+    if (facade !== this) return facade.subscribeStatus(listener);
     if (this.statusListeners.has(listener)) return () => this.removeStatusListener(listener);
     this.statusListeners.set(listener, () => {});
-    this.owner.trackStatusFacade(this, true);
     this.bindStatusListener(listener, this.owner.currentBridge(this.projectRoot));
     return () => this.removeStatusListener(listener);
   }
@@ -471,7 +478,7 @@ class RevivableProjectTransport implements AftProjectTransport {
     const unsubscribe = this.statusListeners.get(listener);
     this.statusListeners.delete(listener);
     this.statusBridges.delete(listener);
-    if (this.statusListeners.size === 0) this.owner.trackStatusFacade(this, false);
+    if (this.statusListeners.size === 0) this.owner.releaseStatusFacade(this);
     unsubscribe?.();
   }
 }
