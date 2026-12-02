@@ -90,8 +90,9 @@ const PRUNABLE: &str = "s.ended!=0
 /// without an end time the current time as first seen, then examine up to
 /// [`SCAN`] expired end times from where the previous pass stopped and
 /// delete up to [`BATCH`] of their tombstones that may go, with their
-/// end-time rows. Returns how many tombstones were deleted. Each step takes
-/// the write lock only to write rows or to move its saved position.
+/// end-time rows and any paired tombstones under the retired owner. Returns
+/// how many tombstones were deleted. Each step takes the write lock only to
+/// write rows or to move its saved position.
 pub fn sweep(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
     stamp(conn, now_ms)?;
     Ok(prune(conn, now_ms)?.pruned)
@@ -291,6 +292,7 @@ fn prune(conn: &Connection, now_ms: i64) -> rusqlite::Result<Pruned> {
 
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut pruned = 0;
+    let (retired_owner, current_owner) = super::access_grants::prefrontal_owner_keys();
     for (owner, scope_ref, epoch) in due {
         // Check again under the write lock: a scope registered or ended
         // since the read above can change whether this tombstone may go.
@@ -302,21 +304,23 @@ fn prune(conn: &Connection, now_ms: i64) -> rusqlite::Result<Pruned> {
             ),
             params![owner, scope_ref, epoch],
         )?;
-        if deleted > 0 {
-            // Epochs are canonical decimal u64 strings. Compare length first
-            // so ordering is numeric without SQLite's signed integer limit.
-            tx.execute(
-                "INSERT INTO access_scope_pruned_through(owner,scope_ref,epoch) VALUES (?1,?2,?3)
-                 ON CONFLICT(owner,scope_ref) DO UPDATE SET epoch=excluded.epoch
-                 WHERE (length(excluded.epoch),excluded.epoch) >
-                       (length(access_scope_pruned_through.epoch),access_scope_pruned_through.epoch)",
-                params![owner, scope_ref, epoch],
+        if deleted == 0 {
+            continue;
+        }
+        finish_prune(&tx, owner, scope_ref, epoch)?;
+        pruned += deleted;
+
+        // The owner move kept a retired copy for rollback. Remove that copy
+        // too, so the next writable open does not see another tombstone to move.
+        if *owner == current_owner {
+            let deleted = tx.execute(
+                "DELETE FROM access_scopes WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended!=0",
+                params![retired_owner, scope_ref, epoch],
             )?;
-            tx.execute(
-                "DELETE FROM access_scope_ends WHERE owner=?1 AND scope_ref=?2 AND epoch=?3",
-                params![owner, scope_ref, epoch],
-            )?;
-            pruned += deleted;
+            if deleted > 0 {
+                finish_prune(&tx, retired_owner, scope_ref, epoch)?;
+                pruned += deleted;
+            }
         }
     }
     match next {
@@ -329,6 +333,28 @@ fn prune(conn: &Connection, now_ms: i64) -> rusqlite::Result<Pruned> {
     }
     tx.commit()?;
     Ok(Pruned { pruned, examined })
+}
+
+fn finish_prune(
+    tx: &Transaction<'_>,
+    owner: &str,
+    scope_ref: &str,
+    epoch: &str,
+) -> rusqlite::Result<()> {
+    // Epochs are canonical decimal u64 strings. Compare length first
+    // so ordering is numeric without SQLite's signed integer limit.
+    tx.execute(
+        "INSERT INTO access_scope_pruned_through(owner,scope_ref,epoch) VALUES (?1,?2,?3)
+         ON CONFLICT(owner,scope_ref) DO UPDATE SET epoch=excluded.epoch
+         WHERE (length(excluded.epoch),excluded.epoch) >
+               (length(access_scope_pruned_through.epoch),access_scope_pruned_through.epoch)",
+        params![owner, scope_ref, epoch],
+    )?;
+    tx.execute(
+        "DELETE FROM access_scope_ends WHERE owner=?1 AND scope_ref=?2 AND epoch=?3",
+        params![owner, scope_ref, epoch],
+    )?;
+    Ok(())
 }
 
 /// The saved prune scan position, or `None` to start from the oldest end. An
