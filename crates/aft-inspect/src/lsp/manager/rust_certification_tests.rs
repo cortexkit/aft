@@ -505,10 +505,7 @@ fn scoped_sweep_reports_still_checking_when_certification_outlasts_its_deadline(
 #[test]
 fn pending_certification_reports_finished_check_inputs_verifying_reason() {
     let (fixture, _release) = pending_certification_with_open_file();
-    let reason = fixture
-        .owner
-        .lock()
-        .rust_check_running_reason(&fixture.key);
+    let reason = fixture.owner.lock().rust_check_running_reason(&fixture.key);
     assert_eq!(
         reason,
         crate::inspect::diagnostics_category::RUST_CHECK_CERTIFICATION_PENDING_REASON,
