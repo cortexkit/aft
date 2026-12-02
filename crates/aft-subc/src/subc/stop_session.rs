@@ -1009,6 +1009,7 @@ mod tests {
     async fn stop_session_still_kills_saved_shell_found_after_reply_deadline() {
         use crate::bash_background::persistence::read_task;
         use crate::protocol::BgTaskStatus;
+        use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         std::fs::create_dir(&root).unwrap();
