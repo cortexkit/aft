@@ -1458,12 +1458,15 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
         let Some(caller) = slice.handle_of(node.node_id()) else {
             return Ok(Vec::new());
         };
+        // A template call is shown under the name the template writes, and
+        // the caller matches that name against readable symbols itself: the
+        // stored target is never shown, so a target in a denied file must not
+        // drop the call either (see `lists_as_unresolved`).
         let mut calls = slice
             .references()
             .filter(|reference| {
                 reference.caller() == Some(caller)
                     && reference.kind() == crate::callgraph_store::MACRO_BODY_CALL_REF_KIND
-                    && self.admits_reference(*reference)
             })
             .map(|reference| {
                 (
@@ -1502,7 +1505,12 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
             };
             let starts = found.iter().map(Vec::len).collect::<Vec<_>>();
             for reference in slice.references() {
-                if reference.short_name_index() != Some(name) || !self.admits_reference(reference) {
+                // Template calls are matched again by name against readable
+                // symbols, as in `macro_template_calls_of`.
+                if reference.short_name_index() != Some(name)
+                    || (reference.kind() != crate::callgraph_store::MACRO_BODY_CALL_REF_KIND
+                        && !self.admits_reference(reference))
+                {
                     continue;
                 }
                 let Some(slot) = kinds.iter().position(|(kind, _)| reference.kind() == *kind)

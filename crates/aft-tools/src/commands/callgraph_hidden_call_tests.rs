@@ -12,23 +12,35 @@ use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
 const GUESS: &str = "guessed_hop";
+const MACRO_GUESS: &str = "guessed_macro_hop";
 
-/// Builds the read-deny fixture under `root`, plus a readable `probe` that
-/// calls `guessed_hop` through a glob import of the denied module. When
-/// `defined` is set the denied file defines that name, so the resolver links
-/// the call to it; otherwise nothing resolves it.
-fn probe_graph(root: &Path, defined: bool) {
+/// A readable `probe` that calls `guessed_hop` through a glob import of the
+/// denied module.
+fn call_probe() -> String {
+    format!("use crate::private::*;\n\npub fn probe(x: u32) -> u32 {{\n    {GUESS}(x)\n}}\n")
+}
+
+/// A readable macro whose template calls `guessed_macro_hop` through a glob
+/// import of the denied module.
+fn macro_probe() -> String {
+    format!(
+        "use crate::private::*;\n\
+         macro_rules! probe_macro {{ ($x:expr) => {{ {MACRO_GUESS}($x) }}; }}\n\
+         pub fn use_probe(x: u32) -> u32 {{ probe_macro!(x) }}\n"
+    )
+}
+
+/// Builds the read-deny fixture under `root`, plus `probe` as
+/// `src/probe.rs`. When `defined` is set the denied file defines `guess`, so
+/// the resolver links the probe's call to it; otherwise nothing resolves it.
+fn probe_graph(root: &Path, defined: bool, guess: &str, probe: &str) {
     let (_, private) = read_deny_graph(root);
     if defined {
         let mut text = std::fs::read_to_string(&private).unwrap();
-        text.push_str(&format!("pub fn {GUESS}(value: u32) -> u32 {{ value }}\n"));
+        text.push_str(&format!("pub fn {guess}(value: u32) -> u32 {{ value }}\n"));
         std::fs::write(&private, text).unwrap();
     }
-    std::fs::write(
-        root.join("src/probe.rs"),
-        format!("use crate::private::*;\n\npub fn probe(x: u32) -> u32 {{\n    {GUESS}(x)\n}}\n"),
-    )
-    .unwrap();
+    std::fs::write(root.join("src/probe.rs"), probe).unwrap();
     std::fs::write(
         root.join("src/lonely.rs"),
         "pub fn lonely(value: u32) -> u32 { value }\n",
@@ -48,10 +60,10 @@ fn probe_graph(root: &Path, defined: bool) {
 fn probes(ctx: &AppContext, root: &Path) -> Vec<(&'static str, Value)> {
     let probe = root.join("src/probe.rs");
     let lonely = root.join("src/lonely.rs");
-    let queries: [(&str, fn(&RawRequest, &AppContext) -> Response, Value); 3] = [
+    let queries = vec![
         (
             "call_tree",
-            super::call_tree::handle_call_tree,
+            super::call_tree::handle_call_tree as fn(&RawRequest, &AppContext) -> Response,
             json!({"file": probe, "symbol": "probe"}),
         ),
         (
@@ -65,6 +77,36 @@ fn probes(ctx: &AppContext, root: &Path) -> Vec<(&'static str, Value)> {
             json!({"file": lonely, "symbol": "lonely"}),
         ),
     ];
+    run_queries(ctx, root, queries)
+}
+
+/// The call tree of the macro in [`macro_probe`], and the unresolved-call
+/// note on a function nothing calls.
+fn macro_probes(ctx: &AppContext, root: &Path) -> Vec<(&'static str, Value)> {
+    let probe = root.join("src/probe.rs");
+    let lonely = root.join("src/lonely.rs");
+    let queries = vec![
+        (
+            "call_tree",
+            super::call_tree::handle_call_tree as fn(&RawRequest, &AppContext) -> Response,
+            json!({"file": probe, "symbol": "probe_macro!"}),
+        ),
+        (
+            "callers",
+            super::callers::handle_callers,
+            json!({"file": lonely, "symbol": "lonely"}),
+        ),
+    ];
+    run_queries(ctx, root, queries)
+}
+
+type Query = (
+    &'static str,
+    fn(&RawRequest, &AppContext) -> Response,
+    Value,
+);
+
+fn run_queries(ctx: &AppContext, root: &Path, queries: Vec<Query>) -> Vec<(&'static str, Value)> {
     let root_text = root.display().to_string();
     queries
         .into_iter()
@@ -77,19 +119,31 @@ fn probes(ctx: &AppContext, root: &Path) -> Vec<(&'static str, Value)> {
         .collect()
 }
 
-fn answers(side: bool, defined: bool) -> Vec<(&'static str, Value)> {
+type Probes = fn(&AppContext, &Path) -> Vec<(&'static str, Value)>;
+
+fn answers(
+    side: bool,
+    defined: bool,
+    guess: &str,
+    probe: &str,
+    ask: Probes,
+) -> Vec<(&'static str, Value)> {
     let f = Fixture::new();
     let root = if side { &f.side } else { &f.main };
-    probe_graph(root, defined);
+    probe_graph(root, defined, guess, probe);
     let ctx = f.context();
     let private = root.join("src/private.rs");
     ctx.update_config(|config| config.sandbox.read_deny.push(private));
-    probes(&ctx, root)
+    ask(&ctx, root)
 }
 
 fn assert_indistinguishable(side: bool) {
-    let hidden = answers(side, true);
-    let absent = answers(side, false);
+    assert_probe_indistinguishable(side, GUESS, &call_probe(), probes);
+}
+
+fn assert_probe_indistinguishable(side: bool, guess: &str, probe: &str, ask: Probes) {
+    let hidden = answers(side, true, guess, probe, ask);
+    let absent = answers(side, false, guess, probe, ask);
     for ((op, hidden), (_, absent)) in hidden.iter().zip(&absent) {
         assert_eq!(
             hidden, absent,
@@ -100,7 +154,7 @@ fn assert_indistinguishable(side: bool) {
     }
     let tree = hidden[0].1.to_string();
     assert!(
-        tree.contains(GUESS),
+        tree.contains(guess),
         "call_tree shows the call by its written name: {tree}"
     );
 }
@@ -113,4 +167,14 @@ fn session_callgraph_hidden_call_looks_unresolved() {
 #[test]
 fn side_copy_callgraph_hidden_call_looks_unresolved() {
     assert_indistinguishable(true);
+}
+
+#[test]
+fn session_callgraph_hidden_macro_template_call_looks_unresolved() {
+    assert_probe_indistinguishable(false, MACRO_GUESS, &macro_probe(), macro_probes);
+}
+
+#[test]
+fn side_copy_callgraph_hidden_macro_template_call_looks_unresolved() {
+    assert_probe_indistinguishable(true, MACRO_GUESS, &macro_probe(), macro_probes);
 }
