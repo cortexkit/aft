@@ -1002,9 +1002,13 @@ fn search_status_parent_session_accepts_pattern_only_and_split_requests() {
         "{}",
         split.data
     );
-    assert!(split.data["text"].as_str().unwrap().starts_with(&format!(
-        "[pattern `cross_parent`: 2 files matched the regex; defined in {definition}:1]\n\n"
-    )), "{}", split.data["text"]);
+    assert!(
+        split.data["text"].as_str().unwrap().starts_with(&format!(
+            "[pattern `cross_parent`: 2 files matched the regex; defined in {definition}:1]\n\n"
+        )),
+        "{}",
+        split.data["text"]
+    );
 
     let empty = search(json!({}));
     let req = request(json!({"id":"parent-search", "command":"semantic_search"}));

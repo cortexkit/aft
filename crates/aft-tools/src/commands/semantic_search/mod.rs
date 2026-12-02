@@ -4756,11 +4756,6 @@ mod code_references {
     }
 }
 
-fn path_scope_contains(path_scope: &HashSet<PathBuf>, path: &Path) -> bool {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    path_scope.contains(&path)
-}
-
 /// The query exactly as the caller sent it. Routes may rewrite the query they
 /// rank (the code-literal route strips its quotes, and a zero-result
 /// escalation reruns a regex or literal query as natural language); the
@@ -4899,6 +4894,9 @@ fn run_engine_ranking(
     // exact lane accepts may promote a lexical candidate to exact evidence; a
     // hyphenated literal has none, so only a file holding the whole string can.
     let exactness_tokens = exact_lane::exact_verification_tokens(query);
+    let qualified_content = split.is_none()
+        && public_query.trim() == query.trim()
+        && exact_lane::is_qualified_name(query);
     let candidate_filter = folder_scope::candidates(project_root, include_tests);
     let mut index_disclosures = split
         .map(|split| split.patterns.index_read_gaps.clone())
@@ -4941,7 +4939,9 @@ fn run_engine_ranking(
                 return None;
             }
             let evidence = if occurrences > 0 {
-                EvidenceDescriptor::for_e1(occurrences, true, false)
+                let mut phrase = EvidenceDescriptor::for_e1(occurrences, true, false);
+                phrase.qualified_literal = qualified_content;
+                phrase
             } else {
                 EvidenceDescriptor::for_e2(window_lines?, true, false)
             };
@@ -5577,37 +5577,12 @@ fn run_engine_ranking(
     let builder = BlockBuilder::new(key, policy, lanes).map_err(|error| error.to_string())?;
     let mut page =
         paging::serve_public_page(&builder, page_request).map_err(|error| error.to_string())?;
-    if let Some(path_scope) = &path_scope {
-        let mut order_index = 0;
-        for block in &mut page.reply.canonical_list.blocks {
-            let entries = std::mem::take(&mut block.entries);
-            let (exact, non_exact): (Vec<_>, Vec<_>) = entries
-                .into_iter()
-                .partition(|entry| entry.result.evidence.tier == EvidenceTier::Exact);
-            let (mut exact_in_scope, exact_outside): (Vec<_>, Vec<_>) = exact
-                .into_iter()
-                .partition(|entry| path_scope_contains(path_scope, &entry.result.path));
-            let (mut non_exact_in_scope, non_exact_outside): (Vec<_>, Vec<_>) = non_exact
-                .into_iter()
-                .partition(|entry| path_scope_contains(path_scope, &entry.result.path));
-            exact_in_scope.extend(exact_outside);
-            exact_in_scope.append(&mut non_exact_in_scope);
-            exact_in_scope.extend(non_exact_outside);
-            for entry in &mut exact_in_scope {
-                entry.r3_order_index = order_index;
-                order_index += 1;
-            }
-            block.entries = exact_in_scope;
-        }
-        page.reply.page = page
-            .reply
-            .canonical_list
-            .entries()
-            .skip(page_request.offset())
-            .take(page_request.top_k())
-            .cloned()
-            .collect();
-    }
+    paging::apply_query_order(
+        &mut page.reply,
+        page_request,
+        path_scope.as_ref(),
+        qualified_content,
+    );
     // A split request takes the entries only its admission lane carried out
     // of the first block before the optional rerank, so the rerank sees the
     // same head as the query alone; the pattern places them afterwards.
@@ -5689,14 +5664,7 @@ fn run_engine_ranking(
             &mut placements,
             split.patterns.definition_sites(),
         );
-        page.reply.page = page
-            .reply
-            .canonical_list
-            .entries()
-            .skip(page_request.offset())
-            .take(page_request.top_k())
-            .cloned()
-            .collect();
+        paging::recut_page(&mut page.reply, page_request);
         Some(placements)
     });
     // Backstop against a stale index (for example a borrowed snapshot that
@@ -16464,6 +16432,44 @@ mod split_request_tests {
                 serde_json::json!({"query": query, "topK": 2, "offset": 1}),
             );
             assert_eq!(file_names(&rest), expected[1..], "{query}: {rest}");
+        }
+    }
+
+    #[test]
+    fn qualified_content_keeps_declaration_evidence_in_a_literal_holding_file() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        for (file, source) in [
+            ("bare.rs", "pub fn step() {}"),
+            ("uses.rs", "fn draw() { let _ = MotionIntent::STEP; }"),
+            (
+                "with_literal.rs",
+                "pub fn step() { let _ = MotionIntent::STEP; }",
+            ),
+        ] {
+            std::fs::write(root.join(file), source).expect("source fixture");
+        }
+        let ctx = context(&root);
+        let reply = search(&ctx, serde_json::json!({"query": "MotionIntent::STEP"}));
+        assert_eq!(
+            file_names(&reply),
+            ["with_literal.rs", "uses.rs", "bare.rs"]
+        );
+        assert_eq!(
+            reply["structuredContent"]["results"][0]["evidence_descriptor"]["kind"],
+            "definition"
+        );
+    }
+
+    #[test]
+    fn qualified_shape_requires_a_whole_unquoted_chain_of_identifiers() {
+        for name in ["A::B", "a.b", " A::b::C ", "A.b::STEP", "_a.a_2"] {
+            assert!(exact_lane::is_qualified_name(name), "{name}");
+        }
+        for other in [
+            "A", "a/b.c", "a::2b", ".x", "a::", "a..b", "'a.b'", "find a.b", "a:b",
+        ] {
+            assert!(!exact_lane::is_qualified_name(other), "{other}");
         }
     }
 

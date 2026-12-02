@@ -414,6 +414,34 @@ pub fn prepare_exact_text(text: &str, digest: blake3::Hash) -> Arc<PreparedExact
         .prepare(digest, text)
 }
 
+/// A whole, unquoted chain of ASCII identifiers separated by `::` or `.`.
+pub fn is_qualified_name(query: &str) -> bool {
+    let identifier = |part: &str| {
+        let mut bytes = part.bytes();
+        bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    let mut rest = query.trim();
+    let mut qualified = false;
+    while let Some(index) = rest.find(['.', ':']) {
+        let (part, separator) = rest.split_at(index);
+        if !identifier(part) {
+            return false;
+        }
+        let Some(next) = separator
+            .strip_prefix("::")
+            .or_else(|| separator.strip_prefix('.'))
+        else {
+            return false;
+        };
+        qualified = true;
+        rest = next;
+    }
+    qualified && identifier(rest)
+}
+
 fn verify_prepared_exact_matches(
     file_path: &Path,
     text: &str,
@@ -491,6 +519,11 @@ fn verify_prepared_exact_matches(
     if matches.is_empty() {
         None
     } else {
+        if phrase_present && is_qualified_name(norm_phrase) {
+            for candidate in &mut matches {
+                candidate.evidence.qualified_literal = true;
+            }
+        }
         Some(matches)
     }
 }
