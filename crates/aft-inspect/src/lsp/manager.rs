@@ -6185,6 +6185,7 @@ impl LspManager {
             }
         }
         if from_receive_order && self.has_current_open_diagnostic_certificate(&key, &file) {
+            self.queue_publish_document_pull(&key, &file);
             return None;
         }
         if let Some(pulled) = self
