@@ -1,0 +1,56 @@
+[
+  {
+    "tag": "shells-v1",
+    "method": "shells.output",
+    "request": {
+      "task_id": "bash-9123456789abcdef",
+      "from_offset": {
+        "stdout": 0,
+        "stderr": 0
+      }
+    },
+    "reply": [
+      {
+        "type": "start",
+        "task_id": "bash-9123456789abcdef",
+        "ansi": "strip"
+      },
+      {
+        "type": "chunk",
+        "stream": "stdout",
+        "offset": 0,
+        "end_offset": 12,
+        "text": "Starting… "
+      }
+    ]
+  },
+  {
+    "tag": "shells-v1",
+    "method": "shells.output",
+    "request": {
+      "task_id": "bash-9123456789abcdef",
+      "from_offset": {
+        "stdout": 12,
+        "stderr": 0
+      }
+    },
+    "reply": [
+      {
+        "type": "start",
+        "task_id": "bash-9123456789abcdef",
+        "ansi": "strip",
+        "truncated_before": {
+          "stdout": 12,
+          "stderr": 0
+        }
+      },
+      {
+        "type": "chunk",
+        "stream": "stdout",
+        "offset": 12,
+        "end_offset": 59,
+        "text": "Preparing the foreground build.\nStill running: "
+      }
+    ]
+  }
+]
