@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Merges seven main-stabilization PRs (#1636 #1628 #1608 #1629 #1631 #1632 #1634): test fixes, display-record save locking, access-floor timeout refusal. No search code or ranking input changes."
+}

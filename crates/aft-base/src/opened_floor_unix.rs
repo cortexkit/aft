@@ -190,8 +190,11 @@ impl IndexWorker {
         if metadata.nlink() <= 1 {
             return Ok(());
         }
+        let _floor = crate::bounded_io::checking_opened_floor(path);
         let observed = Instant::now();
         let deadline = crate::bounded_io::content_open_deadline(at);
+        #[cfg(test)]
+        crate::bounded_io::regression_tests::pause_opened_floor_if_requested(path);
         let identity = (metadata.dev(), metadata.ino());
         let changed = change_time(metadata);
         let mut state = self.state.lock();

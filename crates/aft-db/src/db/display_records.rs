@@ -97,7 +97,10 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
         );
         return Ok(false);
     }
-    let tx = conn.unchecked_transaction()?;
+    // IMMEDIATE takes the write lock now, so the busy timeout applies. A
+    // deferred transaction that reads first fails at once with
+    // SQLITE_BUSY_SNAPSHOT if another connection commits before the INSERT.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     sweep(&tx, now_ms)?;
     let existing: Option<Vec<u8>> = tx
         .query_row(
@@ -140,6 +143,8 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
             return Ok(false);
         }
     }
+    #[cfg(test)]
+    run_before_insert();
     // Each publish attempt gets a fresh unacknowledged window. An uncertain
     // publish result must not shorten protection for a wake the bus accepted.
     tx.execute(
@@ -284,6 +289,23 @@ pub fn count_pending_awaited_notices(conn: &Connection, now_ms: i64) -> rusqlite
         params![AWAITED_NOTICE_PREFIX, now_ms],
         |row| read_usize(row, 0),
     )
+}
+
+/// Runs between `persist`'s capacity reads and its INSERT, so a test can
+/// commit a write from a second connection inside that window.
+#[cfg(test)]
+type BeforeInsertHook = Box<dyn FnOnce()>;
+#[cfg(test)]
+thread_local! {
+    static BEFORE_INSERT: std::cell::RefCell<Option<BeforeInsertHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_before_insert() {
+    let hook = BEFORE_INSERT.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[cfg(test)]
