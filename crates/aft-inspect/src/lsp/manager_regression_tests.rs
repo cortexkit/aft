@@ -999,6 +999,26 @@ fn scoped_publish_preserves_certified_history_for_a_stale_replacement() {
 }
 
 #[test]
+fn diagnostic_authority_delayed_older_push_does_not_replace_current_report() {
+    let (_tmp, mut manager, key, file) = scoped_publish_fixture();
+    manager.sync_document_version_for_test(&key, &file, 2);
+    queue_scoped_publish(&manager, &key, &file, Some(2), new_closed_diagnostics());
+    manager.drain_events();
+    assert!(manager.report_content_hash(&key, &file).is_some());
+
+    queue_scoped_publish(&manager, &key, &file, Some(1), json!([]));
+    manager.drain_events();
+
+    let report = manager
+        .diagnostics
+        .report_for_server_file(&key, &file)
+        .unwrap();
+    assert_eq!(report.version, Some(2));
+    assert_eq!(report.diagnostics.len(), 1);
+    assert!(manager.report_content_hash(&key, &file).is_some());
+}
+
+#[test]
 fn scoped_publish_teaches_close_reply_support_before_new_diagnostics() {
     let (_tmp, mut manager, key, file) = scoped_publish_fixture();
     let mut lease = manager.scoped_report_lease();
