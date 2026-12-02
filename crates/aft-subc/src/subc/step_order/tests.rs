@@ -677,9 +677,9 @@ async fn recent_steps_evict_oldest_entries_even_in_one_busy_session() {
     assert_eq!(registry.recent.len(), RECENT_STEPS);
     assert!(!registry
         .recent
-        .contains_key(&StepKey(owner.task_identity(), "msg:0".into())));
+        .contains_key(&StepKey(SessionKey::of(&owner), "msg:0".into())));
     assert!(registry.recent.contains_key(&StepKey(
-        owner.task_identity(),
+        SessionKey::of(&owner),
         format!("msg:{RECENT_STEPS}")
     )));
 }

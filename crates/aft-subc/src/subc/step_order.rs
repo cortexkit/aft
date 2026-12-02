@@ -4,7 +4,6 @@ use super::tool_provider::RouteRole;
 use super::{
     queued_call, route_key, DecodedFrame, RequestFrameMeta, RouteChannel, RouteIdentity, SubcError,
 };
-use crate::bash_background::TaskIdentity;
 use crate::db::call_ledger::Key as LedgerKey;
 use cortexkit_role_tool_provider::call::{self, CallStep};
 use serde_json::Value;
@@ -49,7 +48,24 @@ fn request(frame: &Frame) -> Request {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct StepKey(TaskIdentity, String);
+struct SessionKey {
+    principal: String,
+    harness: String,
+    session: String,
+}
+
+impl SessionKey {
+    fn of(owner: &RouteIdentity) -> Self {
+        Self {
+            principal: super::tool_provider::ledger_carrier(&owner.spawn_principal),
+            harness: owner.harness.clone(),
+            session: owner.session.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct StepKey(SessionKey, String);
 
 #[derive(Default)]
 struct Position {
@@ -246,7 +262,7 @@ impl StepOrder {
             return Admission::Ready(frame);
         }
         registry.expire(now);
-        let key = StepKey(owner.task_identity(), step.message_id);
+        let key = StepKey(SessionKey::of(owner), step.message_id);
         let earlier: Vec<_> = step
             .earlier
             .into_iter()
