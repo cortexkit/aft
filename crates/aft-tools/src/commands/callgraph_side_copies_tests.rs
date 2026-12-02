@@ -826,12 +826,22 @@ fn side_copy_callgraph_checks_destination_policy_before_existence() {
     let denied = f.side.join("src/secret");
     std::fs::create_dir(&denied).unwrap();
     std::fs::write(denied.join("present.rs"), "pub fn callee() {}\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("..", denied.join("dirlink")).unwrap();
     ctx.update_config(|config| config.sandbox.read_deny.push(denied));
 
     for path in ["src/secret/present.rs", "src/secret/absent.rs"] {
         let refused = trace_to_symbol(&ctx, &f.side.join(SOURCE), Path::new(path));
         assert!(!refused.success, "{refused:?}");
         assert_eq!(refused.data["code"], "denied_floor", "{refused:?}");
+    }
+    #[cfg(unix)]
+    for path in ["src/secret/dirlink/util.rs", "src/secret/dirlink/absent.rs"] {
+        for path in [Path::new(path), &f.side.join(path)] {
+            let refused = trace_to_symbol(&ctx, &f.side.join(SOURCE), path);
+            assert!(!refused.success, "{refused:?}");
+            assert_eq!(refused.data["code"], "denied_floor", "{refused:?}");
+        }
     }
 }
 

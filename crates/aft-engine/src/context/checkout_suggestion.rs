@@ -92,13 +92,12 @@ impl super::AppContext {
                     let identity = normalize_path(candidate);
                     policy.decide_resolved(operation, &identity, false) == AccessDecision::Allow
                         && (operation != AccessOperation::Read
-                            || crate::policy_path::try_link_location(spelled, &identity).is_ok_and(
-                                |location| {
-                                    location.is_none_or(|location| {
-                                        !policy.read_link_location_is_blocked(&location)
+                            || crate::policy_path::canonical_link_locations(spelled, candidate)
+                                .is_ok_and(|links| {
+                                    links.iter().all(|location| {
+                                        !policy.read_link_location_is_blocked(location)
                                     })
-                                },
-                            ))
+                                }))
                 },
             )
         };

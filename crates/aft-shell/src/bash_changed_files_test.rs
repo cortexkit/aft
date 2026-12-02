@@ -1257,6 +1257,8 @@ fn bash_changed_files_scan_refuses_live_link_in_credential_folder() {
     std::fs::write(&public, "readable directly\n").unwrap();
     std::os::unix::fs::symlink(&public, credential_dir.join("live.txt")).unwrap();
     std::os::unix::fs::symlink(&credential_dir, root.join("alias")).unwrap();
+    std::os::unix::fs::symlink(&root, credential_dir.join("dirlink")).unwrap();
+    std::os::unix::fs::symlink("home/.ssh/live.txt", root.join("first.txt")).unwrap();
     let access = crate::access_policy::AccessPolicy::from_config(
         &crate::config::Config::default(),
         &root.join("storage"),
@@ -1266,6 +1268,8 @@ fn bash_changed_files_scan_refuses_live_link_in_credential_folder() {
     let policy = ReadPolicy::new(access, None);
     assert!(policy.allows(&public));
     assert!(!policy.allows(&root.join("alias/live.txt")));
+    assert!(!policy.allows(&root.join("alias/dirlink/public.txt")));
+    assert!(!policy.allows(&root.join("first.txt")));
 
     let (journal, mut capture) = capture(&root, BashChangedFiles::Diff);
     Arc::get_mut(&mut capture).unwrap().read_policy = Some(policy);

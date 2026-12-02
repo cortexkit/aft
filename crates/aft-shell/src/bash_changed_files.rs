@@ -254,11 +254,12 @@ impl ReadPolicy {
 
     fn allows(&self, path: &Path) -> bool {
         use crate::access_policy::{AccessDecision, AccessOperation};
-        use crate::policy_path::{try_link_location, try_policy_path};
+        use crate::policy_path::resolve_read_path;
 
-        let Ok(target) = try_policy_path(path) else {
+        let Ok(resolution) = resolve_read_path(path) else {
             return false;
         };
+        let target = crate::path_identity::normalize_path(&resolution.target);
         if self
             .access
             .decide_resolved(AccessOperation::Read, &target, false)
@@ -267,11 +268,8 @@ impl ReadPolicy {
         {
             return false;
         }
-        try_link_location(path, &target).is_ok_and(|location| {
-            location.is_none_or(|location| {
-                !self.access.read_link_location_is_blocked(&location)
-                    && self.profile_allows(&location)
-            })
+        resolution.links.iter().all(|location| {
+            !self.access.read_link_location_is_blocked(location) && self.profile_allows(location)
         })
     }
 
