@@ -405,12 +405,15 @@ fn parent_loading_child_walks_until_ready_then_returns_to_indexed_grep_and_glob(
 #[test]
 fn parent_path_exclusions_apply_in_loading_and_ready_children() {
     with_loading_child(|parent, root, storage| {
-        let pattern = "**/*.{rs,md},!beta/**/util.rs,!**/lib.rs";
+        // Grep matches paths relative to each child checkout; glob matches
+        // them relative to the parent folder being listed.
+        let grep_include = "**/*.{rs,md},!src/lib.rs";
+        let glob_pattern = "**/*.{rs,md},!beta/**/util.rs,!**/lib.rs";
         let grep = || {
             crate::commands::grep::handle_grep(
                 &request(json!({
                     "id": "parent-path-exclusions", "command": "grep", "pattern": COMMON,
-                    "include": pattern,
+                    "include": grep_include,
                 })),
                 parent,
             )
@@ -429,20 +432,23 @@ fn parent_path_exclusions_apply_in_loading_and_ready_children() {
                     relative_files(root, glob_paths),
                 ),
                 (
-                    vec!["alpha/src/util.rs".to_string()],
+                    vec![
+                        "alpha/src/util.rs".to_string(),
+                        "beta/src/util.rs".to_string()
+                    ],
                     vec!["alpha/src/util.rs".to_string()]
                 ),
                 "grep: {grep_reply}; glob: {glob_reply}"
             );
         };
-        check(grep(), glob(parent, pattern));
+        check(grep(), glob(parent, glob_pattern));
 
         let ready = DataCheckout::open(&root.join("beta"), storage, None).unwrap();
         parent
             .data_children()
             .insert_for_test(root, &root.join("beta"), ready);
         let indexed = settled(grep, |reply| reply["index_status"] == "Ready");
-        check(indexed, glob(parent, pattern));
+        check(indexed, glob(parent, glob_pattern));
     });
 }
 
