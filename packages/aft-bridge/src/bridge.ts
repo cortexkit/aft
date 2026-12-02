@@ -1924,8 +1924,7 @@ export class BinaryBridge implements AftProjectTransport {
         signal === "SIGINT"
       ) {
         this.process = null;
-        this.configured = false;
-        this.clearRestartResetTimer();
+        this.forgetDeadChildState();
         this.rejectAllPending(
           new BridgeTransportUnknownOutcomeError(`${this.errorPrefix} Binary killed by ${signal}`),
         );
@@ -2462,7 +2461,6 @@ export class BinaryBridge implements AftProjectTransport {
 
   private killHungChild(attribution: string, sessionId: string | undefined): void {
     this.timeoutRestartAwaitingRecovery = true;
-    this.spawnedBinaryFingerprint = null;
     const aborted = Array.from(this.pending, ([requestId, entry]) => ({
       request_id: requestId,
       tool: entry.tool,
@@ -2486,20 +2484,11 @@ export class BinaryBridge implements AftProjectTransport {
         ),
       );
     }
-    // Forget outstanding background task ids: their removal hooks died with
-    // the child (foreground polls were just rejected and won't resume, and a
-    // completion frame can't arrive from a killed process), so keeping them
-    // would pin this bridge against idle eviction forever. Safe to forget —
-    // detached tasks persist undelivered completions on disk, and the next
-    // spawn rehydrates and delivers them.
-    this.outstandingBackgroundTaskIds.clear();
-    this.resetHangWatchdog();
     if (this.process) {
       this.process.kill("SIGKILL");
       this.process = null;
     }
-    this.clearRestartResetTimer();
-    this.configured = false;
+    this.forgetDeadChildState();
 
     // Capture the stderr tail for diagnostics. The tail goes to the plugin
     // log only — it's operator-facing noise (loaded N backups, invalidated K
@@ -2518,21 +2507,25 @@ export class BinaryBridge implements AftProjectTransport {
     }
   }
 
+  private forgetDeadChildState(): void {
+    this.spawnedBinaryFingerprint = null;
+    this.configured = false;
+    this.clearRestartResetTimer();
+    this.resetHangWatchdog();
+    // Completion frames can no longer arrive from the old child. Holding its
+    // task IDs would block idle eviction; persisted completions can be
+    // recovered by the next child without keeping the old child pinned.
+    this.outstandingBackgroundTaskIds.clear();
+  }
+
   private handleCrash(cause?: Error): void {
     this.clearRestartTimer();
     const proc = this.process;
     this.process = null;
-    this.spawnedBinaryFingerprint = null;
     if (proc && proc.exitCode === null && !proc.killed) {
       proc.kill("SIGKILL");
     }
-    this.clearRestartResetTimer();
-    this.configured = false; // Force reconfigure on next command after restart
-    // Forget outstanding background task ids — same rationale as
-    // killHungChild: abandoned removal hooks would otherwise pin this bridge
-    // against idle eviction permanently (phantom ids). Disk-persisted
-    // completions are re-delivered after the next spawn rehydrates.
-    this.outstandingBackgroundTaskIds.clear();
+    this.forgetDeadChildState();
 
     // Capture the tail BEFORE spawning the replacement, because the next spawn
     // clears the ring. The tail goes to the plugin log only — it's operator

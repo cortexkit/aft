@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +37,48 @@ function writeExecutable(_name: string, source: string): string {
 }
 
 describe("BinaryBridge transport regressions", () => {
+  test.skipIf(process.platform === "win32")(
+    "signal exit releases background work and leaves the replacement idle",
+    async () => {
+      const script = writeExecutable(
+        "signal-background.js",
+        `#!/usr/bin/env node
+require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, command } = JSON.parse(line);
+  const task = command === "bash" ? { task_id: "old-task", status: "running" } : {};
+  process.stdout.write(JSON.stringify({ id, success: true, ...task }) + "\\n");
+});
+`,
+      );
+      const pool = new BridgePool(script, { maxPoolSize: 1, idleTimeoutMs: Infinity });
+      const bridge = pool.getBridge(workDir);
+      const state = bridge as unknown as { process: ChildProcess; processLoopReferenced: boolean };
+      const killWithBackgroundWork = async () => {
+        await bridge.send("bash", { session_id: "session" });
+        expect(bridge.hasOutstandingBackgroundTasks()).toBe(true);
+        const child = state.process;
+        const exited = once(child, "exit");
+        process.kill(child.pid!, "SIGTERM");
+        await exited;
+        expect(bridge.isAlive()).toBe(false);
+        expect(bridge.restartCount).toBe(0);
+        expect(bridge.hasOutstandingBackgroundTasks()).toBe(false);
+        return child;
+      };
+      try {
+        const old = await killWithBackgroundWork();
+        expect((await bridge.send("version")).success).toBe(true);
+        expect(state.process).not.toBe(old);
+        expect(state.processLoopReferenced).toBe(false);
+        await killWithBackgroundWork();
+        pool.getBridge(join(workDir, "other"));
+        expect(pool.getBridge(workDir)).not.toBe(bridge);
+      } finally {
+        await pool.shutdown();
+      }
+    },
+  );
+
   test("tool_call timeout gives exact guidance for mutations and reads", async () => {
     const script = writeExecutable(
       "tool-timeout.js",
