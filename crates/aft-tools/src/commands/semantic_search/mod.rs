@@ -5857,8 +5857,7 @@ fn run_engine_ranking(
             .as_ref()
             .and_then(|sites| sites.get(&ranked.path))
             .copied();
-        if pattern_file
-            .is_some_and(|file| file.show_matching_symbol(ctx, definition_line, &mut result))
+        if pattern_file.is_some_and(|file| file.show_matching_symbol(definition_line, &mut result))
         {
             results.push(result);
             continue;

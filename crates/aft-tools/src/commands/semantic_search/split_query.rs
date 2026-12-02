@@ -263,7 +263,6 @@ impl PatternFile {
     /// file's preview lines, so its line number alone can locate the symbol.
     pub(super) fn show_matching_symbol(
         &self,
-        ctx: &super::AppContext,
         definition_line: Option<u32>,
         result: &mut super::HybridResult,
     ) -> bool {
@@ -290,7 +289,13 @@ impl PatternFile {
                     .max(1);
             Some((start as u32, end as u32))
         });
-        let Ok(symbols) = ctx.provider().list_symbols(self.path()) else {
+        // A preview must not populate the shared symbol index: its readiness
+        // determines which ranking methods a later search can use.
+        let mut parser = crate::parser::FileParser::new()
+            .with_dynamic_languages(cfg!(feature = "wasm-grammars"));
+        let Ok(symbols) = super::waits::timed(super::waits::SearchWait::Parse, || {
+            parser.extract_symbols(self.path())
+        }) else {
             return false;
         };
         let Some(symbol) = symbols
