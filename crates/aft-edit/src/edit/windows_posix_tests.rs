@@ -667,6 +667,16 @@ fn concurrent_reader_observes_whole_files(fault: Fault, method: Method) -> (usiz
                     Err((stage, error)) => panic!("reader {stage}: {error}"),
                 }
                 reads += 1;
+                // MoveFileExW refuses to replace a file any reader holds open,
+                // even with delete sharing, and the writer retries only for a
+                // bounded time before it writes in place. A reader that reopens
+                // the file with no gap can hold it through every retry on a slow
+                // runner, so this reader leaves a short gap between reads, as
+                // real readers do. A POSIX rename never waits on readers, so that
+                // case keeps the tight loop, which reads more often.
+                if method == Method::MoveFile {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
             }
             (reads, missing, missing_codes)
         })

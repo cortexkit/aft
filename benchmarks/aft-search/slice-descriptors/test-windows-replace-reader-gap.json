@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Windows replace test: the concurrent reader leaves a short gap between reads in the MoveFileExW case. No search code or ranking input changes."
+}
