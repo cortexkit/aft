@@ -28,7 +28,7 @@ use crate::lsp::diagnostics::{
     from_lsp_diagnostics, DiagnosticEntry, DiagnosticsStore, StoredDiagnostic,
 };
 use crate::lsp::document::{
-    file_content_hash, read_file_content, DiskSnapshot, DocumentEntry, DocumentStore, FIRST_VERSION,
+    file_content_hash, read_file_content, DiskSnapshot, DocumentStore, SynchronizedText, FIRST_VERSION,
 };
 use crate::lsp::position::{uri_for_path, uri_to_path};
 use crate::lsp::pull_params::{
@@ -518,7 +518,7 @@ pub(crate) struct DocumentPull {
     key: ServerKey,
     canonical_path: PathBuf,
     document_version: Option<i32>,
-    document_snapshot: Option<DocumentEntry>,
+    document_snapshot: Option<SynchronizedText>,
     watched_epoch: Option<(ServerInstanceId, u64)>,
     previous_report: Option<DiagnosticEntry>,
     /// The pull itself opened the document in this server (it was not open
@@ -4824,7 +4824,8 @@ impl LspManager {
                 .documents
                 .get(&key)
                 .and_then(|store| store.entry(&canonical_path))
-                != document_snapshot.as_ref()
+                .map(|entry| entry.synchronized_text())
+                != document_snapshot
             || document_snapshot
                 .as_ref()
                 .and_then(|document| document.content_hash)
@@ -4850,8 +4851,9 @@ impl LspManager {
                 return self.finish_registered_document_pulls(
                     &key,
                     &canonical_path,
-                    document_snapshot.as_ref(),
+                    document_snapshot,
                     previous_report.as_ref(),
+                    watched_epoch,
                     pulls,
                 )
             }

@@ -86,7 +86,7 @@ impl LspManager {
                 .documents
                 .get(&key)
                 .and_then(|store| store.entry(&canonical_path))
-                .cloned(),
+                .map(|entry| entry.synchronized_text()),
             watched_epoch: self.watched_epoch(&key),
             previous_report: self
                 .diagnostics
@@ -207,8 +207,9 @@ impl LspManager {
         &mut self,
         key: &ServerKey,
         file: &Path,
-        document: Option<&DocumentEntry>,
+        document: Option<SynchronizedText>,
         previous: Option<&DiagnosticEntry>,
+        watched_epoch: Option<(ServerInstanceId, u64)>,
         pulls: RegisteredPulls,
     ) -> PullFileOutcome {
         // Apply queued pushes first. They must not overwrite a complete pull
@@ -223,7 +224,10 @@ impl LspManager {
         else {
             return failed("document_changed_while_pulling");
         };
-        if self.documents.get(key).and_then(|store| store.entry(file)) != document {
+        if self.watched_epoch(key) != watched_epoch
+            || self.documents.get(key).and_then(|store| store.entry(file)).map(|entry| entry.synchronized_text()) != document
+            || document.and_then(|stamp| stamp.content_hash) != file_content_hash(file)
+        {
             return failed("document_changed_while_pulling");
         }
         let generations = client.registered_document_provider_generations(file);

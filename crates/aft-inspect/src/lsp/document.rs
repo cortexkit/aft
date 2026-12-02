@@ -46,6 +46,27 @@ pub struct DocumentEntry {
     needs_analysis_resync: bool,
 }
 
+/// Identity of the text a request was sent against, independent of reports
+/// received or diagnostic resyncs requested while that text stayed unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SynchronizedText {
+    first_version: i32,
+    pub(super) version: i32,
+    sync_order: Option<u64>,
+    pub(super) content_hash: Option<[u8; 32]>,
+}
+
+impl DocumentEntry {
+    pub(super) fn synchronized_text(&self) -> SynchronizedText {
+        SynchronizedText {
+            first_version: self.first_version,
+            version: self.version,
+            sync_order: self.sync_order,
+            content_hash: self.content_hash,
+        }
+    }
+}
+
 /// Tracks document state for LSP synchronization.
 ///
 /// LSP requires:
