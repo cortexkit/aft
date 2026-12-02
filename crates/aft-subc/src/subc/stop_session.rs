@@ -58,10 +58,13 @@ impl Requests {
         body: &Value,
         key: Option<SessionKey>,
     ) -> Result<Option<SessionKey>, subc_protocol::ErrorBody> {
-        let invalid = cortexkit_role_tool_provider::errors::invalid_request;
         if key.is_some() && body.get("call_key").is_some_and(Value::is_null) {
-            return Err(invalid("call_key", "stop_session is not a held call"));
+            return Err(cortexkit_role_tool_provider::errors::invalid_request(
+                "call_key",
+                "stop_session is not a held call",
+            ));
         }
+        let invalid = cortexkit_role_tool_provider::errors::invalid_request;
         let request: ToolCallRequest = serde_json::from_value(body.clone()).map_err(|error| {
             let field = if key.is_none() {
                 "route"
