@@ -1,5 +1,75 @@
 use super::*;
 
+pub(super) fn wait_for_gated_warm_inspect(ctx: &AppContext, expected_errors: u64) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let pause = Duration::from_millis(50);
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        let response = scoped_diagnostics_inspect(ctx, "gated-warm", "src");
+        // The disk writer is still locked; only the inspect reply can establish
+        // that the explicit check has been certified in memory. Leave time for
+        // an entire inspect request before issuing a retry.
+        if !explicit_check_pending(&response)
+            || deadline.saturating_duration_since(Instant::now()) < Duration::from_secs(20) + pause
+        {
+            eprintln!(
+                "gated-warm ({expected_errors} expected errors): {attempts} inspect attempt(s)"
+            );
+            return response;
+        }
+        thread::sleep(pause);
+    }
+}
+
+fn explicit_check_pending(response: &Value) -> bool {
+    let Some(gaps) = response["summary"]["diagnostics"]["gaps"].as_array() else {
+        return false;
+    };
+    let running = |gap: &Value| {
+        gap["kind"] == "checking_producer"
+            && gap["producer"] == "rust"
+            && gap["reason"] == "cargo check running for aft_inspect; retry"
+    };
+    // A pending check can also leave the file without a current report. Any
+    // other gap must fail the test without retrying.
+    let allowed = |gap: &Value| {
+        running(gap)
+            || (gap["kind"] == "uncovered_file"
+                && gap["cause"]["producer"] == "rust"
+                && gap["cause"]["reason"]
+                    == "no diagnostics for the current file content arrived in time; retry aft_inspect")
+    };
+    // The reply also copies each diagnostics gap to the top-level `gaps`, tagged
+    // with its category. Any other top-level gap (for example
+    // stat_verification_incomplete) is a separate failure a later reply must not hide.
+    let top_level_allowed = response["gaps"].as_array().is_none_or(|top| {
+        top.iter()
+            .all(|gap| gap["categories"] == json!(["diagnostics"]) && allowed(gap))
+    });
+    response["complete"] == false
+        && gaps.iter().any(running)
+        && gaps.iter().all(allowed)
+        && top_level_allowed
+}
+
+#[test]
+fn only_the_named_cargo_delay_is_retried() {
+    let running = json!({"kind": "checking_producer", "producer": "rust",
+        "reason": "cargo check running for aft_inspect; retry"});
+    let mut copied = running.clone();
+    copied["categories"] = json!(["diagnostics"]);
+    let pending = json!({"complete": false, "gaps": [copied],
+        "summary": {"diagnostics": {"gaps": [running]}}});
+    assert!(explicit_check_pending(&pending));
+    let mut both = pending.clone();
+    both["gaps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind": "stat_verification_incomplete"}));
+    assert!(!explicit_check_pending(&both));
+}
+
 /// An analyzer that drops its first check must report unknown at the deadline.
 /// The next inspect asks again, and the resulting check counts even if its
 /// BEGIN reaches the reader before the sender records the acknowledged input.

@@ -21,6 +21,11 @@ inherits = "default"
 # the slowest honest run while still bounding a genuine deadlock.
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# Keep the warm inspect attempt count visible even when the persistence test passes.
+[[profile.gate.overrides]]
+filter = 'test(=inspect_command_test::rust_inspect_waits_for_gated_persistence_before_module_restart)'
+success-output = "final"
+
 # Flake observed 2026-08-24: edit_match inline-diagnostics quiescence tests.
 [[profile.gate.overrides]]
 filter = 'test(/^edit_test::edit_match_(complete_empty_requires_settled_clean_publish|inline_lsp_diagnostics_respects_wait_ms|returns_inline_lsp_diagnostics_when_requested)$/)'
