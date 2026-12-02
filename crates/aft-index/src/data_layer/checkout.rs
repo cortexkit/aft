@@ -7284,9 +7284,22 @@ pub fn other() { callee(); }
             // Uses are told apart by the millisecond.
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        // Each engine a refresh keeps wakes the idle reaper, which locks
+        // every slot for an instant to see whether it holds an engine.
+        // `engine_census_bytes` never waits, so it reports a slot the reaper
+        // holds at that instant as empty. Lock each slot instead, which
+        // waits for the reaper to let go.
+        let held = |checkout: &Checkout| {
+            checkout
+                .engine
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(GraphEngine::census_bytes)
+        };
         let bytes = checkouts
             .iter()
-            .map(|checkout| checkout.engine_census_bytes().expect("kept"))
+            .map(|checkout| held(checkout).expect("kept"))
             .collect::<Vec<_>>();
         assert!(bytes.iter().all(|bytes| *bytes > 0), "{bytes:?}");
         // The first checkout is edited again, so the second one's engine is
@@ -7307,7 +7320,7 @@ pub fn other() { callee(); }
         checkouts[2].refresh_callgraph().unwrap().expect("applied");
         let kept = checkouts
             .iter()
-            .map(|checkout| checkout.engine_census_bytes().is_some())
+            .map(|checkout| held(checkout).is_some())
             .collect::<Vec<_>>();
         assert_eq!(kept, [true, false, true], "bytes {bytes:?}");
         assert!(checkouts
