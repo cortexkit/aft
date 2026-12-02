@@ -1639,13 +1639,28 @@ fn recreated_rust_file_keeps_compiler_errors_and_rejects_an_older_receipt() {
     assert!(!manager.has_authoritative_report_for_file(&file));
 }
 
+fn reopen_versionless_fixture_document(manager: &mut LspManager, key: &ServerKey, file: &Path) {
+    manager.retire_removed_document(file);
+    assert!(!manager.documents[key].is_open(file));
+    // The fake emits an empty report automatically for didClose. Wait for its
+    // next response before draining that report while the document is closed.
+    // Tests can then choose precisely which publications arrive after reopen.
+    manager
+        .clients
+        .get_mut(key)
+        .unwrap()
+        .send_request::<lsp_types::request::HoverRequest>(idle_hover_params(file))
+        .unwrap();
+    manager.drain_events();
+    manager
+        .open_document_for_servers(file, std::slice::from_ref(key))
+        .unwrap();
+}
+
 #[test]
 fn reopened_versionless_file_accepts_second_empty_report_at_same_version() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture();
-    manager.retire_removed_document(&file);
-    manager
-        .open_document_for_servers(&file, std::slice::from_ref(&key))
-        .unwrap();
+    reopen_versionless_fixture_document(&mut manager, &key, &file);
     let document = manager.documents[&key].entry(&file).unwrap();
     let version = document.version;
     let order = document.sync_order.unwrap() + 10;
@@ -1681,10 +1696,7 @@ fn reopened_versionless_file_accepts_second_empty_report_at_same_version() {
 #[test]
 fn reopened_versionless_file_accepts_first_nonempty_report() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture();
-    manager.retire_removed_document(&file);
-    manager
-        .open_document_for_servers(&file, std::slice::from_ref(&key))
-        .unwrap();
+    reopen_versionless_fixture_document(&mut manager, &key, &file);
     let document = manager.documents[&key].entry(&file).unwrap();
     let version = document.version;
     let order = document.sync_order.unwrap() + 10;
@@ -1706,11 +1718,7 @@ fn late_versionless_close_cannot_certify_recreated_document() {
     std::fs::remove_file(&file).unwrap();
     let text = "const n = 2;\n";
     std::fs::write(&file, text).unwrap();
-    manager.retire_removed_document(&file);
-    assert!(!manager.documents[&key].is_open(&file));
-    manager
-        .open_document_for_servers(&file, std::slice::from_ref(&key))
-        .unwrap();
+    reopen_versionless_fixture_document(&mut manager, &key, &file);
     let entry = manager.documents[&key].entry(&file).unwrap();
     let version = entry.version;
     let order = entry.sync_order.unwrap() + 1;
