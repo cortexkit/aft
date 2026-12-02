@@ -49,6 +49,10 @@ impl RouteIdentityData {
 }
 
 impl RouteIdentity {
+    pub(super) fn task_identity(&self) -> crate::bash_background::TaskIdentity {
+        self.0.task_identity()
+    }
+
     pub(super) fn reply_policy(&self) -> wire::ToolResponsePolicy {
         self.into()
     }
