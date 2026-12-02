@@ -2200,13 +2200,11 @@ mod payload_count_tests {
 
     #[test]
     fn saved_rust_check_does_not_repull_current_typescript_in_a_mixed_project() {
-        use crate::lsp::manager::{
-            pull_file_diagnostics_recovering_unlocked, start_servers_for_file_unlocked,
-            PullFileOutcome,
-        };
+        use crate::lsp::manager::{ensure_file_open_unlocked, start_servers_for_file_unlocked};
 
         let (_temp, snapshot, rust_file, [rust, _]) = saved_rust_fixture();
         let ts_file = rust.root.join("main.ts");
+        let ts_requests = rust.root.join("ts-requests.log");
         std::fs::write(&ts_file, "export const value = 1;\n").unwrap();
         std::fs::write(rust.root.join("tsconfig.json"), "{}").unwrap();
         let ctx = super::super::test_support::DiagnosticsFixture::default();
@@ -2219,18 +2217,24 @@ mod payload_count_tests {
             lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
         }
         start_servers_for_file_unlocked(|| ctx.lsp(), &rust_file, &snapshot.config);
-        let pulls = pull_file_diagnostics_recovering_unlocked(
-            || ctx.lsp(),
-            &ts_file,
-            &snapshot.config,
-            None,
-        )
-        .unwrap();
-        let ts = pulls
-            .iter()
-            .find(|result| matches!(result.server_key.kind, ServerKind::TypeScript(_)))
+        {
+            let mut lsp = ctx.lsp();
+            lsp.set_extra_env("AFT_FAKE_LSP_PULL", "0");
+            lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "0");
+            lsp.set_extra_env(
+                "AFT_FAKE_LSP_TYPESCRIPT_SYNC_LOG",
+                ts_requests.to_str().unwrap(),
+            );
+        }
+        let opened = ensure_file_open_unlocked(|| ctx.lsp(), &ts_file, &snapshot.config).unwrap();
+        let ts = opened
+            .server_keys
+            .into_iter()
+            .find(|key| matches!(key.kind, ServerKind::TypeScript(_)))
             .unwrap();
-        assert!(matches!(ts.outcome, PullFileOutcome::Full { .. }));
+        let _ = ctx
+            .lsp()
+            .wait_for_diagnostics_default(&ts_file, std::time::Duration::from_secs(3));
         let saved = std::collections::HashMap::from([(
             rust.clone(),
             super::SavedCheck::fixture(&rust.root),
@@ -2240,8 +2244,9 @@ mod payload_count_tests {
         let (refresh, before) = {
             let lsp = ctx.lsp();
             assert!(lsp.server_supports_pull_for_file(&rust, &ts_file));
-            assert!(lsp.has_diagnostic_report_for_file(&ts_file));
-            let before = lsp.diagnostic_epoch(&ts.server_key, &ts_file).unwrap();
+            assert!(!lsp.server_supports_pull_for_file(&ts, &ts_file));
+            assert!(lsp.has_diagnostic_report_for_server_file(&ts, &ts_file));
+            let before = lsp.diagnostic_epoch(&ts, &ts_file).unwrap();
             (
                 super::warm_diagnostics_refresh_files(
                     &lsp,
@@ -2256,14 +2261,18 @@ mod payload_count_tests {
             &snapshot.config,
             &rust.root,
             &refresh,
-            &[rust.clone(), ts.server_key.clone()],
+            &[rust.clone(), ts.clone()],
             |key, path| saved.get(key).is_some_and(|check| check.covers(path)),
             Instant::now() + std::time::Duration::from_secs(8),
         );
         assert_eq!(
-            ctx.lsp().diagnostic_epoch(&ts.server_key, &ts_file),
+            ctx.lsp().diagnostic_epoch(&ts, &ts_file),
             Some(before),
             "the warm TypeScript file should not be re-pulled"
+        );
+        assert!(
+            !ts_requests.exists(),
+            "unscoped refresh should not send any TypeScript diagnostics requests"
         );
         assert_eq!(refresh, [rust_file]);
     }
