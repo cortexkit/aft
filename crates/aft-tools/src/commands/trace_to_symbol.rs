@@ -79,18 +79,16 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             Some(family) => {
                 scope::validate_side_destination(req, ctx, &requested_path, family, missing)
             }
-            None if !requested_path.exists() && !under_session_root(ctx, &requested_path) => {
-                Err(missing())
-            }
-            // Check the read policy before existence, so a missing path
-            // inside a denied folder is refused the same way as a present one.
-            None => scope::validate_local(req, ctx, Path::new(to_file)).and_then(|path| {
-                if requested_path.exists() {
-                    Ok(path)
-                } else {
-                    Err(missing())
-                }
-            }),
+            // Check the read policy before existence, for every spelling, so
+            // a missing path in a denied folder is refused the same way as a
+            // present one. A missing path the policy allows keeps this
+            // command's own error code.
+            None => match scope::validate_local(req, ctx, Path::new(to_file)) {
+                Ok(path) if requested_path.exists() => Ok(path),
+                Ok(_) => Err(missing()),
+                Err(refused) if refused.data["code"] == "path_not_found" => Err(missing()),
+                Err(refused) => Err(refused),
+            },
         };
         match validated {
             Ok(path) => Some(path),
@@ -230,16 +228,6 @@ fn resolve_request_path(project_root: Option<&Path>, file: &str) -> PathBuf {
     } else {
         path.to_path_buf()
     }
-}
-
-/// Whether `path` names a location under the session's project root, by its
-/// spelling: a missing file cannot be resolved through symbolic links.
-fn under_session_root(ctx: &AppContext, path: &Path) -> bool {
-    let Some(root) = ctx.config().project_root.clone() else {
-        return false;
-    };
-    let path = crate::path_identity::normalize_path(path);
-    path.starts_with(&root) || std::fs::canonicalize(&root).is_ok_and(|root| path.starts_with(root))
 }
 
 fn trace_candidate_matches_file(

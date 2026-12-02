@@ -285,3 +285,64 @@ fn session_callgraph_build_failure_text_shows_only_when_nothing_can_be_denied() 
     assert_eq!(hidden.data["code"], "callgraph_unavailable", "{hidden:?}");
     assert!(!names(&hidden, "private.rs"), "{hidden:?}");
 }
+
+fn trace_to_file(ctx: &AppContext, public: &Path, to_file: &Path) -> Response {
+    super::trace_to_symbol::handle_trace_to_symbol(
+        &super::callgraph_side_copies_tests::request(
+            "trace_to_symbol",
+            json!({"file": public, "symbol": "entry", "toSymbol": "goal", "toFile": to_file}),
+        ),
+        ctx,
+    )
+}
+
+/// The read policy decides a `toFile` before its existence does, whatever
+/// the spelling: through a link to the checkout from outside it, in another
+/// letter case, or outside the checkout altogether. A present and a missing
+/// file under a denied folder get the same refusal.
+#[cfg(unix)]
+#[test]
+fn session_callgraph_checks_destination_policy_before_existence_for_every_spelling() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let secret = f.main.join("src/secret");
+    std::fs::create_dir(&secret).unwrap();
+    std::fs::write(secret.join("present.rs"), "pub fn goal() {}\n").unwrap();
+    let outside_secret = outside(&f, "outside_secret");
+    std::fs::write(outside_secret.join("present.rs"), "pub fn goal() {}\n").unwrap();
+    let alias = f.main.with_file_name("alias");
+    std::os::unix::fs::symlink(&f.main, &alias).unwrap();
+    let ctx = f.context();
+    deny(&ctx, &secret);
+    deny(&ctx, &outside_secret);
+    settled(|| callers(&ctx, &public));
+
+    let mut folders = vec![alias.join("src/secret"), outside_secret.clone()];
+    // A case variant names the same folder only on a case-insensitive file
+    // system.
+    let upper = PathBuf::from(f.main.display().to_string().to_uppercase()).join("src/secret");
+    if upper != secret && upper.join("present.rs").exists() {
+        folders.push(upper);
+    }
+    for folder in folders {
+        let present = trace_to_file(&ctx, &public, &folder.join("present.rs"));
+        let absent = trace_to_file(&ctx, &public, &folder.join("absent.rs"));
+        assert!(
+            !present.success && !absent.success,
+            "{present:?} / {absent:?}"
+        );
+        assert_ne!(
+            absent.data["code"], "to_file_not_found",
+            "{folder:?}: {absent:?}"
+        );
+        assert_eq!(
+            present.data["code"], absent.data["code"],
+            "{folder:?}: {present:?} / {absent:?}"
+        );
+        let deeper = trace_to_file(&ctx, &public, &folder.join("missing_dir/absent.rs"));
+        assert_eq!(
+            present.data["code"], deeper.data["code"],
+            "{folder:?}: {present:?} / {deeper:?}"
+        );
+    }
+}
