@@ -24,7 +24,6 @@ import {
   REGEX_WINDOW_SCAN_INCOMPLETE_TEXT,
   WaitClock,
   watchClock,
-  watchTimeoutSteer,
 } from "@cortexkit/aft-bridge";
 import { type ToolContext, tool } from "@opencode-ai/plugin";
 import { Effect } from "effect";
@@ -1745,8 +1744,8 @@ describe("bash_status tool", () => {
                   ),
                 ),
               );
-        expect(result).toContain("Waited 2250000ms (limit 270000ms)");
-        expect(result).toContain("timeout reached without match");
+        expect(result).toContain("Still running after 2250000ms of waiting (limit 270000ms)");
+        expect(result).not.toContain("without match");
         expect(awake).toBe(250_000);
       } finally {
         watchClock.source = real.source;
@@ -2297,7 +2296,7 @@ describe("bash_status tool", () => {
       createMockSdkContext({ sessionID: "ses_watch_at_cap" }),
     );
     expect(result).toMatch(
-      /Waited \d+ms \(limit 1000ms, the bash\.watch_sync_max_ms cap\); timeout reached without match/,
+      /Still running after \d+ms of waiting \(limit 1000ms, the bash\.watch_sync_max_ms cap\)/,
     );
   });
 
@@ -2314,12 +2313,9 @@ describe("bash_status tool", () => {
       { taskId: "bash-worker-timeout", timeoutMs: 1 },
       createMockSdkContext({ sessionID: "ses_watch_worker_text" }),
     );
-    expect(result).toContain("timeout reached without match");
-    expect(result).toContain("The command is still running after");
-    expect(result).toContain(
-      'Call bash_watch({ taskId: "bash-worker-timeout" }) again to keep waiting',
-    );
-    expect(result).toContain("without timeoutMs a watch waits up to the worker wait limit");
+    expect(result).not.toContain("without match");
+    expect(result).toContain("Still running after");
+    expect(result).toContain("Call bash_watch again to keep waiting");
     expect(result).toContain("It has run for 4s.");
     expect(result).toContain("Recent output:\ntick");
     expect(result).not.toContain("waits until the command finishes");
@@ -2335,8 +2331,8 @@ describe("bash_status tool", () => {
       { taskId: "bash-primary-timeout", timeoutMs: 1 },
       createMockSdkContext({ sessionID: "ses_watch_primary_text" }),
     );
-    expect(result).toContain("timeout reached without match");
-    expect(result).toContain(watchTimeoutSteer());
+    expect(result).not.toContain("without match");
+    expect(result).toContain("Let the completion reminder wake you.");
     expect(result).not.toContain("don't report a result");
   });
 
@@ -2942,13 +2938,9 @@ describe("bash_status tool", () => {
         { taskId: "bash-worker-stuck" },
         createMockSdkContext({ sessionID: "ses_worker_watch_cap" }),
       );
-      expect(result).toMatch(/Waited 1800000ms \(limit 1800000ms\); timeout reached without match/);
-      expect(result).toContain("The command is still running after 30 minutes of watching");
+      expect(result).toContain("Still running after 1800000ms of waiting (limit 1800000ms)");
       expect(result).toMatch(/It has run for 18\d\d(\.\d)?s\./);
-      expect(result).toContain(
-        'Call bash_watch({ taskId: "bash-worker-stuck" }) again to keep waiting',
-      );
-      expect(result).toContain('bash_kill({ taskId: "bash-worker-stuck" })');
+      expect(result).toContain("Call bash_watch again to keep waiting");
       expect(result).toContain("Recent output:\n(pass) one\n(pass) two");
       expect(clock.now()).toBeLessThan(1_802_000);
     } finally {
@@ -3045,7 +3037,7 @@ describe("bash_status tool", () => {
       ctx.client = createSubagentClient();
       const context = createMockSdkContext({ sessionID: "ses_worker_watch_twice" });
       const first = await watchTool.execute({ taskId: "bash-worker-twice" }, context);
-      expect(first).toContain("The command is still running after 30 minutes of watching");
+      expect(first).toContain("Still running after 1800000ms of waiting");
       const second = await watchTool.execute({ taskId: "bash-worker-twice" }, context);
       expect(second).toContain("task exited (completed, exit 0)");
       expect(second).toContain("all green");
@@ -3068,8 +3060,7 @@ describe("bash_status tool", () => {
         { taskId: "bash-worker-configured" },
         createMockSdkContext({ sessionID: "ses_worker_watch_configured" }),
       );
-      expect(result).toMatch(/Waited 300000ms \(limit 300000ms\); timeout reached without match/);
-      expect(result).toContain("still running after 5 minutes of watching");
+      expect(result).toContain("Still running after 300000ms of waiting (limit 300000ms)");
       expect(result).toContain("No output yet.");
     } finally {
       clock.restore();
@@ -3135,8 +3126,7 @@ describe("bash_status tool", () => {
         { taskId: "bash-worker-explicit", timeoutMs: 600_000 },
         createMockSdkContext({ sessionID: "ses_worker_watch_explicit" }),
       );
-      expect(result).toMatch(/Waited 600000ms \(limit 600000ms\); timeout reached without match/);
-      expect(result).toContain("The command is still running after 10 minutes of watching");
+      expect(result).toContain("Still running after 600000ms of waiting (limit 600000ms)");
     } finally {
       clock.restore();
     }
@@ -3152,8 +3142,8 @@ describe("bash_status tool", () => {
         { taskId: "bash-primary-default" },
         createMockSdkContext({ sessionID: "ses_primary_watch_default" }),
       );
-      expect(result).toMatch(/Waited 30000ms \(limit 30000ms\); timeout reached without match/);
-      expect(result).toContain(watchTimeoutSteer());
+      expect(result).toContain("Still running after 30000ms of waiting (limit 30000ms)");
+      expect(result).toContain("Let the completion reminder wake you.");
     } finally {
       clock.restore();
     }

@@ -4,7 +4,6 @@ import {
   BridgeTransportUnavailableError,
   WaitClock,
   watchClock,
-  watchTimeoutSteer,
 } from "@cortexkit/aft-bridge";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { __resetSyncWatchAbortForTests, signalSyncWatchAbort } from "../sync-watch-abort.js";
@@ -141,8 +140,8 @@ describe("Pi bash_watch caller role", () => {
         bash: { worker_wait_max_ms: 270_000 },
       });
       const result = await watch(tool, { task_id: "bash-suspend" }, false);
-      expect(result.content[0].text).toContain("Waited 2250000ms (limit 270000ms)");
-      expect(result.content[0].text).toContain("timeout reached without match");
+      expect(result.content[0].text).toContain("Still running after 2250000ms of waiting (limit 270000ms)");
+      expect(result.content[0].text).not.toContain("without match");
       expect(awake).toBe(250_000);
     } finally {
       watchClock.source = real.source;
@@ -163,11 +162,9 @@ describe("Pi bash_watch caller role", () => {
     );
     const result = await watch(tool, { task_id: "bash-worker", timeout_ms: 1 }, false);
     const text = result.content[0].text;
-    expect(text).toContain("timeout reached without match");
-    expect(text).toContain("The command is still running after");
-    expect(text).toContain('Call bash_watch({ task_id: "bash-worker" }) again to keep waiting');
-    expect(text).toContain("without timeout_ms a watch waits up to the worker wait limit");
-    expect(text).toContain('bash_kill({ task_id: "bash-worker" })');
+    expect(text).not.toContain("without match");
+    expect(text).toContain("Still running after");
+    expect(text).toContain("Call bash_watch again to keep waiting");
     expect(text).toContain("It has run for 4s.");
     expect(text).toContain("Recent output:\ntick");
     expect(text).not.toContain("waits until the command finishes");
@@ -181,8 +178,8 @@ describe("Pi bash_watch caller role", () => {
     const tool = watchTool(() => ({ success: true, status: "running" }));
     const result = await watch(tool, { task_id: "bash-primary", timeout_ms: 1 }, true);
     const text = result.content[0].text;
-    expect(text).toContain("timeout reached without match");
-    expect(text).toContain(watchTimeoutSteer());
+    expect(text).not.toContain("without match");
+    expect(text).toContain("Let the completion reminder wake you.");
     expect(text).not.toContain("don't report a result");
   });
 
@@ -243,9 +240,8 @@ describe("Pi bash_watch caller role", () => {
         output_preview: "(pass) one\n",
       }));
       const text = (await watch(tool, { task_id: "bash-worker-stuck" }, false)).content[0].text;
-      expect(text).toMatch(/Waited 1800000ms \(limit 1800000ms\); timeout reached without match/);
-      expect(text).toContain("The command is still running after 30 minutes of watching");
-      expect(text).toContain('Call bash_watch({ task_id: "bash-worker-stuck" }) again');
+      expect(text).toContain("Still running after 1800000ms of waiting (limit 1800000ms)");
+      expect(text).toContain("Call bash_watch again to keep waiting");
       expect(text).toContain("Recent output:\n(pass) one");
       expect(clock.now()).toBeLessThan(1_802_000);
     } finally {
@@ -328,7 +324,7 @@ describe("Pi bash_watch caller role", () => {
           : { success: true, status: "completed", exit_code: 0, output_preview: "all green\n" },
       );
       const first = (await watch(tool, { task_id: "bash-worker-twice" }, false)).content[0].text;
-      expect(first).toContain("still running after 30 minutes of watching");
+      expect(first).toContain("Still running after 1800000ms of waiting");
       const second = (await watch(tool, { task_id: "bash-worker-twice" }, false)).content[0].text;
       expect(second).toContain("task exited (completed, exit 0)");
       expect(second).toContain("all green");
@@ -346,8 +342,7 @@ describe("Pi bash_watch caller role", () => {
       });
       const text = (await watch(tool, { task_id: "bash-worker-configured" }, false)).content[0]
         .text;
-      expect(text).toMatch(/Waited 300000ms \(limit 300000ms\); timeout reached without match/);
-      expect(text).toContain("still running after 5 minutes of watching");
+      expect(text).toContain("Still running after 300000ms of waiting (limit 300000ms)");
     } finally {
       clock.restore();
     }
@@ -399,7 +394,7 @@ describe("Pi bash_watch caller role", () => {
       const text = (
         await watch(tool, { task_id: "bash-worker-explicit", timeout_ms: 600_000 }, false)
       ).content[0].text;
-      expect(text).toMatch(/Waited 600000ms \(limit 600000ms\); timeout reached without match/);
+      expect(text).toContain("Still running after 600000ms of waiting (limit 600000ms)");
     } finally {
       clock.restore();
     }
@@ -411,8 +406,8 @@ describe("Pi bash_watch caller role", () => {
     try {
       const tool = watchTool(() => ({ success: true, status: "running" }));
       const text = (await watch(tool, { task_id: "bash-primary-default" }, true)).content[0].text;
-      expect(text).toMatch(/Waited 30000ms \(limit 30000ms\); timeout reached without match/);
-      expect(text).toContain(watchTimeoutSteer());
+      expect(text).toContain("Still running after 30000ms of waiting (limit 30000ms)");
+      expect(text).toContain("Let the completion reminder wake you.");
     } finally {
       clock.restore();
     }

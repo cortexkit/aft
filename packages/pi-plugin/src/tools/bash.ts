@@ -1327,7 +1327,7 @@ export function createBashWatchTool(ctx: PluginContext) {
         params.task_id,
         data as unknown as BashStatusDetails,
         undefined,
-        { role, capMs: syncWaitCap },
+        { role, capMs: syncWaitCap, completionOnly: waitFor === undefined },
       );
       return textResult(withKillDeadline(text, data, role), {
         ...data,
@@ -2059,11 +2059,14 @@ function formatWaitSummary(
   details: BashStatusDetails,
   watchRole: WatchRoleContext,
 ): string {
+  const completionOnlyTimeout =
+    waited.reason === "timeout" && watchRole.completionOnly === true && !isTerminalStatus(details.status);
   // Only a primary's watch is bounded by the configured cap.
   const waitedText = formatWatchWaited(
     waited.elapsed_ms,
     waited.limit_ms,
     watchRole.role === "primary" ? watchRole.capMs : undefined,
+    completionOnlyTimeout,
   );
   if (waited.reason === "matched") {
     const stream = waited.match_stream ? ` in ${waited.match_stream}` : "";
@@ -2072,20 +2075,25 @@ function formatWaitSummary(
   if (waited.reason === "timeout" && isTerminalStatus(details.status)) {
     // The task exited, but the watch ran out of time before it scanned all
     // of the captured output: neither "still running" nor "no match" is true.
-    return `${waitedText}; ${TERMINAL_SCAN_INCOMPLETE_TEXT}`;
+    return `${waitedText}; ${watchRole.completionOnly ? "task already exited." : TERMINAL_SCAN_INCOMPLETE_TEXT}`;
+  }
+  if (completionOnlyTimeout && watchRole.role === "primary") {
+    return `${waitedText}. Let the completion reminder wake you.`;
   }
   if (waited.reason === "timeout" && watchRole.role === "worker") {
     // A watch deadline is not a failure of the command, and a delegated
     // worker that reads it as one declares a failed result mid-run. Tell it
     // the command is still running, how long it has run and what it last
     // printed, and how to wait again or stop it.
-    return `${waitedText}; timeout reached without match. ${workerWatchStillRunning({
+    const separator = completionOnlyTimeout ? "." : "; timeout reached without match. ";
+    return `${waitedText}${separator}${workerWatchStillRunning({
       taskId,
       waitedMs: waited.elapsed_ms,
       ranMs: details.duration_ms,
       output: details.output_preview,
       taskIdArg: "task_id",
       timeoutParam: "timeout_ms",
+      completionOnly: completionOnlyTimeout,
     })}`;
   }
   if (waited.reason === "timeout") {
@@ -2105,7 +2113,7 @@ function formatWaitSummary(
 }
 
 /** Role and resolved sync cap used to word a bash_watch timeout reply. */
-type WatchRoleContext = { role: WatchCallerRole; capMs: number };
+type WatchRoleContext = { role: WatchCallerRole; capMs: number; completionOnly?: boolean };
 
 async function formatBashStatus(
   extCtx: ExtensionContext,
