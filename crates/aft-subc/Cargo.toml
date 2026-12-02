@@ -105,8 +105,8 @@ rustc-demangle = "0.1"
 
 [dev-dependencies]
 # The app catalog checker belongs to view tests, not the shipped tool provider.
-cortexkit-occipital-lang = "=0.1.15"
-cortexkit-occipital-registry = "=0.1.8"
+cortexkit-occipital-lang = "=0.1.17"
+cortexkit-occipital-registry = "=0.1.9"
 aft-tools = { path = "../aft-tools", version = "=0.69.0", features = ["test-support"] }
 aft-engine = { path = "../aft-engine", version = "=0.69.0", features = ["test-support"] }
 aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }

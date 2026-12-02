@@ -288,10 +288,10 @@
         }
       },
       {
-        "component": "CodeBlock",
+        "component": "FileContent",
         "props": {
-          "codeString": "a new example\nsecond line\n",
-          "maxLines": 40
+          "path": "src/new.txt",
+          "text": "a new example\nsecond line\n"
         }
       }
     ]
@@ -453,15 +453,9 @@
         }
       },
       {
-        "component": "ToolText",
-        "props": {
-          "size": "large",
-          "text": "sample.txt"
-        }
-      },
-      {
         "component": "Diff",
         "props": {
+          "path": "src/sample.txt",
           "hunks": [
             {
               "oldStart": 1,
@@ -481,15 +475,9 @@
         }
       },
       {
-        "component": "ToolText",
-        "props": {
-          "size": "large",
-          "text": "second.txt"
-        }
-      },
-      {
         "component": "Diff",
         "props": {
+          "path": "src/second.txt",
           "hunks": [
             {
               "oldStart": 1,
@@ -819,15 +807,9 @@
         }
       },
       {
-        "component": "ToolText",
-        "props": {
-          "size": "large",
-          "text": "sample.txt"
-        }
-      },
-      {
         "component": "Diff",
         "props": {
+          "path": "src/sample.txt",
           "hunks": [
             {
               "oldStart": 1,

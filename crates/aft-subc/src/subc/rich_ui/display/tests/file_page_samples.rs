@@ -267,7 +267,7 @@ fn samples() -> Vec<Value> {
             write("src/new.txt"),
             Some("Applied · 1 change · +2 −0"),
             None,
-            Some("CodeBlock"),
+            Some("FileContent"),
         ),
         (
             "write",
@@ -294,7 +294,7 @@ fn samples() -> Vec<Value> {
             patch(format!("{first}{second}")),
             Some("Applied · 2 changes · +2 −2"),
             None,
-            Some("ToolText"),
+            Some("Diff"),
         ),
         (
             "patch",
@@ -330,7 +330,7 @@ fn samples() -> Vec<Value> {
             patch(format!("{first}{close_miss}")),
             Some("Partly applied · 1 of 2 changes"),
             None,
-            Some("ToolText"),
+            Some("Diff"),
         ),
     ];
     cases
@@ -355,11 +355,22 @@ fn samples() -> Vec<Value> {
                 "{name}: {body:?}"
             );
             if name == "patch-multiple" {
-                let labels: Vec<_> = body
+                // Each file's Diff names its file; no separate label is drawn.
+                assert!(body.iter().all(|block| block["component"] == "Diff"));
+                let paths: Vec<_> = body
                     .iter()
-                    .filter_map(|block| block["props"]["text"].as_str())
+                    .map(|block| block["props"]["path"].as_str())
                     .collect();
-                assert_eq!(labels, ["sample.txt", "second.txt"]);
+                assert_eq!(paths, [Some("src/sample.txt"), Some("src/second.txt")]);
+            } else if name == "write-success" {
+                assert_eq!(body.len(), 1, "{body:?}");
+                assert_eq!(body[0]["props"]["path"], "src/new.txt");
+                assert_eq!(body[0]["props"]["text"], "a new example\nsecond line\n");
+            } else if name == "write-failed" {
+                // Nothing was written, so the page keeps the requested content
+                // as code rather than presenting it as the file.
+                assert_eq!(body.len(), 2, "{body:?}");
+                assert_eq!(body[1]["component"], "CodeBlock");
             } else if name == "edit-no-match" {
                 assert_eq!(body.len(), 2, "{body:?}");
                 assert_eq!(body[1]["component"], "Diff");
@@ -383,15 +394,16 @@ fn samples() -> Vec<Value> {
                     "an absent example"
                 );
             } else if name == "patch-partial" {
-                assert_eq!(body.len(), 5, "{body:?}");
-                assert_eq!(body[0]["props"]["text"], "sample.txt");
-                assert_eq!(body[2]["props"]["text"], "second.txt");
+                assert_eq!(body.len(), 4, "{body:?}");
+                assert_eq!(body[0]["component"], "Diff");
+                assert_eq!(body[0]["props"]["path"], "src/sample.txt");
+                assert_eq!(body[1]["props"]["text"], "second.txt");
                 assert_eq!(
-                    body[3]["props"]["text"],
+                    body[2]["props"]["text"],
                     "The lines to replace weren’t found."
                 );
-                assert!(body[3]["props"].get("tone").is_none());
-                let hunks = &body[4]["props"]["hunks"];
+                assert!(body[2]["props"].get("tone").is_none());
+                let hunks = &body[3]["props"]["hunks"];
                 assert_eq!(hunks[0]["title"], "Looked for");
                 assert_eq!(hunks[0]["lines"][0]["text"], "an old exemplar");
                 assert_eq!(hunks[1]["title"], "Closest text in the file · line 1");
@@ -416,6 +428,14 @@ fn samples() -> Vec<Value> {
                     .filter(|block| block["props"]["hunks"][0]["title"] != "Looked for")
                 {
                     let hunks = block["props"]["hunks"].as_array().unwrap();
+                    // Only a page about two or more files names each Diff's
+                    // file; a one-file page's heading already names it.
+                    let names_file = matches!(name, "patch-multiple" | "patch-partial");
+                    assert_eq!(
+                        block["props"].get("path").is_some(),
+                        names_file,
+                        "{name}: {block}"
+                    );
                     let starts: Vec<_> = hunks
                         .iter()
                         .map(|hunk| {

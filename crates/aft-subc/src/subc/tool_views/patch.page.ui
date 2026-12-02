@@ -16,9 +16,8 @@ export const files = view.detail.patchFileCount ?? total
 {outcome == "error" && view.detail.failureKind == "patch_parse" ? <ToolText text="The patch couldn’t be read." /> : null}
 
 {Each(view.detail.files ?? [], "file", [
-  files > 1 && file.path != null ? <ToolText size="large" text={FileName(file.path ?? "")} /> : null,
-  file.diff == null || file.diff == "" ? null
-  : Contains(file.diff, "\n@@ ") ? <Diff hunks={Each(Slice(Split(file.diff, "\n@@ "), 1), "hunk",
+  file.diff == null || file.diff == "" ? (files > 1 && file.path != null ? <ToolText size="large" text={FileName(file.path ?? "")} /> : null)
+  : Contains(file.diff, "\n@@ ") ? <Diff path={files > 1 ? file.path : null} hunks={Each(Slice(Split(file.diff, "\n@@ "), 1), "hunk",
     First(Each([Split(hunk, "\n")], "lines", {
       oldStart: Abs(Number(First(Split(First(Split(First(lines), " ")), ",")))),
       newStart: Number(First(Split(First(Slice(Split(First(lines), " "), 1)), ","))),
@@ -27,7 +26,7 @@ export const files = view.detail.patchFileCount ?? total
         text: StartsWith(line, "+") || StartsWith(line, "-") || StartsWith(line, " ") ? Slice(line, 1) : line
       })
     })))} />
-  : <Diff hunks={[{lines: Each(Slice(Split(EndsWith(file.diff, "\n") ? file.diff : file.diff + "\n", "\n"), 0, -1), "line", {kind: "plain", text: line})}]} />
+  : <Diff path={files > 1 ? file.path : null} hunks={[{lines: Each(Slice(Split(EndsWith(file.diff, "\n") ? file.diff : file.diff + "\n", "\n"), 0, -1), "line", {kind: "plain", text: line})}]} />
 ])}
 
 {Each(view.detail.patchFailures ?? [], "failure", [
