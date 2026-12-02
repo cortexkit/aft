@@ -23,7 +23,10 @@ fn server_capacity_evicts_least_recently_used_client_and_clears_its_diagnostics(
     {
         let mut manager = fixture.lsp();
         seed_instance_state(&mut manager, &key, &fixture.idle);
-        manager.make_server_capacity(2, 2).unwrap();
+        assert_eq!(
+            manager.make_server_capacity(2, 2).unwrap_err().durability,
+            FailureDurability::Capacity
+        );
         assert_eq!(manager.server_count(), 1);
         assert!(!manager.documents.contains_key(&key));
         assert!(!manager.server_binaries.contains_key(&key));
@@ -257,13 +260,26 @@ fn server_capacity_evicts_global_lru_without_spreading_a_project_limit_to_peers(
         .next()
         .unwrap()
         .set_last_used_at_for_test(Instant::now() - Duration::from_secs(300));
-    assert_eq!(
-        settled_lsp(&mut second.lock(), |manager| manager
-            .ensure_server_for_file(&files[2], &config))
-        .len(),
-        1
-    );
+    assert!(second
+        .lock()
+        .ensure_server_for_file(&files[2], &config)
+        .is_empty());
     assert_eq!(first.lock().server_count(), 0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if !settled_lsp(&mut second.lock(), |manager| {
+            manager.ensure_server_for_file(&files[2], &config)
+        })
+        .is_empty()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the retired server did not release its slot"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(second.lock().server_count(), 2);
 }
 
@@ -294,7 +310,11 @@ fn diagnostic_authority_capacity_counts_a_server_until_its_child_exits() {
             manager.clients.is_empty(),
             "the idle server should be retiring"
         );
-        assert_eq!(manager.server_count(), 1, "its child still counts locally");
+        assert_eq!(
+            manager.make_server_capacity(1, 2).unwrap_err().durability,
+            FailureDurability::Capacity,
+            "its child still counts locally"
+        );
     }
     let error = peer.lock().make_server_capacity(2, 1).unwrap_err();
     assert_eq!(error.durability, FailureDurability::Capacity);
@@ -364,8 +384,12 @@ fn server_capacity_does_not_evict_pending_requests_and_retries_when_finished() {
     );
     assert_eq!(manager.clients.len(), 1);
     assert!(request.wait(Duration::ZERO).is_err());
-    manager.make_server_capacity(1, 1).unwrap();
+    assert_eq!(
+        manager.make_server_capacity(1, 1).unwrap_err().durability,
+        FailureDurability::Capacity
+    );
     assert_eq!(manager.server_count(), 0);
+    manager.make_server_capacity(1, 1).unwrap();
 }
 
 #[test]

@@ -3120,6 +3120,11 @@ impl LspClient {
         self.child_process.clone()
     }
 
+    pub(super) fn retain_capacity_slot(&self, slot: Arc<super::manager::ServerCapacitySlot>) {
+        self.child_registry
+            .retain_capacity_slot(&self.child_process, slot);
+    }
+
     fn try_wait_child(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.child_registry
             .try_wait_client(&self.child_process, &mut self.child)

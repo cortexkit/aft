@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -95,6 +96,7 @@ mod document_change;
 use document_change::reused_content_matches;
 pub use document_change::PostEditNotification;
 #[path = "manager/document_close.rs"]
+mod capacity;
 mod document_close;
 #[path = "manager/document_pull_lifetime.rs"]
 mod document_pull_lifetime;
@@ -996,7 +998,8 @@ pub struct LspManager {
     capacity: Arc<parking_lot::Mutex<ServerCapacity>>,
     worker_analyzer_root: super::client::WorkerAnalyzerRoot,
     pub(crate) diagnostics_activity: Arc<parking_lot::Mutex<DiagnosticsActivity>>,
-    capacity_slots: HashMap<ServerKey, Arc<()>>,
+    capacity_slots: HashMap<ServerKey, Arc<ServerCapacitySlot>>,
+    retiring_capacity_slots: Vec<Weak<ServerCapacitySlot>>,
     #[cfg(any(test, feature = "test-support"))]
     spawn_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
@@ -1285,9 +1288,14 @@ struct StartFailure {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct ServerCapacity {
-    slots: Vec<std::sync::Weak<()>>,
+    slots: Vec<Weak<ServerCapacitySlot>>,
     managers: Vec<std::sync::Weak<parking_lot::Mutex<LspManager>>>,
     worker_reap: Weak<()>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ServerCapacitySlot {
+    retiring: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1359,6 +1367,7 @@ impl LspManager {
             worker_analyzer_root: Default::default(),
             diagnostics_activity: Arc::default(),
             capacity_slots: HashMap::new(),
+            retiring_capacity_slots: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
             spawn_hook: None,
             #[cfg(test)]
@@ -1545,7 +1554,7 @@ impl LspManager {
             // Drop kills the old process group, including any check it started
             // before the worker arrived. The next request starts a safe instance.
             self.clients.remove(&key);
-            self.capacity_slots.remove(&key);
+            self.retire_capacity_slots(Some(&key));
             self.server_binaries.remove(&key);
             self.documents.remove(&key);
             self.diagnostics.clear_server_instance(&key);
@@ -1983,7 +1992,7 @@ impl LspManager {
             return;
         };
         if !self.clients.contains_key(key) {
-            self.capacity_slots.remove(key);
+            self.retire_capacity_slots(Some(key));
         }
         if reservation
             .signal
@@ -2073,7 +2082,8 @@ impl LspManager {
         self.reap_unreferenced_children_for(key);
         self.log_transient_retry(key);
         match self.prepare_spawn(def, &key.root, file_path, config) {
-            Ok(prepared) => {
+            Ok(mut prepared) => {
+                prepared.capacity_slot = Some(Arc::downgrade(&self.capacity_slots[key]));
                 self.starting.insert(
                     key.clone(),
                     StartReservation {
@@ -5041,94 +5051,6 @@ impl LspManager {
         clients
     }
 
-    /// The same eligibility as idle reaping, without an age threshold.
-    fn oldest_idle_client(&self) -> Option<(Instant, ServerKey)> {
-        self.clients
-            .iter()
-            .filter(|(key, client)| {
-                !self.starting.contains_key(*key) && !client.has_pending_requests()
-            })
-            .map(|(key, client)| (client.last_used_at(), key.clone()))
-            .min_by(|(left_time, left), (right_time, right)| {
-                left_time
-                    .cmp(right_time)
-                    .then_with(|| server_key_sort(left, right))
-            })
-    }
-
-    fn capacity_failure(max_servers: usize) -> StartFailure {
-        StartFailure {
-            error: LspError::ServerNotReady(format!("language server limit reached (lsp.max_servers={max_servers}); all running servers are starting or have pending requests")),
-            durability: FailureDurability::Capacity,
-        }
-    }
-
-    /// Requests for a file and inspect's scan for applicable servers both
-    /// reserve here under the manager lock, before spawning. The shared lock
-    /// serializes admission across roots.
-    fn make_server_capacity(
-        &mut self,
-        max_servers: usize,
-        process_limit: usize,
-    ) -> Result<Arc<()>, StartFailure> {
-        // A project's stricter budget applies only to that root, not its peers.
-        while self.server_count() >= max_servers {
-            let (_, key) = self
-                .oldest_idle_client()
-                .ok_or_else(|| Self::capacity_failure(max_servers))?;
-            let client = self.detach_idle_client(&key);
-            Self::spawn_idle_lsp_reap(vec![(key, client)]);
-        }
-        let shared = Arc::clone(&self.capacity);
-        let mut capacity = shared.lock();
-        capacity.slots.retain(|slot| slot.strong_count() > 0);
-        capacity
-            .managers
-            .retain(|manager| manager.strong_count() > 0);
-        while capacity.slots.len() >= process_limit {
-            let mut oldest = self
-                .oldest_idle_client()
-                .map(|(time, key)| (time, key, None));
-            // Never wait for another root while holding this root's lock. Two
-            // concurrent starts may refuse capacity, but cannot deadlock.
-            for owner in &capacity.managers {
-                let Some(owner) = owner.upgrade() else {
-                    continue;
-                };
-                let Some(manager) = owner.try_lock() else {
-                    continue;
-                };
-                if let Some((time, key)) = manager.oldest_idle_client() {
-                    let earlier = oldest.as_ref().is_none_or(|(best_time, best_key, _)| {
-                        time.cmp(best_time)
-                            .then_with(|| server_key_sort(&key, best_key))
-                            .is_lt()
-                    });
-                    if earlier {
-                        oldest = Some((time, key, Some(Arc::clone(&owner))));
-                    }
-                }
-            }
-            let (time, key, owner) = oldest.ok_or_else(|| Self::capacity_failure(process_limit))?;
-            let client = if let Some(owner) = owner {
-                let mut manager = owner
-                    .try_lock()
-                    .ok_or_else(|| Self::capacity_failure(process_limit))?;
-                if manager.oldest_idle_client().as_ref() != Some(&(time, key.clone())) {
-                    return Err(Self::capacity_failure(process_limit));
-                }
-                manager.detach_idle_client(&key)
-            } else {
-                self.detach_idle_client(&key)
-            };
-            Self::spawn_idle_lsp_reap(vec![(key, client)]);
-            capacity.slots.retain(|slot| slot.strong_count() > 0);
-        }
-        let slot = Arc::new(());
-        capacity.slots.push(Arc::downgrade(&slot));
-        Ok(slot)
-    }
-
     fn detach_idle_client(&mut self, key: &ServerKey) -> LspClient {
         let client = self.clients.remove(key).expect("selected idle client");
         self.forget_server_state(Some(key));
@@ -5188,12 +5110,7 @@ impl LspManager {
     /// Forget instance-owned state without changing start reservations or
     /// failure backoff. Those have their own generation and retry lifecycles.
     fn forget_server_state(&mut self, key: Option<&ServerKey>) {
-        match key {
-            Some(key) => {
-                self.capacity_slots.remove(key);
-            }
-            None => self.capacity_slots.clear(),
-        }
+        self.retire_capacity_slots(key);
         let keep = |server: &ServerKey| key.is_some_and(|key| key != server);
         self.closed_document_pulls.retain_servers(keep);
         self.background_pull_pending
@@ -6782,6 +6699,7 @@ impl LspManager {
             .unwrap_or_else(|| root.to_path_buf());
 
         Ok(PreparedSpawn {
+            capacity_slot: None,
             start_signal: None,
             worker_permit: None,
             worker_admission: self.worker_analyzer_admission(config),
@@ -7718,6 +7636,7 @@ fn diagnostic_path_candidates(file: &Path) -> Vec<PathBuf> {
 /// Everything needed to spawn and initialize one language server, gathered
 /// from `LspManager` state so the slow part can run without the manager lock.
 struct PreparedSpawn {
+    capacity_slot: Option<Weak<ServerCapacitySlot>>,
     worker_permit: Option<super::client::RustAnalyzerPermit>,
     worker_admission: super::client::WorkerAnalyzerAdmission,
     start_signal: Option<Arc<StartSignal>>,
@@ -7808,6 +7727,13 @@ impl PreparedSpawn {
                 exit_log_line: String::new(),
             });
         }
+        let capacity_slot = match self.capacity_slot.as_ref() {
+            Some(slot) => Some(slot.upgrade().ok_or_else(|| SpawnFailure::NotStarted {
+                error: LspError::ProjectClosed,
+                exit_log_line: String::new(),
+            })?),
+            None => None,
+        };
         let initialize_timeout = initialize_timeout.or_else(|| self.test_initialize_timeout());
         let worker = self.kind == ServerKind::Rust
             && self
@@ -7890,6 +7816,9 @@ impl PreparedSpawn {
                 });
             }
         };
+        if let Some(slot) = capacity_slot {
+            client.retain_capacity_slot(slot);
+        }
         client._typescript_temp_dir =
             typescript_temp_dir.inspect(|dir| dir.record_server(client.child_pid()));
         #[cfg(test)]
