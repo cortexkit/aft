@@ -47,7 +47,7 @@ pub(super) use terminal_proof::{
 #[cfg(unix)]
 pub(crate) use worker::remote_report;
 #[cfg(unix)]
-use worker::{resubmit, run_diagnosed, terminal_outcome, RemoteFinish};
+use worker::{remote_unknown_outcome, resubmit, run_diagnosed, terminal_outcome, RemoteFinish};
 
 pub(crate) trait RemoteOomKillText {
     fn message(&self) -> String;
@@ -481,7 +481,7 @@ pub(crate) const PRE_ACCEPTANCE_CANCEL_UNCONFIRMED: &str =
 const RUNNER_ID: &str = "ck-motor";
 
 #[cfg(unix)]
-fn platform_acknowledged(remote: &RemoteTask) -> bool {
+pub(super) fn platform_acknowledged(remote: &RemoteTask) -> bool {
     remote.requested_platform != Some(Platform::Windows)
         || (remote.accepted && remote.accepted_platform == Some(Platform::Windows))
 }
@@ -510,12 +510,12 @@ fn remote_execution_note(remote: &RemoteTask) -> String {
         .as_ref()
         .is_some_and(|terminal| terminal.ran == Some(Ran::None))
     {
-        format!("command never started on {RUNNER_ID}")
+        super::completion_preview::NEVER_STARTED_NOTE
     } else {
-        format!("ran remotely on {RUNNER_ID}")
+        super::completion_preview::RAN_REMOTELY_NOTE
     };
     let mut note = if details.is_empty() {
-        execution
+        execution.to_owned()
     } else {
         format!("{execution} ({})", details.join(", "))
     };
@@ -523,41 +523,6 @@ fn remote_execution_note(remote: &RemoteTask) -> String {
         note.push_str("\nOFFLINE: the runner did not grant the requested network access");
     }
     note
-}
-
-/// Only an offline remote job is safe to repeat without checking outside effects.
-/// Local fallback has its own warnings and never uses this advice.
-///
-/// The runner has no operation an agent can call to fetch a job AFT stopped
-/// following, so the advice names the job and how to stop it or wait for its
-/// run timeout before rerunning.
-#[cfg(unix)]
-fn remote_unknown_outcome(
-    job_id: Option<Uuid>,
-    granted_network: bool,
-    run_timeout_ms: Option<u64>,
-) -> String {
-    let mut text = "remote outcome unknown".to_owned();
-    if let Some(job_id) = job_id {
-        text.push_str(&format!(" (job {job_id})"));
-    }
-    if granted_network {
-        text.push_str("; the job may have had outside effects through outbound network access, so check before rerunning");
-    } else {
-        text.push_str(
-            "; the remote job could not affect this machine or the network, so rerunning is safe",
-        );
-    }
-    if let Some(job_id) = job_id {
-        let limit = run_timeout_ms.map_or_else(
-            || "until it ends".to_owned(),
-            |ms| format!("for up to its run timeout of {}", retry_duration(ms)),
-        );
-        text.push_str(&format!(
-            "; job {job_id} may still be running on {RUNNER_ID} and holding this workspace {limit}, and AFT can no longer fetch its result: a rerun in this workspace waits behind it and can be refused with queue_wait_exceeded, so wait for it to end or cancel it with bash_kill, then rerun"
-        ));
-    }
-    text
 }
 
 /// This machine's operating system as a reader names it, for the header of a
@@ -662,6 +627,15 @@ impl ReattachBudget {
     /// can come many minutes after the task first started. A record without a
     /// resubmission time counts from the task's start.
     fn until_job_end(metadata: &PersistedTask) -> (Duration, Option<Duration>, Duration) {
+        let (job_end_ms, recorded_timeout, run_timeout) = Self::job_end(metadata);
+        (
+            Duration::from_millis(job_end_ms.saturating_sub(unix_millis())),
+            recorded_timeout,
+            run_timeout,
+        )
+    }
+
+    fn job_end(metadata: &PersistedTask) -> (u64, Option<Duration>, Duration) {
         // A remote task records the run timeout AFT sent with the job: the
         // caller's `timeout`, or the 30-minute background default when the
         // call named none. A record without one predates that; assume the
@@ -677,11 +651,7 @@ impl ReattachBudget {
         let job_end_ms = submitted_at
             .saturating_add(duration_ms(recovery_queue_wait_allowance(run_timeout)))
             .saturating_add(duration_ms(run_timeout));
-        (
-            Duration::from_millis(job_end_ms.saturating_sub(unix_millis())),
-            recorded_timeout,
-            run_timeout,
-        )
+        (job_end_ms, recorded_timeout, run_timeout)
     }
 
     /// The job was submitted again after a draining refusal. Its limits now
@@ -3524,10 +3494,9 @@ impl BgTaskRegistry {
         let mut fallback = None;
         let mut hinted: Option<HintedRetry> = None;
         if remote.accepted && !platform_acknowledged(&remote) {
-            if let Some(job_id) = remote.job_id {
-                let _ = client.cancel_job(job_id).await;
-            }
-            return Err("remote outcome unknown: Windows platform was not acknowledged; cancel requested; result not trusted".into());
+            return self
+                .cancel_unacknowledged_platform(&task, client, &mut active.platform_cancel, None)
+                .await;
         }
         let stream = active.stream.insert(if resume_submission {
             let refusal = remote
@@ -3769,20 +3738,20 @@ impl BgTaskRegistry {
             // Old runners may ignore the platform field even when discovery
             // advertises it. Require the acceptance to acknowledge Windows.
             let platform_ok = if remote.requested_platform == Some(Platform::Windows) {
-                let (accepted, acknowledged, job_id) = {
+                let (accepted, acknowledged) = {
                     let state = task.state.lock().map_err(|_| "task lock poisoned")?;
                     let current = state.metadata.remote.as_ref().unwrap();
-                    (
-                        current.accepted,
-                        platform_acknowledged(current),
-                        current.job_id,
-                    )
+                    (current.accepted, platform_acknowledged(current))
                 };
                 if accepted && !acknowledged {
-                    if let Some(job_id) = job_id {
-                        let _ = client.cancel_job(job_id).await;
-                    }
-                    return Err("remote outcome unknown: Windows platform was not acknowledged; cancel requested; result not trusted".into());
+                    return self
+                        .cancel_unacknowledged_platform(
+                            &task,
+                            client,
+                            &mut active.platform_cancel,
+                            Some(stream),
+                        )
+                        .await;
                 }
                 acknowledged
             } else {
@@ -4592,20 +4561,34 @@ impl BgTaskRegistry {
         // this point only after recovery was unavailable or exhausted.
         let finish = finish.into();
         let refused = matches!(&finish, RemoteFinish::Runner(Verdict::RunLocally { .. }));
-        let unknown = matches!(&finish, RemoteFinish::Runner(Verdict::OutcomeUnknown));
+        let unknown = matches!(
+            &finish,
+            RemoteFinish::Runner(Verdict::OutcomeUnknown) | RemoteFinish::PlatformMismatch { .. }
+        );
+        let record_cancel_owed = matches!(
+            &finish,
+            RemoteFinish::PlatformMismatch {
+                cancel_owed: true,
+                ..
+            }
+        );
         let kill_unconfirmed = matches!(&finish, RemoteFinish::KillUnconfirmed(_));
         let cancel_owed = kill_unconfirmed || matches!(&finish, RemoteFinish::AdmissionUnconfirmed);
-        let (status, code, mut reason) = finish.outcome(error);
         let (session_id, job_id, status_label, late_proof) = {
             let mut db = DeferredDbWrites::new(self, task);
             let Ok(mut state) = task.state.lock() else {
                 return;
             };
-            let late_proof = terminal_proof::awaiting_proof(&state.metadata)
-                && terminal_proof::saved_proof(&state.metadata).is_some();
-            if state.metadata.is_terminal() && !late_proof {
+            let Some(worker::RemoteTaskOutcome {
+                status,
+                code,
+                mut reason,
+                late_proof,
+                settled_owner_pause,
+            }) = finish.outcome(error, &mut state.metadata)
+            else {
                 return;
-            }
+            };
             if let Some(remote) = state.metadata.remote.as_mut() {
                 runon_capture::store_warning(task, remote);
                 if cancel_owed {
@@ -4691,10 +4674,19 @@ impl BgTaskRegistry {
             }
             let status_label = format!("{status:?}");
             let was_delivered = state.metadata.completion_delivered;
-            state.metadata.mark_terminal(status, code, reason.clone());
+            if !(settled_owner_pause && late_proof) {
+                state.metadata.mark_terminal(status, code, reason.clone());
+            }
             if late_proof {
                 state.invalidate_terminal_preview();
                 state.metadata.completion_delivered = was_delivered;
+                if settled_owner_pause {
+                    if let Some(preview) = state.metadata.completion_preview.as_mut() {
+                        super::completion_preview::correct_no_start_heading(
+                            &mut preview.output_preview,
+                        );
+                    }
+                }
             }
             // Remote execution has no local shell wrapper to write markers.
             // Publish from durable runner proof, including after registry restart.
@@ -4713,8 +4705,19 @@ impl BgTaskRegistry {
                     .job_id
                     .or_else(|| remote.terminal.as_ref().map(|record| record.job_id))
             });
-            task.mark_terminal_now();
-            let _ = self.persist_task_locked(task, &state.metadata, &mut db);
+            if !record_cancel_owed {
+                task.mark_terminal_now();
+            }
+            if self
+                .persist_task_locked(task, &state.metadata, &mut db)
+                .is_ok()
+                && settled_owner_pause
+            {
+                remove_owed_cancel_marker(&task.paths);
+            }
+            if record_cancel_owed {
+                task.mark_terminal_now();
+            }
             task.publish_runon_launch_state(&state);
             task.kill_settled.notify_all();
             (session_id, job_id, status_label, late_proof)
@@ -4726,7 +4729,9 @@ impl BgTaskRegistry {
             job_id.map_or_else(|| "none".to_string(), |job_id| job_id.to_string()),
             status_label,
         );
-        if !late_proof {
+        if late_proof {
+            self.refresh_queued_no_start_completion(task);
+        } else {
             let _ = self.post_terminal_transition(task, true);
         }
         self.inner.terminal_transition.notify_waiters();
@@ -4761,46 +4766,6 @@ impl BgTaskRegistry {
         Ok(())
     }
 
-    pub(super) fn record_owner_pause_remote(
-        &self,
-        task: &Arc<BgTask>,
-        saves: &mut KillStateSave,
-    ) -> Result<(), String> {
-        // The task is marked finished below, before its worker can have sent
-        // the cancellation; the saved record keeps it owed until then.
-        self.record_remote_cancel_with_saves(task, true, saves)?;
-        self.remote_terminal(task, Verdict::Cancelled, None);
-        Ok(())
-    }
-
-    /// Stop a draining retry, or a retry after a hinted signer refusal, that
-    /// has a cancellation intent instead of resubmitting it. The runner refused
-    /// the job, so there is no runner job to cancel: for an owner pause,
-    /// withholding the resubmission is the whole cancellation, and it is
-    /// recorded as sent.
-    fn cancel_draining_retry(&self, task: &Arc<BgTask>) {
-        if !self.finish_owner_pause_cancel(task, Ok(())) {
-            self.remote_terminal(task, Verdict::Cancelled, None);
-        }
-    }
-
-    /// A draining-retry worker that stops without resubmitting is the last
-    /// thing that can record an owner pause's cancellation outcome, which
-    /// `bash.kill_scope` waits for. Record it as sent unless the worker
-    /// recorded one already; a task that was not paused is left alone.
-    fn settle_owner_pause_without_resubmit(&self, task: &Arc<BgTask>) {
-        let unsettled = task.state.lock().is_ok_and(|state| {
-            state
-                .metadata
-                .remote
-                .as_ref()
-                .is_some_and(|remote| remote.owner_pause_cancel.is_none())
-        });
-        if unsettled {
-            self.finish_owner_pause_cancel(task, Ok(()));
-        }
-    }
-
     // A pause ends AFT's local task even if the runner cannot be reached. Store
     // the remote cancellation result separately so the owner can see failures
     // without reporting the expected local stop as a command failure.
@@ -4815,16 +4780,7 @@ impl BgTaskRegistry {
             }
             let terminal = state.metadata.is_terminal();
             if let Some(remote) = state.metadata.remote.as_mut() {
-                // A failed cancel stays owed, so a replay after a restart
-                // tries again, unless no runner job id is known: then no
-                // later worker could reach the job either.
-                if result.is_ok() || remote.job_id.is_none() {
-                    remote.cancel_pending = false;
-                }
-                remote.owner_pause_cancel = Some(match result {
-                    Ok(()) => "sent".into(),
-                    Err(error) => format!("failed: {error}"),
-                });
+                source_cancel::record_owner_pause_receipt(remote, result);
             }
             let saved = self.persist_task_locked(task, &state.metadata, &mut db);
             let still_owed = state

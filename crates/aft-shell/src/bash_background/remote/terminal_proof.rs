@@ -22,6 +22,122 @@ pub(in crate::bash_background::registry) fn needs_terminal_recovery(
             .is_some_and(|remote| remote.cancel_pending || awaiting_proof(metadata))
 }
 
+pub(super) fn record_cancel_job(metadata: &PersistedTask) -> Option<Uuid> {
+    let remote = metadata.remote.as_ref()?;
+    if metadata.status == BgTaskStatus::FateUnknown
+        && !awaiting_proof(metadata)
+        && remote.accepted
+        && !platform_acknowledged(remote)
+        && remote.cancel_pending
+    {
+        remote.job_id
+    } else {
+        None
+    }
+}
+
+pub(super) fn settle_record_cancel(registry: &BgTaskRegistry, task: &BgTask, job_id: Uuid) {
+    let mut db = DeferredDbWrites::new(registry, task);
+    let Ok(mut state) = task.state.lock() else {
+        return;
+    };
+    if record_cancel_job(&state.metadata) != Some(job_id) {
+        return;
+    }
+    // The task may have been detached while the RPC was in flight. Under the
+    // JSON write lock, verify the saved job and change only its debt field.
+    let saved = (|| -> io::Result<bool> {
+        let mut writes = task.db_write_order.lock_json_writes();
+        let layout = resolve_task_layout(&task.paths.session_dir, &task.task_id)?;
+        let mut record = read_task_at(&layout)?;
+        if record.task_id != task.task_id {
+            return Ok(false);
+        }
+        let Some(remote) = record.remote.as_mut() else {
+            return Ok(false);
+        };
+        if remote.job_id != Some(job_id) {
+            return Ok(false);
+        }
+        remote.cancel_pending = false;
+        write_task_at(&layout, &record)?;
+        *writes += 1;
+        db.capture(&record);
+        Ok(true)
+    })();
+    match saved {
+        Ok(true) => {
+            state.metadata.remote.as_mut().unwrap().cancel_pending = false;
+            task.drain_reply
+                .publish_metadata(&state.metadata, task.hard_kill_renewable);
+        }
+        Ok(false) => {
+            crate::slog_warn!("runon: cancel for job {job_id} did not settle a replacement record")
+        }
+        Err(error) => {
+            crate::slog_warn!("runon: could not settle cancel debt for job {job_id}: {error}")
+        }
+    }
+}
+
+pub(super) async fn retry_record_cancel(registry: &BgTaskRegistry, task: &BgTask, replay: bool) {
+    let saved = task.state.lock().ok().and_then(|state| {
+        let job_id = record_cancel_job(&state.metadata)?;
+        let remote = state.metadata.remote.as_ref()?;
+        let connection = remote.connection_file.clone()?;
+        let identity =
+            subc_protocol::BindIdentity::new(remote.harness.clone(), remote.session.clone());
+        let remaining_ms = ReattachBudget::job_end(&state.metadata)
+            .0
+            .saturating_add(duration_ms(REMOTE_REATTACH_GRACE))
+            .saturating_sub(unix_millis());
+        Some((job_id, connection, identity, remaining_ms))
+    });
+    let Some((job_id, connection, identity, remaining_ms)) = saved else {
+        return;
+    };
+    // Once the runner's time limit and grace have passed, stop live retries
+    // and leave the record owed. A later project replay may send one more
+    // idempotent cancel, even if the runner has already ended the job.
+    let replay_once = replay && remaining_ms == 0;
+    let bound = if replay_once {
+        source_cancel::REMOTE_PLACEMENT_CANCEL_ACK_WAIT
+    } else {
+        Duration::from_millis(remaining_ms)
+    };
+    let deadline = tokio::time::Instant::now() + bound;
+    let mut backoff = OWED_CANCEL_FIRST_BACKOFF;
+    while tokio::time::Instant::now() < deadline
+        && !registry.inner.shutdown.load(Ordering::Acquire)
+        && task
+            .state
+            .lock()
+            .is_ok_and(|state| record_cancel_job(&state.metadata) == Some(job_id))
+    {
+        let attempt_end = (tokio::time::Instant::now()
+            + source_cancel::REMOTE_PLACEMENT_CANCEL_ACK_WAIT)
+            .min(deadline);
+        match tokio::time::timeout_at(attempt_end, async {
+            let client = ExecRemoteClient::connect(&connection, identity.clone()).await?;
+            source_cancel::matching_cancel_ack(&client, job_id).await
+        })
+        .await
+        {
+            Ok(Ok(())) => {
+                settle_record_cancel(registry, task, job_id);
+                return;
+            }
+            Ok(Err(error)) => crate::slog_warn!("runon: owed cancel for job {job_id}: {error}"),
+            Err(_) => crate::slog_warn!("runon: owed cancel for job {job_id} timed out"),
+        }
+        if replay_once {
+            return;
+        }
+        tokio::time::sleep_until((tokio::time::Instant::now() + backoff).min(deadline)).await;
+        backoff = backoff.saturating_mul(2).min(Duration::from_secs(30));
+    }
+}
+
 pub(super) fn has_terminal_proof(record: &TerminalRecord) -> bool {
     // Ordinary terminal outcomes already prove the job ended. Only an
     // otherwise unknown outcome needs the runner's explicit liveness proof.
