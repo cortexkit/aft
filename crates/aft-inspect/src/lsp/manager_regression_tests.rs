@@ -2420,6 +2420,97 @@ fn reject_fixture_writes(client: &mut LspClient, file: &Path) {
 }
 
 #[test]
+fn same_version_push_does_not_invalidate_completed_file_pull() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_lsp(tmp.path()).unwrap();
+    let file = root.join("main.ts");
+    std::fs::write(&file, "export const value = 1;").unwrap();
+    let key = ServerKey {
+        kind: ServerKind::Biome,
+        root,
+    };
+    let mut lsp = LspManager::new();
+    let client = lifecycle_fake_client_with_env(&lsp, &key, [("AFT_FAKE_LSP_PULL", "1")]);
+    lsp.clients.insert(key.clone(), client);
+    lsp.open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
+    let pull = lsp
+        .begin_document_pull(&key, &file, Instant::now() + Duration::from_secs(3))
+        .unwrap();
+    let mut results = [PullFileResult {
+        server_key: key.clone(),
+        opened_for_pull: pull.opened_for_pull,
+        watched_epoch: pull.watched_epoch,
+        outcome: lsp.finish_document_pull(pull),
+    }];
+    assert!(matches!(results[0].outcome, PullFileOutcome::Full { .. }));
+    queue_scoped_publish(
+        &lsp,
+        &key,
+        &file,
+        lsp.documents[&key].version(&file),
+        new_closed_diagnostics(),
+    );
+    lsp.drain_events();
+    assert!(lsp.report_content_hash(&key, &file).is_some());
+    assert!(
+        !lsp.diagnostics
+            .report_for_server_file(&key, &file)
+            .unwrap()
+            .from_document_pull
+    );
+    lsp.revalidate_file_pulls(&file, &mut results);
+    assert!(
+        matches!(results[0].outcome, PullFileOutcome::Full { .. }),
+        "{:?}",
+        results[0]
+    );
+}
+
+#[test]
+fn rust_compiler_push_keeps_native_pull_provenance_on_the_union() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_lsp(tmp.path()).unwrap();
+    let file = root.join("lib.rs");
+    std::fs::write(&file, "pub fn f() {}\n").unwrap();
+    let key = ServerKey {
+        kind: ServerKind::Rust,
+        root,
+    };
+    let mut lsp = LspManager::new();
+    let mut client = lifecycle_fake_client_with_env(&lsp, &key, [("AFT_FAKE_LSP_PULL", "1")]);
+    client.set_rust_analyzer_quiescent(true);
+    lsp.clients.insert(key.clone(), client);
+    lsp.open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
+    let pull = lsp
+        .begin_document_pull(&key, &file, Instant::now() + Duration::from_secs(3))
+        .unwrap();
+    assert!(matches!(
+        lsp.finish_document_pull(pull),
+        PullFileOutcome::Full {
+            diagnostic_count: 1
+        }
+    ));
+    let diagnostics = lsp.server_file_diagnostics(&key, &file).unwrap();
+    lsp.store_pull_push_union(&key, &file, diagnostics);
+    queue_scoped_publish(
+        &lsp,
+        &key,
+        &file,
+        lsp.documents[&key].version(&file),
+        new_closed_diagnostics(),
+    );
+    lsp.drain_events();
+    let entry = lsp.diagnostics.report_for_server_file(&key, &file).unwrap();
+    assert_eq!(entry.diagnostics.len(), 2);
+    assert!(
+        entry.from_document_pull,
+        "the compiler push retains the native part of the current pull"
+    );
+}
+
+#[test]
 fn file_pull_revalidation_rejects_a_completed_report_after_its_client_detaches() {
     let tmp = tempfile::tempdir().unwrap();
     let root = canonicalize_for_lsp(tmp.path()).unwrap();
