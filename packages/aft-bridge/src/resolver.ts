@@ -14,7 +14,6 @@ import {
   binaryStampKey,
   isTrustedCachedBinary,
   recordBinaryIdentity,
-  removeBinaryIdentitySidecar,
   sha256File,
   writeBinaryIdentitySidecar,
 } from "./binary-identity.js";
@@ -102,11 +101,8 @@ async function copyIntoCache(
     // without a sidecar and copies again), so on first start the identity was
     // discarded as "changed while it was being hashed" and never recorded.
     const sha256 = await sha256File(tmpPath);
-    removeBinaryIdentitySidecar(cachedPath);
-    // Best-effort replace — unlink first on Windows where rename fails if target exists
-    if (process.platform === "win32") {
-      await fsPromises.unlink(cachedPath).catch(() => {});
-    }
+    // Do not unlink the public path first: a refused rename must leave the
+    // previous executable available to concurrent readers.
     await fsPromises.rename(tmpPath, cachedPath);
     log(`Copied npm binary to versioned cache: ${cachedPath}`);
     // A rename keeps the file's size, mtime and inode, so the stamp taken now

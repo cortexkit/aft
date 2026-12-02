@@ -15,7 +15,6 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
-  copyFileSync,
   createWriteStream,
   existsSync,
   mkdirSync,
@@ -37,7 +36,6 @@ import {
   binaryStampKey,
   isTrustedCachedBinary,
   recordBinaryIdentity,
-  removeBinaryIdentitySidecar,
   writeBinaryIdentitySidecar,
 } from "./binary-identity.js";
 import { getAftBinaryCacheDir } from "./cache-paths.js";
@@ -322,18 +320,10 @@ export async function downloadBinary(version?: string): Promise<string | null> {
     }
     log(`Checksum verified (SHA-256: ${actualHash.slice(0, 16)}...)`);
 
-    // Drop the old entry's sidecar first so no reader pairs it with the new
-    // bytes; the stat check would reject that pairing anyway.
-    removeBinaryIdentitySidecar(binaryPath);
-    // Atomic rename (POSIX) or copy (Windows — renameSync fails with EEXIST
-    // when target exists). On Windows, copyFileSync overwrites the target;
-    // if it fails the original binary at binaryPath is preserved.
-    if (process.platform === "win32") {
-      copyFileSync(tmpPath, binaryPath);
-    } else {
-      chmodSync(tmpPath, 0o755);
-      renameSync(tmpPath, binaryPath);
-    }
+    if (process.platform !== "win32") chmodSync(tmpPath, 0o755);
+    // Publish the verified file in one same-directory rename. If Windows
+    // refuses to replace an open executable, leave the old entry in place.
+    renameSync(tmpPath, binaryPath);
     // The bytes matched the release checksum for `tag`, so the version is
     // known without running the binary. Recorded only once the binary is in
     // its final place, so the sidecar describes that exact file.
@@ -343,14 +333,6 @@ export async function downloadBinary(version?: string): Promise<string | null> {
       warn(
         `Could not record identity for ${binaryPath}: ${err instanceof Error ? err.message : String(err)}`,
       );
-    }
-
-    // Binary was replaced successfully. Clean up the temp file best-effort;
-    // a cleanup failure should NOT propagate as a download failure.
-    try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath);
-    } catch {
-      warn(`Could not clean up temporary download file ${tmpPath} — it can be removed manually.`);
     }
 
     log(`AFT binary ready at ${binaryPath}`);

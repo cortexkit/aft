@@ -16,11 +16,12 @@
  * present, so this test focuses on the version-check helper directly.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  promises as fsPromises,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -469,6 +470,27 @@ describe.skipIf(skipPosixPathLookup)("npm platform package copy into the version
     expect(readFileSync(cachedPath, "utf8")).toBe(readFileSync(npmBinary, "utf8"));
     expect(findBinarySync("1.2.3")).toBe(cachedPath);
     expect(execs()).toBe("");
+  });
+
+  test("Windows npm cache copy never unlinks the public executable before rename", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const target = `${cachedPath}.exe`;
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "previous bytes");
+    Object.defineProperty(process, "platform", { ...descriptor, value: "win32" });
+    const rename = spyOn(fsPromises, "rename").mockImplementation(async (_from, to) => {
+      expect(to).toBe(target);
+      throw new Error("EPERM: sharing violation");
+    });
+    try {
+      expect(findBinarySync("1.2.3")).toBe(npmBinary);
+      await __waitForCacheCopiesForTests();
+      expect(rename).toHaveBeenCalledTimes(1);
+      expect(existsSync(target) && readFileSync(target, "utf8")).toBe("previous bytes");
+    } finally {
+      rename.mockRestore();
+      Object.defineProperty(process, "platform", descriptor);
+    }
   });
 
   test("a boot racing the sidecar write never runs the unrecorded cache copy", async () => {
