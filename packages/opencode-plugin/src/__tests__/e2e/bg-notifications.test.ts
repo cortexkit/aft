@@ -23,6 +23,7 @@ import {
   harnessPool,
   type PreparedBinary,
   prepareBinary,
+  startSharedSubcRig,
 } from "./helpers.js";
 
 const initialBinary = await prepareBinary();
@@ -34,7 +35,10 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
 
   beforeAll(async () => {
     preparedBinary = await prepareBinary();
-  });
+    // Two tests below run on the shared subc rig. Starting it here keeps a slow
+    // daemon start (two 20 s attempts at worst) out of those tests' 30 s limits.
+    await startSharedSubcRig(preparedBinary);
+  }, 120_000);
 
   afterEach(async () => {
     __resetBgNotificationStateForTests();
