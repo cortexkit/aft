@@ -221,7 +221,7 @@ pub struct WatcherCounters {
 #[derive(Debug)]
 struct MatcherWake {
     generation: std::sync::Weak<AtomicU64>,
-    sender: std::sync::Weak<std::sync::mpsc::Sender<super::mailbox::Message>>,
+    sender: std::sync::Weak<super::mailbox::Wake>,
     #[cfg(target_os = "linux")]
     repair: std::sync::Weak<super::watch_repair::BackendWatchRepair>,
 }
@@ -248,7 +248,7 @@ impl WatcherCounters {
     pub(super) fn register_matcher_wake(
         &self,
         generation: &Arc<AtomicU64>,
-        sender: &Arc<std::sync::mpsc::Sender<super::mailbox::Message>>,
+        sender: &Arc<super::mailbox::Wake>,
         #[cfg(target_os = "linux")] repair: &Arc<super::watch_repair::BackendWatchRepair>,
     ) -> u64 {
         let mut wakes = self.matcher_wakes.lock().unwrap();
@@ -273,8 +273,7 @@ impl WatcherCounters {
             let Some(sender) = wake.sender.upgrade() else {
                 return false;
             };
-            wake.generation.as_ptr() != Arc::as_ptr(generation)
-                || sender.send(super::mailbox::Message::Wake).is_ok()
+            wake.generation.as_ptr() != Arc::as_ptr(generation) || sender.signal()
         });
     }
 
@@ -289,7 +288,7 @@ impl WatcherCounters {
                 if let (Some(repair), Some(sender)) = (wake.repair.upgrade(), wake.sender.upgrade())
                 {
                     let request = super::watch_repair::WatchRepair::request(&repair);
-                    let _ = sender.send(super::mailbox::Message::Wake);
+                    sender.signal();
                     return request;
                 }
             }

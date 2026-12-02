@@ -1,28 +1,140 @@
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
+
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 
 #[cfg(target_os = "macos")]
 type Events = Vec<notify::Result<notify::Event>>;
 #[cfg(target_os = "linux")]
 type Events = notify::Result<notify::Event>;
 
+#[cfg(target_os = "linux")]
+const NATIVE_QUEUE_CAPACITY: usize = 4096;
+#[cfg(target_os = "macos")]
+pub(super) const NATIVE_BATCH_EVENT_LIMIT: usize = 1024;
+#[cfg(target_os = "macos")]
+const NATIVE_QUEUE_CAPACITY: usize = 4;
+
 pub(super) enum Message {
     Events(Events),
+    Loss,
     Wake,
 }
 
-pub(super) fn receive(
-    rx: &mpsc::Receiver<Message>,
-    deadline: Option<Instant>,
-) -> Result<Message, mpsc::RecvTimeoutError> {
-    if let Some(deadline) = deadline {
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    } else {
-        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+#[derive(Debug)]
+pub(super) struct Wake(Sender<()>);
+
+impl Wake {
+    pub(super) fn signal(&self) -> bool {
+        // A pending wake already sends the backend around to check its controls.
+        !matches!(self.0.try_send(()), Err(TrySendError::Disconnected(())))
     }
+}
+
+#[derive(Clone)]
+pub(super) struct NativeSender {
+    data: Sender<Events>,
+    loss: Arc<AtomicBool>,
+    wake: Arc<Wake>,
+}
+
+impl NativeSender {
+    /// False means the queue dropped these events and recorded the loss instead.
+    pub(super) fn send(&self, events: Events) -> Result<bool, ()> {
+        match self.data.try_send(events) {
+            Ok(()) => Ok(true),
+            Err(TrySendError::Full(_)) => {
+                self.loss.store(true, Ordering::Release);
+                self.wake.signal();
+                Ok(false)
+            }
+            Err(TrySendError::Disconnected(_)) => Err(()),
+        }
+    }
+}
+
+pub(super) struct Mailbox {
+    data: Receiver<Events>,
+    loss: Arc<AtomicBool>,
+    wake: Receiver<()>,
+}
+
+pub(super) fn channel() -> (NativeSender, Mailbox, Arc<Wake>) {
+    let (data, input) = crossbeam_channel::bounded(NATIVE_QUEUE_CAPACITY);
+    let (signal, wake) = crossbeam_channel::bounded(1);
+    let signal = Arc::new(Wake(signal));
+    let loss = Arc::new(AtomicBool::new(false));
+    let tx = NativeSender {
+        data,
+        loss: loss.clone(),
+        wake: signal.clone(),
+    };
+    (
+        tx,
+        Mailbox {
+            data: input,
+            loss,
+            wake,
+        },
+        signal,
+    )
+}
+
+impl Mailbox {
+    pub(super) fn receive(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<Message, mpsc::RecvTimeoutError> {
+        if self.loss.swap(false, Ordering::AcqRel) {
+            return Ok(Message::Loss);
+        }
+        let timer = deadline.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
+        crossbeam_channel::select_biased! {
+            recv(self.wake) -> wake => wake.map(|()| Message::Wake).map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            recv(self.data) -> data => data.map(Message::Events).map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            recv(timer) -> _ => Err(mpsc::RecvTimeoutError::Timeout),
+        }
+    }
+}
+
+pub(super) fn loss_event() -> notify::Event {
+    notify::Event::new(notify::EventKind::Other)
+        .set_flag(notify::event::Flag::Rescan)
+        .set_info("rescan: user dropped")
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn next_deadline(first: Option<Instant>, second: Option<Instant>) -> Option<Instant> {
     first.into_iter().chain(second).min()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_store_regression_native_queue_bounds_callback_backlog() {
+        let (sender, receiver, wake) = channel();
+        let event = || {
+            let event = Ok(notify::Event::new(notify::EventKind::Other));
+            #[cfg(target_os = "macos")]
+            let event = vec![event];
+            event
+        };
+        for _ in 0..NATIVE_QUEUE_CAPACITY {
+            assert!(sender.send(event()).unwrap());
+        }
+        assert!(wake.signal());
+        for _ in 0..2 {
+            assert!(!sender.send(event()).unwrap());
+        }
+        let receive = || receiver.receive(Some(Instant::now()));
+        assert!(matches!(receive(), Ok(Message::Loss)));
+        assert!(matches!(receive(), Ok(Message::Wake)));
+        for _ in 0..NATIVE_QUEUE_CAPACITY {
+            assert!(matches!(receive(), Ok(Message::Events(_))));
+        }
+        assert!(matches!(receive(), Err(mpsc::RecvTimeoutError::Timeout)));
+    }
 }

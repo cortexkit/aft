@@ -7,7 +7,7 @@ use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
-use super::mailbox::Message;
+use super::mailbox::Wake;
 
 /// How long a finished command waits for the watcher to acknowledge its flush marker.
 ///
@@ -59,7 +59,7 @@ pub(super) struct FlushRequest {
 #[derive(Clone, Debug)]
 struct NativeFlushSender {
     requests: mpsc::Sender<FlushRequest>,
-    wake: std::sync::Weak<mpsc::Sender<Message>>,
+    wake: std::sync::Weak<Wake>,
 }
 
 #[cfg(target_os = "macos")]
@@ -67,9 +67,9 @@ impl NativeFlushSender {
     fn send(&self, request: FlushRequest) -> bool {
         // The separate request queue lets the backend flush promptly even when
         // there are already native event batches waiting to be forwarded.
-        self.wake.upgrade().is_some_and(|wake| {
-            self.requests.send(request).is_ok() && wake.send(Message::Wake).is_ok()
-        })
+        self.wake
+            .upgrade()
+            .is_some_and(|wake| self.requests.send(request).is_ok() && wake.signal())
     }
 }
 
@@ -104,7 +104,7 @@ impl FlushControl {
     #[cfg(target_os = "macos")]
     pub(super) fn register_native(
         &self,
-        wake: &std::sync::Arc<mpsc::Sender<Message>>,
+        wake: &std::sync::Arc<Wake>,
     ) -> mpsc::Receiver<FlushRequest> {
         let (tx, rx) = mpsc::channel();
         *self

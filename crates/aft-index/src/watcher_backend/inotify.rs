@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use notify::event::{CreateKind, Flag, ModifyKind, RenameMode};
 use notify::{ErrorKind, Event, EventKind, RecursiveMode, Watcher};
 
-use super::mailbox::{receive, Message};
+use super::mailbox::{self, Message, Wake};
 use super::watch_repair::BackendWatchRepair;
 use crate::watcher_filter::{
     derive_watcher_exclusion_plan, start_watcher_rebuild, watcher_directory_is_ignored_by_matcher,
@@ -32,7 +32,7 @@ const NEW_DIRECTORY_REPORT_DELAY: Duration = Duration::from_millis(100);
 #[doc(hidden)]
 pub struct ProjectWatcher {
     shutdown: Arc<AtomicBool>,
-    wake: Arc<mpsc::Sender<Message>>,
+    wake: Arc<Wake>,
     join: Option<JoinHandle<()>>,
     watched_directory_count: Arc<AtomicUsize>,
 }
@@ -106,8 +106,7 @@ impl ProjectWatcher {
         // it here, not on the backend thread: a bump between spawn and the
         // thread's first instruction would otherwise be read as "already
         // observed" and the rebuild it requires would never run.
-        let (backend_tx, backend_rx) = mpsc::channel();
-        let wake = Arc::new(backend_tx.clone());
+        let (backend_tx, backend_rx, wake) = mailbox::channel();
         let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
         let repair = Arc::new(BackendWatchRepair::default());
         let generation = counters.register_matcher_wake(&matcher_generation, &wake, &repair);
@@ -127,7 +126,7 @@ impl ProjectWatcher {
         let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
             #[cfg(test)]
             let event = tests::replace_create_with_overflow(event, drop_create.as_deref());
-            let _ = backend_tx.send(Message::Events(event));
+            let _ = backend_tx.send(event);
         })?;
         counters.set_backend_exclusions(
             observed_generation.unwrap_or(0),
@@ -421,7 +420,7 @@ impl ProjectWatcher {
                                 .chain(repair_retry_at)
                                 .min()
                         };
-                    match receive(&backend_rx, deadline) {
+                    match backend_rx.receive(deadline) {
                         Ok(Message::Events(Ok(event))) => {
                             if event.need_rescan() {
                                 repair.request();
@@ -553,6 +552,12 @@ impl ProjectWatcher {
                                 return;
                             }
                         }
+                        Ok(Message::Loss) => {
+                            repair.request();
+                            if tx.send(Ok(mailbox::loss_event())).is_err() {
+                                return;
+                            }
+                        }
                         Ok(Message::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
@@ -599,7 +604,7 @@ impl PendingWatchRebuild {
 impl Drop for ProjectWatcher {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        let _ = self.wake.send(Message::Wake);
+        self.wake.signal();
         self.watched_directory_count.store(0, Ordering::Release);
         if let Some(join) = self.join.take() {
             let _ = join.join();

@@ -14,7 +14,7 @@ use notify::event::{
 };
 use notify::{Event, EventKind, RecursiveMode};
 
-use super::mailbox::{next_deadline, receive, Message};
+use super::mailbox::{self, next_deadline, Message, NativeSender, Wake, NATIVE_BATCH_EVENT_LIMIT};
 use crate::watcher_filter::{
     derive_watcher_exclusion_plan, watcher_exclusion_paths, SharedGitignore,
     WATCHER_EXCLUSION_LIMIT,
@@ -26,28 +26,28 @@ const FLUSH_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 #[derive(Clone)]
 enum NativeEventSender {
     Events(crate::watcher_filter::RawEventSender),
-    Batches(mpsc::Sender<Message>),
+    Batches(NativeSender),
 }
 
 impl NativeEventSender {
-    fn send_batch(&self, events: Vec<notify::Result<Event>>) -> Result<(), ()> {
+    fn send_batch(&self, events: Vec<notify::Result<Event>>) -> Result<bool, ()> {
         if events.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         match self {
             Self::Events(sender) => {
                 for event in events {
                     sender.send(event).map_err(|_| ())?;
                 }
-                Ok(())
+                Ok(true)
             }
-            Self::Batches(sender) => sender.send(Message::Events(events)).map_err(|_| ()),
+            Self::Batches(sender) => sender.send(events),
         }
     }
 
     #[cfg(test)]
     fn send(&self, event: notify::Result<Event>) -> Result<(), ()> {
-        self.send_batch(vec![event])
+        self.send_batch(vec![event]).map(|_| ())
     }
 }
 
@@ -91,7 +91,7 @@ fn write_during_stream_handoff_for_test(root: &Path) {
 #[doc(hidden)]
 pub struct ProjectWatcher {
     shutdown: Arc<AtomicBool>,
-    wake: Arc<mpsc::Sender<Message>>,
+    wake: Arc<Wake>,
     join: Option<JoinHandle<()>>,
     #[cfg(test)]
     raw_sender: NativeEventSender,
@@ -113,8 +113,7 @@ impl ProjectWatcher {
         // Same rule as the inotify backend: the exclusion set describes the
         // matcher at this generation, so the generation is captured beside it
         // rather than on the backend thread after spawn.
-        let (backend_tx, backend_rx) = mpsc::channel();
-        let wake = Arc::new(backend_tx.clone());
+        let (backend_tx, backend_rx, wake) = mailbox::channel();
         let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
         let generation = counters.register_matcher_wake(&matcher_generation, &wake);
         let flush_rx = counters.bash_flush.register_native(&wake);
@@ -291,7 +290,7 @@ impl ProjectWatcher {
                         (!active_flushes.is_empty()).then_some(next_flush),
                         planning.retry_deadline(),
                     );
-                    match receive(&backend_rx, deadline) {
+                    match backend_rx.receive(deadline) {
                         Ok(Message::Events(events)) => {
                             // The native callback only translates and hands off a
                             // batch. Filesystem topology probes belong here, once
@@ -348,6 +347,11 @@ impl ProjectWatcher {
                                 }
                             }
                         }
+                        Ok(Message::Loss) => {
+                            if tx.send(Ok(mailbox::loss_event())).is_err() {
+                                return;
+                            }
+                        }
                         Ok(Message::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
@@ -402,7 +406,7 @@ fn replace_stream_exclusions(
 impl Drop for ProjectWatcher {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        let _ = self.wake.send(Message::Wake);
+        self.wake.signal();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -725,6 +729,14 @@ extern "C" fn callback(
         let mut events = Vec::new();
         let mut wrapped = false;
         let mut delivered_id = 0;
+        let handoff = |events, wrapped| match context.sender.send_batch(events) {
+            Ok(true) => true,
+            Ok(false) if wrapped => {
+                context.last_delivered_id.store(0, Ordering::Release);
+                false
+            }
+            _ => false,
+        };
         for index in 0..event_count {
             let bytes = CStr::from_ptr(*paths.add(index)).to_bytes().to_vec();
             let path = PathBuf::from(OsString::from_vec(bytes));
@@ -742,6 +754,12 @@ extern "C" fn callback(
                 }
             }
             let flags = *event_flags.add(index);
+            if has_flag(flags, fs::kFSEventStreamEventFlagEventIdsWrapped) {
+                wrapped = true;
+                delivered_id = 0;
+            } else if !has_flag(flags, fs::kFSEventStreamEventFlagHistoryDone) {
+                delivered_id = delivered_id.max(*event_ids.add(index));
+            }
             for event in translate_event(flags, &path) {
                 // A drop can hide a config edit even when its sentinel path is
                 // outside the non-recursive scope. Never filter rescan controls.
@@ -755,15 +773,16 @@ extern "C" fn callback(
                     continue;
                 }
                 events.push(Ok(event));
-            }
-            if has_flag(flags, fs::kFSEventStreamEventFlagEventIdsWrapped) {
-                wrapped = true;
-                delivered_id = 0;
-            } else if !has_flag(flags, fs::kFSEventStreamEventFlagHistoryDone) {
-                delivered_id = delivered_id.max(*event_ids.add(index));
+                // Bound the translated events before enqueueing, and stop
+                // translating the native batch as soon as the queue is full.
+                if events.len() == NATIVE_BATCH_EVENT_LIMIT
+                    && !handoff(std::mem::take(&mut events), wrapped)
+                {
+                    return;
+                }
             }
         }
-        if context.sender.send_batch(events).is_err() {
+        if !handoff(events, wrapped) {
             return;
         }
         // Publish the replay cursor only after handing off the entire batch.
@@ -1615,7 +1634,7 @@ mod tests {
             EVENTS
         ];
         let ids: Vec<_> = (1..=EVENTS as u64).collect();
-        let (sender, rx) = mpsc::channel();
+        let (sender, rx, _wake) = mailbox::channel();
         let cursor = Arc::new(AtomicU64::new(0));
         let mut context = CallbackContext {
             release_calls: Arc::new(AtomicU64::new(0)),
@@ -1634,11 +1653,12 @@ mod tests {
             ids.as_ptr(),
         );
         crate::watcher_filter::EXCLUSION_TEST_LSTATS.with(|calls| assert_eq!(calls.get(), 0));
-        let Message::Events(batch) = rx.try_recv().unwrap() else {
+        let receive = || rx.receive(Some(Instant::now()));
+        let Message::Events(batch) = receive().unwrap() else {
             panic!("callback did not send an event batch");
         };
         assert_eq!(batch.len(), EVENTS);
-        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(receive(), Err(mpsc::RecvTimeoutError::Timeout)));
         for (index, event) in batch.into_iter().enumerate() {
             let event = event.unwrap();
             assert_eq!(event.kind, EventKind::Create(CreateKind::File));
@@ -1667,7 +1687,7 @@ mod tests {
             flags.as_ptr(),
             ids.as_ptr(),
         );
-        let Message::Events(batch) = rx.try_recv().unwrap() else {
+        let Message::Events(batch) = receive().unwrap() else {
             panic!("callback did not send an event batch");
         };
         let events: Vec<_> = batch.into_iter().map(Result::unwrap).collect();
@@ -1693,7 +1713,7 @@ mod tests {
             &4096,
         );
         assert_eq!(cursor.load(Ordering::Acquire), 5);
-        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(receive(), Err(mpsc::RecvTimeoutError::Timeout)));
     }
 
     #[test]
