@@ -473,30 +473,63 @@ fn session_reads_refuse_a_link_into_a_denied_folder_whether_or_not_its_target_ex
     let secret = f.main.join("src/secret");
     std::fs::create_dir(&secret).unwrap();
     std::fs::write(secret.join("present.rs"), "pub fn goal() {}\n").unwrap();
-    let present = f.main.join("src/alias_present.rs");
-    let absent = f.main.join("src/alias_absent.rs");
-    std::os::unix::fs::symlink("secret/present.rs", &present).unwrap();
-    std::os::unix::fs::symlink("secret/absent.rs", &absent).unwrap();
+    let src = f.main.join("src");
+    let chain = |len, end| {
+        let name = |hop| format!("alias_{len}_{end}_{hop}");
+        for hop in 0..len {
+            let target = if hop + 1 == len {
+                format!("secret/{end}")
+            } else {
+                name(hop + 1)
+            };
+            std::os::unix::fs::symlink(target, src.join(name(hop))).unwrap();
+        }
+        src.join(name(0))
+    };
+    let pairs =
+        [1, 33, 40, 41, 45].map(|len| (len, chain(len, "present.rs"), chain(len, "absent.rs")));
+    let cycle = src.join("alias_cycle");
+    std::os::unix::fs::symlink("secret/back", &cycle).unwrap();
+    std::os::unix::fs::symlink("../alias_cycle", secret.join("back")).unwrap();
     let ctx = f.context();
     deny(&ctx, &secret);
     settled(|| callers(&ctx, &public));
 
-    let traced = [&present, &absent].map(|link| trace_to_file(&ctx, &public, link));
-    let read = [&present, &absent].map(|link| {
-        super::read::handle_read(
-            &super::callgraph_side_copies_tests::request("read", json!({"file": link})),
-            &ctx,
-        )
-    });
-    for (op, [present, absent]) in [("trace_to_symbol", &traced), ("read", &read)] {
-        assert!(
-            !present.success && !absent.success,
-            "{op}: {present:?} / {absent:?}"
-        );
-        assert_eq!(present.data["code"], "denied_floor", "{op}: {present:?}");
-        assert_eq!(
-            present.data["code"], absent.data["code"],
-            "{op}: {present:?} / {absent:?}"
-        );
+    let responses = |link: &Path| {
+        [
+            trace_to_file(&ctx, &public, link),
+            super::read::handle_read(
+                &super::callgraph_side_copies_tests::request("read", json!({"file": link})),
+                &ctx,
+            ),
+        ]
+    };
+    for restricted in [false, true] {
+        ctx.update_config(|config| config.restrict_to_project_root = restricted);
+        for (len, present, absent) in &pairs {
+            for (present, absent) in responses(present).into_iter().zip(responses(absent)) {
+                assert!(
+                    !present.success && !absent.success,
+                    "{len} hops: {present:?} / {absent:?}"
+                );
+                assert_eq!(
+                    present.data["code"], absent.data["code"],
+                    "{len} hops: {present:?} / {absent:?}"
+                );
+                let code = present.data["code"].as_str().unwrap();
+                assert!(
+                    match len {
+                        1 => code == "denied_floor",
+                        41.. => code == "path_access_denied",
+                        _ => matches!(code, "denied_floor" | "path_access_denied"),
+                    },
+                    "{len} hops: {present:?}"
+                );
+            }
+        }
+        for response in responses(&cycle) {
+            assert!(!response.success, "{response:?}");
+            assert_eq!(response.data["code"], "path_access_denied", "{response:?}");
+        }
     }
 }

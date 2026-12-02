@@ -1,6 +1,9 @@
 //! Filesystem identity used only for policy comparisons.
 
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use crate::path_identity::normalize_path;
 
 /// Canonicalize a path that may no longer exist (pending callgraph paths
 /// legitimately include deleted files): canonicalize the nearest existing
@@ -92,7 +95,7 @@ pub fn policy_path(path: &Path) -> PathBuf {
     if let Some(state) = bounded {
         if state.error.borrow().is_none() {
             *state.progress.lock().unwrap_or_else(|e| e.into_inner()) = path.to_path_buf();
-            match crate::bounded_io::run(path, None, |path| Ok(resolve_policy_path(&path))) {
+            match crate::bounded_io::run(path, None, |path| try_policy_path(&path)) {
                 Ok(path) => return path,
                 Err(error) => *state.error.borrow_mut() = Some(error),
             }
@@ -101,7 +104,7 @@ pub fn policy_path(path: &Path) -> PathBuf {
         // more filesystem work after its first failure.
         return crate::path_identity::normalize_path(path);
     }
-    resolve_policy_path(path)
+    try_policy_path(path).unwrap_or_else(|_| normalize_path(&absolute_policy_path(path)))
 }
 
 struct BoundedPolicyPaths {
@@ -138,71 +141,105 @@ pub fn with_bounded_policy_paths<T>(
     }
 }
 
-/// How many symbolic links [`resolve_through_links`] follows before it stops.
 const MAX_LINK_HOPS: usize = 40;
 
-/// `path` (absolute) as a read would reach it: its existing part resolved,
-/// and a symbolic link whose target is missing followed to that target, hop
-/// by hop, rather than judged at the link's own location. The missing rest
-/// is kept as written. Judging a dangling link by where it points makes a
-/// policy answer the same whether or not the target exists.
-#[must_use]
-pub fn resolve_through_links(path: &Path) -> PathBuf {
-    // Components are resolved on disk, never lexically first: `link/..`
-    // names the parent of the link's target, not the link's own folder.
-    let mut current = path.to_path_buf();
-    for _ in 0..MAX_LINK_HOPS {
-        let mut ancestor = current.clone();
-        let mut tail = Vec::new();
-        let canonical = loop {
-            if let Ok(canonical) = ancestor.canonicalize() {
-                break canonical;
+#[cfg(unix)]
+const LINK_LOOP_ERROR: i32 = libc::ELOOP;
+#[cfg(windows)]
+const LINK_LOOP_ERROR: i32 = windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME as i32;
+
+/// A native link loop and an exhausted policy hop budget get the same refusal.
+#[doc(hidden)]
+pub fn is_link_loop(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(LINK_LOOP_ERROR)
+}
+
+/// Canonicalize an existing path without letting the platform follow more
+/// links than the policy allows for a missing path.
+#[doc(hidden)]
+pub fn canonicalize_with_link_budget(path: &Path) -> io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    if canonical == path
+        || (cfg!(windows)
+            && normalize_path(&canonical) == normalize_path(path)
+            && !path.components().any(|part| part == Component::ParentDir))
+    {
+        return Ok(canonical);
+    }
+    walk_link_path(path)?;
+    Ok(canonical)
+}
+
+/// `path` as a read would reach it, even when a link points at a missing
+/// target. Do not return an identity for a loop or a chain past the hop budget.
+fn resolve_through_links(path: &Path) -> io::Result<PathBuf> {
+    match canonicalize_with_link_budget(path) {
+        Ok(canonical) => Ok(normalize_path(&canonical)),
+        Err(error) if is_link_loop(&error) => Err(error),
+        Err(_) => walk_link_path(path).map(|resolved| normalize_path(&resolved)),
+    }
+}
+
+fn walk_link_path(path: &Path) -> io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    let mut hops = MAX_LINK_HOPS;
+    resolve_link_components(path, &mut resolved, &mut hops)?;
+    Ok(resolved)
+}
+
+fn resolve_link_components(
+    path: &Path,
+    resolved: &mut PathBuf,
+    hops: &mut usize,
+) -> io::Result<()> {
+    // Resolve links before processing `..`: it names the parent of the
+    // target, not the directory holding the link.
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
             }
-            let Some(name) = ancestor.file_name().map(ToOwned::to_owned) else {
-                return crate::path_identity::normalize_path(&current);
-            };
-            tail.push(name);
-            if !ancestor.pop() {
-                return crate::path_identity::normalize_path(&current);
-            }
-        };
-        // The first missing component may be a link to a missing target.
-        let Some(first) = tail.last() else {
-            return crate::path_identity::normalize_path(&canonical);
-        };
-        match std::fs::read_link(canonical.join(first)) {
-            Ok(target) => {
-                let mut next = canonical.join(target);
-                for component in tail.iter().rev().skip(1) {
-                    next.push(component);
+            Component::Normal(name) => {
+                resolved.push(name);
+                if let Ok(target) = std::fs::read_link(&resolved) {
+                    *hops = hops
+                        .checked_sub(1)
+                        .ok_or_else(|| io::Error::from_raw_os_error(LINK_LOOP_ERROR))?;
+                    resolved.pop();
+                    resolve_link_components(&target, resolved, hops)?;
+                } else {
+                    match resolved.canonicalize() {
+                        Ok(canonical) => *resolved = canonical,
+                        Err(error) if is_link_loop(&error) => return Err(error),
+                        Err(_) => {}
+                    }
                 }
-                current = next;
-            }
-            Err(_) => {
-                let mut resolved = canonical;
-                for component in tail.iter().rev() {
-                    resolved.push(component);
-                }
-                return crate::path_identity::normalize_path(&resolved);
             }
         }
     }
-    crate::path_identity::normalize_path(&current)
+    Ok(())
 }
 
-fn resolve_policy_path(path: &Path) -> PathBuf {
+/// Resolve the identity for an access check that must refuse a link loop.
+#[doc(hidden)]
+pub fn try_policy_path(path: &Path) -> io::Result<PathBuf> {
     #[cfg(any(test, feature = "test-support"))]
     path_probe::record(path_probe::Kind::Resolve, path);
     #[cfg(all(any(test, feature = "test-support"), unix))]
     crate::bounded_io::stall_running_helper_if_requested(path);
-    let path = if path.is_absolute() {
+    resolve_through_links(&absolute_policy_path(path))
+}
+
+fn absolute_policy_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
-    };
-    resolve_through_links(&path)
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

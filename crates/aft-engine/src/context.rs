@@ -1892,6 +1892,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 mod checkout_suggestion;
+mod path_access;
 #[doc(hidden)]
 pub mod path_approval;
 use path_approval::ReadAsk;
@@ -9675,19 +9676,7 @@ impl AppContext {
             return Ok(rooted);
         };
 
-        // Resolve the path (follow symlinks, normalize ..). If canonicalization
-        // fails, inspect existing components without following symlinks first.
-        // Then resolve the nearest existing ancestor; the policy check judges a
-        // link whose target is missing at that target (`resolve_through_links`).
-        let resolve = |req_id: &str, path: &Path, resolved_root: &Path, raw_root: &Path| {
-            match std::fs::canonicalize(path) {
-                Ok(resolved) => Ok(resolved),
-                Err(_) => {
-                    reject_escaping_symlink(req_id, path, path, resolved_root, raw_root)?;
-                    Ok(resolve_with_existing_ancestors(path))
-                }
-            }
-        };
+        let resolve = path_access::resolve_restricted;
         let resolved = if crate::bounded_io::current().is_some() {
             // Even authorization's symlink/ancestor probes can block on a
             // remote volume. Keep the work owned and fail closed on timeout;
@@ -10157,31 +10146,7 @@ impl AppContext {
         if operation == AccessOperation::Read {
             policy_load_probe::read_path(req_id);
         }
-        let identify = move |resolved: PathBuf| {
-            if preserve_final {
-                // Resolve the parent before removing dot components: link/.. can
-                // name the target's parent, not the link's containing directory.
-                match (resolved.parent(), resolved.file_name()) {
-                    (Some(parent), Some(name)) => policy_path(parent).join(name),
-                    _ => policy_path(&resolved),
-                }
-            } else {
-                policy_path(&resolved)
-            }
-        };
-        let identity = if crate::bounded_io::current().is_some() {
-            crate::bounded_io::run(resolved, None, move |path| Ok(identify(path))).map_err(
-                |error| {
-                    crate::protocol::Response::error(
-                        req_id,
-                        crate::bounded_io::timeout_code(&error),
-                        error.to_string(),
-                    )
-                },
-            )?
-        } else {
-            identify(resolved.to_path_buf())
-        };
+        let identity = path_access::checked_identity(req_id, original, resolved, preserve_final)?;
         let owned_tool_output = artifact_session.is_some_and(|session| {
             self.output_files.owner_for_policy(&identity).as_deref() == Some(session)
         });
