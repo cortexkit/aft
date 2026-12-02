@@ -730,6 +730,7 @@ export class BinaryBridge implements AftProjectTransport {
   /** Notification clients keyed by session_id for async configure warning pushes. */
   private configureWarningClients = new Map<string, unknown>();
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  private crashCooldown: { until: number; error: BridgeTransportUnavailableError } | null = null;
   private restartResetTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * Hang evidence: requests written to the current child that it has not
@@ -1753,6 +1754,9 @@ export class BinaryBridge implements AftProjectTransport {
 
   private ensureSpawned(triggeringSessionId?: string): void {
     if (this.isAlive() && this.process?.stdin?.writable) return;
+    if (this.crashCooldown && this.waitClock.now() < this.crashCooldown.until) {
+      throw this.crashCooldown.error;
+    }
     if (this.process !== null) {
       this.invalidateTransportProcess(
         new BridgeTransportUnavailableError(`${this.errorPrefix} Child stdin is not writable`),
@@ -1763,6 +1767,7 @@ export class BinaryBridge implements AftProjectTransport {
 
   private spawnProcess(triggeringSessionId?: string): void {
     this.clearRestartTimer();
+    this.crashCooldown = null;
     this._retiringDueToBinaryChange = false;
     if (triggeringSessionId) {
       this.sessionLogVia(
@@ -2538,12 +2543,11 @@ export class BinaryBridge implements AftProjectTransport {
       );
     }
 
-    this.rejectAllPending(
-      new BridgeTransportUnknownOutcomeError(
-        `${this.errorPrefix} Binary crashed (restarts: ${this._restartCount})${cause ? `: ${cause.message}` : ""} (see ${this.getLogFilePathVia()})`,
-        { cause },
-      ),
+    const crashError = new BridgeTransportUnknownOutcomeError(
+      `${this.errorPrefix} Binary crashed (restarts: ${this._restartCount})${cause ? `: ${cause.message}` : ""} (see ${this.getLogFilePathVia()})`,
+      { cause },
     );
+    this.rejectAllPending(crashError);
 
     if (this._retiringDueToBinaryChange) {
       this.logVia("Binary exited while retiring after an on-disk update; skipping auto-restart");
@@ -2551,8 +2555,14 @@ export class BinaryBridge implements AftProjectTransport {
     }
 
     // Auto-restart with exponential backoff
+    const delay = 100 * 2 ** this._restartCount; // 100ms, 200ms, 400ms
+    // Demand may try again once this delay elapses, even when automatic
+    // restarts are disabled or have exhausted their attempts.
+    this.crashCooldown = {
+      until: this.waitClock.now() + delay,
+      error: new BridgeTransportUnavailableError(crashError.message, { cause }),
+    };
     if (this._restartCount < this.maxRestarts) {
-      const delay = 100 * 2 ** this._restartCount; // 100ms, 200ms, 400ms
       this._restartCount++;
       this.logVia(`Auto-restart #${this._restartCount} in ${delay}ms`);
 

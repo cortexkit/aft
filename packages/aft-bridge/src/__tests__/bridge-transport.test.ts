@@ -79,6 +79,34 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
     },
   );
 
+  test("new demand waits out crash cooldown even with auto-restarts disabled", async () => {
+    const script = writeExecutable(
+      "crash-on-demand.js",
+      `#!/usr/bin/env node
+process.stdin.once("data", () => process.exit(1));
+`,
+    );
+    const clock = new ManualClock();
+    const bridge = new BinaryBridge(script, workDir, { maxRestarts: 0, clock });
+    const generation = () => (bridge as unknown as { processGeneration: number }).processGeneration;
+    try {
+      await expect(bridge.send("version")).rejects.toBeInstanceOf(
+        BridgeTransportUnknownOutcomeError,
+      );
+      const firstGeneration = generation();
+      clock.advance(99);
+      await expect(bridge.send("version")).rejects.toBeInstanceOf(BridgeTransportUnavailableError);
+      expect(generation()).toBe(firstGeneration);
+      clock.advance(1);
+      await expect(bridge.send("version")).rejects.toBeInstanceOf(
+        BridgeTransportUnknownOutcomeError,
+      );
+      expect(generation()).toBe(firstGeneration + 1);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
   test("tool_call timeout gives exact guidance for mutations and reads", async () => {
     const script = writeExecutable(
       "tool-timeout.js",
