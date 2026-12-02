@@ -23,6 +23,8 @@ pub const FIRST_VERSION_FOR_TEST: i32 = FIRST_VERSION;
 pub struct DocumentEntry {
     /// Monotonically increasing LSP version.
     pub version: i32,
+    first_version: i32,
+    pub(crate) has_versioned_diagnostics: bool,
     /// Filesystem modification time at the moment we last synced this file
     /// to the LSP server (didOpen or didChange). `None` if the file did not
     /// exist on disk when we last synced (e.g. in-memory-only test fixtures
@@ -115,6 +117,8 @@ impl DocumentStore {
         let version = self.next_open_version();
         let entry = DocumentEntry {
             version,
+            first_version: version,
+            has_versioned_diagnostics: false,
             mtime: snapshot.mtime,
             size: snapshot.size,
             content_hash: snapshot.content_hash(&path),
@@ -183,10 +187,21 @@ impl DocumentStore {
     /// Record an explicit version after startup coalesced several unsent edits.
     pub(crate) fn sync_at_version(&mut self, path: PathBuf, version: i32, snapshot: &DiskSnapshot) {
         self.open_with(path.clone(), snapshot);
-        self.entries
-            .get_mut(&path)
-            .expect("document just inserted")
-            .version = version;
+        let entry = self.entries.get_mut(&path).expect("document just inserted");
+        entry.first_version = version;
+        entry.version = version;
+    }
+
+    pub(crate) fn note_versioned_diagnostics(
+        &mut self,
+        path: &Path,
+        version: i32,
+    ) -> Option<(i32, bool)> {
+        let entry = self.entries.get_mut(path)?;
+        if (entry.first_version..=entry.version).contains(&version) {
+            entry.has_versioned_diagnostics = true;
+        }
+        Some((entry.version, entry.has_versioned_diagnostics))
     }
 
     /// Get the full document entry, or None if not open.

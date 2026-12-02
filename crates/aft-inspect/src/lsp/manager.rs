@@ -107,6 +107,7 @@ mod event_drain;
 pub mod idle_fixture;
 mod memory;
 mod provider_pulls;
+mod push_authority;
 mod rust_compiler_retry;
 mod shutdown;
 mod watched_overflow;
@@ -478,7 +479,7 @@ pub fn post_edit_entry_is_fresh(
     target_version: i32,
     pre: PreEditSnapshot,
 ) -> bool {
-    if entry.stale || entry.epoch <= pre.epoch {
+    if entry.stale || entry.epoch <= pre.epoch || !entry.push_settled_by(Instant::now()) {
         return false;
     }
 
@@ -906,6 +907,7 @@ pub(crate) struct PostEditDiagnosticsWait {
     wake_rx: Receiver<()>,
     waiter_id: u64,
     deadline: std::time::Instant,
+    next_push_settle: Option<Instant>,
     fresh: HashMap<ServerKey, Vec<StoredDiagnostic>>,
     exited: Vec<ServerKey>,
 }
@@ -918,6 +920,7 @@ impl PostEditDiagnosticsWait {
     pub(crate) fn next_event(&self) -> Option<ReceivedLspEvent> {
         let remaining = self
             .deadline
+            .min(self.next_push_settle.unwrap_or(self.deadline))
             .saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             return None;
@@ -1025,6 +1028,7 @@ pub struct LspManager {
     >,
     /// Earliest publish-settle deadline that still needs an event drain.
     rust_publish_settle_at: Option<Instant>,
+    versionless_push_settle_at: Option<Instant>,
     /// Binary names for active server instances. Kept separate from
     /// `LspClient` so crash handling can report the installable binary name
     /// after a post-initialize process exit.
@@ -1388,6 +1392,7 @@ impl LspManager {
             background_pull_idle_waiters: Vec::new(),
             inspect_rust_checks: HashMap::new(),
             rust_publish_settle_at: None,
+            versionless_push_settle_at: None,
             server_binaries: HashMap::new(),
             documents: HashMap::new(),
             diagnostics: DiagnosticsStore::new(),
@@ -4244,14 +4249,15 @@ impl LspManager {
     ///
     /// File-mode `lsp_diagnostics` uses this for push-only fallback after it
     /// has synced/opened the document. Versioned publishes are accepted when
-    /// they match the current document version. Unversioned pushes need the
-    /// reader-order and content-hash proof established at ingestion; store
-    /// epochs and wall-clock ordering alone are insufficient.
+    /// they match the current document version. A versionless push needs a
+    /// candidate tied to the synchronized content and a quiet window that
+    /// ended by the caller's deadline.
     pub fn diagnostic_entry_is_fresh_for_document(
         &self,
         file_path: &Path,
         server_key: &ServerKey,
         pre: PreEditSnapshot,
+        deadline: Instant,
     ) -> bool {
         let lookup_path = normalize_lookup_path(file_path);
         let Some(entry) = self
@@ -4263,7 +4269,9 @@ impl LspManager {
             return false;
         };
 
-        if !self.report_matches_current_content(server_key, &lookup_path, entry) {
+        if !entry.push_settled_by(deadline)
+            || !self.report_matches_current_content(server_key, &lookup_path, entry)
+        {
             return false;
         }
 
@@ -4308,6 +4316,7 @@ impl LspManager {
             wake_rx,
             waiter_id,
             deadline: std::time::Instant::now() + timeout,
+            next_push_settle: None,
             fresh: HashMap::new(),
             exited: Vec::new(),
         }
@@ -4323,6 +4332,10 @@ impl LspManager {
         if let Some(event) = event {
             let _ = self.handle_event(&event);
         }
+        if wait.next_push_settle.is_some_and(|at| at <= Instant::now()) {
+            self.drain_events_for_file(&wait.lookup_path);
+        }
+        wait.next_push_settle = None;
 
         for (key, target_version) in &wait.expected_versions {
             if wait.exited.contains(key) {
@@ -4351,6 +4364,19 @@ impl LspManager {
                 .find_map(|(stored_key, entry)| (stored_key == key).then_some(entry))
             {
                 let pre = wait.pre_snapshot.get(key).copied().unwrap_or_default();
+                if !entry.push_settled_by(wait.deadline) {
+                    continue;
+                }
+                if let Some(at) = entry
+                    .push_settles_at
+                    .filter(|at| !entry.stale && *at > Instant::now())
+                {
+                    wait.next_push_settle = Some(
+                        wait.next_push_settle
+                            .map_or(at, |earliest| earliest.min(at)),
+                    );
+                    continue;
+                }
                 if !self.report_matches_current_content(key, &wait.lookup_path, entry)
                     || !reused_content_matches(&wait.reused_content, key, entry)
                 {
@@ -4394,6 +4420,7 @@ impl LspManager {
                 .into_iter()
                 .any(|(stored, entry)| {
                     stored == key
+                        && entry.push_settled_by(wait.deadline)
                         && self.report_matches_current_content(key, &wait.lookup_path, entry)
                         && reused_content_matches(&wait.reused_content, key, entry)
                         && entry.diagnostics == *diagnostics
@@ -5045,6 +5072,7 @@ impl LspManager {
         self.ready_startup_events.clear();
         self.pending_diagnostic_observations.clear();
         self.rust_publish_settle_at = None;
+        self.versionless_push_settle_at = None;
         let clients: Vec<_> = self.clients.drain().collect();
         self.clients_generation = self.clients_generation.wrapping_add(1);
         self.forget_server_state(None);
@@ -5379,6 +5407,7 @@ impl LspManager {
         entry: &DiagnosticEntry,
     ) -> bool {
         !entry.stale
+            && entry.push_settled_by(Instant::now())
             && (!entry.from_receive_order || !self.server_supports_pull_for_file(key, file))
             && entry.content_hash.is_some()
             && entry.content_hash == self.diagnostics.verified_content_hash(file)
@@ -5430,53 +5459,6 @@ impl LspManager {
         if let Some(pushed) = pushed {
             self.latest_push_for_pull_servers
                 .insert((key.clone(), file.to_path_buf()), pushed);
-        }
-    }
-
-    fn confirmed_document_hash(
-        &self,
-        key: &ServerKey,
-        file: &Path,
-        version: Option<i32>,
-    ) -> Option<[u8; 32]> {
-        self.documents
-            .get(key)
-            .and_then(|store| store.entry(file))
-            .filter(|document| Some(document.version) == version)
-            .and_then(|document| document.content_hash)
-    }
-
-    fn version_for_unversioned_push(
-        &self,
-        key: &ServerKey,
-        file: &Path,
-        receive_order: Option<u64>,
-    ) -> Option<i32> {
-        let client = self.clients.get(key)?;
-        // Pull-capable files retain the stronger diagnostic-request barrier.
-        // This is capability-based, including dynamic registrations and pull
-        // disabled by configuration, rather than a language-server allowlist.
-        if client
-            .diagnostic_capabilities_for_file(file)?
-            .pull_diagnostics
-        {
-            return None;
-        }
-        let document = self.documents.get(key)?.entry(file)?;
-        if receive_order? <= document.sync_order?
-            || document.content_hash.is_none()
-            || document.content_hash != file_content_hash(file)
-        {
-            return None;
-        }
-        Some(document.version)
-    }
-
-    fn certify_report_content(&mut self, key: &ServerKey, file: &Path, version: Option<i32>) {
-        let hash = self.confirmed_document_hash(key, file, version);
-        self.diagnostics.certify_content(key, file, hash);
-        if hash.is_none() {
-            self.diagnostics.mark_stale_for_server_file(key, file);
         }
     }
 
@@ -6163,13 +6145,18 @@ impl LspManager {
         let mut stored = stored;
         if let Some(version) = version {
             self.versioned_publish_servers.insert(key.clone());
-            if self
+            if let Some((open, versioned_lifetime)) = self
                 .documents
-                .get(&key)
-                .and_then(|store| store.version(&file))
-                .is_some_and(|open| version < open)
+                .get_mut(&key)
+                .and_then(|store| store.note_versioned_diagnostics(&file, version))
             {
-                return None;
+                if version < open {
+                    return (versioned_lifetime
+                        && self
+                            .diagnostics
+                            .mark_versionless_push_provisional(&key, &file))
+                    .then_some(file);
+                }
             }
         }
         if self.is_late_close_reply(&key, &file, version.is_some(), stored.is_empty()) {
@@ -6236,11 +6223,13 @@ impl LspManager {
         // so observation sources can accept only reports that prove which
         // in-memory document state they describe. The earlier
         // `publish_with_kind` path silently dropped both facts.
-        let provisional = self.clients.get(&key).is_some_and(|client| {
-            client.diagnostics_are_provisional()
-                || client.has_analysis_progress()
-                || (client.uses_analysis_progress() && client.uses_document_pull(Some(&file)))
-        });
+        let provisional = (from_receive_order
+            && self.document_has_versioned_diagnostics(&key, &file))
+            || self.clients.get(&key).is_some_and(|client| {
+                client.diagnostics_are_provisional()
+                    || client.has_analysis_progress()
+                    || (client.uses_analysis_progress() && client.uses_document_pull(Some(&file)))
+            });
         self.diagnostics.publish_full_with_provisional(
             key.clone(),
             file.clone(),
@@ -6251,7 +6240,7 @@ impl LspManager {
         );
         self.certify_report_content(&key, &file, proven_version);
         if from_receive_order && proven_version.is_some() {
-            self.diagnostics.mark_receive_order(&key, &file);
+            self.begin_versionless_push_settle(&key, &file);
         }
         let epoch = self.diagnostics.current_epoch();
         let published_at = self.diagnostics.publication_time(&key, &file);
@@ -11923,7 +11912,8 @@ mod current_content_diagnostics_tests {
         assert!(manager.diagnostic_entry_is_fresh_for_document(
             &file,
             &key,
-            PreEditSnapshot::default()
+            PreEditSnapshot::default(),
+            Instant::now(),
         ));
         let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
         std::fs::write(&file, "fixed!\n").unwrap();
@@ -11938,7 +11928,8 @@ mod current_content_diagnostics_tests {
         assert!(!manager.diagnostic_entry_is_fresh_for_document(
             &file,
             &key,
-            PreEditSnapshot::default()
+            PreEditSnapshot::default(),
+            Instant::now(),
         ));
     }
 

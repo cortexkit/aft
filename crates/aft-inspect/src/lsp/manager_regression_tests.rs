@@ -1158,7 +1158,7 @@ fn versionless_push_waits_for_the_newest_publication_in_the_settle_window() {
         "{settled:?}"
     );
     assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(600), "{elapsed:?}");
 }
 
 #[test]
@@ -1177,6 +1177,19 @@ fn versionless_push_stays_provisional_after_a_versioned_report_for_this_document
     assert!(
         report.provisional && report.content_hash.is_none(),
         "{report:?}"
+    );
+
+    let store = manager.documents.get_mut(&key).unwrap();
+    store.close(&file).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let snapshot =
+        DiskSnapshot::for_content(&file, &text, Instant::now()).with_sync_order(Some(20));
+    assert_eq!(store.open_with(file.clone(), &snapshot), 3);
+    ordered_versionless_publish(&manager, &key, &file, 21, json!([]));
+    manager.drain_events();
+    assert!(
+        manager.push_settles_at(&key, &file).is_some(),
+        "a reopened document can establish support independently"
     );
 }
 

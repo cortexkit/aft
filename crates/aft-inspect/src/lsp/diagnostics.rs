@@ -105,7 +105,8 @@ pub struct DiagnosticEntry {
     /// `publishDiagnostics` payloads provide it directly; a synchronous pull
     /// response is tagged with the client's current document version.
     /// Push-only servers without versions can instead be bound to the sent
-    /// version by reader ordering plus the synchronized content hash. Post-edit
+    /// version by reader ordering, the synchronized content hash, and a quiet
+    /// period with no newer publication. Post-edit
     /// waiters use this proof instead of store-epoch ordering, which has a race
     /// when an old-version publish
     /// arrives after the pre-edit drain. `None` means no version proof exists.
@@ -126,9 +127,11 @@ pub struct DiagnosticEntry {
     /// order alone cannot certify an unversioned or delayed publication.
     pub content_hash: Option<[u8; 32]>,
     /// A push-only server omitted its version; reader ordering after a
-    /// successful text sync supplied the version proof instead. This proof is
-    /// no longer sufficient if that server later registers document pulls.
+    /// successful text sync supplied a candidate version. This is no longer
+    /// sufficient if that server later registers document pulls.
     pub from_receive_order: bool,
+    pub(super) push_settles_at: Option<Instant>,
+    notify_on_push_settle: bool,
     /// A certified report preceded this row; repeated unverified reports must
     /// not erase the status bar's knowledge that this file needs a new proof.
     replaced_certified: bool,
@@ -151,11 +154,20 @@ impl DiagnosticEntry {
         // new report replaces the old one but cannot prove a lower count.
         if self.needs_recertification() {
             CountReadiness::UncertifiedReplacement
-        } else if self.provisional {
+        } else if self.is_provisional() {
             CountReadiness::Provisional
         } else {
             CountReadiness::Current
         }
+    }
+
+    pub(super) fn push_settled_by(&self, deadline: Instant) -> bool {
+        self.push_settles_at
+            .is_none_or(|settles_at| settles_at <= deadline)
+    }
+
+    fn is_provisional(&self) -> bool {
+        self.provisional || self.push_settles_at.is_some_and(|at| at > Instant::now())
     }
 }
 
@@ -266,10 +278,63 @@ impl DiagnosticsStore {
         self.verified_content.lock().memory_bytes
     }
 
-    pub(crate) fn mark_receive_order(&mut self, server: &ServerKey, file: &Path) {
+    pub(crate) fn mark_receive_order(
+        &mut self,
+        server: &ServerKey,
+        file: &Path,
+        settles_at: Instant,
+    ) {
         if let Some(entry) = self.entries.get_mut(&(server.clone(), file.to_path_buf())) {
             entry.from_receive_order = true;
+            entry.push_settles_at = Some(settles_at);
+            entry.notify_on_push_settle = true;
         }
+    }
+
+    pub(super) fn mark_versionless_push_provisional(
+        &mut self,
+        server: &ServerKey,
+        file: &Path,
+    ) -> bool {
+        let Some(entry) = self
+            .entries
+            .get_mut(&(server.clone(), file.to_path_buf()))
+            .filter(|entry| entry.from_receive_order && !entry.stale)
+        else {
+            return false;
+        };
+        entry.provisional = true;
+        entry.stale = true;
+        entry.content_hash = None;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    pub(super) fn settled_push_reports(
+        &mut self,
+        now: Instant,
+    ) -> (Vec<(ServerKey, PathBuf)>, Option<Instant>) {
+        let mut settled = Vec::new();
+        let mut next = None;
+        for (pair, entry) in &mut self.entries {
+            if !entry.notify_on_push_settle {
+                continue;
+            }
+            let Some(at) = entry.push_settles_at.filter(|_| !entry.stale) else {
+                entry.notify_on_push_settle = false;
+                continue;
+            };
+            if at <= now {
+                settled.push(pair.clone());
+                entry.notify_on_push_settle = false;
+            } else {
+                next = Some(next.map_or(at, |next: Instant| next.min(at)));
+            }
+        }
+        if !settled.is_empty() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        (settled, next)
     }
     pub(crate) fn certify_content(
         &mut self,
@@ -567,6 +632,8 @@ impl DiagnosticsStore {
             from_document_pull,
             content_hash: None,
             from_receive_order: false,
+            push_settles_at: None,
+            notify_on_push_settle: false,
             replaced_certified: false,
         };
 
@@ -673,7 +740,7 @@ impl DiagnosticsStore {
                         entry
                             .diagnostics
                             .iter()
-                            .map(|diagnostic| (diagnostic, entry.provisional)),
+                            .map(|diagnostic| (diagnostic, entry.is_provisional())),
                     );
                 }
             }
@@ -729,7 +796,7 @@ impl DiagnosticsStore {
         servers.iter().any(|server| {
             self.entries
                 .get(&(server.clone(), file.clone()))
-                .is_some_and(|entry| !entry.stale && !entry.provisional)
+                .is_some_and(|entry| !entry.stale && !entry.is_provisional())
         })
     }
 
@@ -739,7 +806,7 @@ impl DiagnosticsStore {
     pub fn has_authoritative_report_for_server(&self, server: &ServerKey) -> bool {
         self.entries
             .iter()
-            .any(|((key, _), entry)| key == server && !entry.stale && !entry.provisional)
+            .any(|((key, _), entry)| key == server && !entry.stale && !entry.is_provisional())
     }
 
     /// True if this exact server instance has an entry (fresh or stale) for
@@ -824,7 +891,7 @@ impl DiagnosticsStore {
                 entry
                     .diagnostics
                     .iter()
-                    .map(|diagnostic| (diagnostic, entry.provisional))
+                    .map(|diagnostic| (diagnostic, entry.is_provisional()))
             })
             .collect()
     }
@@ -857,7 +924,7 @@ impl DiagnosticsStore {
                 entry
                     .diagnostics
                     .iter()
-                    .map(|diagnostic| (diagnostic, entry.provisional))
+                    .map(|diagnostic| (diagnostic, entry.is_provisional()))
             })
             .collect()
     }
@@ -877,8 +944,9 @@ impl DiagnosticsStore {
         let mut warnings = 0usize;
         let mut readiness = CountReadiness::Current;
         for entry in self.entries.values() {
-            readiness = readiness.max(entry.count_readiness());
-            if entry.stale || entry.provisional {
+            let entry_readiness = entry.count_readiness();
+            readiness = readiness.max(entry_readiness);
+            if entry.stale || entry_readiness != CountReadiness::Current {
                 continue;
             }
             for diagnostic in &entry.diagnostics {
@@ -938,7 +1006,7 @@ impl DiagnosticsStore {
                 continue;
             }
             readiness = readiness.max(entry_readiness);
-            if entry.stale || entry.provisional {
+            if entry.stale || entry_readiness != CountReadiness::Current {
                 continue;
             }
             for diagnostic in &entry.diagnostics {

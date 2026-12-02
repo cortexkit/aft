@@ -43,6 +43,9 @@ impl LspManager {
             || self
                 .rust_publish_settle_at
                 .is_some_and(|deadline| deadline <= self.retry_clock.now())
+            || self
+                .versionless_push_settle_at
+                .is_some_and(|deadline| deadline <= Instant::now())
             || self.event_tx.pending(|key, id| self.ingress_ready(key, id))
             || self
                 .clients
@@ -277,6 +280,21 @@ impl LspManager {
         if !overflowed.is_empty() {
             diagnostics_changed = true;
             accepted_snapshots.retain(|snapshot| !overflowed.contains(&snapshot.server_key));
+        }
+        let now = Instant::now();
+        if !has_more
+            && self
+                .versionless_push_settle_at
+                .is_some_and(|deadline| deadline <= now)
+        {
+            let (settled, next) = self.diagnostics.settled_push_reports(now);
+            self.versionless_push_settle_at = next;
+            diagnostics_changed |= !settled.is_empty();
+            for (key, file) in settled {
+                if let Some(snapshot) = self.accepted_snapshot_for_file(&key, &file) {
+                    accepted_snapshots.push(snapshot);
+                }
+            }
         }
         DrainedLspEvents {
             events,

@@ -539,6 +539,7 @@ pub(crate) fn sweep_scoped_files(
         let (checking, unreported, analysis_pending, newly_registered) = {
             let mut lsp = manager.lock();
             lsp.drain_events();
+            let through = Instant::now().min(deadline);
             let mut newly_registered = Vec::new();
             waiting.retain(|(file, key, before)| {
                 if late_registrations.contains(&(file.clone(), key.clone()))
@@ -550,6 +551,9 @@ pub(crate) fn sweep_scoped_files(
                 }
                 lsp.has_client(key)
                     && (!lsp.analysis_progress_certifies_file(key, file)
+                        || lsp
+                            .push_settles_at(key, file)
+                            .is_some_and(|at| at > through)
                         || !lsp
                             .diagnostic_epoch(key, file)
                             .is_some_and(|epoch| before.is_none_or(|before| epoch > before)))
@@ -611,9 +615,19 @@ pub(crate) fn sweep_scoped_files(
         let now = Instant::now();
         if now >= deadline || cancellation_requested() {
             for (file, key, _) in waiting {
-                let reason = if manager.lock().diagnostic_epoch(&key, &file).is_none() {
+                let lsp = manager.lock();
+                if lsp
+                    .push_settles_at(&key, &file)
+                    .is_some_and(|at| at > deadline)
+                {
+                    // This request cannot use a report that settles after its budget.
+                    sweep
+                        .requested_reports
+                        .insert((file.clone(), key.clone()), Err(NO_PUBLISH_REASON.into()));
+                }
+                let reason = if lsp.diagnostic_epoch(&key, &file).is_none() {
                     NO_PUBLISH_REASON
-                } else if !manager.lock().analysis_progress_certifies_file(&key, &file) {
+                } else if !lsp.analysis_progress_certifies_file(&key, &file) {
                     "analysis_progress_pending: the server has not completed analysis after didOpen; retry aft_inspect"
                 } else {
                     NO_PUBLISH_REASON
