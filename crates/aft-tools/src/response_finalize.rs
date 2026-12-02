@@ -1333,8 +1333,8 @@ pub fn attach_callgraph_pending_gaps(
 }
 
 /// [`attach_callgraph_pending_gaps`] for a request's answer: a pending file
-/// the request may not read is neither named nor counted in a small group.
-/// A large group is reported by its kind alone.
+/// the request may not read is neither named nor counted. A group with more
+/// readable files than can be named is reported by its kind alone.
 pub fn attach_request_callgraph_pending_gaps(
     response: &mut Response,
     pending: Option<&crate::context::CallgraphUnappliedChanges>,
@@ -1359,10 +1359,20 @@ fn attach_admitted_callgraph_pending_gaps(
         return;
     }
     let mut pending = pending.clone();
+    // Filter before choosing names or the kind alone, so that choice depends
+    // only on files the request may read. Stop once the group is too large
+    // to name: the rest is not needed.
     for paths in [&mut pending.view_paths, &mut pending.store_paths] {
-        if paths.len() <= NAMED_PENDING_FILE_LIMIT {
-            paths.retain(|path| admits(path));
+        let mut kept = std::collections::BTreeSet::new();
+        for path in std::mem::take(paths) {
+            if admits(&path) {
+                kept.insert(path);
+                if kept.len() > NAMED_PENDING_FILE_LIMIT {
+                    break;
+                }
+            }
         }
+        *paths = kept;
     }
     if pending.is_empty() {
         return;
@@ -1557,21 +1567,60 @@ mod callgraph_pending_tests {
         assert!(rendered(&response).contains("pending for this checkout:"));
     }
 
-    #[test]
-    fn a_request_reports_a_large_pending_group_without_its_size() {
-        // Some of these may be files the request may not read; the group's
-        // size, watched across answers, would show how many of those changed
-        // and when.
-        let paths = (0..=NAMED_PENDING_FILE_LIMIT)
+    fn files(count: usize) -> Vec<String> {
+        (0..count)
             .map(|index| format!("src/file{index}.rs"))
+            .collect()
+    }
+
+    /// The gaps a request gets for `readable` pending files plus `denied`
+    /// ones it may not read.
+    fn request_gaps(readable: &[String], denied: usize) -> Response {
+        let denied = (0..denied)
+            .map(|index| format!("src/denied{index}.rs"))
             .collect::<Vec<_>>();
-        let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+        let paths = readable
+            .iter()
+            .chain(&denied)
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         let mut response = Response::success("cg", serde_json::json!({}));
         attach_admitted_callgraph_pending_gaps(
             &mut response,
             Some(&pending(&[], &paths, false)),
-            &|path| path != "src/file0.rs",
+            &|path| !path.starts_with("src/denied"),
         );
+        response
+    }
+
+    #[test]
+    fn a_request_names_twenty_readable_pending_files_whatever_denied_files_are_pending() {
+        // Whether the group is named or reported by kind must not depend on
+        // how many denied files are pending.
+        let readable = files(NAMED_PENDING_FILE_LIMIT);
+        let alone = request_gaps(&readable, 0);
+        assert_eq!(
+            alone.data["gaps"].as_array().map(Vec::len),
+            Some(NAMED_PENDING_FILE_LIMIT)
+        );
+        for denied in [1, NAMED_PENDING_FILE_LIMIT + 5] {
+            assert_eq!(
+                request_gaps(&readable, denied).data,
+                alone.data,
+                "{denied} denied"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_with_only_denied_pending_files_adds_no_gap() {
+        let response = request_gaps(&[], NAMED_PENDING_FILE_LIMIT + 1);
+        assert_eq!(response.data, serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_request_reports_a_large_readable_pending_group_by_its_kind() {
+        let response = request_gaps(&files(NAMED_PENDING_FILE_LIMIT + 1), 1);
         assert_eq!(response.data["complete"], false);
         assert_eq!(
             response.data["gaps"],
