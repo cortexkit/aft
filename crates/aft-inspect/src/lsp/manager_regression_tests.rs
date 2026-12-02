@@ -1625,7 +1625,7 @@ fn recreated_rust_file_keeps_compiler_errors_and_rejects_an_older_receipt() {
     manager.drain_events();
     let cache = manager.clients[&key].completed_rust_check.as_ref().unwrap();
     assert!(
-        matches!(cache.reports.get(&file), Some(rows) if rows.len() == 1),
+        matches!(cache.report_rows_for_test(&file), Some(rows) if rows.len() == 1),
         "the newest compiler error must survive the document fence and an older clean receipt"
     );
     assert!(!manager.has_authoritative_report_for_file(&file));

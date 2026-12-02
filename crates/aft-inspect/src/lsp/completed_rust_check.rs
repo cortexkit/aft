@@ -1260,6 +1260,12 @@ fn mark_validated(path: &Path) {
     }
 }
 
+#[derive(Default)]
+struct CompilerReport {
+    rows: Vec<StoredDiagnostic>,
+    receive_order: Option<u64>,
+}
+
 pub(crate) struct CompletedRustCheck {
     root: PathBuf,
     checkout: PathBuf,
@@ -1271,7 +1277,7 @@ pub(crate) struct CompletedRustCheck {
     saved: Option<Arc<SavedCheck>>,
     validation: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<Option<SavedCheck>>>>,
     pending: Option<Fingerprint>,
-    pub(crate) reports: BTreeMap<PathBuf, Vec<StoredDiagnostic>>,
+    reports: BTreeMap<PathBuf, CompilerReport>,
     started: Option<Instant>,
     began: Option<SystemTime>,
     pub(crate) finished: bool,
@@ -1313,6 +1319,28 @@ impl CompletedRustCheck {
 
     pub(crate) fn running(&self) -> bool {
         self.started.is_some()
+    }
+
+    pub(crate) fn record_push(
+        &mut self,
+        file: &Path,
+        rows: &[StoredDiagnostic],
+        order: Option<u64>,
+    ) {
+        let report = self.reports.entry(file.to_path_buf()).or_default();
+        if order
+            .zip(report.receive_order)
+            .is_some_and(|(received, recorded)| received <= recorded)
+        {
+            return;
+        }
+        report.rows = rows.to_vec();
+        report.receive_order = order.or(report.receive_order);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_rows_for_test(&self, file: &Path) -> Option<&[StoredDiagnostic]> {
+        self.reports.get(file).map(|report| report.rows.as_slice())
     }
 
     /// Compile only for an explicit inspect request. Native analyzer diagnostics
@@ -1372,7 +1400,18 @@ impl CompletedRustCheck {
                 output.stderr.trim()
             ));
         }
-        self.reports = reports;
+        self.reports = reports
+            .into_iter()
+            .map(|(file, rows)| {
+                (
+                    file,
+                    CompilerReport {
+                        rows,
+                        receive_order: None,
+                    },
+                )
+            })
+            .collect();
         let Some(before) = before else {
             self.abort();
             if let Some(unresolved) = unresolved {
@@ -1770,7 +1809,11 @@ impl CompletedRustCheck {
             root: self.root.clone(),
             checkout: self.checkout.clone(),
             fingerprint: current,
-            diagnostics: self.reports.clone(),
+            diagnostics: self
+                .reports
+                .iter()
+                .map(|(file, report)| (file.clone(), report.rows.clone()))
+                .collect(),
             completed_seconds: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -3818,9 +3861,9 @@ mod tests {
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(began + Duration::from_secs(1)))
             .unwrap();
-        cache.reports.insert(
-            cache.root.join("member/src/lib.rs"),
-            vec![StoredDiagnostic {
+        cache.record_push(
+            &cache.root.join("member/src/lib.rs"),
+            &[StoredDiagnostic {
                 file: cache.root.join("member/src/lib.rs"),
                 line: 1,
                 column: 1,
@@ -3831,6 +3874,7 @@ mod tests {
                 code: None,
                 source: Some("rustc".into()),
             }],
+            None,
         );
         cache.finished = true;
         let _ = cache.complete();

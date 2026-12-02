@@ -3,23 +3,34 @@ use super::*;
 const VERSIONLESS_PUSH_SETTLE: Duration = Duration::from_millis(300);
 
 impl LspManager {
-    pub(super) fn rejects_push_receipt(
-        &self,
+    pub(super) fn record_and_reject_push(
+        &mut self,
         key: &ServerKey,
         file: &Path,
         version: Option<i32>,
         order: Option<u64>,
+        rows: &[StoredDiagnostic],
     ) -> bool {
-        self.documents.get(key).is_some_and(|store| {
-            (version.is_none() && store.needs_explicit_diagnostic_proof(file))
-                || store.diagnostic_receipt_is_older(file, order)
-        }) || order
-            .zip(
-                self.diagnostics
-                    .report_for_server_file(key, file)
-                    .and_then(|entry| entry.last_receive_order),
-            )
-            .is_some_and(|(received, accepted)| received <= accepted)
+        let older_receipt = self
+            .documents
+            .get(key)
+            .is_some_and(|store| store.diagnostic_receipt_is_older(file, order))
+            || order
+                .zip(
+                    self.diagnostics
+                        .report_for_server_file(key, file)
+                        .and_then(|entry| entry.last_receive_order),
+                )
+                .is_some_and(|(received, accepted)| received <= accepted);
+        if older_receipt {
+            return true;
+        }
+        self.record_compiler_push(key, file, rows, order);
+        version.is_none()
+            && self
+                .documents
+                .get(key)
+                .is_some_and(|store| store.needs_explicit_diagnostic_proof(file))
     }
 
     pub(super) fn note_accepted_push_receipt(
@@ -34,11 +45,12 @@ impl LspManager {
         self.diagnostics.note_push_receipt(key, file, order);
     }
 
-    pub(super) fn record_compiler_push(
+    fn record_compiler_push(
         &mut self,
         key: &ServerKey,
         file: &Path,
         rows: &[StoredDiagnostic],
+        order: Option<u64>,
     ) {
         // The completed-check cache tracks the full result independently of
         // the least-recently-used working set of open documents and the
@@ -48,7 +60,7 @@ impl LspManager {
             .get_mut(key)
             .and_then(|client| client.completed_rust_check.as_mut())
         {
-            cache.reports.insert(file.to_path_buf(), rows.to_vec());
+            cache.record_push(file, rows, order);
         }
     }
 

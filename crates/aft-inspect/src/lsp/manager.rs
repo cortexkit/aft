@@ -6093,7 +6093,7 @@ impl LspManager {
         );
         let stored = from_lsp_diagnostics(file.clone(), publish_params.diagnostics, &server);
         let key = ServerKey { kind: server, root };
-        if self.rejects_push_receipt(&key, &file, version, receive_order) {
+        if self.record_and_reject_push(&key, &file, version, receive_order, &stored) {
             return None;
         }
         if self
@@ -6126,7 +6126,6 @@ impl LspManager {
                 }
             }
         }
-        self.record_compiler_push(&key, &file, &stored);
         if self.is_late_close_reply(&key, &file, version.is_some(), stored.is_empty()) {
             if key.kind == ServerKind::Rust
                 && self.rust_check_state(&key) != RustCheckState::Current
