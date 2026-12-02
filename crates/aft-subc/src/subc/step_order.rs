@@ -19,6 +19,16 @@ mod tests;
 
 const MAX_WAIT: Duration = Duration::from_secs(2);
 const RECENT_IDLE: Duration = Duration::from_secs(60);
+// Overflow falls back to no-step behavior, without refusing a tool call.
+const ACTIVE_STEPS_PER_SESSION: usize = 64;
+const ACTIVE_STEPS: usize = 512;
+const ACTIVE_CALLS_PER_SESSION: usize = 256;
+const ACTIVE_CALLS: usize = 2048;
+const WAITERS_PER_SESSION: usize = 16;
+const WAITERS: usize = 128;
+const WAITER_BYTES_PER_SESSION: usize = 8 * 1024 * 1024;
+const WAITER_BYTES: usize = 32 * 1024 * 1024;
+const RECENT_STEPS_PER_SESSION: usize = 32;
 const RECENT_STEPS: usize = 512;
 const RECENT_POSITIONS: usize = 1024;
 
@@ -126,6 +136,61 @@ impl Step {
 }
 
 impl Registry {
+    fn can_track(&self, key: &StepKey) -> bool {
+        (self.steps.contains_key(key)
+            || (self.steps.len() < ACTIVE_STEPS
+                && self
+                    .steps
+                    .keys()
+                    .filter(|existing| existing.0 == key.0)
+                    .count()
+                    < ACTIVE_STEPS_PER_SESSION))
+            && self.calls.len() < ACTIVE_CALLS
+            && self
+                .calls
+                .values()
+                .filter(|call| call.step.0 == key.0)
+                .count()
+                < ACTIVE_CALLS_PER_SESSION
+    }
+
+    fn can_wait(&self, session: &SessionKey, size: usize) -> bool {
+        if self.waiters.len() >= WAITERS || size > WAITER_BYTES_PER_SESSION {
+            return false;
+        }
+        let (mut count, mut local_bytes, mut total_bytes) = (0, size, size);
+        for (request, waiter) in &self.waiters {
+            let bytes = waiter.frame.frame.body.len();
+            total_bytes += bytes;
+            if &self.calls[request].step.0 == session {
+                count += 1;
+                local_bytes += bytes;
+            }
+        }
+        count < WAITERS_PER_SESSION
+            && local_bytes <= WAITER_BYTES_PER_SESSION
+            && total_bytes <= WAITER_BYTES
+    }
+
+    fn remember(&mut self, key: StepKey, recent: Recent) {
+        let mut own_count = 0;
+        let oldest = self
+            .recent
+            .iter()
+            .filter(|(candidate, _)| {
+                let own = candidate.0 == key.0;
+                own_count += usize::from(own);
+                own
+            })
+            .min_by_key(|(_, entry)| entry.touched)
+            .map(|(key, _)| key.clone());
+        if own_count >= RECENT_STEPS_PER_SESSION || self.recent.len() >= RECENT_STEPS {
+            let Some(oldest) = oldest else { return };
+            self.recent.remove(&oldest);
+        }
+        self.recent.insert(key, recent);
+    }
+
     fn expire(&mut self, now: Instant) {
         self.recent
             .retain(|_, entry| now - entry.touched < RECENT_IDLE);
@@ -144,6 +209,10 @@ impl Registry {
             self.calls
                 .retain(|_, call| self.steps.contains_key(&call.step));
         }
+        shrink_sparse(&mut self.steps);
+        shrink_sparse(&mut self.calls);
+        shrink_sparse(&mut self.waiters);
+        shrink_sparse(&mut self.recent);
     }
 
     fn finish(&mut self, request: Request, now: Instant) -> bool {
@@ -169,17 +238,7 @@ impl Registry {
         if step.active.is_empty() {
             let step = self.steps.remove(&call.step).expect("registered step");
             // A follower already in transit may not have seen the reply yet.
-            if self.recent.len() >= RECENT_STEPS {
-                if let Some(oldest) = self
-                    .recent
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.touched)
-                    .map(|(key, _)| key.clone())
-                {
-                    self.recent.remove(&oldest);
-                }
-            }
-            self.recent.insert(
+            self.remember(
                 call.step,
                 Recent {
                     finished: step.finished,
@@ -194,6 +253,12 @@ impl Registry {
         let waiter = self.waiters.remove(&request)?;
         self.finish(request, Instant::now());
         Some(waiter)
+    }
+}
+
+fn shrink_sparse<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > 64 && map.capacity() / 4 > map.len() {
+        map.shrink_to((map.len() * 2).max(16));
     }
 }
 
@@ -276,6 +341,23 @@ impl StepOrder {
             .into_iter()
             .filter(|index| step.done.binary_search(index).is_err())
             .collect();
+        let ready = now >= until
+            || registry.steps.get(&key).map_or_else(
+                || {
+                    earlier.iter().all(|index| {
+                        registry
+                            .recent
+                            .get(&key)
+                            .is_some_and(|recent| recent.finished.contains(index))
+                    })
+                },
+                |active| active.ready(&earlier, writes),
+            );
+        if !registry.can_track(&key)
+            || (!ready && !registry.can_wait(&key.0, frame.frame.body.len()))
+        {
+            return Admission::Ready(frame);
+        }
         let recent = registry.recent.remove(&key);
         let active = registry.steps.entry(key.clone()).or_insert_with(|| Step {
             finished: recent.map_or_else(BTreeSet::new, |recent| recent.finished),
@@ -283,7 +365,6 @@ impl StepOrder {
             touched: now,
         });
         active.touched = now;
-        let ready = now >= until || active.ready(&earlier, writes);
         let position = active.active.entry(step.index).or_default();
         position.calls += 1;
         position.writers += usize::from(writes);

@@ -658,7 +658,7 @@ async fn busy_session_cannot_evict_another_sessions_tombstone() {
 async fn recent_steps_evict_oldest_entries_even_in_one_busy_session() {
     let order = StepOrder::default();
     let owner = identity("runner");
-    for corr in 0..=RECENT_STEPS as u64 {
+    for corr in 0..=RECENT_STEPS_PER_SESSION as u64 {
         assert!(matches!(
             admit(
                 &order,
@@ -674,13 +674,13 @@ async fn recent_steps_evict_oldest_entries_even_in_one_busy_session() {
         tokio::time::advance(Duration::from_millis(1)).await;
     }
     let registry = order.registry.lock().unwrap();
-    assert_eq!(registry.recent.len(), RECENT_STEPS);
+    assert_eq!(registry.recent.len(), RECENT_STEPS_PER_SESSION);
     assert!(!registry
         .recent
         .contains_key(&StepKey(SessionKey::of(&owner), "msg:0".into())));
     assert!(registry.recent.contains_key(&StepKey(
         SessionKey::of(&owner),
-        format!("msg:{RECENT_STEPS}")
+        format!("msg:{RECENT_STEPS_PER_SESSION}")
     )));
 }
 
