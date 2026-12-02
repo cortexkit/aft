@@ -1,5 +1,6 @@
 const maxAttempts = 3;
-const defaultTimeoutMs = 180_000;
+// A healthy install takes 2-5 s; a hung one never recovers, so retry early.
+const defaultTimeoutMs = 60_000;
 const timeoutMs = Number(process.env.AFT_TEST_BUN_INSTALL_TIMEOUT_MS ?? defaultTimeoutMs);
 if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > defaultTimeoutMs) {
   throw new Error(`AFT_TEST_BUN_INSTALL_TIMEOUT_MS must be an integer from 1 to ${defaultTimeoutMs}`);

@@ -126,7 +126,8 @@ jobs:
     name: PR checks
     if: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # A hung dependency install can spend one 60 s attempt before its retry.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
