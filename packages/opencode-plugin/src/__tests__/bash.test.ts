@@ -2332,7 +2332,7 @@ describe("bash_status tool", () => {
       createMockSdkContext({ sessionID: "ses_watch_primary_text" }),
     );
     expect(result).not.toContain("without match");
-    expect(result).toContain("Let the completion reminder wake you.");
+    expect(result).toContain("Do other work or end your turn; the completion reminder wakes you.");
     expect(result).not.toContain("don't report a result");
   });
 
@@ -3143,7 +3143,7 @@ describe("bash_status tool", () => {
         createMockSdkContext({ sessionID: "ses_primary_watch_default" }),
       );
       expect(result).toContain("Still running after 30000ms of waiting (limit 30000ms)");
-      expect(result).toContain("Let the completion reminder wake you.");
+      expect(result).toContain("Do other work or end your turn; the completion reminder wakes you.");
     } finally {
       clock.restore();
     }

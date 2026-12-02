@@ -2078,7 +2078,7 @@ function formatWaitSummary(
     return `${waitedText}; ${watchRole.completionOnly ? "task already exited." : TERMINAL_SCAN_INCOMPLETE_TEXT}`;
   }
   if (completionOnlyTimeout && watchRole.role === "primary") {
-    return `${waitedText}. Let the completion reminder wake you.`;
+    return `${waitedText}. Do other work or end your turn; the completion reminder wakes you.`;
   }
   if (waited.reason === "timeout" && watchRole.role === "worker") {
     // A watch deadline is not a failure of the command, and a delegated

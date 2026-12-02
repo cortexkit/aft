@@ -179,7 +179,7 @@ describe("Pi bash_watch caller role", () => {
     const result = await watch(tool, { task_id: "bash-primary", timeout_ms: 1 }, true);
     const text = result.content[0].text;
     expect(text).not.toContain("without match");
-    expect(text).toContain("Let the completion reminder wake you.");
+    expect(text).toContain("Do other work or end your turn; the completion reminder wakes you.");
     expect(text).not.toContain("don't report a result");
   });
 
@@ -407,7 +407,7 @@ describe("Pi bash_watch caller role", () => {
       const tool = watchTool(() => ({ success: true, status: "running" }));
       const text = (await watch(tool, { task_id: "bash-primary-default" }, true)).content[0].text;
       expect(text).toContain("Still running after 30000ms of waiting (limit 30000ms)");
-      expect(text).toContain("Let the completion reminder wake you.");
+      expect(text).toContain("Do other work or end your turn; the completion reminder wakes you.");
     } finally {
       clock.restore();
     }

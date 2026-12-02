@@ -1032,7 +1032,9 @@ impl WatchJob {
                     text.push_str(" Call bash_watch again to keep waiting; don't report a result until the command finishes.\n");
                     text.push_str(&worker_output(snapshot));
                 } else {
-                    text.push_str(" Let the completion reminder wake you.");
+                    text.push_str(
+                        " Do other work or end your turn; the completion reminder wakes you.",
+                    );
                 }
             }
             WaitReason::Timeout if snapshot.phase == Some("submitting") => {

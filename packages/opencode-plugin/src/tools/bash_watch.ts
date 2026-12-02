@@ -423,7 +423,7 @@ function formatWatchResultText(
       // of the captured output: neither "still running" nor "no match" is true.
       text += `\n${waitedText}; ${hasPattern ? TERMINAL_SCAN_INCOMPLETE_TEXT : "task already exited."}`;
     } else if (completionOnlyTimeout && role === "primary") {
-      text += `\n${waitedText}. Let the completion reminder wake you.`;
+      text += `\n${waitedText}. Do other work or end your turn; the completion reminder wakes you.`;
     } else if (waited.reason === "timeout" && role === "worker") {
       // A watch deadline is not a failure of the command, and a delegated
       // worker that reads it as one declares a failed result mid-run. Tell it
