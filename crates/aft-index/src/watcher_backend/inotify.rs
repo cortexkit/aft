@@ -35,6 +35,8 @@ pub struct ProjectWatcher {
     wake: Arc<Wake>,
     join: Option<JoinHandle<()>>,
     watched_directory_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    native_sender: mailbox::NativeSender,
 }
 
 impl ProjectWatcher {
@@ -123,7 +125,20 @@ impl ProjectWatcher {
 
         #[cfg(test)]
         let drop_create = tests::DROP_CREATE.take();
+        #[cfg(test)]
+        let allow_native_path = tests::ALLOW_NATIVE_PATH.take();
+        #[cfg(test)]
+        let native_sender = backend_tx.clone();
+        #[cfg(test)]
+        let repair_started = tests::REPAIR_STARTED.take();
         let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+            #[cfg(test)]
+            if allow_native_path
+                .as_ref()
+                .is_some_and(|path| !event.as_ref().is_ok_and(|event| event.paths.contains(path)))
+            {
+                return;
+            }
             #[cfg(test)]
             let event = tests::replace_create_with_overflow(event, drop_create.as_deref());
             let _ = backend_tx.send(event);
@@ -233,6 +248,7 @@ impl ProjectWatcher {
                 let mut pending_rebuild: Option<PendingWatchRebuild> = None;
                 let mut rebuild_needed = false;
                 let mut repair_retry_at = None;
+                let mut retained_before_loss = 0usize;
 
                 while !thread_shutdown.load(Ordering::Acquire) {
                     if new_directory_files.due() {
@@ -371,10 +387,18 @@ impl ProjectWatcher {
                         exclusion_paths = replacement_paths;
                     }
                     let repair_sequence = repair.pending().filter(|_| {
-                        repair_retry_at.is_none_or(|deadline| Instant::now() >= deadline)
+                        retained_before_loss == 0
+                            && repair_retry_at.is_none_or(|deadline| Instant::now() >= deadline)
                     });
                     let from_plan = attempted && rebuild_needed;
                     if pending_rebuild.is_none() && (repair_sequence.is_some() || from_plan) {
+                        #[cfg(test)]
+                        if let Some(sender) = repair_started
+                            .as_ref()
+                            .filter(|_| repair_sequence.is_some())
+                        {
+                            let _ = sender.send(watched_directories.clone());
+                        }
                         let boundary = exclusion_state.boundary().cloned();
                         let walk_matcher = matcher.clone();
                         let walk_exclusions = exclusion_paths.clone();
@@ -420,7 +444,15 @@ impl ProjectWatcher {
                                 .chain(repair_retry_at)
                                 .min()
                         };
-                    match backend_rx.receive(deadline) {
+                    let message = if retained_before_loss == 0 {
+                        backend_rx.receive(deadline)
+                    } else {
+                        backend_rx.receive_retained(deadline)
+                    };
+                    if matches!(message, Ok(Message::Events(_))) {
+                        retained_before_loss = retained_before_loss.saturating_sub(1);
+                    }
+                    match message {
                         Ok(Message::Events(Ok(event))) => {
                             if event.need_rescan() {
                                 repair.request();
@@ -553,6 +585,10 @@ impl ProjectWatcher {
                             }
                         }
                         Ok(Message::Loss) => {
+                            // Report loss immediately, but apply the finite queue
+                            // prefix before walking. Otherwise a queued removal
+                            // can undo a replacement watch installed by the repair.
+                            retained_before_loss = backend_rx.retained_len();
                             repair.request();
                             if tx.send(Ok(mailbox::loss_event())).is_err() {
                                 return;
@@ -570,6 +606,8 @@ impl ProjectWatcher {
             wake,
             join: Some(join),
             watched_directory_count,
+            #[cfg(test)]
+            native_sender,
         })
     }
 
@@ -1059,6 +1097,8 @@ pub(super) mod tests {
     thread_local! {
         static INITIAL_LISTING_DENIED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
         pub(super) static DROP_CREATE: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+        pub(super) static ALLOW_NATIVE_PATH: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+        pub(super) static REPAIR_STARTED: std::cell::Cell<Option<mpsc::Sender<BTreeSet<PathBuf>>>> = const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn replace_create_with_overflow(
@@ -1376,7 +1416,7 @@ pub(super) mod tests {
                 .unwrap()
                 .unwrap();
             assert!(
-                !event.paths.contains(&file),
+                matches!(event.kind, EventKind::Access(_)) || !event.paths.contains(&file),
                 "the intervening edit was unexpectedly observed: {event:?}"
             );
             if event.paths.contains(&barrier) {
@@ -1388,6 +1428,86 @@ pub(super) mod tests {
             Some("version 2"),
             "an authoritative scan missed the edit before watch repair"
         );
+    }
+
+    #[test]
+    fn index_store_regression_native_repair_follows_pre_loss_removal() {
+        use notify::event::RemoveKind;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let directory = root.join("recreated");
+        let blocker = root.join("blocker");
+        let barrier_path = directory.join("barrier.rs");
+        std::fs::create_dir(&directory).unwrap();
+        let (raw_out, raw_in) = mpsc::channel();
+        let (started_out, started_in) = mpsc::channel();
+        let (paused_out, paused_in) = mpsc::channel();
+        let (release_out, release_in) = mpsc::channel();
+        let (installed_out, installed_in) = mpsc::channel();
+        REPAIR_STARTED.set(Some(started_out));
+        ALLOW_NATIVE_PATH.set(Some(barrier_path.clone()));
+        let blocker_for_watch = blocker.clone();
+        let mut pause_once = true;
+        let watcher = ProjectWatcher::create_with_watch(
+            root.clone(),
+            Vec::new(),
+            raw_out,
+            Arc::new(RwLock::new(None)),
+            Arc::new(AtomicU64::new(1)),
+            move |watcher, path| {
+                if path == blocker_for_watch && std::mem::take(&mut pause_once) {
+                    paused_out.send(()).unwrap();
+                    release_in.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                watcher.watch(path, RecursiveMode::NonRecursive)?;
+                let _ = installed_out.send(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        while installed_in.try_recv().is_ok() {}
+        std::fs::create_dir(&blocker).unwrap();
+        let send = |event| watcher.native_sender.send(Ok(event)).unwrap();
+        let create = || Event::new(EventKind::Create(CreateKind::Folder));
+        assert!(send(create().add_path(blocker)));
+        paused_in.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        std::fs::remove_dir(&directory).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        for _ in 0..mailbox::NATIVE_QUEUE_CAPACITY - 1 {
+            assert!(send(Event::new(EventKind::Other)));
+        }
+        assert!(send(
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(directory.clone())
+        ));
+        assert!(!send(create().add_path(directory.clone())));
+        release_out.send(()).unwrap();
+
+        let watched_at_repair = started_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            !watched_at_repair.contains(&directory),
+            "repair started before processing the queued removal of the old directory"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while installed_in
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+            != directory
+        {}
+        std::fs::write(&barrier_path, "watched after repair").unwrap();
+        let mut saw_loss = false;
+        loop {
+            let event = raw_in
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .unwrap();
+            saw_loss |= event.need_rescan();
+            if event.paths.contains(&barrier_path) {
+                break;
+            }
+        }
+        assert!(saw_loss, "native saturation must be reported to the filter");
     }
 
     struct ReincludeFixture {

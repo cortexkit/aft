@@ -10,7 +10,7 @@ type Events = Vec<notify::Result<notify::Event>>;
 type Events = notify::Result<notify::Event>;
 
 #[cfg(target_os = "linux")]
-const NATIVE_QUEUE_CAPACITY: usize = 4096;
+pub(super) const NATIVE_QUEUE_CAPACITY: usize = 4096;
 #[cfg(target_os = "macos")]
 pub(super) const NATIVE_BATCH_EVENT_LIMIT: usize = 1024;
 #[cfg(target_os = "macos")]
@@ -45,8 +45,9 @@ impl NativeSender {
         match self.data.try_send(events) {
             Ok(()) => Ok(true),
             Err(TrySendError::Full(_)) => {
-                self.loss.store(true, Ordering::Release);
-                self.wake.signal();
+                if !self.loss.swap(true, Ordering::AcqRel) {
+                    self.wake.signal();
+                }
                 Ok(false)
             }
             Err(TrySendError::Disconnected(_)) => Err(()),
@@ -89,6 +90,20 @@ impl Mailbox {
         if self.loss.swap(false, Ordering::AcqRel) {
             return Ok(Message::Loss);
         }
+        self.receive_retained(deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn retained_len(&self) -> usize {
+        self.data.len()
+    }
+
+    // The receiver can finish a bounded prefix without a later loss jumping
+    // ahead of it. Control wakes still take priority over the prefix's data.
+    pub(super) fn receive_retained(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<Message, mpsc::RecvTimeoutError> {
         let timer = deadline.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
         crossbeam_channel::select_biased! {
             recv(self.wake) -> wake => wake.map(|()| Message::Wake).map_err(|_| mpsc::RecvTimeoutError::Disconnected),
