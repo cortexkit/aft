@@ -222,6 +222,8 @@ pub struct WatcherCounters {
 struct MatcherWake {
     generation: std::sync::Weak<AtomicU64>,
     sender: std::sync::Weak<std::sync::mpsc::Sender<super::mailbox::Message>>,
+    #[cfg(target_os = "linux")]
+    repair: std::sync::Weak<super::watch_repair::BackendWatchRepair>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,12 +249,15 @@ impl WatcherCounters {
         &self,
         generation: &Arc<AtomicU64>,
         sender: &Arc<std::sync::mpsc::Sender<super::mailbox::Message>>,
+        #[cfg(target_os = "linux")] repair: &Arc<super::watch_repair::BackendWatchRepair>,
     ) -> u64 {
         let mut wakes = self.matcher_wakes.lock().unwrap();
         wakes.retain(|wake| wake.sender.strong_count() != 0);
         wakes.push(MatcherWake {
             generation: Arc::downgrade(generation),
             sender: Arc::downgrade(sender),
+            #[cfg(target_os = "linux")]
+            repair: Arc::downgrade(repair),
         });
         drop(wakes);
         #[cfg(any(test, feature = "test-support"))]
@@ -271,6 +276,27 @@ impl WatcherCounters {
             wake.generation.as_ptr() != Arc::as_ptr(generation)
                 || sender.send(super::mailbox::Message::Wake).is_ok()
         });
+    }
+
+    #[doc(hidden)]
+    pub fn request_watch_repair(
+        &self,
+        generation: &Arc<AtomicU64>,
+    ) -> super::watch_repair::WatchRepair {
+        #[cfg(target_os = "linux")]
+        for wake in self.matcher_wakes.lock().unwrap().iter().rev() {
+            if wake.generation.as_ptr() == Arc::as_ptr(generation) {
+                if let (Some(repair), Some(sender)) = (wake.repair.upgrade(), wake.sender.upgrade())
+                {
+                    let request = super::watch_repair::WatchRepair::request(&repair);
+                    let _ = sender.send(super::mailbox::Message::Wake);
+                    return request;
+                }
+            }
+        }
+        // Recursive native watches need no per-directory repair.
+        let _ = generation;
+        super::watch_repair::WatchRepair::default()
     }
 
     pub(crate) fn note_directory_arrival(&self) {

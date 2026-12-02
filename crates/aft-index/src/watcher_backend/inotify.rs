@@ -10,6 +10,7 @@ use notify::event::{CreateKind, Flag, ModifyKind, RenameMode};
 use notify::{ErrorKind, Event, EventKind, RecursiveMode, Watcher};
 
 use super::mailbox::{receive, Message};
+use super::watch_repair::BackendWatchRepair;
 use crate::watcher_filter::{
     derive_watcher_exclusion_plan, start_watcher_rebuild, watcher_directory_is_ignored_by_matcher,
     watcher_exclusion_paths, watcher_path_is_ignored_by_matcher, ExclusionPlanUnavailable,
@@ -17,6 +18,7 @@ use crate::watcher_filter::{
 };
 
 const PENDING_WORK_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const REPAIR_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Most files reported for one batch of newly watched directories. Past it
 /// the backend asks for a rescan instead of a partial list.
 const NEW_DIRECTORY_FILE_CAP: usize = 4_096;
@@ -107,7 +109,8 @@ impl ProjectWatcher {
         let (backend_tx, backend_rx) = mpsc::channel();
         let wake = Arc::new(backend_tx.clone());
         let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
-        let generation = counters.register_matcher_wake(&matcher_generation, &wake);
+        let repair = Arc::new(BackendWatchRepair::default());
+        let generation = counters.register_matcher_wake(&matcher_generation, &wake, &repair);
         let mut planning = crate::watcher_filter::WatcherExclusionRetry::default();
         let outcome = planning
             .attempt(&root, generation, &counters, || derive(&root, &matcher))
@@ -119,7 +122,11 @@ impl ProjectWatcher {
         let exclusion_paths = exclusion_state.paths();
         super::log_exclusions(&root, &exclusions, generation);
 
-        let mut watcher = notify::recommended_watcher(move |event| {
+        #[cfg(test)]
+        let drop_create = tests::DROP_CREATE.take();
+        let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+            #[cfg(test)]
+            let event = tests::replace_create_with_overflow(event, drop_create.as_deref());
             let _ = backend_tx.send(Message::Events(event));
         })?;
         counters.set_backend_exclusions(
@@ -226,6 +233,7 @@ impl ProjectWatcher {
                 let mut new_directory_files = PendingNewDirectoryFiles::default();
                 let mut pending_rebuild: Option<PendingWatchRebuild> = None;
                 let mut rebuild_needed = false;
+                let mut repair_retry_at = None;
 
                 while !thread_shutdown.load(Ordering::Acquire) {
                     if new_directory_files.due() {
@@ -293,9 +301,20 @@ impl ProjectWatcher {
                                 };
                                 thread_count.store(watched_directories.len(), Ordering::Release);
                                 rebuild_needed = false;
+                                if let Some(sequence) = work.repair_sequence {
+                                    // A loss during the walk needs a new walk; acknowledge
+                                    // only what was pending when this walk started.
+                                    repair.acknowledge(sequence);
+                                    repair_retry_at = None;
+                                }
                             }
                             Err(reason) => {
-                                planning.walk_unavailable(&root, generation, &counters, reason)
+                                if work.repair_sequence.is_some() {
+                                    repair_retry_at = Some(Instant::now() + REPAIR_RETRY_DELAY);
+                                }
+                                if work.from_plan {
+                                    planning.walk_unavailable(&root, generation, &counters, reason);
+                                }
                             }
                         }
                     }
@@ -352,7 +371,11 @@ impl ProjectWatcher {
                         }
                         exclusion_paths = replacement_paths;
                     }
-                    if attempted && rebuild_needed {
+                    let repair_sequence = repair.pending().filter(|_| {
+                        repair_retry_at.is_none_or(|deadline| Instant::now() >= deadline)
+                    });
+                    let from_plan = attempted && rebuild_needed;
+                    if pending_rebuild.is_none() && (repair_sequence.is_some() || from_plan) {
                         let boundary = exclusion_state.boundary().cloned();
                         let walk_matcher = matcher.clone();
                         let walk_exclusions = exclusion_paths.clone();
@@ -370,10 +393,17 @@ impl ProjectWatcher {
                                     generation,
                                     result,
                                     installed: BTreeSet::new(),
+                                    repair_sequence,
+                                    from_plan,
                                 })
                             }
                             Err(reason) => {
-                                planning.walk_unavailable(&root, generation, &counters, reason)
+                                if repair_sequence.is_some() {
+                                    repair_retry_at = Some(Instant::now() + REPAIR_RETRY_DELAY);
+                                }
+                                if from_plan {
+                                    planning.walk_unavailable(&root, generation, &counters, reason);
+                                }
                             }
                         }
                     }
@@ -385,10 +415,17 @@ impl ProjectWatcher {
                             // Keep polling only while a rebuild or deferred report needs it.
                             Some(Instant::now() + PENDING_WORK_POLL_INTERVAL)
                         } else {
-                            planning.retry_deadline()
+                            planning
+                                .retry_deadline()
+                                .into_iter()
+                                .chain(repair_retry_at)
+                                .min()
                         };
                     match receive(&backend_rx, deadline) {
                         Ok(Message::Events(Ok(event))) => {
+                            if event.need_rescan() {
+                                repair.request();
+                            }
                             let directory_arrival = is_directory_arrival(&event);
                             if event.paths.iter().any(|path| {
                                 super::cookie::is_cookie_path(path)
@@ -541,6 +578,8 @@ struct PendingWatchRebuild {
     generation: u64,
     result: mpsc::Receiver<Result<BTreeMap<PathBuf, DirectoryIdentity>, ExclusionPlanUnavailable>>,
     installed: BTreeSet<PathBuf>,
+    repair_sequence: Option<u64>,
+    from_plan: bool,
 }
 
 impl PendingWatchRebuild {
@@ -1014,6 +1053,25 @@ fn desired_watch_directories(
 pub(super) mod tests {
     thread_local! {
         static INITIAL_LISTING_DENIED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        pub(super) static DROP_CREATE: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn replace_create_with_overflow(
+        event: notify::Result<Event>,
+        path: Option<&Path>,
+    ) -> notify::Result<Event> {
+        event.map(|event| {
+            if matches!(event.kind, EventKind::Create(CreateKind::Folder))
+                && event
+                    .paths
+                    .iter()
+                    .any(|created| Some(created.as_path()) == path)
+            {
+                Event::new(EventKind::Other).set_flag(Flag::Rescan)
+            } else {
+                event
+            }
+        })
     }
     pub(super) fn initial_listing_denied(path: &Path) -> bool {
         INITIAL_LISTING_DENIED.with(|denied| denied.borrow().as_deref() == Some(path))
@@ -1245,6 +1303,86 @@ pub(super) mod tests {
             self.release();
             walk_gates().lock().unwrap().remove(&self.path);
         }
+    }
+
+    #[test]
+    fn index_store_regression_inotify_repair_precedes_content_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let directory = root.join("newdir");
+        let file = directory.join("mod.rs");
+        let matcher = Arc::new(RwLock::new(None));
+        let generation = Arc::new(AtomicU64::new(1));
+        let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
+        let (sender, receiver) = mpsc::channel();
+        DROP_CREATE.set(Some(directory.clone()));
+        let watcher = ProjectWatcher::create(
+            root.clone(),
+            Vec::new(),
+            sender,
+            matcher,
+            generation.clone(),
+        )
+        .unwrap();
+        // Drop the native create notification but leave the directory on disk,
+        // as if the kernel overflowed before the backend could see it.
+        let repair_walk = WalkBlock::new(root);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(&file, "version 1").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let notice = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("did not receive the injected loss")
+                .unwrap();
+            if notice.need_rescan() {
+                break;
+            }
+        }
+
+        generation.fetch_add(1, Ordering::Release);
+        counters.wake_for_matcher(&generation);
+        let repair = counters.request_watch_repair(&generation);
+        repair_walk.wait_for_walks(1);
+        assert_eq!(watcher.watched_directory_count(), 1);
+        let mut scanned = repair
+            .is_complete()
+            .then(|| std::fs::read_to_string(&file).unwrap());
+        std::fs::write(&file, "version 2").unwrap();
+        repair_walk.release();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !repair.is_complete() {
+            assert!(
+                Instant::now() < deadline,
+                "repair never armed the new directory"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(watcher.watched_directory_count(), 2);
+        if scanned.is_none() {
+            scanned = Some(std::fs::read_to_string(&file).unwrap());
+        }
+        let barrier = directory.join("barrier.rs");
+        std::fs::write(&barrier, "barrier").unwrap();
+        loop {
+            let event = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .unwrap();
+            assert!(
+                !event.paths.contains(&file),
+                "the intervening edit was unexpectedly observed: {event:?}"
+            );
+            if event.paths.contains(&barrier) {
+                break;
+            }
+        }
+        assert_eq!(
+            scanned.as_deref(),
+            Some("version 2"),
+            "an authoritative scan missed the edit before watch repair"
+        );
     }
 
     struct ReincludeFixture {

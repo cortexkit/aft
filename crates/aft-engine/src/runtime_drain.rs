@@ -1670,6 +1670,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         // is idempotent (re-indexing an unchanged file is a no-op).
         Some(mut state) if state.configure_content_generation == content_generation => {
             state.configure_generation = configure_generation;
+            state.watch_repair = None;
             state
         }
         _ => WatcherDrainSliceState::new(configure_generation, content_generation),
@@ -1718,9 +1719,9 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     }
                 }
                 Ok(WatcherDispatchEvent::RescanRequired(reason)) => {
-                    // The individual changed paths are lost, so the data
-                    // layer compares every file with its checkout's state.
-                    ctx.data_rescan();
+                    // Bound checkout views are not current until a disk scan
+                    // covers the edits lost by the watcher.
+                    ctx.mark_watcher_gap_pending();
                     dispatch_events_received += 1;
                     // A rescan means the watcher dropped the individual
                     // changed paths, so any of them may have changed the
@@ -1732,6 +1733,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     state.rescan_required = true;
                     ctx.watcher_counters().start_rescan();
                     state.rescan_ignore_checked = false;
+                    state.watch_repair = None;
                     state.rescan_reason = reason;
                     state.pending_paths.clear();
                     state.phase = WatcherDrainPhase::Collect;
@@ -1750,6 +1752,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     ctx.lsp_note_watcher_ignore_change(&paths);
                     if state.rescan_required {
                         state.rescan_ignore_checked = false;
+                        state.watch_repair = None;
                     }
                     if !state.rescan_required {
                         let heavy_root_work_allowed = ctx.heavy_root_work_allowed();
@@ -1913,6 +1916,22 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                 return outcome;
             }
         }
+        // Even when ignore rules are unchanged, Linux may have missed a
+        // directory's creation. Compare file contents only after the backend
+        // has reconciled its watches against the published matcher.
+        if !state
+            .watch_repair
+            .get_or_insert_with(|| {
+                ctx.watcher_counters()
+                    .request_watch_repair(&ctx.gitignore_generation())
+            })
+            .is_complete()
+        {
+            outcome.has_more = true;
+            *ctx.watcher_drain_slice().lock() = Some(state);
+            return outcome;
+        }
+        let checkout_gap = ctx.watcher_gap_epoch();
         crate::logging::note_watcher_overflow();
         let root = ctx
             .canonical_cache_root_opt()
@@ -1964,6 +1983,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
             let deferred_rescan = watcher_counters.finish_rescan_walk();
             state.rescan_required = deferred_rescan.is_some();
             state.rescan_ignore_checked = false;
+            state.watch_repair = None;
             if let Some(reason) = deferred_rescan {
                 state.rescan_reason = reason;
             }
@@ -1972,6 +1992,12 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
             state.ignore_changed_paths.clear();
             state.ignore_changed_path_count = 0;
         });
+        if !state.rescan_required {
+            // Schedule the bound checkout scan only once the final legacy
+            // walk confirms no loss was deferred. Its own gap epoch stays
+            // open until every bound checkout has finished comparing disk.
+            ctx.rescan_after_watcher_gap(configure_generation, checkout_gap);
+        }
         state.status_changed = false;
         state.scheduler_changed_path_count = 0;
     } else if matches!(state.phase, WatcherDrainPhase::Collect) {

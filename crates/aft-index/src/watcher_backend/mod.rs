@@ -16,6 +16,8 @@ pub mod counters;
 pub mod flush;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod mailbox;
+#[doc(hidden)]
+pub mod watch_repair;
 
 #[cfg(any(test, feature = "test-support"))]
 mod test_constructors;
