@@ -139,6 +139,10 @@ impl Daemon {
 
     async fn finish(mut self) {
         self.send(FrameType::Goodbye, 0, 0, Value::Null).await;
+        self.join();
+    }
+
+    fn join(self) {
         drop(self.socket);
         self.module.join().unwrap().unwrap();
         for (root, ctx) in self.executor.actor_entries() {
@@ -180,6 +184,15 @@ fn dispatch(request: RawRequest, ctx: &AppContext) -> Response {
 
 #[tokio::test]
 async fn deferred_reply_on_full_writer_does_not_block_another_route() {
+    assert_deferred_reply_survives_backpressure(false).await;
+}
+
+#[tokio::test]
+async fn deferred_reply_already_queued_at_route_close_has_one_terminal() {
+    assert_deferred_reply_survives_backpressure(true).await;
+}
+
+async fn assert_deferred_reply_survives_backpressure(close_route: bool) {
     let _serial = crate::tools_test_support::deferred_inspect_test_lock();
     let (_dir, root) = test_support::test_root("deferred-writer-backpressure");
     std::fs::write(root.as_path().join("README.md"), "# Fixture\n").unwrap();
@@ -250,25 +263,55 @@ async fn deferred_reply_on_full_writer_does_not_block_another_route() {
     .await
     .expect("the resolved inspect must hit writer backpressure");
 
-    daemon
-        .send(
-            FrameType::Request,
-            2,
-            20,
-            json!({"name":"read", "arguments":{"filePath":"README.md"}}),
-        )
-        .await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !root.as_path().join("dispatched").exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("another route must dispatch while the deferred reply is waiting on the full writer");
+    if close_route {
+        daemon.send(FrameType::Cancel, 1, 10, Value::Null).await;
+        daemon.send(FrameType::Goodbye, 1, 0, Value::Null).await;
+        // Pong has its own queue. Receiving it proves that Cancel and Goodbye
+        // were handled without letting the claimed terminal enter the writer.
+        daemon.send(FrameType::Ping, 0, 1000, Value::Null).await;
+        let pong = daemon.recv().await;
+        assert_eq!(pong.header.ty, FrameType::Pong);
+        assert_eq!(pong.header.corr, 1000);
+    } else {
+        daemon
+            .send(
+                FrameType::Request,
+                2,
+                20,
+                json!({"name":"read", "arguments":{"filePath":"README.md"}}),
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !root.as_path().join("dispatched").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect(
+            "another route must dispatch while the deferred reply is waiting on the full writer",
+        );
+    }
     assert_eq!(writer.capacity(), 0);
 
     drop(held);
     drop(writer);
+    if close_route {
+        daemon.send(FrameType::Goodbye, 0, 0, Value::Null).await;
+        let kinds = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut kinds = Vec::new();
+            while let Some(frame) = read_frame(&mut daemon.socket).await.unwrap() {
+                if (frame.header.channel, frame.header.corr) == (1, 10) {
+                    kinds.push(frame.header.ty);
+                }
+            }
+            kinds
+        })
+        .await
+        .expect("connection must flush queued terminals and close");
+        daemon.join();
+        assert_eq!(kinds, [FrameType::Response]);
+        return;
+    }
     let mut terminals = HashSet::new();
     while terminals.len() < 2 {
         let frame = daemon.recv().await;

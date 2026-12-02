@@ -230,6 +230,9 @@ mod bash_selector_tests;
 mod codemode;
 mod codemode_owners;
 mod consent;
+mod deferred_reply;
+#[cfg(test)]
+use deferred_reply::deliver_resolved_subc_response;
 #[cfg(all(test, unix))]
 mod deleted_root_reclaim_tests;
 mod diagnostics_findings;
@@ -713,13 +716,14 @@ struct ResolvedSubcResponse {
     response: Response,
 }
 
-#[derive(Default)]
+#[cfg_attr(test, derive(Default))]
 struct PendingSubcResponses {
     entries: Vec<PendingSubcResponse>,
     dirty: bool,
     wake_generation: u64,
     next_deadline_poll: Option<Instant>,
     minimum_poll_interval: Option<Duration>,
+    replies: deferred_reply::Delivery,
 }
 
 #[derive(Clone)]
@@ -738,6 +742,17 @@ impl DeferredResponseSender {
 }
 
 impl PendingSubcResponses {
+    fn new(replies: deferred_reply::Delivery) -> Self {
+        Self {
+            entries: Vec::new(),
+            dirty: false,
+            wake_generation: 0,
+            next_deadline_poll: None,
+            minimum_poll_interval: None,
+            replies,
+        }
+    }
+
     fn register(&mut self, pending: PendingSubcResponse) {
         self.dirty = true;
         if let Some(interval) = pending.pending.poll_interval() {
@@ -3273,18 +3288,20 @@ async fn answer_deferred_responses_for_module_drain(
     let resolved = pending_responses.drain_for_module_drain(executor);
     let answered = resolved.len();
     for resolved in resolved {
-        deliver_resolved_subc_response(
-            tx,
-            resolved,
-            routes,
-            live_roots,
-            executor,
-            active_tool_calls,
-            shutdown,
-            metrics,
-            tool_response_body_limit,
-        )
-        .await?;
+        pending_responses
+            .replies
+            .deliver(
+                tx,
+                resolved,
+                routes,
+                live_roots,
+                executor,
+                active_tool_calls,
+                shutdown,
+                metrics,
+                tool_response_body_limit,
+            )
+            .await?;
     }
     Ok(answered)
 }
@@ -3736,18 +3753,20 @@ async fn teardown_installed_route(
     }
     metrics.held_bash_calls.clear_progress_for_route(channel);
     for resolved in pending_responses.drain_route(channel, executor) {
-        deliver_resolved_subc_response(
-            tx,
-            resolved,
-            routes,
-            live_roots,
-            executor.as_ref(),
-            active_tool_calls,
-            shutdown,
-            metrics,
-            tool_response_body_limit,
-        )
-        .await?;
+        pending_responses
+            .replies
+            .deliver(
+                tx,
+                resolved,
+                routes,
+                live_roots,
+                executor.as_ref(),
+                active_tool_calls,
+                shutdown,
+                metrics,
+                tool_response_body_limit,
+            )
+            .await?;
     }
     // AFT keeps registered native work across higher-epoch replacement using
     // its retained call/job records; the daemon does not preserve the old handle.
@@ -4821,7 +4840,9 @@ where
     let active_tool_calls: ActiveToolCalls = Arc::new(StdMutex::new(HashMap::new()));
     let gh_relay_requests = gh_relay_wait::Requests::default();
     let pending_deferred_setups = Arc::new(PendingDeferredSetups::default());
-    let mut pending_responses = PendingSubcResponses::default();
+    let (deferred_replies, deferred_reply_task) =
+        deferred_reply::Delivery::spawn(&writer_tx, &dispatch_path_metrics, &shutdown);
+    let mut pending_responses = PendingSubcResponses::new(deferred_replies);
     let mut database_waits = persistence::DatabaseWaits::default();
     let health_rollup_cache = Arc::new(HealthRollupCache::new().with_dependencies(
         dependencies.attach(bus_health, agent_commands.is_some(), a0.manifest_sync()),
@@ -4876,18 +4897,20 @@ where
                 &resolved.entry.bare_name,
                 resolved.entry.corr,
             );
-            if let Err(error) = deliver_resolved_subc_response(
-                &writer_tx,
-                resolved,
-                &routes,
-                &mut live_roots,
-                executor.as_ref(),
-                &active_tool_calls,
-                &shutdown,
-                &dispatch_path_metrics,
-                tool_response_body_limit,
-            )
-            .await
+            if let Err(error) = pending_responses
+                .replies
+                .deliver(
+                    &writer_tx,
+                    resolved,
+                    &routes,
+                    &mut live_roots,
+                    executor.as_ref(),
+                    &active_tool_calls,
+                    &shutdown,
+                    &dispatch_path_metrics,
+                    tool_response_body_limit,
+                )
+                .await
             {
                 break 'module_loop Err(error);
             }
@@ -5213,6 +5236,7 @@ where
                 log::warn!("subc attach: fatal executor response requested teardown");
                 break Ok(ModuleLoopExit::SkipSearchFlush);
             }
+            _ = pending_responses.replies.closed() => break Err(SubcError::WriterClosed),
             (maybe_frame, database_waited, ledger_waited, project_view) = async {
                 if let Some(frame) = candidate_requests.next_ready() {
                     return (Some(Ok(frame)), false, false, None);
@@ -6442,22 +6466,25 @@ where
         pending_responses.register(pending);
     }
     for resolved in pending_responses.drain_on_shutdown(executor.as_ref()) {
-        if let Err(error) = deliver_resolved_subc_response(
-            &writer_tx,
-            resolved,
-            &routes,
-            &mut live_roots,
-            executor.as_ref(),
-            &active_tool_calls,
-            &shutdown,
-            &dispatch_path_metrics,
-            tool_response_body_limit,
-        )
-        .await
+        if let Err(error) = pending_responses
+            .replies
+            .deliver(
+                &writer_tx,
+                resolved,
+                &routes,
+                &mut live_roots,
+                executor.as_ref(),
+                &active_tool_calls,
+                &shutdown,
+                &dispatch_path_metrics,
+                tool_response_body_limit,
+            )
+            .await
         {
             log::warn!("subc attach: failed to emit deferred shutdown terminal: {error}");
         }
     }
+    drop(pending_responses);
     // Channel-0 Goodbye, EOF, and fatal exits bypass per-route Goodbye. Settle
     // their root lifecycle state before loop-owned routing metadata is dropped.
     quiesce_connection_roots(
@@ -6515,12 +6542,15 @@ where
     drop(a0);
     drop(writer_tx);
     drop(pong_tx);
+    // Let claimed deferred terminals drain through the ledger proxy. If the
+    // proxy has to be aborted, its closed receiver releases the deferred sender.
     if tokio::time::timeout(Duration::from_secs(5), &mut ledger_writer_task)
         .await
         .is_err()
     {
         ledger_writer_task.abort();
     }
+    let _ = deferred_reply_task.await;
     // The reader keeps consuming input until here: aborting it earlier could
     // leave unread bytes in the socket, and closing over them resets the
     // connection, losing the frames written above.
@@ -11899,147 +11929,6 @@ fn submit_maintenance_job(
 async fn await_executor_response(rx: oneshot::Receiver<Response>, request_id: String) -> Response {
     rx.await
         .unwrap_or_else(|_| Response::error(request_id, "internal_error", "executor dropped"))
-}
-
-async fn deliver_resolved_subc_response(
-    tx: &WriterSender,
-    mut resolved: ResolvedSubcResponse,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    live_roots: &mut HashMap<ProjectRootId, RootMeta>,
-    executor: &Executor,
-    active_tool_calls: &ActiveToolCalls,
-    shutdown: &Arc<Notify>,
-    metrics: &DispatchPathMetrics,
-    tool_response_body_limit: usize,
-) -> Result<(), SubcError> {
-    let entry = &mut resolved.entry;
-    finish_active_tool_call(active_tool_calls, entry.route, entry.corr);
-    if let Some(meta) = live_roots.get_mut(&entry.root) {
-        meta.note_activity();
-    }
-
-    let Some(identity) = routes.get(&entry.route) else {
-        log::debug!(
-            "subc attach: dropping deferred {} response {} for unbound route {}",
-            entry.bare_name,
-            entry.pending.request_id,
-            entry.route
-        );
-        return Ok(());
-    };
-    // A missing actor only prevents context-dependent finalization. The route
-    // still needs its terminal, including the actor_not_registered poll result.
-    let ctx = executor.actor_context(&entry.root);
-    resolved.response = crate::bounded_io::with_budget(entry.io_budget.clone(), || {
-        crate::bounded_io::finish_response(resolved.response)
-    });
-    if let (Some(db), Some(budget)) = (ctx.as_ref().and_then(|ctx| ctx.db()), &entry.io_budget) {
-        let mut observations = budget.permissions();
-        if resolved.response.data["code"] != "macos_permission_denied" {
-            observations.retain(|observation| observation.readable);
-        }
-        if !observations.is_empty() {
-            let identity = identity.clone();
-            tokio::spawn(async move {
-                if let Err(error) = consent::macos_permissions(db, identity, observations).await {
-                    log::warn!("macOS permission card could not be updated: {error:?}");
-                }
-            });
-        }
-    }
-    entry.phase_trace.mark_execute_done_after_await();
-    let finalizer = |response: &mut Response, text: &mut String| {
-        // A rich-UI result is a copy, not delivery to the worker: finalization
-        // must not acknowledge completions or consume cancellation notices.
-        if carrier_read_only::restricted(identity) {
-            if let Some(ctx) = &ctx {
-                crate::tool_output::cap(ctx, &entry.session_id, &entry.bare_name, response, text);
-            }
-            return;
-        }
-        if let Some(ctx) = &ctx {
-            crate::response_finalize::finalize_tool_response(
-                response,
-                text,
-                ctx,
-                &entry.session_id,
-                &entry.bare_name,
-                entry.bind_trust.allows_bash_observation(),
-            );
-        }
-    };
-    let result = finish_tool_call_response(
-        &entry.bare_name,
-        &entry.format_context,
-        resolved.response,
-        entry.surface_downgraded,
-        Some(&finalizer),
-        Some(&mut entry.phase_trace),
-    );
-    if let (Some(_), Some(key)) = (&ctx, entry.ledger_key.clone()) {
-        let outcome = if result.response.success {
-            "ok".to_string()
-        } else {
-            result.response.data["code"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_string()
-        };
-        // Queue before terminal settlement on the same actor: both run on the
-        // call-ledger lane, one at a time in submission order, so the outcome
-        // lands while the row is still open. The frame loop never locks or
-        // writes SQLite, including for deferred responses.
-        drop(executor.submit_async(
-            entry.root.clone(),
-            Lane::CallLedger,
-            "ledger-deferred-outcome".into(),
-            Box::new(move |ctx| {
-                let response = if outcome == "ok" {
-                    Response::success("ledger-deferred-outcome", json!({}))
-                } else {
-                    Response::error("ledger-deferred-outcome", &outcome, "")
-                };
-                tool_provider::note_native_outcome(ctx, Some(&key), &response);
-                Response::success("ledger-deferred-outcome", json!({}))
-            }),
-        ));
-    }
-    let fatal = note_fatal_panic_response(&result.response);
-    let response_frame = build_tool_response_frame_with_limit(
-        entry.ver,
-        entry.route,
-        entry.corr,
-        entry.flags,
-        &result,
-        identity.reply_policy(),
-        tool_response_body_limit,
-    )?;
-    let trace = ToolResponseWriteTrace::new(
-        std::mem::replace(&mut entry.phase_trace, PhaseTrace::new(Instant::now())),
-        entry.bare_name.clone(),
-        // Only `inspect` and LSP navigation take the deferred-response path,
-        // and both are agent tools.
-        crate::logging::ToolCallCaller::Agent,
-        identity.project_root.clone(),
-        entry.session_id.clone(),
-        entry.route.channel,
-        entry.corr,
-    );
-    // A closed writer means the transport is gone and no terminal can be sent;
-    // propagate that failure rather than treating an unanswered call as success.
-    send_traced_tool_response_frame(tx, metrics, response_frame, trace).await?;
-    if fatal {
-        signal_fatal_teardown(
-            tx,
-            Some(entry.route),
-            entry.ver,
-            entry.corr,
-            shutdown,
-            metrics,
-        )
-        .await;
-    }
-    Ok(())
 }
 
 async fn signal_fatal_teardown(
