@@ -1,6 +1,44 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocumentClose {
+    DiscardDiagnostics,
+    KeepDiagnostics,
+    Deleted,
+}
+
 impl LspManager {
+    /// Clear cached diagnostics and retire the LSP document if the file was removed.
+    pub fn clear_diagnostics_for_file(&mut self, file: &Path) -> bool {
+        let mut candidates = diagnostic_path_candidates(file);
+        let deleted = !file.exists();
+        if deleted {
+            let resolved = resolve_for_lsp_uri(file);
+            if !candidates.contains(&resolved) {
+                candidates.push(resolved);
+            }
+        }
+        let mut removed = false;
+        for path in candidates {
+            removed |= self.diagnostics.clear_for_file(&path);
+            if deleted {
+                let keys: Vec<_> = self
+                    .documents
+                    .iter()
+                    .filter_map(|(key, store)| store.is_open(&path).then(|| key.clone()))
+                    .collect();
+                if !keys.is_empty() {
+                    if let Err(err) =
+                        self.close_documents_at_path(&path, &keys, DocumentClose::Deleted)
+                    {
+                        slog_warn!("could not close deleted document {}: {err}", path.display());
+                    }
+                }
+            }
+        }
+        removed
+    }
+
     /// Close a document only in the specified servers.
     ///
     /// Scoped inspection uses this to release documents it opened without
@@ -10,24 +48,29 @@ impl LspManager {
         file_path: &Path,
         server_keys: &[ServerKey],
     ) -> Result<(), LspError> {
-        self.close_documents(file_path, server_keys, false)
+        let canonical_path = canonicalize_for_lsp(file_path)?;
+        self.close_documents_at_path(
+            &canonical_path,
+            server_keys,
+            DocumentClose::DiscardDiagnostics,
+        )
     }
 
-    fn close_documents(
+    fn close_documents_at_path(
         &mut self,
-        file_path: &Path,
+        canonical_path: &Path,
         server_keys: &[ServerKey],
-        keep_diagnostics: bool,
+        mode: DocumentClose,
     ) -> Result<(), LspError> {
-        let canonical_path = canonicalize_for_lsp(file_path)?;
-        let uri = uri_for_path(&canonical_path)?;
+        let uri = uri_for_path(canonical_path)?;
         let mut first_error = None;
+        let mut retired = Vec::new();
 
         for key in server_keys {
             let was_open = self
                 .documents
                 .get(key)
-                .is_some_and(|store| store.is_open(&canonical_path));
+                .is_some_and(|store| store.is_open(canonical_path));
             if !was_open {
                 continue;
             }
@@ -43,28 +86,37 @@ impl LspManager {
                         first_error = Some(err);
                     }
                     if !was_queued {
-                        // A pre-queue rejection leaves the server's document
-                        // open. Keep local state so a later retry sends didClose
-                        // rather than a duplicate didOpen.
-                        continue;
+                        if mode != DocumentClose::Deleted {
+                            // Keep the open entry so a later retry sends
+                            // didClose rather than a duplicate didOpen.
+                            continue;
+                        }
+                        // Detach the client so a later didOpen cannot duplicate
+                        // the document it failed to close.
+                        retired.push((key.clone(), self.detach_idle_client(key)));
                     }
                 }
-                if keep_diagnostics {
-                    self.note_inspect_closed_document(key, &canonical_path);
+                if mode == DocumentClose::KeepDiagnostics {
+                    self.note_inspect_closed_document(key, canonical_path);
                 }
             }
 
             if let Some(store) = self.documents.get_mut(key) {
-                store.close(&canonical_path);
+                store.close(canonical_path);
             }
-            if !keep_diagnostics {
-                self.diagnostics.clear_for_server_file(key, &canonical_path);
+            if mode != DocumentClose::KeepDiagnostics {
+                self.diagnostics.clear_for_server_file(key, canonical_path);
                 // Clear earlier scoped-close bookkeeping that would suppress
                 // the empty report from this close.
                 self.late_close_replies
-                    .remove(&(key.clone(), canonical_path.clone()));
+                    .remove(&(key.clone(), canonical_path.to_path_buf()));
+            }
+            if mode == DocumentClose::Deleted {
+                self.end_inspect_close_exception(canonical_path);
+                self.invalidate_diagnostic_content(key, canonical_path);
             }
         }
+        Self::spawn_idle_lsp_reap(retired);
 
         match first_error {
             Some(err) => Err(err),
@@ -86,7 +138,8 @@ impl LspManager {
         file_path: &Path,
         server_keys: &[ServerKey],
     ) -> Result<(), LspError> {
-        self.close_documents(file_path, server_keys, true)
+        let canonical_path = canonicalize_for_lsp(file_path)?;
+        self.close_documents_at_path(&canonical_path, server_keys, DocumentClose::KeepDiagnostics)
     }
 
     /// Close the documents a file pull opened only to ask about them (see

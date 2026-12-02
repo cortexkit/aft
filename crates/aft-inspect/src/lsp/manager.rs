@@ -5402,14 +5402,6 @@ impl LspManager {
         );
     }
 
-    pub fn clear_diagnostics_for_file(&mut self, file: &Path) -> bool {
-        diagnostic_path_candidates(file)
-            .into_iter()
-            .fold(false, |removed, candidate| {
-                removed | self.diagnostics.clear_for_file(&candidate)
-            })
-    }
-
     /// Mark cached diagnostics for this file stale after a watcher-observed
     /// external edit. The same path aliases as deletion are checked so canonical
     /// publish keys are found even when the watcher reports a symlinked path.
