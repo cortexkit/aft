@@ -95,8 +95,8 @@ mod composition;
 mod document_change;
 use document_change::reused_content_matches;
 pub use document_change::PostEditNotification;
-#[path = "manager/document_close.rs"]
 mod capacity;
+#[path = "manager/document_close.rs"]
 mod document_close;
 #[path = "manager/document_pull_lifetime.rs"]
 mod document_pull_lifetime;
