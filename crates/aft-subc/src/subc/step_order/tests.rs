@@ -272,16 +272,14 @@ async fn bound_releases_a_read_missing_an_earlier_position_while_a_write_overlap
             &|req, ctx| {
                 before();
                 match req.command.as_str() {
-                    "edit_match" => crate::commands::edit_match::handle_edit_match(&req, ctx),
+                    "batch" => crate::commands::batch::handle_batch(&req, ctx),
                     "read" => crate::commands::read::handle_read(&req, ctx),
                     other => panic!("unexpected dispatch: {other}"),
                 }
             },
             None,
             None,
-        ) else {
-            panic!("expected a unary tool result")
-        };
+        );
         assert!(result.response.success, "{:?}", result.response);
         result
     }

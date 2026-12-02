@@ -190,6 +190,7 @@ async fn step_order_edit_then_read_returns_new_text_without_overlap_note() {
     daemon.bind(root.as_path(), 1).await;
     ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
         .await;
+    let release = hold_lane(&daemon.executor, &root, Lane::Mutating).await;
 
     // Send the read first to reproduce transport scheduling that reverses
     // model order. The intervening ping proves the frame loop stays responsive.
@@ -211,8 +212,14 @@ async fn step_order_edit_then_read_returns_new_text_without_overlap_note() {
             break;
         }
     }
+    assert_eq!(
+        daemon.executor.queued_lane_for_test(&root, "subc-1-21"),
+        None,
+        "read entered the executor before the earlier edit arrived"
+    );
     let edit = step_body(json!({"name":"edit", "arguments":{"path":"file.txt","edits":[{"oldString":"before-needle","newString":"after-needle"}]}}), &CallStep::new("msg", 0, vec![], vec![])).unwrap();
     daemon.send(FrameType::Request, 1, 20, edit).await;
+    release.send(()).unwrap();
     let mut read_result = None;
     let mut edit_result = None;
     while read_result.is_none() || edit_result.is_none() {
