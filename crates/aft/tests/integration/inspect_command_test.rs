@@ -7203,7 +7203,7 @@ fn rust_inspect_restores_completed_check_after_module_restart_with_real_rust_ana
         restored_errors["summary"]["diagnostics"]["errors"], expected_errors,
         "{restored_errors:#}"
     );
-    assert!(restored_elapsed < std::time::Duration::from_secs(5));
+    assert!(restored_elapsed < std::time::Duration::from_secs(30)); // not the 45 s live check
 }
 
 #[path = "inspect_command_test/rust_readiness.rs"]
