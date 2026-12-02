@@ -488,7 +488,13 @@ pub(super) fn read_deny_queries(ctx: &AppContext, public: &Path) -> Vec<(&'stati
 
 pub(super) fn leaked_private(op: &str, response: &Response) -> bool {
     assert!(response.success, "{op}: {response:?}");
-    let output = response.data.to_string();
+    // The readable caller writes `crate::private::denied_hop`; showing that
+    // call under its written name, unresolved, reveals nothing of the
+    // denied file. Any other mention of the name came from that file.
+    let output = response
+        .data
+        .to_string()
+        .replace("crate::private::denied_hop", "<written call>");
     output.contains("private.rs") || output.contains("denied_hop")
 }
 

@@ -706,6 +706,33 @@ impl<S: SliceSource> SliceReader<S> {
                 .is_none_or(|(file, _)| self.source.admits_file(file))
     }
 
+    /// Whether a call or construction written in a readable file is listed
+    /// as unresolved, given its edges. A call whose every resolution lies in
+    /// files the request may not read is listed too, under the name the
+    /// caller wrote, so it looks the same as a call nothing defines and does
+    /// not reveal which names a denied file defines.
+    ///
+    /// Known limit: resolution ran over every file, so a denied definition
+    /// can still change which readable candidate the resolver picked, or
+    /// make the call ambiguous.
+    fn lists_as_unresolved(&self, reference: RefView<'_>, edges: &[EdgeView<'_>]) -> bool {
+        let denied_target = reference
+            .target()
+            .is_some_and(|(file, _)| !self.source.admits_file(file));
+        let denied_edge = edges
+            .iter()
+            .any(|edge| !self.source.admits_file(edge.target_file()));
+        if denied_target || denied_edge {
+            return reference
+                .target()
+                .is_none_or(|(file, _)| !self.source.admits_file(file))
+                && edges
+                    .iter()
+                    .all(|edge| !self.source.admits_file(edge.target_file()));
+        }
+        !reference.resolved() && !edges.iter().any(|edge| self.edge_kind(*edge) == "call")
+    }
+
     /// An edge's kind as stored: a construction is a call when its target
     /// is a function or method, otherwise a value reference.
     fn edge_kind(&self, edge: EdgeView<'_>) -> &'static str {
@@ -1040,10 +1067,7 @@ impl<S: SliceSource> SliceReader<S> {
             }
             let mut groups = BTreeMap::<(u64, u64), Vec<u32>>::new();
             for reference in slice.references() {
-                if !matches!(reference.kind(), "call" | "construction")
-                    || reference.resolved()
-                    || !self.admits_reference(reference)
-                {
+                if !matches!(reference.kind(), "call" | "construction") {
                     continue;
                 }
                 if name_index.is_some() {
@@ -1054,13 +1078,10 @@ impl<S: SliceSource> SliceReader<S> {
                         continue;
                     }
                 }
-                let has_call_edge = edges_by_ref.get(&reference.index()).is_some_and(|edges| {
-                    edges.iter().any(|edge| {
-                        !self.source.admits_file(edge.target_file())
-                            || self.edge_kind(*edge) == "call"
-                    })
-                });
-                if has_call_edge {
+                let edges = edges_by_ref
+                    .get(&reference.index())
+                    .map_or(&[][..], Vec::as_slice);
+                if !self.lists_as_unresolved(reference, edges) {
                     continue;
                 }
                 groups
@@ -1344,19 +1365,41 @@ impl<S: SliceSource> CallGraphRead for SliceReader<S> {
         let Some(caller) = slice.handle_of(node.node_id()) else {
             return Ok(Vec::new());
         };
-        let wanted = slice
+        // A resolved call can be listed only when its resolutions are all
+        // hidden from this request (see `lists_as_unresolved`).
+        let restricts = self.source.restricts_paths();
+        let candidates = slice
             .references()
             .filter(|reference| {
                 reference.caller() == Some(caller)
                     && reference.kind() == "call"
-                    && !reference.resolved()
-                    && self.admits_reference(*reference)
+                    && (restricts || !reference.resolved())
             })
             .collect::<Vec<_>>();
-        let call_edges = self.call_edge_references(&slice, &wanted);
-        let mut calls = wanted
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted = candidates
+            .iter()
+            .map(RefView::index)
+            .collect::<HashSet<_>>();
+        let mut edges_by_ref = HashMap::<u32, Vec<EdgeView<'_>>>::new();
+        for edge in slice.edges() {
+            if let Some(reference) = edge
+                .reference_index()
+                .filter(|index| wanted.contains(index))
+            {
+                edges_by_ref.entry(reference).or_default().push(edge);
+            }
+        }
+        let mut calls = candidates
             .into_iter()
-            .filter(|reference| !call_edges.contains(&reference.index()))
+            .filter(|reference| {
+                let edges = edges_by_ref
+                    .get(&reference.index())
+                    .map_or(&[][..], Vec::as_slice);
+                self.lists_as_unresolved(*reference, edges)
+            })
             .map(|reference| {
                 (
                     (reference.byte_start(), reference.line(), reference.ref_id()),

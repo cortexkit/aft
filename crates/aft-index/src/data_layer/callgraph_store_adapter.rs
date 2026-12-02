@@ -2462,8 +2462,9 @@ fn check_call_for_data_flow(
         Some(TraceForwardCall::Unresolved(call)) => {
             push_unresolved_parameter_hops(hops, rel_file, &call.symbol, &arg_positions, node);
         }
-        Some(TraceForwardCall::Omitted { .. }) => {}
-        None => {
+        // A call into a file the request may not read is shown the way a
+        // call nothing resolves is, so the hop does not reveal the target.
+        Some(TraceForwardCall::Omitted { .. }) | None => {
             let (_full_callee, short_callee) = extract_callee_names(node, source);
             if let Some(callee_name) = short_callee {
                 push_unresolved_parameter_hops(hops, rel_file, &callee_name, &arg_positions, node);

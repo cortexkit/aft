@@ -152,6 +152,8 @@ mod storage_floor_tests;
 mod store_diet_tests;
 
 #[cfg(test)]
+mod callgraph_hidden_call_tests;
+#[cfg(test)]
 mod callgraph_session_dynamic_tests;
 #[cfg(test)]
 mod callgraph_session_fence_tests;
