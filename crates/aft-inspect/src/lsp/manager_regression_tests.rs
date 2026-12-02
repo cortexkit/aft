@@ -1146,13 +1146,21 @@ fn versionless_push_preserves_open_pull_certificate_and_queues_repull() {
     let epoch = lsp.diagnostic_epoch(&key, &file);
     assert!(lsp.report_content_hash(&key, &file).is_some());
     assert!(lsp.server_supports_pull_for_file(&key, &file));
+    assert!(lsp.has_current_open_diagnostic_certificate(&key, &file));
     lsp.enable_background_document_pulls(Arc::downgrade(&manager));
     lsp.background_pull_pauses = 1;
     let pair = (key.clone(), file.clone());
     assert!(!lsp.background_pull_pending.contains(&pair));
 
-    ordered_versionless_publish(&lsp, &key, &file, 100, new_closed_diagnostics());
-    lsp.drain_events();
+    // Handle only this receipt: a queued startup refresh can also schedule
+    // a pull and would hide a missing re-pull from the publication itself.
+    let replaced = lsp.handle_publish_diagnostics_ordered(
+        key.kind.clone(),
+        key.root.clone(),
+        &json!({"uri": uri_for_path(&file).unwrap(), "diagnostics": new_closed_diagnostics()}),
+        Some(100),
+    );
+    assert!(replaced.is_none());
     assert_eq!(
         lsp.diagnostic_epoch(&key, &file),
         epoch,
