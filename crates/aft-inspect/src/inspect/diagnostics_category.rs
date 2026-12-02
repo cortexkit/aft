@@ -307,7 +307,8 @@ pub fn run_diagnostics_category(
             }
         }
     }
-    let saved = manager.lock().saved_rust_checks(
+    let saved = crate::lsp::manager::LspManager::saved_rust_checks_unlocked(
+        &manager,
         sweep_deadline
             .unwrap_or_else(|| Instant::now() + crate::lsp::completed_rust_check::BUDGET)
             .min(Instant::now() + crate::lsp::completed_rust_check::BUDGET),
@@ -495,7 +496,8 @@ pub fn run_diagnostics_category(
 
     // Revalidate after per-file work. A successful early validation only skips
     // the cold wait; it cannot certify inputs which changed during that wait.
-    let saved = manager.lock().saved_rust_checks(
+    let saved = crate::lsp::manager::LspManager::saved_rust_checks_unlocked(
+        &manager,
         sweep_deadline
             .unwrap_or_else(|| Instant::now() + crate::lsp::completed_rust_check::BUDGET)
             .min(Instant::now() + crate::lsp::completed_rust_check::BUDGET),

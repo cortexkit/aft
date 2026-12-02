@@ -115,7 +115,19 @@ async fn assert_idle_flycheck_persistence(overflow: bool) {
     assert!(completion.response.success, "{:?}", completion.response);
     assert_eq!(completion.requeue_kind, None);
     note_maintenance_completion(live_roots.get_mut(&root).unwrap(), None, false, true);
-    let record = persisted_record().expect("idle maintenance must write the completed check");
+    // The drain hands the settled check to its certification worker, which
+    // fingerprints the inputs off the manager lock and then saves the record.
+    let saved_by = Instant::now() + Duration::from_secs(10);
+    let record = loop {
+        if let Some(record) = persisted_record() {
+            break record;
+        }
+        assert!(
+            Instant::now() < saved_by,
+            "idle maintenance must write the completed check"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
     let record: Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
     assert_eq!(record["record"]["root"], root.as_path().to_str().unwrap());
     assert_eq!(record["record"]["diagnostics"], serde_json::json!({}));

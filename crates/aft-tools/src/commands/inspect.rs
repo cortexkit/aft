@@ -2149,7 +2149,7 @@ fn wait_for_root_quiescence(
 > {
     let started = Instant::now();
     let wait_until = deadline.phase_deadline(INSPECT_PHASE_WAIT_CAP);
-    let saved = ctx.lsp().saved_rust_checks(
+    let saved = ctx.lsp_saved_rust_checks(
         wait_until.min(Instant::now() + crate::lsp::completed_rust_check::BUDGET),
     );
     let expected = expected

@@ -36,6 +36,19 @@ impl AppContext {
         snapshots
     }
 
+    /// Saved Rust checks that still match the inputs as they are now. The
+    /// manager lock is released while their fingerprints are checked (see
+    /// [`LspManager::saved_rust_checks_unlocked`]).
+    pub fn lsp_saved_rust_checks(
+        &self,
+        deadline: Instant,
+    ) -> std::collections::HashMap<
+        crate::lsp::roots::ServerKey,
+        crate::lsp::completed_rust_check::SavedCheck,
+    > {
+        LspManager::saved_rust_checks_unlocked(&self.lsp_manager, deadline)
+    }
+
     /// Access the LSP manager.
     pub fn lsp(&self) -> parking_lot::MutexGuard<'_, LspManager> {
         let mut lsp = self.lsp_manager.lock();

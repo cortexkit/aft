@@ -3,11 +3,15 @@
 //! test hook, so no test depends on real slowness.
 
 use super::*;
+use crate::lsp::client::RustCheckState;
 use crate::lsp::completed_rust_check::test_hook::CertifyHook;
 use crate::lsp::completed_rust_check::{CompletedRustCheck, Runtime};
-use crate::lsp::manager::idle_fixture::{lifecycle_fake_client_with_env, send_work_done};
+use crate::lsp::manager::idle_fixture::{
+    lifecycle_fake_client_with_env, send_progress_fixture_event, send_work_done,
+};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -15,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 /// condition holds; only a failing test waits this long.
 const WAIT: Duration = Duration::from_secs(20);
 const TOKEN: &str = "rust-analyzer/flycheck/0";
+const COMPILER_ERROR: &str = "compiler error from the ended check";
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -75,7 +80,7 @@ impl Fixture {
             );
             manager.clients.insert(key.clone(), client);
         }
-        let mut fixture = Self {
+        Self {
             _tmp: tmp,
             storage,
             owner,
@@ -83,10 +88,64 @@ impl Fixture {
             clock,
             next_order: 1,
             settle_at: None,
-        };
+        }
+    }
+
+    /// [`Self::new`] with one check run delivered, BEGIN to settled END.
+    fn ended(env: &[(&'static str, &'static str)]) -> Self {
+        let mut fixture = Self::new(env);
         fixture.begin();
         fixture.end();
         fixture
+    }
+
+    fn file(&self) -> PathBuf {
+        self.key.root.join("lib.rs")
+    }
+
+    /// Deliver a compiler error for `lib.rs` as the running check's push,
+    /// tagged with `version` when given.
+    fn publish_compiler_error(&mut self, version: Option<i32>) {
+        let order = self.next_order();
+        let mut manager = self.owner.lock();
+        send_progress_fixture_event(
+            &manager,
+            &self.key,
+            order,
+            LspEvent::Notification {
+                server_kind: ServerKind::Rust,
+                root: self.key.root.clone(),
+                method: "textDocument/publishDiagnostics".into(),
+                params: Some(serde_json::json!({
+                    "uri": uri_for_path(&self.file()).unwrap(),
+                    "version": version,
+                    "diagnostics": [{
+                        "range": {"start": {"line": 0, "character": 0},
+                            "end": {"line": 0, "character": 1}},
+                        "severity": 1,
+                        "source": "rustc",
+                        "message": COMPILER_ERROR,
+                    }],
+                })),
+            },
+        );
+        manager.drain_events();
+    }
+
+    /// Whether a certified check stored its compiler rows for `lib.rs`.
+    /// Only certification puts rows for a push-only server here.
+    fn certified_rows_applied(&self, manager: &LspManager) -> bool {
+        manager
+            .latest_push_for_pull_servers
+            .get(&(self.key.clone(), self.file()))
+            .is_some_and(|rows| rows.iter().any(|row| row.message == COMPILER_ERROR))
+    }
+
+    fn cache<'a>(&self, manager: &'a LspManager) -> &'a CompletedRustCheck {
+        manager.clients[&self.key]
+            .completed_rust_check
+            .as_ref()
+            .unwrap()
     }
 
     fn next_order(&mut self) -> u64 {
@@ -175,7 +234,7 @@ impl Fixture {
 
 #[test]
 fn certification_capture_runs_without_holding_the_manager_lock() {
-    let fixture = Fixture::new(&[]);
+    let fixture = Fixture::ended(&[]);
     let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
     let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
     fixture.install(CertifyHook {
@@ -213,7 +272,7 @@ fn certification_capture_runs_without_holding_the_manager_lock() {
 
 #[test]
 fn slow_certification_capture_still_certifies_and_saves() {
-    let fixture = Fixture::new(&[]);
+    let fixture = Fixture::ended(&[]);
     // Longer than the two seconds the capture used to get under the lock.
     fixture.install(CertifyHook {
         elapsed: Duration::from_secs(5),
@@ -225,4 +284,187 @@ fn slow_certification_capture_still_certifies_and_saves() {
         fixture.wait_until_saved(),
         "a capture slower than two seconds must still certify and save the check"
     );
+}
+
+/// Hold the next certification capture until the returned sender is dropped.
+fn hold_capture(
+    fixture: &Fixture,
+) -> (
+    crossbeam_channel::Sender<()>,
+    crossbeam_channel::Receiver<()>,
+) {
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(4);
+    let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+    fixture.install(CertifyHook {
+        entered: Some(entered_tx),
+        release: Some(release_rx),
+        ..CertifyHook::default()
+    });
+    (release_tx, entered_rx)
+}
+
+#[test]
+fn certification_superseded_by_a_newer_begin_never_applies() {
+    let mut fixture = Fixture::new(&[]);
+    fixture.begin();
+    fixture.publish_compiler_error(None);
+    fixture.end();
+    let (release, entered) = hold_capture(&fixture);
+    fixture.settle();
+    fixture.owner.lock().drain_events();
+    entered
+        .recv_timeout(WAIT)
+        .expect("the settled check started its certification capture");
+    // A new run begins while the ended run's capture is still held.
+    fixture.begin();
+    drop(release);
+    assert!(
+        fixture.wait_for(|manager| fixture.cache(manager).certifier_idle_for_test()),
+        "the certification worker finished its jobs"
+    );
+    {
+        let manager = fixture.owner.lock();
+        assert!(
+            !fixture.certified_rows_applied(&manager),
+            "the superseded run's compiler rows were applied"
+        );
+        assert!(!fixture.record_saved(), "the superseded run was saved");
+        assert_eq!(
+            manager.rust_check_state(&fixture.key),
+            RustCheckState::Running,
+            "the newer run is still checking"
+        );
+    }
+    // The newer run certifies as usual: the rows above stayed out because
+    // they were superseded, not because this fixture cannot apply them.
+    fixture.end();
+    fixture.settle();
+    fixture.owner.lock().drain_events();
+    assert!(fixture.wait_for(|manager| fixture.certified_rows_applied(manager)));
+    assert!(fixture.record_saved());
+}
+
+#[test]
+fn failed_certification_capture_takes_the_refusal_path() {
+    let mut fixture = Fixture::new(&[]);
+    fixture.begin();
+    fixture.publish_compiler_error(None);
+    fixture.end();
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    fixture.install(CertifyHook {
+        entered: Some(entered_tx),
+        fail: true,
+        ..CertifyHook::default()
+    });
+    fixture.settle();
+    fixture.owner.lock().drain_events();
+    entered_rx
+        .recv_timeout(WAIT)
+        .expect("the settled check started its certification capture");
+    assert!(
+        fixture
+            .wait_for(|manager| manager.rust_check_state(&fixture.key) == RustCheckState::Current),
+        "a refused certification must not leave the check waiting"
+    );
+    let manager = fixture.owner.lock();
+    // As when a capture under the lock refused: the check is current, but
+    // nothing it reported is certified or saved.
+    assert!(manager.rust_check_completed_current(&fixture.key));
+    assert!(!fixture.certified_rows_applied(&manager));
+    assert!(!fixture.record_saved());
+}
+
+struct Host(Arc<Mutex<LspManager>>);
+
+impl crate::inspect::diagnostics_host::DiagnosticsHost for Host {
+    fn lsp_manager(&self) -> Arc<Mutex<LspManager>> {
+        Arc::clone(&self.0)
+    }
+
+    fn forward_queued_watcher_changes(&self) {}
+}
+
+/// A pull-mode rust-analyzer stand-in whose ended check is certifying, with
+/// the capture held. `lib.rs` is open, and the check pushed a compiler error
+/// for its open version.
+fn pending_certification_with_open_file() -> (Fixture, crossbeam_channel::Sender<()>) {
+    let mut fixture = Fixture::new(&[
+        ("AFT_FAKE_LSP_PULL", "1"),
+        ("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1"),
+    ]);
+    fixture.begin();
+    let version = {
+        let mut manager = fixture.owner.lock();
+        manager
+            .open_document_for_servers(&fixture.file(), std::slice::from_ref(&fixture.key))
+            .unwrap();
+        manager.documents[&fixture.key]
+            .version(&fixture.file())
+            .unwrap()
+    };
+    fixture.publish_compiler_error(Some(version));
+    fixture.end();
+    let (release, entered) = hold_capture(&fixture);
+    fixture.settle();
+    fixture.owner.lock().drain_events();
+    entered
+        .recv_timeout(WAIT)
+        .expect("the settled check started its certification capture");
+    assert_eq!(
+        fixture.owner.lock().rust_check_state(&fixture.key),
+        RustCheckState::Running,
+        "a check waiting for certification is still checking"
+    );
+    (fixture, release)
+}
+
+fn scoped_sweep(
+    fixture: &Fixture,
+    budget: Duration,
+) -> crate::inspect::scoped_diagnostics_sweep::ScopedSweep {
+    let config = crate::config::Config {
+        project_root: Some(fixture.key.root.clone()),
+        ..crate::config::Config::default()
+    };
+    crate::inspect::scoped_diagnostics_sweep::sweep_scoped_files(
+        &Host(Arc::clone(&fixture.owner)),
+        &config,
+        &fixture.key.root,
+        &[fixture.file()],
+        std::slice::from_ref(&fixture.key),
+        Instant::now() + budget,
+    )
+}
+
+#[test]
+fn scoped_sweep_returns_rows_once_a_pending_certification_finishes() {
+    let (fixture, release) = pending_certification_with_open_file();
+    let sweep = std::thread::scope(|scope| {
+        let sweeping = scope.spawn(|| scoped_sweep(&fixture, WAIT));
+        drop(release);
+        sweeping.join().unwrap()
+    });
+    assert!(sweep.still_checking.is_empty(), "{sweep:?}");
+    assert!(!sweep.unanswered.contains_key(&fixture.file()), "{sweep:?}");
+    let manager = fixture.owner.lock();
+    let rows = manager
+        .server_file_diagnostics(&fixture.key, &fixture.file())
+        .unwrap_or_default();
+    assert!(
+        rows.iter().any(|row| row.message == COMPILER_ERROR),
+        "the certified compiler error is missing: {rows:?}"
+    );
+    assert!(fixture.record_saved());
+}
+
+#[test]
+fn scoped_sweep_reports_still_checking_when_certification_outlasts_its_deadline() {
+    let (fixture, release) = pending_certification_with_open_file();
+    let sweep = scoped_sweep(&fixture, Duration::from_millis(500));
+    assert!(
+        sweep.still_checking.contains(&fixture.key),
+        "a file waiting for certification must count as still checking: {sweep:?}"
+    );
+    drop(release);
+    assert!(fixture.wait_until_saved());
 }

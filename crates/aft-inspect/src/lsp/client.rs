@@ -2300,7 +2300,7 @@ impl LspClient {
                             return false;
                         };
                         if let Some(cache) = self.completed_rust_check.as_mut() {
-                            cache.begin(began);
+                            cache.begin_off_lock(began);
                         }
                         ordinal
                     } else {
@@ -2572,6 +2572,15 @@ impl LspClient {
         if let Some(barrier) = &self.rust_check_barrier {
             return barrier.check_state(now);
         }
+        // An ended check whose certification is still on its worker has
+        // compiler results that are not certified yet.
+        if self
+            .completed_rust_check
+            .as_ref()
+            .is_some_and(|cache| cache.certification_pending())
+        {
+            return RustCheckState::Running;
+        }
         match self.rust_flycheck_finished_at {
             Some(finished) if now.saturating_duration_since(finished) < publish_settle => {
                 RustCheckState::Running
@@ -2609,6 +2618,11 @@ impl LspClient {
             times.push(finished + publish_settle);
         }
         times.extend(self.rust_check_barrier_deadline());
+        times.extend(
+            self.completed_rust_check
+                .as_ref()
+                .and_then(|cache| cache.certification_deadline()),
+        );
         times.into_iter().filter(|time| *time > now).min()
     }
 
