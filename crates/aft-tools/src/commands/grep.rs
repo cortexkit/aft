@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 use crate::context::AppContext;
 use crate::file_kind::{ContentKind, FileKind, FileKindCache};
-use crate::grep_executor::{self, plural, walk_coverage_note, GrepParams};
+use crate::grep_executor::{
+    self, parse_path_glob_list, plural, split_brace_aware, walk_coverage_note, GrepParams,
+};
 use crate::pattern_compile::{self, CompileOpts, CompileResult};
 use crate::protocol::{RawRequest, Response};
 use crate::search_index::{
@@ -158,8 +160,6 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         .get("case_sensitive")
         .and_then(|value| value.as_bool())
         .unwrap_or(true);
-    let include = string_array_param(&req.params, "include");
-    let exclude = string_array_param(&req.params, "exclude");
     // `max_results`, when set, is the page size; `offset` skips that many
     // printed rows of the ordered result.
     let explicit_page_rows = req
@@ -217,8 +217,15 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
-    let filters = match build_path_filters(&include, &exclude) {
-        Ok(filters) => filters,
+    let path_filters = || {
+        let (include, mut exclude) =
+            parse_path_glob_list(raw_string_param(&req.params, "include"))?;
+        exclude.extend(string_array_param(&req.params, "exclude"));
+        let filters = build_path_filters(&include, &exclude)?;
+        Ok::<_, String>((include, exclude, filters))
+    };
+    let (include, exclude, filters) = match path_filters() {
+        Ok(parsed) => parsed,
         Err(error) => {
             return Response::error(
                 &req.id,
@@ -722,9 +729,7 @@ fn grep_tool_footer(result: &GrepResult, display_status: IndexStatus) -> String 
     )
 }
 
-/// Only immediate children of the searched folder were compared with the
-/// walker's ignore decisions; deeper ignored folders are not enumerated.
-fn ignored_scope_note(entries: &grep_executor::IgnoredScopeEntries) -> Option<String> {
+pub(super) fn ignored_scope_note(entries: &grep_executor::IgnoredScopeEntries) -> Option<String> {
     if entries.names.is_empty() {
         return None;
     }
@@ -1887,67 +1892,24 @@ fn match_to_json(grep_match: &GrepMatch) -> serde_json::Value {
 }
 
 fn string_array_param(params: &serde_json::Value, key: &str) -> Vec<String> {
+    raw_string_param(params, key)
+        .into_iter()
+        .flat_map(split_brace_aware)
+        .collect()
+}
+
+fn raw_string_param<'a>(params: &'a serde_json::Value, key: &str) -> Vec<&'a str> {
     let Some(value) = params.get(key) else {
         return Vec::new();
     };
     if let Some(values) = value.as_array() {
-        return values
+        values
             .iter()
-            .filter_map(|item| item.as_str().map(ToOwned::to_owned))
-            .flat_map(|raw| split_brace_aware(&raw))
-            .filter(|item| !item.is_empty())
-            .collect();
+            .filter_map(serde_json::Value::as_str)
+            .collect()
+    } else {
+        value.as_str().into_iter().collect()
     }
-    if let Some(raw) = value.as_str() {
-        return split_brace_aware(raw)
-            .into_iter()
-            .filter(|item| !item.is_empty())
-            .collect();
-    }
-    Vec::new()
-}
-
-/// Split a comma-separated glob string into multiple globs while preserving
-/// brace alternations (`**/*.{ts,tsx}`). Treats `,` as a separator only when
-/// the surrounding `{` / `}` depth is zero, mirroring the plugin-layer
-/// `splitIncludeArg` so direct binary callers (bash rewrite, CLI users,
-/// future hosts) get the same robustness.
-///
-/// Defends against issue #33: agents passing `"**/*.{ts,tsx},**/*.{js,jsx}"`
-/// would previously be naively split by some caller into the two broken
-/// fragments `**/*.{ts` and `**/*.{js`, both rejected by the globset parser.
-/// This helper is brace-aware so the brace groups stay intact.
-fn split_brace_aware(raw: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut buf = String::new();
-    let mut depth = 0i32;
-    for ch in raw.chars() {
-        match ch {
-            '{' => {
-                depth += 1;
-                buf.push(ch);
-            }
-            '}' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
-                buf.push(ch);
-            }
-            ',' if depth == 0 => {
-                let trimmed = buf.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_string());
-                }
-                buf.clear();
-            }
-            _ => buf.push(ch),
-        }
-    }
-    let tail = buf.trim();
-    if !tail.is_empty() {
-        out.push(tail.to_string());
-    }
-    out
 }
 
 #[cfg(test)]
@@ -2309,6 +2271,7 @@ mod tests {
         };
         let control = grep("**/*.{ts,tsx}", &[]);
         assert_eq!(control["truncated"], true, "{control}");
+        assert_eq!(control["matches"].as_array().unwrap().len(), 4, "{control}");
         assert!(
             control["matches"]
                 .as_array()
@@ -2875,6 +2838,14 @@ mod tests {
         assert_eq!(
             split_brace_aware("**/*.{ts,tsx},**/*.{js,jsx}"),
             vec!["**/*.{ts,tsx}", "**/*.{js,jsx}"],
+        );
+    }
+
+    #[test]
+    fn split_preserves_commas_inside_character_classes() {
+        assert_eq!(
+            split_brace_aware("src/[],a].ts,!**/vendor/**"),
+            vec!["src/[],a].ts", "!**/vendor/**"],
         );
     }
 

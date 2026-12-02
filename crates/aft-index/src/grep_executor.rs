@@ -3668,12 +3668,83 @@ fn should_stop_fallback_search(
 }
 
 #[doc(hidden)]
+pub fn parse_path_glob_list<'a>(
+    lists: impl IntoIterator<Item = &'a str>,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+    for entry in lists.into_iter().flat_map(split_brace_aware) {
+        if let Some(exclusion) = entry.strip_prefix('!') {
+            if exclusion.is_empty() {
+                return Err("missing glob after '!'".to_string());
+            }
+            excludes.push(exclusion.to_owned());
+        } else {
+            includes.push(entry);
+        }
+    }
+    Ok((includes, excludes))
+}
+
+/// Split a glob list at commas outside brace alternations and character classes.
+#[doc(hidden)]
+pub fn split_brace_aware(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut chars = raw.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\\' if !std::path::is_separator('\\') => {
+                let _ = chars.next();
+            }
+            '[' => {
+                let _ = chars.next_if(|(_, ch)| matches!(*ch, '!' | '^'));
+                // A closing bracket is literal at the start of a class.
+                let _ = chars.next_if(|(_, ch)| *ch == ']');
+                for (_, ch) in chars.by_ref() {
+                    if ch == ']' {
+                        break;
+                    }
+                }
+            }
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let entry = raw[start..index].trim();
+                if !entry.is_empty() {
+                    out.push(entry.to_owned());
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_owned());
+    }
+    out
+}
+
+#[doc(hidden)]
+pub fn glob_path_filters(pattern: &str) -> Result<(Vec<String>, PathFilters), String> {
+    let (mut includes, excludes) = parse_path_glob_list([pattern])?;
+    if includes.is_empty() && excludes.is_empty() {
+        // A blank glob was a literal pattern, not an unrestricted request.
+        includes.push(pattern.to_owned());
+    }
+    let filters = build_path_filters(&includes, &excludes)?;
+    Ok((includes, filters))
+}
+
+#[doc(hidden)]
 pub fn ripgrep_glob(
     search_root: &Path,
     pattern: &str,
     max_results: usize,
 ) -> Option<FallbackWalkOutcome> {
-    let filters = build_path_filters(&[pattern.to_string()], &[]).ok()?;
+    let (_, filters) = glob_path_filters(pattern).ok()?;
     let mut outcome = bounded_fallback_walk_files(search_root, search_root, &filters, "glob");
     outcome.files.truncate(max_results);
     Some(outcome)

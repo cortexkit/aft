@@ -6,11 +6,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::context::AppContext;
 use crate::grep_executor::{
-    bounded_fallback_walk_files_for_target, diagnose_scope_counts, ScopeFileCounts,
+    bounded_fallback_walk_files_for_target, diagnose_scope_counts, glob_path_filters,
+    IgnoredScopeEntries, ScopeFileCounts,
 };
 use crate::protocol::{RawRequest, Response};
 use crate::search_index::{
-    build_path_filters, normalized_display_sort_key, presence_stat_budget, resolve_search_scope,
+    normalized_display_sort_key, presence_stat_budget, resolve_search_scope,
     sort_paths_by_cached_mtime_desc, IndexedGlobMatcher, PresentOnDisk,
 };
 
@@ -61,8 +62,8 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
-    let filters = match build_path_filters(&[pattern.to_string()], &[]) {
-        Ok(filters) => filters,
+    let (includes, filters) = match glob_path_filters(pattern) {
+        Ok(parsed) => parsed,
         Err(error) => {
             return Response::error(
                 &req.id,
@@ -135,10 +136,24 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         })
         .collect::<Vec<_>>();
     let mut named_ignored_roots = Vec::new();
-    for root in &search_roots {
-        match named_ignored_root(req, ctx, root, pattern) {
-            Ok(named) => named_ignored_roots.push(named),
-            Err(refusal) => return refusal,
+    let mut skipped_ignored_prefix = None;
+    for (root, ignored) in search_roots.iter().zip(&ignored_targets) {
+        if let [include] = includes.as_slice() {
+            match named_ignored_root(req, ctx, root, include) {
+                Ok(named) => named_ignored_roots.push(named),
+                Err(refusal) => return refusal,
+            }
+        } else {
+            // Walking one named prefix would drop the other positive entries.
+            // Keep normal ignore rules and point out a prefix the caller named.
+            if !ignored && skipped_ignored_prefix.is_none() {
+                skipped_ignored_prefix = includes.iter().find_map(|include| {
+                    let (candidate, prefix) = ignored_pattern_root(root, include)?;
+                    crate::context::confinement::check_walk_root(&req.id, &candidate).ok()?;
+                    Some(format!("{}/", prefix.to_string_lossy().replace('\\', "/")))
+                });
+            }
+            named_ignored_roots.push(None);
         }
     }
     let has_named_ignored_root = named_ignored_roots.iter().any(Option::is_some);
@@ -376,7 +391,6 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         ));
     } else if !walk_failed && !scope_has_files {
         let counts = {
-            let filters = build_path_filters(&[pattern.to_string()], &[]).unwrap_or_default();
             search_roots.iter().zip(&ignored_targets).try_fold(
                 ScopeFileCounts::default(),
                 |mut counts, (root, ignored)| {
@@ -400,6 +414,19 @@ fn handle_glob_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             body["files_excluded_by_patterns"] = serde_json::json!(counts.filtered);
         } else {
             body["complete"] = serde_json::json!(false);
+        }
+    }
+    if let Some(prefix) = skipped_ignored_prefix {
+        let entries = IgnoredScopeEntries {
+            names: vec![prefix],
+            total: 1,
+            truncated: false,
+        };
+        if let Some(note) = super::grep::ignored_scope_note(&entries) {
+            body["text"] = serde_json::Value::String(format!(
+                "{}\n\n{note}",
+                body["text"].as_str().unwrap_or_default()
+            ));
         }
     }
     if missing_on_disk > 0 {
@@ -477,9 +504,16 @@ fn named_ignored_root(
     search_root: &Path,
     pattern: &str,
 ) -> Result<Option<PathBuf>, Response> {
-    let Some((folders, _)) = pattern.rsplit_once('/') else {
+    let Some((candidate, _)) = ignored_pattern_root(search_root, pattern) else {
         return Ok(None);
     };
+    ctx.validate_read_path(&req.id, req.session(), &candidate)?;
+    crate::context::confinement::check_walk_root(&req.id, &candidate)?;
+    Ok(Some(candidate))
+}
+
+fn ignored_pattern_root(search_root: &Path, pattern: &str) -> Option<(PathBuf, PathBuf)> {
+    let (folders, _) = pattern.rsplit_once('/')?;
     let mut prefix = PathBuf::new();
     // The final component is a filename pattern, even when it is literal.
     for segment in folders.split('/') {
@@ -487,7 +521,7 @@ fn named_ignored_root(
             break;
         }
         if segment.is_empty() {
-            return Ok(None);
+            return None;
         }
         prefix.push(segment);
     }
@@ -501,13 +535,11 @@ fn named_ignored_root(
             )
         })
     {
-        return Ok(None);
+        return None;
     }
     // A pattern narrows its existing search root; unlike `path`, it must not
     // introduce a new external scope, including through a directory symlink.
-    let Ok(candidate) = crate::bounded_io::canonicalize(&search_root.join(&prefix)) else {
-        return Ok(None);
-    };
+    let candidate = crate::bounded_io::canonicalize(&search_root.join(&prefix)).ok()?;
     if !candidate.starts_with(search_root)
         || candidate.strip_prefix(search_root).is_ok_and(|relative| {
             relative.components().any(|component| {
@@ -518,7 +550,7 @@ fn named_ignored_root(
         })
         || !crate::bounded_io::metadata(&candidate).is_ok_and(|metadata| metadata.is_dir())
     {
-        return Ok(None);
+        return None;
     }
     let ignored = match crate::context::confinement::ConfinedIgnoreRules::current(
         crate::context::confinement::SEARCH_IGNORE_FILES,
@@ -529,12 +561,7 @@ fn named_ignored_root(
             .any(|path| rules.is_ignored(path, true)),
         None => crate::grep_executor::target_is_ignored(&candidate),
     };
-    if !ignored {
-        return Ok(None);
-    }
-    ctx.validate_read_path(&req.id, req.session(), &candidate)?;
-    crate::context::confinement::check_walk_root(&req.id, &candidate)?;
-    Ok(Some(candidate))
+    ignored.then_some((candidate, prefix))
 }
 
 fn discover_glob_root(
@@ -549,7 +576,7 @@ fn discover_glob_root(
     explicit_session: Option<&str>,
 ) -> Result<GlobDiscovery, String> {
     if let Some(named_root) = named_ignored_root {
-        let filters = build_path_filters(&[pattern.to_owned()], &[]).unwrap_or_default();
+        let (_, filters) = glob_path_filters(pattern).unwrap_or_default();
         let started = Instant::now();
         let outcome = crate::grep_executor::bounded_glob_walk_in_named_ignored_folder(
             search_root,
@@ -619,7 +646,7 @@ fn glob_root(
         ctx.bash_background()
             .explicit_task_artifacts(session, search_root)
     }) {
-        let filters = build_path_filters(&[pattern.to_owned()], &[]).unwrap_or_default();
+        let (_, filters) = glob_path_filters(pattern).unwrap_or_default();
         let filter_root = if search_root.is_file() {
             search_root.parent().unwrap_or(search_root)
         } else {
@@ -856,7 +883,7 @@ fn fallback_glob(
     pattern: &str,
     ignored_target: bool,
 ) -> GlobDiscovery {
-    let filters = build_path_filters(&[pattern.to_string()], &[]).unwrap_or_default();
+    let (_, filters) = glob_path_filters(pattern).unwrap_or_default();
     // Match the glob pattern relative to the search root so that a bare
     // filename like `a.rs` matches a file directly under `path` (e.g.
     // `src/a.rs` when `path` is `src`). Using `project_root` as the filter
@@ -1088,6 +1115,43 @@ mod tests {
             names.sort_unstable();
             assert_eq!(names, ["keep.ts", "keep.tsx", "keep.txt"][..expected]);
         }
+    }
+
+    #[test]
+    fn glob_path_exclusions_preserve_named_ignored_folder_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(project.join("ignored/vendor")).unwrap();
+        std::fs::write(project.join(".gitignore"), "ignored/\n").unwrap();
+        for file in ["visible.ts", "ignored/keep.ts", "ignored/vendor/skip.ts"] {
+            std::fs::write(project.join(file), "source").unwrap();
+        }
+        let ctx = crate::test_context(
+            crate::context::default_language_provider_factory(),
+            crate::config::Config {
+                project_root: Some(project),
+                ..Default::default()
+            },
+        );
+        let glob = |pattern: &str| {
+            let req = serde_json::from_value(serde_json::json!({
+                "id": "ignored-path-exclusions", "command": "glob", "pattern": pattern,
+            }))
+            .unwrap();
+            let response = handle_glob(&req, &ctx);
+            assert!(response.success, "{response:?}");
+            response.data
+        };
+        let single = glob("ignored/**/*.ts,!**/vendor/**");
+        assert_eq!(single["total"], 1, "{single}");
+        assert!(Path::new(single["files"][0].as_str().unwrap()).ends_with("ignored/keep.ts"));
+
+        let multiple = glob("ignored/**/*.ts,visible.ts,!**/vendor/**");
+        assert_eq!(multiple["total"], 1, "{multiple}");
+        assert!(Path::new(multiple["files"][0].as_str().unwrap()).ends_with("visible.ts"));
+        assert!(multiple["text"].as_str().unwrap().contains(
+            "Not searched (ignore rules): ignored/ in this folder. Name a path inside one to search it."
+        ), "{multiple}");
     }
 
     #[test]

@@ -479,6 +479,7 @@ pub fn glob_fan_out(
     search_roots: &[PathBuf],
     pattern: &str,
 ) -> Option<GlobFanOut> {
+    let (_, filters) = crate::grep_executor::glob_path_filters(pattern).ok()?;
     let mut answer = GlobFanOut {
         files: Vec::new(),
         indexed_mtimes: HashMap::new(),
@@ -516,8 +517,6 @@ pub fn glob_fan_out(
                 } else {
                     &child.root
                 };
-                let filters = crate::search_index::build_path_filters(&[pattern.to_string()], &[])
-                    .unwrap_or_default();
                 let outcome = crate::grep_executor::bounded_fallback_walk_files_for_target(
                     &search_root,
                     child_root,
