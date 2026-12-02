@@ -1120,6 +1120,51 @@ fn scoped_publish_preserves_certified_history_for_a_stale_replacement() {
 }
 
 #[test]
+fn versionless_push_preserves_open_pull_certificate_and_queues_repull() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_lsp(tmp.path()).unwrap();
+    let file = root.join("main.py");
+    std::fs::write(&file, "n = 1\n").unwrap();
+    let key = ServerKey {
+        kind: ServerKind::Python,
+        root,
+    };
+    let manager = Arc::new(parking_lot::Mutex::new(LspManager::new()));
+    let mut lsp = manager.lock();
+    let client = lifecycle_fake_client_with_env(&lsp, &key, [("AFT_FAKE_LSP_PULL", "1")]);
+    lsp.clients.insert(key.clone(), client);
+    lsp.open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
+    let version = lsp.documents[&key].version(&file);
+    lsp.ingest_document_report(
+        &key,
+        &file,
+        version,
+        None,
+        serde_json::from_value(json!({"kind":"full", "items":[]})).unwrap(),
+    );
+    let epoch = lsp.diagnostic_epoch(&key, &file);
+    assert!(lsp.report_content_hash(&key, &file).is_some());
+    assert!(lsp.server_supports_pull_for_file(&key, &file));
+    lsp.enable_background_document_pulls(Arc::downgrade(&manager));
+    lsp.background_pull_pauses = 1;
+    let pair = (key.clone(), file.clone());
+    assert!(!lsp.background_pull_pending.contains(&pair));
+
+    ordered_versionless_publish(&lsp, &key, &file, 100, new_closed_diagnostics());
+    lsp.drain_events();
+    assert_eq!(
+        lsp.diagnostic_epoch(&key, &file),
+        epoch,
+        "the pull certificate must not be evicted"
+    );
+    assert!(
+        lsp.background_pull_pending.contains(&pair),
+        "the differing push should still request updated analysis"
+    );
+}
+
+#[test]
 fn ineligible_pushes_leave_current_versioned_and_pulled_diagnostics_in_place() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture();
     queue_scoped_publish(&manager, &key, &file, Some(2), new_closed_diagnostics());
