@@ -5377,7 +5377,7 @@ where
                                     .filter(|identity| identity.role == tool_provider::RouteRole::ToolProviderV1)
                                     .and_then(stop_session::key_for_route)
                                     .or_else(|| management_routes.get(&route).and_then(|identity| identity.stop_session.clone()));
-                                match session_stops.begin(body, key, |key| database_waits.can_fence_owner(key)) {
+                                match session_stops.begin(body, key, |key| database_waits.can_fence_owner(key) && dispatch_path_metrics.watch_yields.can_fence_owner(key)) {
                                      Ok(start) => {
                                          let mut batch = stop_session::StopBatch::new();
                                          if let Some(key) = start.session_key() {

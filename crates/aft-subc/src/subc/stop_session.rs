@@ -249,6 +249,7 @@ pub(super) struct StopBatch {
     terminals: Vec<Frame>,
     cutoff: u64,
     deadline: tokio::time::Instant,
+    watches: Vec<call_yield::WatchStop>,
 }
 
 impl StopBatch {
@@ -258,6 +259,7 @@ impl StopBatch {
             terminals: Vec::new(),
             cutoff: u64::try_from(crate::db::call_ledger::now_ms()).unwrap_or_default(),
             deadline: tokio::time::Instant::now() + STOP_BUDGET,
+            watches: Vec::new(),
         }
     }
 }
@@ -297,18 +299,21 @@ pub(super) fn spawn(
         terminals,
         cutoff,
         deadline,
+        watches,
     } = batch;
     tokio::spawn(async move {
         let _response = ResponseTaskGuard::new(&metrics);
         let body = match start {
             Start::First(receipt) => {
-                let reply = stop_shells(
+                let reply = stop_shells_before_saved(
                     executor,
                     storage_dir,
                     receipt.id.0.clone(),
                     cutoff,
                     deadline,
                     items,
+                    watches,
+                    || {},
                 )
                 .await;
                 let body: ReceiptBody = serde_json::to_vec(&reply)
@@ -349,6 +354,7 @@ pub(super) fn spawn(
     });
 }
 
+#[cfg(test)]
 pub(super) async fn stop_shells(
     executor: Arc<Executor>,
     storage_dir: PathBuf,
@@ -357,9 +363,20 @@ pub(super) async fn stop_shells(
     deadline: tokio::time::Instant,
     items: Vec<StopItem>,
 ) -> StopSessionReply {
-    stop_shells_before_saved(executor, storage_dir, key, cutoff, deadline, items, || {}).await
+    stop_shells_before_saved(
+        executor,
+        storage_dir,
+        key,
+        cutoff,
+        deadline,
+        items,
+        Vec::new(),
+        || {},
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stop_shells_before_saved(
     executor: Arc<Executor>,
     storage_dir: PathBuf,
@@ -367,13 +384,27 @@ async fn stop_shells_before_saved(
     cutoff: u64,
     deadline: tokio::time::Instant,
     mut items: Vec<StopItem>,
+    watches: Vec<call_yield::WatchStop>,
     before_saved: impl FnOnce() + Send + 'static,
 ) -> StopSessionReply {
     enum Progress {
         Task(StopItem),
         DiscoveryComplete,
+        WatchEnded,
     }
     let (progress, mut receive) = mpsc::unbounded_channel();
+    for watch in &watches {
+        let signal = watch.signal.clone();
+        let progress = progress.clone();
+        tokio::spawn(async move {
+            if tokio::time::timeout_at(deadline, signal.wait_until_finished())
+                .await
+                .is_ok()
+            {
+                let _ = progress.send(Progress::WatchEnded);
+            }
+        });
+    }
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let owner = crate::bash_background::TaskIdentity {
@@ -455,6 +486,7 @@ async fn stop_shells_before_saved(
                 shells.insert(item.id.clone().expect("task items carry a task ID"), item);
             }
             Ok(Some(Progress::DiscoveryComplete)) => discovered = true,
+            Ok(Some(Progress::WatchEnded)) => {}
             Ok(None) => break,
             // Only the reply stops waiting. The detached worker must finish
             // discovery and schedule every saved kill even after this deadline.
@@ -468,6 +500,26 @@ async fn stop_shells_before_saved(
         );
     }
     items.extend(shells.into_values());
+    items.extend(watches.into_iter().map(|watch| {
+        let (outcome, reason) = if watch.signal.is_finished() {
+            (outcomes::STOPPED, None)
+        } else {
+            (
+                outcomes::COULD_NOT_STOP,
+                Some("The tool call has not confirmed that it stopped."),
+            )
+        };
+        if let Some((route, corr)) = watch.request {
+            call_item(route, corr, outcome, reason)
+        } else {
+            let item = StopItem::new("call", "Tool call", outcome);
+            if let Some(reason) = reason {
+                item.with_reason(reason)
+            } else {
+                item
+            }
+        }
+    }));
     bounded_reply(items)
 }
 
@@ -568,13 +620,20 @@ pub(super) fn stop_calls(
                 .push(queued_call::cancelled_frame(route, corr, request)?);
         }
     }
-    for request in metrics.watch_yields.stop_session(key) {
-        if let Some((route, corr)) = request {
+    for watch in metrics.watch_yields.stop_session(key) {
+        if let Some((route, corr)) = watch.request {
             seen.insert((route, corr));
-            items.push(call_item(route, corr, outcomes::STOPPED, None));
-        } else {
-            items.push(StopItem::new("call", "Tool call", outcomes::STOPPED));
+            let (request, outcome) = stop_active_executor_call(active_calls, executor, route, corr);
+            if outcome == JobCancelOutcome::QueuedRemoved {
+                watch.signal.mark_finished();
+            }
+            if let Some(request) = request {
+                batch
+                    .terminals
+                    .push(queued_call::cancelled_frame(route, corr, request)?);
+            }
         }
+        batch.watches.push(watch);
     }
     for (route, corr, stopped) in metrics.held_bash_calls.stop_startups(key, executor) {
         seen.insert((route, corr));
@@ -908,6 +967,43 @@ pub(super) fn spawn_bash_kill_scope(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn stop_session_watch_receipt_requires_proof_that_the_wait_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SessionKey::new("direct", "runner", "watch-stop-proof");
+        for ended in [false, true] {
+            let watches = call_yield::WatchYields::default();
+            let signal = watches.register(super::super::route_key(1, 1), 10, Some(key.clone()));
+            let stop = watches.stop_session(&key);
+            assert_eq!(stop.len(), 1);
+            if ended {
+                signal.mark_finished();
+            }
+            let reply = stop_shells_before_saved(
+                Arc::new(Executor::new()),
+                dir.path().to_path_buf(),
+                key.clone(),
+                0,
+                tokio::time::Instant::now() + Duration::from_millis(100),
+                Vec::new(),
+                stop,
+                || {},
+            )
+            .await;
+            let watch = reply.items.iter().find(|item| item.kind == "call").unwrap();
+            if ended {
+                assert_eq!(watch.outcome, outcomes::STOPPED);
+                assert!(watch.reason.is_none());
+            } else {
+                assert_eq!(watch.outcome, outcomes::COULD_NOT_STOP);
+                assert_eq!(
+                    watch.reason.as_deref(),
+                    Some("The tool call has not confirmed that it stopped.")
+                );
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_session_still_kills_saved_shell_found_after_reply_deadline() {
@@ -961,6 +1057,7 @@ mod tests {
             key,
             crate::bash_background::persistence::unix_millis(),
             tokio::time::Instant::now() + Duration::from_millis(100),
+            Vec::new(),
             Vec::new(),
             move || {
                 let _ = entered.send(());

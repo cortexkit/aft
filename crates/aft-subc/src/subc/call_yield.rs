@@ -18,11 +18,13 @@
 //! `CONTRACT.md` in `cortexkit-role-tool-provider`; its strings, request
 //! parsing and answer shapes come from that crate.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use cortexkit_role_tool_provider::call_yield::YieldAnswer as WireAnswer;
 use cortexkit_role_tool_provider::errors;
+use cortexkit_role_tool_provider::stop_session::SessionKey;
 use serde_json::Value;
 use subc_protocol::ErrorBody;
 
@@ -175,12 +177,30 @@ impl YieldAnswer {
 
 /// The yield signals of the `bash_watch` calls waiting right now, by request.
 ///
-/// The watch's own thread holds the only strong reference, so an entry stops
-/// upgrading once that watch has ended; dead entries are pruned whenever a
-/// new watch registers.
-#[derive(Default)]
+/// A pending stop keeps the signal alive until it has checked for completion.
+/// Other dead entries are pruned whenever a new watch registers.
 pub(super) struct WatchYields {
-    watches: Mutex<HashMap<WatchId, OwnedWatch>>,
+    state: Mutex<WatchState>,
+    recovery_until: Instant,
+}
+
+// Recovered waits were all started in a previous provider incarnation. Both
+// the primary watch limit and the worker transport limit are under 35 minutes.
+const MAX_RECOVERED_WATCH_LIFETIME: Duration = Duration::from_secs(35 * 60);
+
+#[derive(Default)]
+struct WatchState {
+    watches: HashMap<WatchId, OwnedWatch>,
+    recovery_fences: BTreeSet<SessionKey>,
+}
+
+impl Default for WatchYields {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            recovery_until: Instant::now() + MAX_RECOVERED_WATCH_LIFETIME,
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -190,8 +210,13 @@ enum WatchId {
 }
 
 struct OwnedWatch {
-    session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+    session: Option<SessionKey>,
     signal: Weak<crate::commands::bash_watch::YieldSignal>,
+}
+
+pub(super) struct WatchStop {
+    pub(super) request: Option<(RouteChannel, u64)>,
+    pub(super) signal: Arc<crate::commands::bash_watch::YieldSignal>,
 }
 
 impl WatchYields {
@@ -200,7 +225,7 @@ impl WatchYields {
         &self,
         route: RouteChannel,
         corr: u64,
-        session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+        session: Option<SessionKey>,
     ) -> Arc<crate::commands::bash_watch::YieldSignal> {
         let signal = Arc::new(crate::commands::bash_watch::YieldSignal::default());
         self.track(WatchId::Request(route, corr), session, &signal);
@@ -210,36 +235,63 @@ impl WatchYields {
     fn track(
         &self,
         id: WatchId,
-        session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+        session: Option<SessionKey>,
         signal: &Arc<crate::commands::bash_watch::YieldSignal>,
-    ) {
-        let mut watches = self.lock();
-        watches.retain(|_, watch| watch.signal.strong_count() > 0);
-        watches.insert(
+    ) -> bool {
+        let mut state = self.lock();
+        if matches!(&id, WatchId::Recovered(_))
+            && session
+                .as_ref()
+                .is_some_and(|session| state.recovery_fences.contains(session))
+        {
+            return false;
+        }
+        state
+            .watches
+            .retain(|_, watch| watch.signal.strong_count() > 0);
+        state.watches.insert(
             id,
             OwnedWatch {
                 session,
                 signal: Arc::downgrade(signal),
             },
         );
+        true
     }
 
-    /// Ask an owned watch to end even when it no longer has a route.
-    pub(super) fn stop_session(
-        &self,
-        session: &cortexkit_role_tool_provider::stop_session::SessionKey,
-    ) -> Vec<Option<(RouteChannel, u64)>> {
-        self.lock()
+    pub(super) fn can_fence_owner(&self, session: &SessionKey) -> bool {
+        let state = self.lock();
+        state.recovery_fences.len() < super::stop_session::MAX_PROVIDER_RECEIPTS
+            || state.recovery_fences.contains(session)
+    }
+
+    /// Fence recovery and collect registered watches under the same lock.
+    pub(super) fn stop_session(&self, session: &SessionKey) -> Vec<WatchStop> {
+        let mut state = self.lock();
+        if Instant::now() < self.recovery_until {
+            state.recovery_fences.insert(session.clone());
+        }
+        let stops: Vec<_> = state
+            .watches
             .iter()
             .filter_map(|(id, watch)| {
-                if watch.session.as_ref() != Some(session) || !watch.signal.upgrade()?.request() {
+                if watch.session.as_ref() != Some(session) {
                     return None;
                 }
-                Some(match id {
+                let request = match id {
                     WatchId::Request(route, corr) => Some((*route, *corr)),
                     WatchId::Recovered(_) => None,
+                };
+                Some(WatchStop {
+                    request,
+                    signal: watch.signal.upgrade()?,
                 })
             })
+            .collect();
+        drop(state);
+        stops
+            .into_iter()
+            .filter(|watch| watch.signal.stop_for_session())
             .collect()
     }
 
@@ -256,14 +308,20 @@ impl WatchYields {
         corr: u64,
     ) -> Option<Arc<crate::commands::bash_watch::YieldSignal>> {
         self.lock()
+            .watches
             .get(&WatchId::Request(route, corr))
             .and_then(|watch| watch.signal.upgrade())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<WatchId, OwnedWatch>> {
-        self.watches
+    fn lock(&self) -> std::sync::MutexGuard<'_, WatchState> {
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Instant::now() >= self.recovery_until {
+            state.recovery_fences.clear();
+        }
+        state
     }
 }
 
@@ -454,6 +512,7 @@ pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>, watches: &Wa
             let deadline_ms = saved["deadline_ms"].as_i64()?;
             let limit_ms = saved["limit_ms"].as_u64()?;
             if now_ms < started_ms
+                || limit_ms > MAX_RECOVERED_WATCH_LIFETIME.as_millis() as u64
                 || now_ms >= deadline_ms
                 || now_ms - started_ms >= i64::try_from(limit_ms).ok()?
                 || saved["params"]["pattern"].is_object()
@@ -509,11 +568,25 @@ pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>, watches: &Wa
             watch_unknown(&signal);
             continue;
         };
-        watches.track(
-            WatchId::Recovered(key),
+        if !watches.track(
+            WatchId::Recovered(key.clone()),
             super::stop_session::key_for_principal(&principal),
             &signal,
-        );
+        ) {
+            if let Ok(conn) = db.lock() {
+                let error = ErrorBody::new("cancelled", "request cancelled");
+                let frame = ledger::RecordedFrame {
+                    ty: subc_protocol::FrameType::Error,
+                    body: serde_json::to_vec(&error).expect("cancel error serializes"),
+                };
+                if let Err(error) =
+                    ledger::settle(&conn, &key, &frame, "cancelled", None, ledger::now_ms())
+                {
+                    log::warn!("held watch stop settlement failed: {error}");
+                }
+            }
+            continue;
+        }
         let outcome = crate::sandbox_spawn::with_authenticated_principal(principal, || {
             crate::commands::bash_watch::handle_deferred_yieldable(
                 &request,
@@ -644,6 +717,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_session_ends_a_restart_held_watch_without_killing_the_foreign_task() {
+        stop_recovered_watch(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_session_fences_a_watch_before_recovery_registers_it() {
+        stop_recovered_watch(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn stop_recovered_watch(stop_before_registration: bool) {
         use crate::bash_background::{TaskIdentity, TaskIdentityAuth};
         use crate::db::call_ledger as ledger;
         crate::subc::lower_hooks::register();
@@ -716,15 +800,30 @@ mod tests {
             ledger::hold_watch(&conn, &key, &serde_json::to_vec(&held).unwrap()).unwrap();
         }
         let watches = WatchYields::default();
-        recover_watches(ctx.clone(), &watches);
         let foreign = cortexkit_role_tool_provider::stop_session::SessionKey::new(
             "direct", "broca", "observer",
         );
-        assert!(watches.stop_session(&foreign).is_empty());
         let observer = cortexkit_role_tool_provider::stop_session::SessionKey::new(
             "direct", "runner", "observer",
         );
-        assert_eq!(watches.stop_session(&observer), vec![None]);
+        if stop_before_registration {
+            assert!(watches.stop_session(&observer).is_empty());
+        }
+        recover_watches(ctx.clone(), &watches);
+        assert!(watches.stop_session(&foreign).is_empty());
+        let stops = watches.stop_session(&observer);
+        if stop_before_registration {
+            assert!(stops.is_empty(), "the fenced watch never registered");
+        } else {
+            assert_eq!(stops.len(), 1);
+            assert!(stops[0].request.is_none());
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                stops[0].signal.wait_until_finished(),
+            )
+            .await
+            .expect("the registered watch ends");
+        }
         let row = tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 if let Some(row) = ledger::get(&db.lock().unwrap(), &key)
@@ -739,7 +838,11 @@ mod tests {
         .await
         .expect("stop ends the watch before the original timeout");
         let body: Value = serde_json::from_slice(&row.frame.unwrap().body).unwrap();
-        assert_ne!(body["isError"], true, "{body}");
+        if stop_before_registration {
+            assert_eq!(body["code"], "cancelled", "{body}");
+        } else {
+            assert_ne!(body["isError"], true, "{body}");
+        }
         assert_eq!(
             ctx.bash_background()
                 .observed_status(task, "observer", 0)
