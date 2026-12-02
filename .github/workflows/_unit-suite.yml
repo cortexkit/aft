@@ -283,7 +283,7 @@ jobs:
           node-version: "24"
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/bun-install-retry
 
       # Fail fast: lint + typecheck are the cheapest checks and the most
       # common push mistakes — surface them in the first minute instead of
@@ -497,7 +497,7 @@ jobs:
           for attempt in 1 2 3 4; do sudo apt-get update -o Acquire::Retries=5 && break; [ "$attempt" = 4 ] && exit 1; sleep 30; done
           sudo apt-get install -y -o Acquire::Retries=5 ripgrep
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/bun-install-retry
       - name: Build aft-bridge dist
         run: bun run --cwd packages/aft-bridge build
       - name: Build aft before running e2e
@@ -1593,7 +1593,7 @@ jobs:
       - uses: ./.github/actions/setup-nextest
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/bun-install-retry
 
       - name: Bun lint
         run: bun run lint
@@ -2260,8 +2260,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
-        shell: pwsh
+        uses: ./.github/actions/bun-install-retry
 
       - name: Build aft-bridge dist (workspace consumers depend on it)
         run: bun run --cwd packages/aft-bridge build

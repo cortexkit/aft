@@ -177,12 +177,14 @@ jobs:
           bun-version-file: .bun-version
           token: ${{ github.token }}
 
+      - name: Install workspace deps
+        uses: ./.github/actions/bun-install-retry
+
       # The E2E Dockerfile copies `packages/opencode-plugin/dist/` into the
       # image, so we have to produce that on the runner first. The plugin
       # depends on aft-bridge being built (workspace dependency).
-      - name: Install workspace deps + build plugin
+      - name: Build aft-bridge and OpenCode plugin dist
         run: |
-          bun install --frozen-lockfile
           bun run --cwd packages/aft-bridge build
           bun run --cwd packages/opencode-plugin build
 
@@ -448,7 +450,7 @@ jobs:
           node-version: "24"
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/bun-install-retry
 
       - name: Download shared AFT binary
         uses: ./.github/actions/download-artifact-retry
@@ -542,10 +544,11 @@ jobs:
           CARGO_TARGET_DIR: ${{ env.AFT_CI_JOB_DIR }}/cargo-target
           CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target
 
-      - name: Install workspace deps + build aft-bridge
-        run: |
-          bun install --frozen-lockfile
-          bun run --cwd packages/aft-bridge build
+      - name: Install workspace deps
+        uses: ./.github/actions/bun-install-retry
+
+      - name: Build aft-bridge dist
+        run: bun run --cwd packages/aft-bridge build
         shell: pwsh
 
       - name: Build OpenCode plugin dist
@@ -668,10 +671,11 @@ jobs:
           codesign --verify --strict "$AFT_CI_JOB_DIR/aft"
           "$AFT_CI_JOB_DIR/aft" --version
 
-      - name: Install workspace deps + build aft-bridge
-        run: |
-          bun install --frozen-lockfile
-          bun run --cwd packages/aft-bridge build
+      - name: Install workspace deps
+        uses: ./.github/actions/bun-install-retry
+
+      - name: Build aft-bridge dist
+        run: bun run --cwd packages/aft-bridge build
 
       - name: Build OpenCode plugin dist
         run: bun run --cwd packages/opencode-plugin build

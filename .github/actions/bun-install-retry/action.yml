@@ -1,0 +1,8 @@
+name: Install Bun dependencies with retry
+description: Run bun install --frozen-lockfile up to three times, with a 180-second limit per attempt.
+runs:
+  using: composite
+  steps:
+    - name: Install workspace dependencies
+      shell: bash
+      run: bun "$GITHUB_ACTION_PATH/install.mjs"
