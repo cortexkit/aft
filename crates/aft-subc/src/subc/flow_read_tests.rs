@@ -571,13 +571,17 @@ async fn flow_read_other_operations_refused() {
             assert_eq!(result["message"], "Route not admitted: operation.");
         }
     }
-    let result = wire(
-        identity(dir.path(), head_stamp(), "reserved:basal"),
-        json!({"op":super::super::perf_sweep::OPERATION}),
-    )
-    .await;
-    assert_eq!(result["code"], "file_read_exact_route_not_admitted");
-    assert_eq!(result["message"], "Route not admitted: operation.");
+    let mut flow = head_stamp();
+    flow["attributes"]["flow_id"] = json!("module-self-diagnosis");
+    for scope in [head_stamp(), flow] {
+        let result = wire(
+            identity(dir.path(), scope, "reserved:basal"),
+            json!({"op":super::super::perf_sweep::OPERATION}),
+        )
+        .await;
+        assert_eq!(result["code"], "file_read_exact_route_not_admitted");
+        assert_eq!(result["message"], "Route not admitted: operation.");
+    }
 }
 
 #[tokio::test]
@@ -617,12 +621,18 @@ async fn flow_read_head_stamp_requires_own_open_route_at_stamped_epoch() {
     let carrier = identity(dir.path(), head_stamp(), "reserved:basal");
     let mut other_epoch = head_stamp();
     other_epoch["scope_epoch"] = json!(8);
+    let mut flow = head_stamp();
+    flow["attributes"]["flow_id"] = json!("module-self-diagnosis");
     let routes = HashMap::from([
         (route_key(41, 1), carrier.clone()),
         (route_key(42, 1), carrier),
         (
             route_key(43, 1),
             identity(dir.path(), other_epoch, "reserved:broca"),
+        ),
+        (
+            route_key(44, 1),
+            identity(dir.path(), flow, "reserved:basal"),
         ),
     ]);
     let mut replies = wire_request(
@@ -639,14 +649,17 @@ async fn flow_read_head_stamp_requires_own_open_route_at_stamped_epoch() {
 }
 
 #[test]
-fn flow_read_head_stamp_cannot_bind_management_or_project_free() {
-    let stamp = serde_json::from_value(head_stamp()).unwrap();
+fn basal_head_without_flow_id_keeps_exact_read_only_admission() {
+    let stamp: ScopeStamp = serde_json::from_value(head_stamp()).unwrap();
+    let mut flow = stamp.clone();
+    flow.attributes.flow_id = Some("module-self-diagnosis".into());
     for project_free in [false, true] {
         let error =
             admit_bind_surface(Some(&stamp), Some("reserved:basal"), project_free).unwrap_err();
         assert_eq!(error.code, "file_read_exact_route_not_admitted");
         assert_eq!(error.message, "Route not admitted: operation.");
         assert!(admit_bind_surface(Some(&stamp), Some("reserved:broca"), project_free).is_ok());
+        assert!(admit_bind_surface(Some(&flow), Some("reserved:basal"), project_free).is_ok());
     }
 }
 
