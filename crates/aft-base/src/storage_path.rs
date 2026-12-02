@@ -16,6 +16,13 @@ impl StoragePlatform {
     }
 }
 
+/// The default data directory watched by the SUBC daemon, without AFT's
+/// storage overrides. The daemon appends `cortexkit` to its data home.
+pub fn subc_data_dir() -> PathBuf {
+    cortexkit_data_root_from(&|name| std::env::var_os(name), StoragePlatform::current())
+        .join("cortexkit")
+}
+
 pub fn storage_dir(configured: Option<&std::path::Path>) -> PathBuf {
     // Test hook for the health-rollup path cache: one tick over many contexts
     // sharing a storage root must resolve it once, not once per context.

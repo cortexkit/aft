@@ -31,6 +31,8 @@ mod demand;
 pub(super) mod dependencies;
 pub(super) mod index_planes;
 use index_planes::data_store_failure_reason;
+mod indexing_progress;
+use indexing_progress::indexing_detail;
 #[path = "health/legacy_root.rs"]
 mod legacy_root;
 #[path = "health/reply_tracking.rs"]
@@ -38,6 +40,7 @@ mod reply_tracking;
 #[path = "health/rollup_timing.rs"]
 mod rollup_timing;
 mod root_evidence;
+mod storage_disk;
 pub(super) use reply_tracking::bash_watch_warning_wait_ms;
 use reply_tracking::UnansweredTool;
 use rollup_timing::RollupStepTimer;
@@ -2769,6 +2772,7 @@ struct HealthDiagnosticRollup {
     /// root-count and byte budgets. Freshness metadata travels with the evidence.
     findings_metrics: Value,
     index_plane_outages: Vec<index_planes::IndexPlaneOutage>,
+    storage_disk: Arc<[storage_disk::Observation]>,
     /// The full memory census `memory.census` serves. It is measured at its
     /// own cadence (see [`HEALTH_MEMORY_CENSUS_INTERVAL_MS`]), so a rollup may
     /// carry forward the census an earlier rollup measured; sharing it by
@@ -2835,6 +2839,7 @@ impl HealthDiagnosticRollup {
             stale_reason: Some("not_yet_sampled"),
             findings_metrics: metrics.clone(),
             index_plane_outages: Vec::new(),
+            storage_disk: Arc::default(),
             metrics,
             memory_census: Arc::new(placeholder_memory_census()),
             memory_census_at_ms: None,
@@ -2896,6 +2901,7 @@ pub(super) struct HealthRollupCache {
     plane_timings: std::sync::Mutex<HashMap<(String, &'static str), PlaneTiming>>,
     root_contention: std::sync::Mutex<RootContention>,
     index_plane_outages: index_planes::IndexPlaneOutageTracker,
+    storage_disk: storage_disk::StorageDisk,
     allocator: std::sync::Mutex<Option<CachedAllocatorObservation>>,
     allocator_requested: AtomicBool,
     health_requested: AtomicBool,
@@ -2968,6 +2974,7 @@ impl HealthRollupCache {
             plane_timings: std::sync::Mutex::new(HashMap::new()),
             root_contention: std::sync::Mutex::new(RootContention::default()),
             index_plane_outages: Default::default(),
+            storage_disk: Default::default(),
             allocator: std::sync::Mutex::new(None),
             allocator_requested: AtomicBool::new(false),
             health_requested: AtomicBool::new(false),
@@ -3828,7 +3835,19 @@ pub(super) struct HealthRollupWorker {
 }
 
 impl HealthRollupWorker {
-    pub(super) fn start_with_test_probe(
+    pub(super) fn start_for_session(
+        cache: Arc<HealthRollupCache>,
+        executor: Arc<Executor>,
+        shared_app: Arc<App>,
+        lifecycle_probe: Option<&super::SubcTestLifecycleProbe>,
+    ) -> Self {
+        match lifecycle_probe.and_then(|probe| probe.health_rollup.clone()) {
+            Some(probe) => Self::start_with_test_probe(cache, executor, shared_app, probe),
+            None => Self::start(cache, executor, shared_app),
+        }
+    }
+
+    fn start_with_test_probe(
         cache: Arc<HealthRollupCache>,
         executor: Arc<Executor>,
         shared_app: Arc<App>,
@@ -4747,6 +4766,10 @@ fn build_health_diagnostic_rollup_from_actors(
     for ctx in &lifecycle_contexts {
         cache_roots.insert(tick_paths.cache_dir(&ctx.config()));
     }
+    let storage_disk = cache.storage_disk.refresh(
+        cache.now_ms(),
+        task_storage_roots.iter().chain(&cache_roots),
+    );
     let cache_unavailable = cache_unavailable_codes(
         lifecycle_contexts.iter().map(Arc::as_ref),
         |ctx: &AppContext| {
@@ -4889,6 +4912,7 @@ fn build_health_diagnostic_rollup_from_actors(
         metrics,
         findings_metrics,
         index_plane_outages,
+        storage_disk,
         memory_census,
         memory_census_at_ms,
         memory_census_answers,
@@ -5305,105 +5329,8 @@ fn assemble_health_report(
         metrics: Some(Value::Object(metrics)),
     };
     cache.dependencies.apply(&mut report);
+    storage_disk::apply(&rollup.storage_disk, &mut report);
     report
-}
-
-fn grouped_count(count: u64) -> String {
-    let digits = count.to_string();
-    let mut result = String::new();
-    for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(ch);
-    }
-    result
-}
-
-fn format_indexing_rate(files_per_minute: f64) -> String {
-    let (rate, unit) = if files_per_minute >= 60.0 {
-        (files_per_minute / 60.0, "files/s")
-    } else if files_per_minute >= 1.0 {
-        (files_per_minute, "files/min")
-    } else {
-        (files_per_minute * 60.0, "files/h")
-    };
-    let magnitude = rate.abs().log10().floor() as i32;
-    let scale = 10_f64.powi(magnitude - 1);
-    let rounded = (rate / scale).round() * scale;
-    let precision = (1 - magnitude).max(0) as usize;
-    let formatted = format!("{rounded:.precision$}");
-    let formatted = if precision > 0 {
-        formatted.trim_end_matches('0').trim_end_matches('.')
-    } else {
-        &formatted
-    };
-    format!("~{formatted} {unit}")
-}
-
-fn indexing_detail(indexing: &crate::cold_build_limiter::progress::Snapshot) -> Option<String> {
-    let running = indexing.running.len() + indexing.omitted.running;
-    let queued = indexing.queued.len() + indexing.omitted.queued;
-    if running == 0 && queued == 0 {
-        return None;
-    }
-
-    let first_running = indexing.running.first();
-    let mut detail = if let Some(job) = first_running {
-        let progress = match job.total {
-            Some(total) => format!("{}/{} files", grouped_count(job.done), grouped_count(total)),
-            None if job.done == 0 => "preparing".to_owned(),
-            None => format!("{} files (total measuring)", grouped_count(job.done)),
-        };
-        let measured_rate = job.rate_per_minute;
-        let estimate = if let Some(files_per_minute) = measured_rate {
-            let rate = format_indexing_rate(files_per_minute);
-            let eta = if job.total.is_some() {
-                job.eta_seconds.map(|seconds| {
-                    if seconds >= 3600.0 {
-                        format!("~{:.0} h", seconds / 3600.0)
-                    } else if seconds >= 60.0 {
-                        format!("~{:.0} min", seconds / 60.0)
-                    } else {
-                        format!("~{:.0} s", seconds)
-                    }
-                })
-            } else {
-                None
-            };
-            match eta {
-                Some(eta) => format!(" ({eta}, {rate})"),
-                None => format!(" ({rate})"),
-            }
-        } else {
-            String::new()
-        };
-        let phase = if job.phase == "starting" {
-            "starting".to_owned()
-        } else if measured_rate.is_none() {
-            format!("{}; measuring rate", job.phase)
-        } else {
-            job.phase.to_owned()
-        };
-        format!(
-            "indexing: {} {} {}{} [{}]",
-            job.kind, job.root_label, progress, estimate, phase
-        )
-    } else if running > 0 {
-        format!("indexing: {running} running; details omitted")
-    } else {
-        format!("indexing: {queued} queued")
-    };
-    if first_running.is_some() && running > 1 {
-        detail.push_str(&format!(", {} other running", running - 1));
-    }
-    if running > 0 && queued > 0 {
-        detail.push_str(&format!(", {queued} queued"));
-    }
-    if indexing.warming_roots > 0 {
-        detail.push_str(&format!("; {} roots warming", indexing.warming_roots));
-    }
-    Some(detail)
 }
 
 #[cfg(test)]
