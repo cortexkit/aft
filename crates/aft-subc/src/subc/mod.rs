@@ -19507,7 +19507,8 @@ mod tests {
             Duration::from_millis(100),
         );
         let key = ctx.lsp().active_server_keys().pop().unwrap();
-        // The caller's timeout is not a collector join.
+        // The caller timing out doesn't mean the post-edit diagnostics worker
+        // has finished; wait for it before checking the server's state.
         let deadline = Instant::now() + Duration::from_secs(15);
         while ctx.lsp_post_edit_worker_running_for_test() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
