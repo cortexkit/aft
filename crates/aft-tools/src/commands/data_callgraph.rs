@@ -4,7 +4,7 @@
 //! builders that answer from today's store.
 
 use crate::data_layer::query::READ_WAIT;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use aft_engine::context::external_checkouts::SideCallgraph;
@@ -30,9 +30,10 @@ pub(crate) enum Access {
     /// Edits are still being resolved after the wait.
     Building,
     /// The last build or refresh failed and nothing is running to replace
-    /// it; the error says why, with the checkout's root and the last view it
-    /// published, if any. A build is retried later.
-    Failed(CallGraphStoreError, PathBuf, Option<CheckoutView>),
+    /// it; the error says why, whether it names no file of the checkout, and
+    /// the last view the checkout published, if any. A build is retried
+    /// later.
+    Failed(CallGraphStoreError, bool, Option<CheckoutView>),
     /// A failure reading a checkout other than the session's own. Its
     /// diagnostic may name a path the caller cannot read.
     SideUnavailable,
@@ -62,9 +63,12 @@ fn fresh_graph(checkout: &DataCheckout) -> Access {
     match checkout.fresh_view(READ_WAIT) {
         Fresh::Ready(view) => Access::Ready(view.callgraph(), view, None),
         Fresh::Building => Access::Building,
-        Fresh::Failed(reason) => Access::Failed(
-            CallGraphStoreError::Unavailable(format!("the call graph is unavailable: {reason}")),
-            checkout.root().to_path_buf(),
+        Fresh::Failed(failure) => Access::Failed(
+            CallGraphStoreError::Unavailable(format!(
+                "the call graph is unavailable: {}",
+                failure.error
+            )),
+            failure.names_no_member,
             checkout.view(),
         ),
     }
@@ -192,9 +196,14 @@ pub(super) fn ops_graph<'a>(
             ctx,
             &CallgraphStoreAccess::Building,
         )),
-        Access::Failed(error, root, view) => {
-            Err(failed_build(req, ctx, operation, error, &root, view))
-        }
+        Access::Failed(error, names_no_member, view) => Err(failed_build(
+            req,
+            ctx,
+            operation,
+            error,
+            names_no_member,
+            view,
+        )),
         Access::SideUnavailable => Err(unavailable_without_details(req_id, operation)),
         Access::Ready(reader, view, side) => {
             let request = (!fence_switched_off()).then_some((req, ctx));
@@ -243,16 +252,15 @@ pub(super) fn ops_graph<'a>(
 }
 
 /// The reply to a failed build of the session's call graph. Its reason can
-/// name any file of the checkout at `root`, so it is shown only when the
-/// request may read every file of the last published view, or, with no view
-/// published yet, when no rule of the request's read policy could refuse a
-/// file there.
+/// name any file of the checkout, so it is shown only when the request may
+/// read every file of the last published view, or, with no view published
+/// yet, when the failure names no file of the checkout (`names_no_member`).
 pub(super) fn failed_build(
     req: &RawRequest,
     ctx: &AppContext,
     operation: &str,
     error: CallGraphStoreError,
-    root: &Path,
+    names_no_member: bool,
     view: Option<CheckoutView>,
 ) -> crate::protocol::Response {
     let discloses = match view {
@@ -261,7 +269,7 @@ pub(super) fn failed_build(
             let request = (!fence_switched_off()).then_some((req, ctx));
             answer::OpsGraph::new(reader, view, request, None, operation).discloses_member_paths()
         }
-        None => fence_switched_off() || !ctx.read_policy_may_deny_under(&req.id, root),
+        None => fence_switched_off() || names_no_member,
     };
     graph_read_error(&req.id, operation, error, !discloses)
 }

@@ -150,30 +150,6 @@ impl ReadCountCache {
 }
 
 impl AppContext {
-    /// Whether any rule of the request's read policy could refuse a read of
-    /// some file in the checkout at `root`, its resolved root. Errs on the side
-    /// of `true`: confined requests, a lost plugin route, and a policy that
-    /// cannot be loaded count as such a rule.
-    #[doc(hidden)]
-    pub fn read_policy_may_deny_under(&self, req_id: &str, root: &Path) -> bool {
-        if super::confinement::for_request(req_id) || self.missing_plugin_route() {
-            return true;
-        }
-        let Ok(policy) = self.shared_access_policy(req_id) else {
-            return true;
-        };
-        let root = aft_base::policy_path::policy_path(root);
-        // Saved tool results are refused by their place under this folder.
-        let results =
-            aft_base::policy_path::policy_path(&crate::bash_background::task_storage_dir(self));
-        policy.may_deny_read_under(&root)
-            || results.starts_with(&root)
-            || root.starts_with(&results)
-            || !aft_base::live_db_files::registered_files_under(&root).is_empty()
-            || aft_base::task_temp_reads::is_scratch(&root)
-            || aft_base::task_temp_reads::task_directory(&root).is_some()
-    }
-
     /// The read verdict for a static member at `identity`, its resolved
     /// location, judged by name alone with no disk access: `Some(true)` when
     /// the request may read it, `Some(false)` when the policy refuses it, and

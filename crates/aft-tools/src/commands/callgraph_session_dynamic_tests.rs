@@ -253,37 +253,36 @@ fn session_callgraph_failure_text_omits_denied_paths() {
 }
 
 /// A build that failed before any view was published has no members to
-/// check. Its reason is shown when no rule of the request's read policy could
-/// refuse a file in the checkout, and replaced by the opaque diagnostic when
-/// one could.
+/// check its reason against. The reason is shown only when the failure names
+/// no file of the checkout; any other failure gets the opaque diagnostic,
+/// even when nothing is denied.
 #[test]
-fn session_callgraph_build_failure_text_shows_only_when_nothing_can_be_denied() {
+fn session_callgraph_first_build_failure_shows_only_text_naming_no_file() {
     use crate::callgraph_store::CallGraphStoreError;
 
     let f = Fixture::new();
     let ctx = f.context();
     let req = super::callgraph_side_copies_tests::request("callers", json!({}));
-    let failed = || {
+    let failed = |reason: &str, names_no_member| {
         super::data_callgraph::failed_build(
             &req,
             &ctx,
             "callers",
-            CallGraphStoreError::Unavailable(
-                "the call graph is unavailable: src/private.rs: no space left".into(),
-            ),
-            &f.main,
+            CallGraphStoreError::Unavailable(format!("the call graph is unavailable: {reason}")),
+            names_no_member,
             None,
         )
     };
-    let shown = failed();
-    assert!(!shown.success, "{shown:?}");
-    assert!(names(&shown, "src/private.rs"), "{shown:?}");
+    let naming = failed("src/private.rs: no space left", false);
+    assert!(!naming.success, "{naming:?}");
+    assert_eq!(naming.data["code"], "callgraph_unavailable", "{naming:?}");
+    assert!(!names(&naming, "private.rs"), "{naming:?}");
 
     deny(&ctx, &f.main.join("src/private.rs"));
-    let hidden = failed();
-    assert!(!hidden.success, "{hidden:?}");
-    assert_eq!(hidden.data["code"], "callgraph_unavailable", "{hidden:?}");
-    assert!(!names(&hidden, "private.rs"), "{hidden:?}");
+    let busy = "Another AFT process is writing this repository's index; try again shortly.";
+    let shown = failed(busy, true);
+    assert!(!shown.success, "{shown:?}");
+    assert!(names(&shown, busy), "{shown:?}");
 }
 
 fn trace_to_file(ctx: &AppContext, public: &Path, to_file: &Path) -> Response {

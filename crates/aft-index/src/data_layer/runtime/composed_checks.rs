@@ -412,7 +412,7 @@ pub fn an_unbound_root_builds_nothing_until_it_is_bound(
     let view = match handle.fresh_view(Duration::from_secs(60)) {
         Fresh::Ready(view) => view,
         Fresh::Building => panic!("the call graph was never built"),
-        Fresh::Failed(reason) => panic!("the build failed: {reason}"),
+        Fresh::Failed(failure) => panic!("the build failed: {}", failure.error),
     };
     assert!(view.status().callgraph_published);
 }

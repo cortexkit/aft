@@ -558,23 +558,7 @@ struct Live {
     failure: Option<Failure>,
 }
 
-/// Why the last build or call-graph refresh of a checkout failed, kept until
-/// a later one succeeds, so status and health can say why a plane is not
-/// ready.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Failure {
-    /// `build` or `refresh`.
-    pub stage: &'static str,
-    pub error: String,
-    /// The family-store file a newer build wrote, when that made it fail;
-    /// `error` is then its refusal message.
-    pub refusal: Option<aft_store::family::NewerFormat>,
-    /// Another process held the family store's writer past the wait; the
-    /// next attempt may succeed without any change.
-    pub busy: bool,
-    /// When it failed, in milliseconds since the Unix epoch.
-    pub at_ms: u64,
-}
+pub use status_view::Failure;
 
 /// The files resolved again since a publication, with the paths they were
 /// resolved over.
@@ -1097,6 +1081,7 @@ impl Checkout {
                     error: error.to_string(),
                     refusal: error.refusal().cloned(),
                     busy: matches!(error, DataError::Busy(_)),
+                    names_no_member: error.names_no_member(),
                     at_ms: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |elapsed| {

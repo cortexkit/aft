@@ -208,9 +208,9 @@ pub enum Fresh {
     /// The call graph is being built or refreshed and did not finish in
     /// time.
     Building,
-    /// No call graph can be served: the last build or refresh failed for
-    /// this reason, and nothing is running now. A build is retried later.
-    Failed(String),
+    /// No call graph can be served: the last build or refresh failed, and
+    /// nothing is running now. A build is retried later.
+    Failed(super::checkout::Failure),
 }
 
 /// How many changed paths warrant a publication after edits settle,
@@ -2004,7 +2004,7 @@ impl DataCheckout {
                 return Fresh::Ready(view);
             }
             if !self.work.running() {
-                if let Some(failure) = checkout.failure() {
+                if let Some(failure) = checkout.last_failure() {
                     return Fresh::Failed(failure);
                 }
             }
@@ -3488,7 +3488,7 @@ pub(crate) mod tests {
         let view = match handle.fresh_view(Duration::from_secs(60)) {
             Fresh::Ready(view) => view,
             Fresh::Building => panic!("the call graph was never built"),
-            Fresh::Failed(reason) => panic!("the build failed: {reason}"),
+            Fresh::Failed(failure) => panic!("the build failed: {}", failure.error),
         };
         assert!(view.status().callgraph_published);
         assert!(!handle.checkout().needs_build());
