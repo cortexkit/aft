@@ -25,11 +25,7 @@ pub(super) fn render_raw_passthrough(
 /// Append one line per capture that could not be read, after the output, and
 /// mark the reply incomplete. A legitimately empty capture has no gap line.
 pub(super) fn disclose_read_gaps(cache: &mut TerminalOutputCache, gaps: &[String]) {
-    for gap in gaps {
-        if !cache.output_preview.is_empty() && !cache.output_preview.ends_with('\n') {
-            cache.output_preview.push('\n');
-        }
-        cache.output_preview.push_str(gap);
+    if crate::bash_background::buffer::push_read_gaps(&mut cache.output_preview, gaps) {
         cache.output_truncated = true;
     }
 }
