@@ -414,6 +414,11 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                         description: None,
                     },
                     ManagementOperation {
+                        name: aft_tools::cli::doctor_index_pauses::OPERATION.to_string(),
+                        kind: ManagementOperationKind::Query,
+                        description: Some("Read the running AFT module's disk-full index pauses.".into()),
+                    },
+                    ManagementOperation {
                         name: crate::commands::writes_census::WRITES_CENSUS_OPERATION.to_string(),
                         kind: ManagementOperationKind::Query,
                         description: None,
@@ -887,6 +892,10 @@ mod tests {
                     &ManagementOperationKind::Query,
                 ),
                 (
+                    aft_tools::cli::doctor_index_pauses::OPERATION,
+                    &ManagementOperationKind::Query,
+                ),
+                (
                     crate::commands::writes_census::WRITES_CENSUS_OPERATION,
                     &ManagementOperationKind::Query,
                 ),
@@ -1185,6 +1194,17 @@ mod tests {
         operations.insert(
             0,
             json!({"name": "scope.background_tasks", "kind": "query"}),
+        );
+        let memory_census = operations
+            .iter()
+            .position(|operation| operation["name"] == "memory.census")
+            .expect("snapshot declares memory census");
+        operations.insert(
+            memory_census + 1,
+            json!({
+                "name": "index.disk_pauses", "kind": "query",
+                "description": "Read the running AFT module's disk-full index pauses.",
+            }),
         );
         operations.extend([
             json!({"name": crate::gh_shim_relay::BOT_REQUEST_OPERATION, "kind": "mutate"}),

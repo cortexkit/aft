@@ -33,6 +33,7 @@ import {
   type GitState,
   renderFeatureStatus,
 } from "../doctor/features.js";
+import { indexPauseLines } from "../doctor/index-pauses.js";
 import { diagnoseOpenCodeLoad } from "../doctor/opencode.js";
 import { recentLogLines } from "../doctor/recent-logs.js";
 import { type AftResponse, sendAftRequest } from "../lib/aft-bridge.js";
@@ -381,6 +382,10 @@ export async function runDoctor(options: DoctorOptions): Promise<number> {
   const disks = diskSpaceLines(report.harnesses, options.runNative ?? runNative);
   for (const { text, low } of disks) log[low ? "warn" : "info"](`  ${text}`);
 
+  log.step("Disk-full index pauses");
+  const indexPauses = indexPauseLines(options.runNative ?? runNative);
+  for (const line of indexPauses.lines) log[indexPauses.paused ? "warn" : "info"](`  ${line}`);
+
   const hadProblems =
     hasDoctorProblems(report) || Boolean(opencodeDoctor?.problems.length) || featuresFailed;
   for (const h of report.harnesses) {
@@ -522,7 +527,7 @@ export async function runDoctor(options: DoctorOptions): Promise<number> {
   // the normal state of a fresh machine, not a fault, so it does not fail the
   // run; the outro still points at it so the summary never contradicts it.
   outro(
-    disks.some(({ low }) => low)
+    disks.some(({ low }) => low) || indexPauses.paused
       ? "Done — see the notes above."
       : features.notes > 0
         ? "No problems found; see the notes above."

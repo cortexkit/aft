@@ -471,6 +471,15 @@ fn main() {
             }
         }
     }
+    if std::env::args().nth(1).as_deref() == Some("doctor-index-pauses") {
+        match cli::doctor_index_pauses::run() {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     // `aft fix-config` is the configuration migration behind `aft doctor --fix`.
     if std::env::args().nth(1).as_deref() == Some("fix-config") {

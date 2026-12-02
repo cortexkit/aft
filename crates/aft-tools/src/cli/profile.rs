@@ -21,10 +21,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use subc_client_rs::{CallOptions, CloseRouteOptions, ConsumerOptions};
-use subc_protocol::manifest::ProviderRole;
-use subc_protocol::{BindIdentity, RouteTarget};
-
 use aft::commands::memory_census::MEMORY_CENSUS_OPERATION;
 use aft::commands::writes_census::WRITES_CENSUS_OPERATION;
 
@@ -258,102 +254,8 @@ fn fetch_management_census(
     operation: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let requested_operation = operation.to_owned();
-    let connection_file = aft::gh_shim::configured_connection_file()
-        .ok_or_else(|| "no daemon connection file was discovered".to_string())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("could not start daemon client: {error}"))?;
-    runtime.block_on(async move {
-        let consumer = aft::fleet_status::connect_subc_consumer(
-            "cli_profile",
-            &connection_file,
-            ConsumerOptions::default(),
-        )
-        .await
-        .map_err(|error| format!("daemon connection failed: {error}"))?;
-        let catalog = consumer
-            .catalog_list()
-            .await
-            .map_err(|error| format!("daemon catalog failed: {error}"))?;
-        let advertises_census = catalog.modules.iter().any(|entry| {
-            entry.module_id == "aft"
-                && entry.roles.iter().any(|role| {
-                    matches!(
-                        role,
-                        ProviderRole::ManagementSurface { operations, .. }
-                            if operations.iter().any(|operation| {
-                                operation.name == requested_operation
-                            })
-                    )
-                })
-        });
-        if !advertises_census {
-            return Err(format!(
-                "daemon does not advertise AFT's {requested_operation}"
-            ));
-        }
-
-        let route = consumer
-            .open_route(
-                RouteTarget::ManagementSurface {
-                    module_id: "aft".to_string(),
-                },
-                BindIdentity::new("aft-profile", format!("aft-profile-{}", std::process::id())),
-                CallOptions::default(),
-            )
-            .await
-            .map_err(|error| format!("{requested_operation} route failed: {error}"))?;
-        let body = serde_json::to_vec(&serde_json::json!({
-            "op": requested_operation.clone(),
-            "params": params,
-        }))
-        .map_err(|error| format!("could not encode {requested_operation} request: {error}"))?;
-        let response = consumer
-            .request(&route, body, CallOptions::default())
-            .await
-            .map_err(|error| format!("{requested_operation} request failed: {error}"));
-        let _ = consumer
-            .close_handle(&route, CloseRouteOptions::default())
-            .await;
-        let response = response?;
-        let envelope: serde_json::Value = serde_json::from_slice(&response)
-            .map_err(|error| format!("invalid {requested_operation} response: {error}"))?;
-        if envelope.get("op").and_then(serde_json::Value::as_str)
-            != Some(requested_operation.as_str())
-            || envelope.get("status").and_then(serde_json::Value::as_str) != Some("ok")
-        {
-            // Carry the daemon's own verdict: a refusal with its code and
-            // message is actionable, "unsuccessful" alone sends the reader
-            // back to the daemon log.
-            let status = envelope
-                .get("status")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("missing");
-            let detail = envelope
-                .get("error")
-                .map(|error| {
-                    let code = error.get("code").and_then(serde_json::Value::as_str);
-                    let message = error.get("message").and_then(serde_json::Value::as_str);
-                    match (code, message) {
-                        (Some(code), Some(message)) => format!("{code}: {message}"),
-                        (Some(code), None) => code.to_string(),
-                        (None, Some(message)) => message.to_string(),
-                        (None, None) => error.to_string(),
-                    }
-                })
-                .unwrap_or_else(|| envelope.to_string());
-            return Err(format!(
-                "daemon returned an unsuccessful {requested_operation} (status {status}): {detail}"
-            ));
-        }
-        envelope
-            .get("data")
-            .filter(|data| data.is_object())
-            .cloned()
-            .ok_or_else(|| format!("{requested_operation} response did not contain object data"))
-    })
+    super::management::fetch_management("cli_profile", "aft-profile", operation, params)
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug)]
