@@ -5,7 +5,8 @@
 
 use super::ordering::{hold_bash_task, normalized};
 use super::*;
-use crate::subc_detach_test::{write_raw_connection_file, write_user_config, ModuleProcess};
+use crate::subc_detach_test::{write_user_config, ModuleProcess};
+use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
 
 /// A fake daemon: module connections arrive on `modules`; a route AFT opens
 /// to Broca is served as a runner whose notices arrive on `notices`.
@@ -21,8 +22,34 @@ impl Drop for Daemon {
     }
 }
 
+/// Write the connection file AFT reads, naming a daemon new enough to open
+/// routes to session runners, and listen on its endpoint.
+fn listen(conn_dir: &Path) -> TcpListener {
+    // The connection-file contract rejects writable shared parents.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(conn_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let info = ConnectionInfo {
+        schema: SCHEMA_VERSION,
+        wire_version: Some(subc_protocol::PROTOCOL_VERSION),
+        endpoints: vec![Endpoint {
+            host: "127.0.0.1".to_string(),
+            port: listener.local_addr().unwrap().port(),
+        }],
+        key: vec![0x42; subc_transport::KEY_LEN],
+        daemon_id: [0x24; subc_transport::DAEMON_ID_LEN],
+        pid: std::process::id(),
+        daemon_ver: FAKE_DAEMON_VERSION.to_string(),
+    };
+    connection_file::write_atomic(&conn_dir.join("subc-connection.json"), &info).unwrap();
+    TcpListener::from_std(listener).unwrap()
+}
+
 async fn start_daemon(conn_dir: &Path) -> Daemon {
-    let listener = write_raw_connection_file(conn_dir).await;
+    let listener = listen(conn_dir);
     let (modules_tx, modules) = mpsc::unbounded_channel();
     let (notices_tx, notices) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
@@ -321,16 +348,36 @@ fn held_release_of_a_drain_hold_is_refused_after_aft_restarts() {
         let dirs = dirs();
         let root = dirs.project.path().to_path_buf();
         let mut daemon = start_daemon(dirs.conn.path()).await;
+        // A code-mode run opened under a head agent's scope.
+        let head: subc_protocol::scope::ScopeStamp = serde_json::from_value(json!({
+            "owner": {"kind": "reserved", "module_id": "prefrontal"},
+            "ref": "held-release-head-scope", "scope_epoch": 1, "kind": "head",
+            "attributes": {"agent_id": "agent-drain"},
+            "owner_authorized": true
+        }))
+        .unwrap();
         let scope: subc_protocol::scope::ScopeStamp = serde_json::from_value(json!({
             "owner": {"kind": "reserved", "module_id": "prefrontal"},
-            "ref": "held-release-ephemeral-scope", "scope_epoch": 1, "kind": "ephemeral",
+            "ref": "held-release-run-scope", "scope_epoch": 1, "kind": "ephemeral",
             "attributes": {"agent_id": "agent-drain", "run_id": "run-drain"},
-            "owner_authorized": true
+            "parent": {"owner": {"kind": "reserved", "module_id": "prefrontal"}, "ref": "held-release-head-scope", "scope_epoch": 1},
+            "parent_state": "linked",
+            "owner_authorized": true,
+            "expires_at_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 120_000
         }))
         .unwrap();
 
         let first = spawn_aft(&dirs);
         let mut stream = accept(&mut daemon).await;
+        bind_mode(
+            &mut stream,
+            &root,
+            3,
+            &YIELD_CONSUMER,
+            head.clone(),
+            subc_protocol::call_mode::CallMode::Classic,
+        )
+        .await;
         bind_mode(
             &mut stream,
             &root,
@@ -377,6 +424,15 @@ fn held_release_of_a_drain_hold_is_refused_after_aft_restarts() {
         let second = spawn_aft(&dirs);
         let mut stream = accept(&mut daemon).await;
         let mut inbox = Inbox::default();
+        bind_mode(
+            &mut stream,
+            &root,
+            3,
+            &YIELD_CONSUMER,
+            head,
+            subc_protocol::call_mode::CallMode::Classic,
+        )
+        .await;
         bind_mode(
             &mut stream,
             &root,
