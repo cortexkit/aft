@@ -483,6 +483,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stop_session_does_not_claim_a_concurrently_killed_local_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+        let id = local_task(&registry, &dir, "runner", BgTaskStatus::Running);
+        let selected = registry
+            .session_stop_tasks(&owner(), "runner", u64::MAX)
+            .pop()
+            .unwrap();
+        let local = registry.task(&id).unwrap();
+        local
+            .lock_state()
+            .unwrap()
+            .metadata
+            .mark_terminal(BgTaskStatus::Killed, None, None);
+        assert_eq!(selected.stop(), SessionStopOutcome::AlreadyFinished);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_session_uses_remote_proof_for_a_task_of_unknown_fate() {
