@@ -1535,19 +1535,7 @@ fn zoom_one_symbol(
             && is_heading_zoom_language(detect_language(path))
         {
             if let Ok(symbols) = ctx.provider().list_symbols(path) {
-                let mut message = format!("Requested heading {symbol_name:?} not found. Available headings in downloaded prefix:\n");
-                if symbols.is_empty() {
-                    message.push_str("No headings available. Narrow with a Markdown or HTML URL containing headings.");
-                }
-                for symbol in symbols {
-                    message.push_str(&format!(
-                        "- {} (lines {}-{})\n",
-                        symbol.name,
-                        symbol.range.start_line + 1,
-                        symbol.range.end_line + 1
-                    ));
-                }
-                response.data["message"] = message.into();
+                response.data["message"] = url_heading_miss(symbol_name, &symbols).into();
             }
         }
         super::url_output::disclose_download(path, &mut response);
@@ -1555,6 +1543,37 @@ fn zoom_one_symbol(
     }
     response.data["content_files"] = serde_json::json!(content_files);
     response
+}
+
+fn url_heading_miss(requested: &str, symbols: &[Symbol]) -> String {
+    let mut message =
+        format!("Heading {requested:?} not found. URL zoom looks up HTML/Markdown headings.");
+    if symbols.is_empty() {
+        message.push_str(" No headings available. Use a Markdown or HTML URL with headings.");
+        return message;
+    }
+
+    let mut counts = HashMap::new();
+    for symbol in symbols {
+        *counts.entry(symbol.name.clone()).or_insert(0usize) += 1;
+        if !symbol.scope_chain.is_empty() {
+            // A literal heading can also collide with another heading's qualified name.
+            *counts.entry(qualified_heading_name(symbol)).or_insert(0) += 1;
+        }
+    }
+    message.push_str(" Use the same URL with one of these values for `symbols`:\n");
+    for symbol in symbols {
+        let start = symbol.range.start_line + 1;
+        let end = symbol.range.end_line + 1;
+        let name = &symbol.name;
+        let selector = if counts[name.as_str()] > 1 {
+            format!("{name}#L{start}")
+        } else {
+            name.clone()
+        };
+        message.push_str(&format!("- {selector} (lines {start}-{end})\n"));
+    }
+    message
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3286,7 +3305,11 @@ mod tests {
             assert_eq!(text.contains("downloaded prefix"), truncated, "{text}");
             let selector = text
                 .lines()
-                .find_map(|line| line.strip_prefix("- `")?.split('`').next())
+                .find_map(|line| {
+                    line.strip_prefix("- ")?
+                        .rsplit_once(" (lines ")
+                        .map(|(selector, _)| selector)
+                })
                 .unwrap();
             assert_eq!(selector, "crate\\_name/#L1");
             let found = ask(selector);
