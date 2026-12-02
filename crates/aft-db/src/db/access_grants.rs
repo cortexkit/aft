@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
 mod prefrontal_owner;
+pub(super) use prefrontal_owner::prefrontal_owner_keys;
 pub(crate) use prefrontal_owner::{migrate_prefrontal_owner, LEGACY_PARENT_INDEX};
 
 pub fn owner_key(principal: &subc_protocol::Principal) -> String {
@@ -195,14 +196,17 @@ fn decode<T: serde::de::DeserializeOwned>(json: &str) -> rusqlite::Result<T> {
 }
 
 /// Only a daemon-attested bind may register the ancestry used by grant operations.
-/// Ended identities are tombstoned so a delayed catalog cannot revive their grants.
+/// A delayed registration cannot revive an ended scope, even after its tombstone is pruned.
 pub fn register_scope(
     conn: &Connection,
     key: &ScopeKey,
     parent: Option<&ScopeKey>,
     config: &Config,
 ) -> rusqlite::Result<()> {
-    conn.execute("INSERT INTO access_scopes(owner,scope_ref,epoch,parent_owner,parent,parent_epoch,config) VALUES (?1,?2,?3,?4,?5,?6,?7)
+    conn.execute("INSERT INTO access_scopes(owner,scope_ref,epoch,parent_owner,parent,parent_epoch,config)
+        SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE NOT EXISTS (
+            SELECT 1 FROM access_scope_pruned_through AS p WHERE p.owner=?1 AND p.scope_ref=?2
+            AND (length(?3),?3) <= (length(p.epoch),p.epoch))
         ON CONFLICT(owner,scope_ref,epoch) DO UPDATE SET parent_owner=excluded.parent_owner, parent=excluded.parent, parent_epoch=excluded.parent_epoch, config=excluded.config WHERE ended=0",
         params![key.owner,key.scope_ref,key.epoch.to_string(),parent.map(|p|&p.owner),parent.map(|p|&p.scope_ref),parent.map(|p|p.epoch.to_string()),serde_json::to_string(config).expect("config serializes")])?;
     Ok(())
@@ -216,8 +220,14 @@ pub fn scope_config(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<Optio
 
 /// Confirmed ends remain authoritative even when cleanup of another table fails.
 pub fn scope_ended(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM access_scopes WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended!=0)",
-        params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0))
+    conn.query_row(
+        "SELECT EXISTS(
+        SELECT 1 FROM access_scopes WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended!=0
+        UNION ALL SELECT 1 FROM access_scope_pruned_through AS p WHERE p.owner=?1 AND p.scope_ref=?2
+        AND (length(?3),?3) <= (length(p.epoch),p.epoch))",
+        params![key.owner, key.scope_ref, key.epoch.to_string()],
+        |row| row.get(0),
+    )
 }
 
 /// Resolve a head's last observed policy at or before its attested epoch.
@@ -486,6 +496,7 @@ fn end_scope_rows(tx: &rusqlite::Transaction<'_>, key: &ScopeKey) -> rusqlite::R
         ON CONFLICT(owner,scope_ref,epoch) DO UPDATE SET ended=1, config='{}'",
         params![key.owner, key.scope_ref, key.epoch.to_string()],
     )?;
+    crate::db::access_scope_ends::record(tx, key, super::access_grant_rows::now_ms())?;
     let mut deleted_grants = 0;
     for table in [
         "access_grants",
@@ -536,11 +547,70 @@ pub fn saved_scope_batch(
     after: Option<&ScopeKey>,
     limit: usize,
 ) -> rusqlite::Result<Vec<ScopeKey>> {
-    let mut stmt = conn.prepare(
+    scope_batch(
+        conn,
         "SELECT DISTINCT owner,scope_ref,epoch FROM access_grants
         WHERE (owner,scope_ref,epoch) > (?1,?2,?3)
         ORDER BY owner,scope_ref,epoch LIMIT ?4",
+        after,
+        limit,
+        batch_scope_key,
+    )
+}
+
+/// Keyset pagination over registered scopes that are not ended and hold no
+/// saved grant (those are paged by [`saved_scope_batch`]). A scope that only
+/// ever had registration rows is otherwise never described, so nothing would
+/// end it. Return the candidates and the last live scope examined, which can
+/// be present even when every scope in the page already holds a grant.
+pub fn unended_scope_batch(
+    conn: &Connection,
+    after: Option<&ScopeKey>,
+    limit: usize,
+) -> rusqlite::Result<(Vec<ScopeKey>, Option<ScopeKey>)> {
+    // Test for grants in the result columns, not in WHERE, so grant-bearing
+    // scopes still count toward the limit on live index entries examined.
+    let rows = scope_batch(
+        conn,
+        "SELECT owner,scope_ref,epoch, NOT EXISTS (SELECT 1 FROM access_grants AS g
+            WHERE g.owner=s.owner AND g.scope_ref=s.scope_ref AND g.epoch=s.epoch)
+        FROM access_scopes AS s INDEXED BY idx_access_scopes_live
+        WHERE (owner,scope_ref,epoch) > (?1,?2,?3) AND ended=0
+        ORDER BY owner,scope_ref,epoch LIMIT ?4",
+        after,
+        limit,
+        |row| Ok((batch_scope_key(row)?, row.get::<_, bool>(3)?)),
     )?;
+    let next = rows.last().map(|(key, _)| key.clone());
+    let candidates = rows
+        .into_iter()
+        .filter_map(|(key, without_grants)| without_grants.then_some(key))
+        .collect();
+    Ok((candidates, next))
+}
+
+/// A number that changes when a new scope row is written, such as a new
+/// registration: the newest `access_scopes` rowid. Registering a scope that
+/// already has a row keeps its rowid. Deleting the newest row (tombstone
+/// pruning) also changes it.
+pub fn scope_registration_mark(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(rowid), 0) FROM access_scopes",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Run a keyset page query whose parameters are the cursor's owner, scope
+/// reference and epoch text, then the page size.
+fn scope_batch<T>(
+    conn: &Connection,
+    sql: &str,
+    after: Option<&ScopeKey>,
+    limit: usize,
+    decode_row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    let mut stmt = conn.prepare(sql)?;
     let epoch = after.map(|key| key.epoch.to_string()).unwrap_or_default();
     let rows = stmt
         .query_map(
@@ -550,23 +620,25 @@ pub fn saved_scope_batch(
                 epoch,
                 limit as i64
             ],
-            |row| {
-                let epoch: String = row.get(2)?;
-                Ok(ScopeKey {
-                    owner: row.get(0)?,
-                    scope_ref: row.get(1)?,
-                    epoch: epoch.parse().map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            2,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    })?,
-                })
-            },
+            decode_row,
         )?
         .collect();
     rows
+}
+
+fn batch_scope_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScopeKey> {
+    let epoch: String = row.get(2)?;
+    Ok(ScopeKey {
+        owner: row.get(0)?,
+        scope_ref: row.get(1)?,
+        epoch: epoch.parse().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+    })
 }
 
 /// A definite daemon end and its saved-row cleanup commit together. The
@@ -590,6 +662,32 @@ pub fn end_saved_scope(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<us
         crate::db::call_ledger::scope_end_committed();
     }
     Ok(deleted)
+}
+
+/// How long [`try_end_saved_scope`] keeps retrying while another process
+/// holds the `aft.db` write lock, before it leaves the end to a later pass.
+const SWEEP_END_BUSY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// [`end_saved_scope`] for a background sweep, without making requests wait
+/// on it. It takes the connection mutex only if it is free and never sleeps
+/// in SQLite's busy wait while holding it (see `maintenance_write`). Returns
+/// `Ok(None)` when the mutex was held or another process kept the write lock:
+/// the scope stays unended, so the sweep reaches it again on a later pass.
+pub fn try_end_saved_scope(
+    db: &std::sync::Mutex<crate::db::TrackedConnection>,
+    key: &ScopeKey,
+) -> Result<Option<usize>, String> {
+    let budget = crate::db::maintenance_busy_budget(SWEEP_END_BUSY_WAIT);
+    match crate::db::maintenance_write(db, budget, |conn| end_saved_scope(conn, key)) {
+        Ok(deleted) => Ok(Some(deleted)),
+        Err(
+            crate::db::MaintenanceWriteError::MutexHeld | crate::db::MaintenanceWriteError::Busy(_),
+        ) => Ok(None),
+        Err(crate::db::MaintenanceWriteError::Poisoned) => {
+            Err("grant database lock poisoned".to_string())
+        }
+        Err(crate::db::MaintenanceWriteError::Failed(error)) => Err(error.to_string()),
+    }
 }
 
 pub fn launch_params(
@@ -750,6 +848,36 @@ pub fn restore_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unended_scope_batch_uses_live_index_for_keyset_paging() {
+        use crate::db::bash_tasks::query_plan_tests::{explain, record};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO access_scopes(owner,scope_ref,epoch,config,ended)
+             SELECT 'owner',printf('ended%03d',i),'1','{}',1 FROM n;
+             INSERT INTO access_scopes(owner,scope_ref,epoch,config)
+             VALUES ('owner','live','1','{}');",
+        )
+        .unwrap();
+        let after = ScopeKey {
+            owner: "owner".into(),
+            scope_ref: "ended001".into(),
+            epoch: 1,
+        };
+        let (_, statements) = record(&mut conn, |conn| {
+            unended_scope_batch(conn, Some(&after), 4).unwrap()
+        });
+        let plan = explain(&conn, &statements[0].sql);
+        assert!(
+            plan.contains("SEARCH s USING COVERING INDEX idx_access_scopes_live ((owner,scope_ref,epoch)>(?,?,?))")
+                && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
+    }
 
     #[test]
     fn access_grants_startup_moves_prefrontal_grants_and_preserves_tombstones() {
