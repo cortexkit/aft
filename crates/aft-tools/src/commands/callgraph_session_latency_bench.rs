@@ -102,11 +102,6 @@ fn session_callgraph_warm_latency() {
             let response = ask(op, params.clone());
             calls += 1;
             in_calls += call.elapsed();
-            eprintln!(
-                "POLL {calls}: {:?} {}",
-                call.elapsed(),
-                response.data["code"]
-            );
             if response.data["code"] != "callgraph_building" {
                 assert!(response.success, "{response:?}");
                 return (response, call.elapsed(), calls, in_calls);
