@@ -537,3 +537,32 @@ fn scoped_sweep_does_not_request_a_check_while_certification_is_pending() {
         "the certification the sweep left alone proves the compiler rows"
     );
 }
+
+#[test]
+fn superseded_queued_certification_never_runs_its_capture() {
+    let mut fixture = Fixture::ended(&[]);
+    let (release, entered) = hold_capture(&fixture);
+    fixture.settle();
+    fixture.owner.lock().drain_events();
+    entered
+        .recv_timeout(WAIT)
+        .expect("the settled check started its certification capture");
+    // A second run ends while the first capture is held, so its certification
+    // queues behind it; an abort then supersedes the queued one too.
+    fixture.begin();
+    fixture.end();
+    fixture.settle();
+    fixture.owner.lock().drain_events();
+    fixture
+        .owner
+        .lock()
+        .invalidate_server_diagnostics(&fixture.key);
+    drop(release);
+    wait_until_worker_idle(&fixture);
+    assert_eq!(
+        entered.try_iter().count(),
+        0,
+        "the superseded queued certification ran its capture"
+    );
+    assert!(!fixture.record_saved());
+}

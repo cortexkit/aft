@@ -9,6 +9,7 @@
 //! thread at most, which also captures the fingerprint at each check's BEGIN.
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How long one capture on the certification worker may take.
 pub(crate) const CERTIFY_BUDGET: Duration = Duration::from_secs(30);
@@ -196,7 +197,9 @@ impl Ticket {
 }
 
 /// The capture of the fingerprint at a check's BEGIN. Only Unix captures one
-/// after the server started; Windows reuses the snapshot taken before.
+/// after the server started; Windows reuses the snapshot taken before. Its
+/// deadline starts when the worker starts it, not when it was queued: a
+/// capture queued behind another one must not lose its budget waiting.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(super) struct SeedJob {
     pub(super) generation: u64,
@@ -204,7 +207,6 @@ pub(super) struct SeedJob {
     pub(super) runtime: Runtime,
     pub(super) previous: Option<Arc<SavedCheck>>,
     pub(super) began: SystemTime,
-    pub(super) deadline: Instant,
 }
 
 #[derive(Default)]
@@ -218,63 +220,92 @@ struct WorkerState {
     result: Option<(u64, Option<SavedCheck>)>,
 }
 
+#[derive(Default)]
+struct Shared {
+    state: parking_lot::Mutex<WorkerState>,
+    /// The cache's current generation. A queued ticket with an older one was
+    /// superseded before it started, and its capture is skipped.
+    generation: AtomicU64,
+    /// The BEGIN whose fingerprint is still wanted; 0 when none is. A newer
+    /// BEGIN or an abort makes a queued BEGIN capture pointless.
+    wanted_seed: AtomicU64,
+}
+
 /// One cache's certification worker. Jobs wait in single slots: a newer BEGIN
 /// replaces a BEGIN capture that has not started, and a newer ticket a ticket
 /// that has not started. BEGIN captures run first, because a waiting ticket
 /// needs its BEGIN fingerprint.
 #[derive(Default)]
-pub(super) struct Certifier(Arc<parking_lot::Mutex<WorkerState>>);
+pub(super) struct Certifier(Arc<Shared>);
 
 impl Certifier {
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn seed(&self, job: SeedJob) {
-        let mut state = self.0.lock();
-        state.seed = None;
-        state.seed_job = Some(job);
-        self.start(state);
+        self.0.wanted_seed.store(job.generation, Ordering::SeqCst);
+        {
+            let mut state = self.0.state.lock();
+            state.seed = None;
+            state.seed_job = Some(job);
+        }
+        ensure_running(&self.0);
     }
 
     pub(super) fn certify(&self, ticket: Ticket) {
-        let mut state = self.0.lock();
-        state.result = None;
-        state.ticket = Some(ticket);
-        self.start(state);
+        {
+            let mut state = self.0.state.lock();
+            state.result = None;
+            state.ticket = Some(ticket);
+        }
+        ensure_running(&self.0);
+    }
+
+    /// Record the cache's generation, so queued work it superseded is skipped.
+    pub(super) fn set_generation(&self, generation: u64) {
+        self.0.generation.store(generation, Ordering::SeqCst);
+    }
+
+    /// No BEGIN fingerprint is wanted any more.
+    pub(super) fn forget_seed(&self) {
+        self.0.wanted_seed.store(0, Ordering::SeqCst);
     }
 
     pub(super) fn take_result(&self) -> Option<(u64, Option<SavedCheck>)> {
-        self.0.lock().result.take()
+        self.0.state.lock().result.take()
     }
 
     pub(super) fn has_result(&self) -> bool {
-        self.0.lock().result.is_some()
+        self.0.state.lock().result.is_some()
     }
 
     /// Whether the worker has stopped with no job left to run.
     #[cfg(test)]
     pub(super) fn idle(&self) -> bool {
-        let state = self.0.lock();
+        let state = self.0.state.lock();
         !state.running && state.seed_job.is_none() && state.ticket.is_none()
     }
+}
 
-    fn start(&self, mut state: parking_lot::MutexGuard<'_, WorkerState>) {
+/// Start a worker thread unless one is running.
+fn ensure_running(shared: &Arc<Shared>) {
+    {
+        let mut state = shared.state.lock();
         if state.running {
             return;
         }
         state.running = true;
-        drop(state);
-        let shared = Arc::clone(&self.0);
-        let spawned = std::thread::Builder::new()
-            .name("aft-rust-check-certify".into())
-            .spawn(move || run(shared));
-        if spawned.is_err() {
-            // Without a worker nothing can be certified: report every queued
-            // ticket as refused rather than leave it pending.
-            let mut state = self.0.lock();
-            state.running = false;
-            state.seed_job = None;
-            if let Some(ticket) = state.ticket.take() {
-                state.result = Some((ticket.generation, None));
-            }
+    }
+    let worker = Arc::clone(shared);
+    let spawned = std::thread::Builder::new()
+        .name("aft-rust-check-certify".into())
+        .spawn(move || run(worker));
+    if spawned.is_err() {
+        // Without a worker nothing can be certified: report every queued
+        // ticket as refused rather than leave it pending.
+        let mut state = shared.state.lock();
+        state.running = false;
+        state.seed_job = None;
+        if let Some(ticket) = state.ticket.take() {
+            state.result = Some((ticket.generation, None));
         }
     }
 }
@@ -285,38 +316,49 @@ enum Job {
 }
 
 /// Marks the worker stopped if a capture panics, so later jobs start a new one.
-struct RunningGuard(Arc<parking_lot::Mutex<WorkerState>>);
+struct RunningGuard(Arc<Shared>);
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.lock().running = false;
+            self.0.state.lock().running = false;
         }
     }
 }
 
-fn run(shared: Arc<parking_lot::Mutex<WorkerState>>) {
+fn run(shared: Arc<Shared>) {
     let _guard = RunningGuard(Arc::clone(&shared));
     loop {
         let job = {
-            let mut state = shared.lock();
-            if let Some(job) = state.seed_job.take() {
-                Job::Seed(job)
-            } else if let Some(mut ticket) = state.ticket.take() {
-                let pending = match ticket.seed.take() {
-                    Some(Seed::Ready(fingerprint)) => Some(fingerprint),
-                    // A BEGIN capture queued after this ticket's own replaced
-                    // it; that newer BEGIN also supersedes the ticket.
-                    Some(Seed::Worker(generation)) => match state.seed {
-                        Some((seeded, _)) if seeded == generation => {
-                            state.seed.take().and_then(|(_, fingerprint)| fingerprint)
-                        }
-                        _ => None,
-                    },
-                    None => None,
-                };
-                Job::Certify(Box::new(ticket), pending)
-            } else {
+            let mut state = shared.state.lock();
+            loop {
+                if let Some(job) = state.seed_job.take() {
+                    if job.generation == shared.wanted_seed.load(Ordering::SeqCst) {
+                        break Job::Seed(job);
+                    }
+                    continue;
+                }
+                if let Some(mut ticket) = state.ticket.take() {
+                    if ticket.generation != shared.generation.load(Ordering::SeqCst) {
+                        // A newer BEGIN, END or abort superseded it while it
+                        // waited; its result would be dropped anyway.
+                        continue;
+                    }
+                    let pending = match ticket.seed.take() {
+                        Some(Seed::Ready(fingerprint)) => Some(fingerprint),
+                        // A BEGIN capture queued after this ticket's own
+                        // replaced it; that newer BEGIN also supersedes the
+                        // ticket.
+                        Some(Seed::Worker(generation)) => match state.seed {
+                            Some((seeded, _)) if seeded == generation => {
+                                state.seed.take().and_then(|(_, fingerprint)| fingerprint)
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    break Job::Certify(Box::new(ticket), pending);
+                }
                 state.running = false;
                 return;
             }
@@ -326,7 +368,7 @@ fn run(shared: Arc<parking_lot::Mutex<WorkerState>>) {
                 let fingerprint = job.runtime.capture(
                     &job.root,
                     job.previous.as_ref().map(|saved| &saved.fingerprint),
-                    job.deadline,
+                    Instant::now() + CERTIFY_BUDGET,
                     Some(job.began),
                 );
                 #[cfg(feature = "test-hooks")]
@@ -338,7 +380,7 @@ fn run(shared: Arc<parking_lot::Mutex<WorkerState>>) {
                         job.previous.is_some(),
                     ),
                 );
-                shared.lock().seed = Some((job.generation, fingerprint));
+                shared.state.lock().seed = Some((job.generation, fingerprint));
             }
             Job::Certify(ticket, pending) => {
                 let outcome = match pending {
@@ -352,7 +394,7 @@ fn run(shared: Arc<parking_lot::Mutex<WorkerState>>) {
                         None
                     }
                 };
-                shared.lock().result = Some((ticket.generation, outcome));
+                shared.state.lock().result = Some((ticket.generation, outcome));
                 if let Some(notify) = &ticket.notify {
                     notify();
                 }

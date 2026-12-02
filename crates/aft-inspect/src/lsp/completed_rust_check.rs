@@ -1694,7 +1694,6 @@ impl CompletedRustCheck {
                 runtime: self.runtime.clone(),
                 previous: self.saved.clone(),
                 began,
-                deadline: Instant::now() + certifier::CERTIFY_BUDGET,
             });
         }
         #[cfg(not(unix))]
@@ -1714,6 +1713,8 @@ impl CompletedRustCheck {
         self.seed_generation = None;
         self.ticket = None;
         self.generation += 1;
+        self.certifier.set_generation(self.generation);
+        self.certifier.forget_seed();
     }
 
     #[cfg(any(test, not(unix)))]
@@ -1867,6 +1868,7 @@ impl CompletedRustCheck {
             }
         };
         self.generation += 1;
+        self.certifier.set_generation(self.generation);
         Some(certifier::Ticket {
             generation: self.generation,
             seed: Some(seed),
@@ -2013,6 +2015,8 @@ impl CompletedRustCheck {
         self.seed_generation = None;
         self.ticket = None;
         self.generation += 1;
+        self.certifier.set_generation(self.generation);
+        self.certifier.forget_seed();
     }
 
     /// Discard the check in progress and its reports. A saved check still
