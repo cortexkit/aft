@@ -1359,7 +1359,15 @@ fn diagnostic_authority_delayed_older_push_does_not_replace_current_report() {
 }
 
 fn versionless_push_fixture() -> (tempfile::TempDir, LspManager, ServerKey, PathBuf) {
-    let (tmp, mut manager, key) = progress_overflow_client(ServerKind::TypeScript(None));
+    // Content mode suppresses the fake's automatic empty didOpen and didClose
+    // reports. Pull capability stays off, so tests control every publication.
+    let (tmp, mut manager, key) = progress_overflow_client_with_env(
+        ServerKind::TypeScript(None),
+        &[
+            ("AFT_FAKE_LSP_PULL", "0"),
+            ("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1"),
+        ],
+    );
     let file = key.root.join("main.ts");
     let text = "const n = 2;\n";
     std::fs::write(&file, text).unwrap();
@@ -1642,16 +1650,6 @@ fn recreated_rust_file_keeps_compiler_errors_and_rejects_an_older_receipt() {
 fn reopen_versionless_fixture_document(manager: &mut LspManager, key: &ServerKey, file: &Path) {
     manager.retire_removed_document(file);
     assert!(!manager.documents[key].is_open(file));
-    // The fake emits an empty report automatically for didClose. Wait for its
-    // next response before draining that report while the document is closed.
-    // Tests can then choose precisely which publications arrive after reopen.
-    manager
-        .clients
-        .get_mut(key)
-        .unwrap()
-        .send_request::<lsp_types::request::HoverRequest>(idle_hover_params(file))
-        .unwrap();
-    manager.drain_events();
     manager
         .open_document_for_servers(file, std::slice::from_ref(key))
         .unwrap();
@@ -1954,13 +1952,20 @@ fn analysis_progress_token_limit_retires_instance_without_certifying() {
 }
 
 fn progress_overflow_client(kind: ServerKind) -> (tempfile::TempDir, LspManager, ServerKey) {
+    progress_overflow_client_with_env(kind, &[])
+}
+
+fn progress_overflow_client_with_env(
+    kind: ServerKind,
+    env: &[(&str, &str)],
+) -> (tempfile::TempDir, LspManager, ServerKey) {
     let tmp = tempfile::tempdir().unwrap();
     let key = ServerKey {
         kind,
         root: canonicalize_for_lsp(tmp.path()).unwrap(),
     };
     let mut manager = LspManager::new();
-    let client = lifecycle_fake_client(&manager, &key);
+    let client = lifecycle_fake_client_with_env(&manager, &key, env.iter().copied());
     manager.clients.insert(key.clone(), client);
     (tmp, manager, key)
 }
