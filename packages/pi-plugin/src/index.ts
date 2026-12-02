@@ -828,7 +828,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     );
   };
 
-  // Eager async configure: warm the bridge for `process.cwd()` so the first
+  // Eager async configure: warm the first session's project bridge so its first
   // tool call doesn't pay the spawn + configure latency. Errors are swallowed —
   // the next real tool call will surface a proper error.
   //
@@ -844,15 +844,18 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   // The $HOME guard below is the only other case we skip. See the home-dir note.
   // pi-magic-context children also skip eager warmup because they are
   // short-lived and rarely call an AFT tool; see skipsEagerStartup.
-  const warmBridge = async (onnxRuntimePromise: Promise<string | null> | null): Promise<void> => {
+  const warmBridge = async (
+    sessionCwd: string | undefined,
+    onnxRuntimePromise: Promise<string | null> | null,
+  ): Promise<void> => {
     try {
-      // Note #65: skip eager configure when Pi was launched from the user's
-      // home directory. Configuring on `$HOME` walks the entire user home
+      // Skip eager configure when the session is rooted at the user's home
+      // directory. Configuring on `$HOME` walks the entire user home
       // tree (100k–10M files), times out the 30s configure budget, gets
       // killed, then silently retries on every reload. The first real tool
       // call from a session will still warm the correct project bridge.
-      const cwd = process.cwd();
-      if (isHomeDirectoryRoot(canonicalizeProjectRoot(cwd))) {
+      const cwd = canonicalizeProjectRoot(sessionCwd || process.cwd());
+      if (isHomeDirectoryRoot(cwd)) {
         log(
           `Eager configure skipped: cwd=${cwd} is the user home directory. ` +
             `The first real tool call will warm the correct project bridge.`,
@@ -898,7 +901,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   };
 
   let sessionStartupBegun = false;
-  const startSessionWork = (): void => {
+  const startSessionWork = (sessionCwd?: string): void => {
     if (sessionStartupBegun || hostShutdownStarted) return;
     sessionStartupBegun = true;
     // ONNX runtime for semantic search (optional, best-effort).
@@ -927,7 +930,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     // the cached server directories still have to reach the bridge.
     startLspDiscovery();
     if (onnxRuntimePromise) settleOnnxRuntime(onnxRuntimePromise);
-    if (!skipEagerStartup) void warmBridge(onnxRuntimePromise);
+    if (!skipEagerStartup) void warmBridge(sessionCwd, onnxRuntimePromise);
   };
   ctx.startSessionWork = startSessionWork;
 
@@ -957,15 +960,16 @@ export default async function (pi: ExtensionAPI): Promise<void> {
   )("session_start", (_event, extCtx) => {
     bindNotificationContext(extCtx as ExtensionContext | undefined);
     const sessionID = extCtx ? resolveSessionId(extCtx as ExtensionContext) : undefined;
-    recordSessionCwd((extCtx as ExtensionContext | undefined)?.cwd);
+    const cwd = (extCtx as ExtensionContext | undefined)?.cwd;
+    recordSessionCwd(cwd);
     observeFreshSessionStart(
       pool,
-      (extCtx as ExtensionContext | undefined)?.cwd ?? projectRoot,
+      cwd ?? projectRoot,
       sessionID,
       (_event as { reason?: unknown } | undefined)?.reason,
     );
     setActiveSessionId(sessionID);
-    startSessionWork();
+    startSessionWork(cwd);
     if (powershellRegistered) return;
     const liveSurface = resolvePiToolSurface(config, pi);
     if (!liveSurface.hoistPowershell) return;
@@ -984,7 +988,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     ) => void
   )("before_agent_start", (_event, extCtx) => {
     bindNotificationContext(extCtx);
-    startSessionWork();
+    startSessionWork(extCtx?.cwd);
     return undefined;
   });
 

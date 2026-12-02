@@ -1,7 +1,16 @@
 /// <reference path="../bun-test.d.ts" />
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as bridge from "@cortexkit/aft-bridge";
@@ -254,6 +263,51 @@ describe.serial.skipIf(process.platform === "win32")(
       } finally {
         starts.mockRestore();
         await pool.shutdown();
+      }
+    });
+
+    test("Pi warms the first session's canonical root rather than its launch directory", async () => {
+      const launch = join(tempDir, "launch");
+      const session = join(tempDir, "session");
+      const alias = join(tempDir, "alias");
+      mkdirSync(launch);
+      mkdirSync(session);
+      symlinkSync(session, alias, "dir");
+      process.chdir(launch);
+      const sent: string[] = [];
+      const getBridge = spyOn(
+        bridge.RevivableTransportPool.prototype,
+        "getBridge",
+      ).mockImplementation(
+        (root) =>
+          ({
+            send: async () => {
+              sent.push(root);
+              return { success: true };
+            },
+            cacheStatusSnapshot() {},
+          }) as ReturnType<bridge.RevivableTransportPool["getBridge"]>,
+      );
+      const pi = makePi();
+      const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+      (
+        pi as unknown as {
+          on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) => void;
+        }
+      ).on = (name, handler) => {
+        if (["session_start", "session_shutdown"].includes(name)) handlers.set(name, handler);
+      };
+      const context = { cwd: alias, sessionManager: { getSessionId: () => "root-test" } };
+      try {
+        await (await loadPlugin())(pi);
+        await handlers.get("session_start")?.(
+          { type: "session_start", reason: "startup" },
+          context,
+        );
+        expect(sent).toEqual([realpathSync(session)]);
+      } finally {
+        getBridge.mockRestore();
+        await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, context);
       }
     });
   },

@@ -25,5 +25,5 @@ export interface PluginContext {
    * discovery and installs, ONNX Runtime preparation, the warmup bridge).
    * Idempotent; a no-op once the host has shut the session down.
    */
-  startSessionWork?: () => void;
+  startSessionWork?: (cwd?: string) => void;
 }
