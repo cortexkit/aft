@@ -429,8 +429,10 @@ fn meaning_gap<'a>(
             language,
         )));
     }
-    // Built-in chunking can embed text without a call-graph parse;
-    // downloaded grammars need a valid stored outline instead.
+    // Built-in languages are chunked straight from the file text, so they
+    // embed even when the call-graph parse was skipped. A language served by
+    // a downloaded grammar is chunked from the symbol outline its parse
+    // stored, so a file whose parse was skipped has nothing to embed.
     state
         .skipped_parses()
         .get(&record.path)
