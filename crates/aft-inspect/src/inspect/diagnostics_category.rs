@@ -1983,8 +1983,9 @@ fn warm_diagnostics_refresh_files(
         .iter()
         .filter(|file| {
             !lsp.has_diagnostic_report_for_file(file)
-                || saved.keys().any(|key| {
-                    lsp.server_supports_pull_for_file(key, file)
+                || saved.iter().any(|(key, check)| {
+                    check.covers(file)
+                        && lsp.server_supports_pull_for_file(key, file)
                         && !lsp.has_current_native_rust_report(key, file)
                 })
         })
