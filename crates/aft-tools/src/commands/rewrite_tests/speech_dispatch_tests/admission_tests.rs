@@ -559,6 +559,9 @@ async fn existing_storage_and_project_aliases_keep_capture_and_path_spellings() 
     )
     .unwrap();
     let template = speech.prepared().context().seed().clone();
+    // Keep each scoped ticket alive until both alias pairs are checked. Dropping
+    // a ticket queues a revocation that could race the next mint's database writes.
+    let mut scoped_tickets = Vec::new();
     for (seed_project, ticket_project) in [
         (
             canonical_project.display().to_string(),
@@ -629,5 +632,6 @@ async fn existing_storage_and_project_aliases_keep_capture_and_path_spellings() 
                 .as_str(),
             seed_project
         );
+        scoped_tickets.push(call);
     }
 }
