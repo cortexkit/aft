@@ -174,7 +174,7 @@ fn dispatch(request: RawRequest, ctx: &AppContext) -> Response {
 fn dispatch_step_file(request: RawRequest, ctx: &AppContext) -> Response {
     match request.command.as_str() {
         "read" => crate::commands::read::handle_read(&request, ctx),
-        "edit_match" => crate::commands::edit_match::handle_edit_match(&request, ctx),
+        "batch" => crate::commands::batch::handle_batch(&request, ctx),
         _ => dispatch(request, ctx),
     }
 }
@@ -211,7 +211,7 @@ async fn step_order_edit_then_read_returns_new_text_without_overlap_note() {
             break;
         }
     }
-    let edit = step_body(json!({"name":"edit", "arguments":{"path":"file.txt","oldString":"before-needle","newString":"after-needle"}}), &CallStep::new("msg", 0, vec![], vec![])).unwrap();
+    let edit = step_body(json!({"name":"edit", "arguments":{"path":"file.txt","edits":[{"oldString":"before-needle","newString":"after-needle"}]}}), &CallStep::new("msg", 0, vec![], vec![])).unwrap();
     daemon.send(FrameType::Request, 1, 20, edit).await;
     let mut read_result = None;
     let mut edit_result = None;
@@ -260,7 +260,7 @@ async fn step_order_withdraw_ends_waiting_call_without_dispatching_it() {
     ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
         .await;
     let edit = step_body(
-        json!({"name":"edit", "arguments":{"path":"file.txt","oldString":"before-needle","newString":"after-needle"},"call_key":"step-edit"}),
+        json!({"name":"edit", "arguments":{"path":"file.txt","edits":[{"oldString":"before-needle","newString":"after-needle"}]},"call_key":"step-edit"}),
         &CallStep::new("msg", 1, vec![0], vec![]),
     ).unwrap();
     daemon.send(FrameType::Request, 1, 21, edit).await;
@@ -310,7 +310,7 @@ async fn step_order_retransmission_of_a_live_key_attaches_instead_of_waiting() {
         .await;
 
     let release = hold_lane(&daemon.executor, &root, Lane::CallLedger).await;
-    let edit = json!({"name":"edit", "arguments":{"path":"file.txt","oldString":"before-needle","newString":"after-needle"},"call_key":"step-edit"});
+    let edit = json!({"name":"edit", "arguments":{"path":"file.txt","edits":[{"oldString":"before-needle","newString":"after-needle"}]},"call_key":"step-edit"});
     daemon.send(FrameType::Request, 1, 21, edit.clone()).await;
     daemon
         .send(

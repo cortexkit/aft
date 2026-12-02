@@ -529,14 +529,25 @@ async fn withdraw_claims_only_waiters_not_released_by_the_gate() {
         order.admit(keyed_frame(2), Some(&owner), |_| false),
         Admission::Wait
     ));
+    assert!(matches!(
+        order.admit(keyed_frame(5), Some(&owner), |_| false),
+        Admission::Wait
+    ));
     assert!(poll_ready(&order).is_pending());
-    let withdrawn = order
-        .withdraw(&key, &owner)
-        .expect("waiting call is withdrawable");
-    assert_eq!(withdrawn.header.corr, 2);
-    let error = serde_json::from_slice::<Value>(&withdrawn.body).unwrap();
-    assert_eq!(error["code"], "not_started");
-    assert_eq!(error["detail"]["reason"], "withdrawn");
+    let mut withdrawn = order.withdraw(&key, &owner);
+    withdrawn.sort_by_key(|frame| frame.header.corr);
+    assert_eq!(
+        withdrawn
+            .iter()
+            .map(|frame| frame.header.corr)
+            .collect::<Vec<_>>(),
+        [2, 5]
+    );
+    for frame in withdrawn {
+        let error = serde_json::from_slice::<Value>(&frame.body).unwrap();
+        assert_eq!(error["code"], "not_started");
+        assert_eq!(error["detail"]["reason"], "withdrawn");
+    }
     assert!(matches!(
         admit(
             &order,
@@ -575,7 +586,7 @@ async fn withdraw_claims_only_waiters_not_released_by_the_gate() {
     order.finish(route_key(1, 1), 3);
     assert_eq!(poll_ready(&order), Poll::Ready(4));
     assert!(
-        order.withdraw(&key, &owner).is_none(),
+        order.withdraw(&key, &owner).is_empty(),
         "released call belongs to the ledger path"
     );
 }

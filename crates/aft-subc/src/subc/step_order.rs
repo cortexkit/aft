@@ -369,24 +369,36 @@ impl StepOrder {
         Some(waiter.meta())
     }
 
-    pub(super) fn withdraw(&self, key: &LedgerKey, owner: &RouteIdentity) -> Option<Frame> {
+    pub(super) fn withdraw(&self, key: &LedgerKey, owner: &RouteIdentity) -> Vec<Frame> {
         let mut registry = self.registry.lock().unwrap();
         let scope = owner.scope.as_ref().map(super::scope_describe::stamp_key);
-        let request = registry.waiters.iter().find_map(|(&request, waiter)| {
-            (waiter.ledger_key.as_ref() == Some(key)
-                && waiter
-                    .owner
-                    .scope
-                    .as_ref()
-                    .map(super::scope_describe::stamp_key)
-                    == scope)
-                .then_some(request)
-        })?;
-        let waiter = registry
-            .remove_waiter(request)
-            .expect("withdrawn step waiter");
-        self.changed.notify_one();
-        Some(waiter.not_started(key, "withdrawn"))
+        let requests: Vec<_> = registry
+            .waiters
+            .iter()
+            .filter_map(|(&request, waiter)| {
+                (waiter.ledger_key.as_ref() == Some(key)
+                    && waiter
+                        .owner
+                        .scope
+                        .as_ref()
+                        .map(super::scope_describe::stamp_key)
+                        == scope)
+                    .then_some(request)
+            })
+            .collect();
+        let frames: Vec<_> = requests
+            .into_iter()
+            .map(|request| {
+                registry
+                    .remove_waiter(request)
+                    .expect("withdrawn step waiter")
+                    .not_started(key, "withdrawn")
+            })
+            .collect();
+        if !frames.is_empty() {
+            self.changed.notify_one();
+        }
+        frames
     }
 
     #[cfg(test)]
@@ -405,22 +417,21 @@ impl StepOrder {
     pub(super) fn close_route(&self, route: RouteChannel) -> Result<Vec<Frame>, SubcError> {
         let mut registry = self.registry.lock().unwrap();
         let requests: Vec<_> = registry
-            .calls
+            .waiters
             .keys()
             .filter(|(channel, _)| *channel == route)
             .copied()
             .collect();
         let mut frames = Vec::new();
         for request in requests {
-            if let Some(waiter) = registry.remove_waiter(request) {
-                frames.push(queued_call::released_frame(
-                    route,
-                    request.1,
-                    waiter.meta(),
-                )?);
-            } else {
-                registry.finish(request, Instant::now());
-            }
+            let waiter = registry
+                .remove_waiter(request)
+                .expect("closed route step waiter");
+            frames.push(queued_call::released_frame(
+                route,
+                request.1,
+                waiter.meta(),
+            )?);
         }
         self.changed.notify_one();
         Ok(frames)

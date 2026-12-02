@@ -3176,14 +3176,24 @@ impl LedgerEdge {
             }
         };
         if let Custody::Withdraw { key, .. } = &custody {
-            if let Some(ended) = (!self.has_live_key(key))
+            let ended = (!self.has_live_key(key))
                 .then(|| metrics.step_order.withdraw(key, &identity))
-                .flatten()
-            {
+                .unwrap_or_default();
+            if !ended.is_empty() {
                 tokio::spawn(async move {
-                    let _ =
-                        send_reliable_writer_frame(&writer, &metrics, ended, "withdrawn step call")
-                            .await;
+                    for frame in ended {
+                        if send_reliable_writer_frame(
+                            &writer,
+                            &metrics,
+                            frame,
+                            "withdrawn step call",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
                     let body =
                         cortexkit_role_tool_provider::withdraw::WithdrawAnswer::Withdrawn.encode();
                     if let Ok(frame) = Frame::build_with_version(
