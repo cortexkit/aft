@@ -65,6 +65,8 @@ pub(super) fn native_sandbox_active() -> bool {
 
 /// Set to any value to print the canary probe's raw results on stderr.
 pub(super) const CANARY_DIAGNOSTICS_ENV: &str = "AFT_GH_SHIM_CANARY_DIAGNOSTICS";
+pub(super) const WORKER_MARKED_REFUSAL: &str =
+    "operator gh is not available to worker-marked shells; use governed reads or bot speech";
 
 pub(super) fn permission_with(
     relay: &RelayContext,
@@ -94,10 +96,7 @@ pub(super) fn permission_with(
     // AFT also marks worker shells on platforms without an enforced canary
     // fence. Keep those shells off operator gh even when scope lookup is down.
     if signals.worker_marked {
-        return Err(
-            "operator gh is not available to worker-marked shells; use governed reads or bot speech"
-                .into(),
-        );
+        return Err(WORKER_MARKED_REFUSAL.into());
     }
     if relay
         .ticket

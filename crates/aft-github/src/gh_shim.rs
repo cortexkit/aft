@@ -41,12 +41,16 @@ use user_config::{connection_file_from_config_doc, read_user_config_doc};
 
 mod api_rules;
 mod bypass_audit;
+mod cache_delete;
 mod captured_dispatch;
 mod enable_gate;
 mod environment_admin;
 mod manifest_acceptance;
 use manifest_acceptance::{load_verified_manifest, manifest_acceptance_lock, resolve_manifest};
 mod manifest_guard;
+#[cfg(test)]
+use manifest_guard::api_refusal_subject;
+use manifest_guard::unclassified_refusal_text;
 mod state_paths;
 use state_paths::StatePaths;
 pub mod manifest_sync;
@@ -848,6 +852,9 @@ fn run_with_native(
     }
     let manifest_guard = manifest_guard::ManifestGuard::new(&paths);
     let mut delegate = |args: &[OsString]| native_dispatch(Some(&manifest_guard), args);
+    if let Some(status) = cache_delete::dispatch(args, &paths, &manifest_guard, &mut delegate) {
+        return status;
+    }
     if secret_list::targets(args) {
         return secret_list::dispatch(args, &paths, unix_seconds(), delegate);
     }
@@ -2366,56 +2373,6 @@ fn account_write_description(tuple: &str, named: Option<&str>) -> String {
         }
         _ => "changes the caller's account keys".to_string(),
     }
-}
-
-/// Refusal text for an undeclared invocation.
-///
-/// Native commands name their verb; API commands name their method and endpoint
-/// or GraphQL operation kind, so an undeclared mutation does not look like a
-/// refusal of all API reads. Output flags are not the classification boundary.
-fn unclassified_refusal_text(args: &[OsString], manifest_version: u64) -> String {
-    let subject = match invocation_verb(args) {
-        Some(verb) if verb == "api" => api_refusal_subject(args),
-        Some(verb) => format!("verb \"{verb}\""),
-        // A non-UTF-8 argument vector has no verb that can be quoted back.
-        None => "this invocation".to_string(),
-    };
-    format!(
-        "{subject} is not declared in manifest {manifest_version} (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration"
-    )
-}
-
-fn api_refusal_subject(args: &[OsString]) -> String {
-    let Some((_, _, index)) = command_head(args) else {
-        return "api (uninspectable endpoint)".into();
-    };
-    let args = &args[index..];
-    let Some(shape) = api_request_shape(args) else {
-        return "api (uninspectable endpoint)".into();
-    };
-    if shape.path != "/graphql" {
-        return format!("api {} {}", shape.effective_method(), shape.path);
-    }
-    let mutation = args.iter().filter_map(|arg| arg.to_str()).any(|arg| {
-        let field = arg
-            .strip_prefix("--field=")
-            .or_else(|| arg.strip_prefix("--raw-field="))
-            .or_else(|| arg.strip_prefix("-f"))
-            .or_else(|| arg.strip_prefix("-F"))
-            .unwrap_or(arg);
-        let Some(document) = field.strip_prefix("query=") else {
-            return false;
-        };
-        graphql_document_shape(document).has_mutation
-    });
-    format!(
-        "api graphql ({})",
-        if mutation {
-            "mutation"
-        } else {
-            "uninspectable query"
-        }
-    )
 }
 
 /// The verb tuple `classify` reads out of an argument vector: two words for a
@@ -4615,6 +4572,9 @@ fn classify(args: &[OsString], manifest: &Manifest, platform: &str) -> Classific
     }
     if let Some(classification) = variable_rows::classify(&tuple, args, manifest, platform) {
         return classification;
+    }
+    if tuple == cache_delete::TUPLE {
+        return cache_delete::classify(args, manifest, platform);
     }
     // Only a signed queue declaration may reinterpret the queue-shaped merge
     // invocation. Direct merges and disabling auto-merge retain their admin row.
