@@ -112,6 +112,32 @@ pub(crate) const BOUNDED_SCAN_MATCH_LIMIT: usize = 1_000;
 /// Most definition sites the pattern summary line names.
 const SUMMARY_DEFINITION_SITES: usize = 3;
 
+pub(crate) fn named_definition_sites(sites: &[(PathBuf, u32)]) -> &[(PathBuf, u32)] {
+    &sites[..sites.len().min(SUMMARY_DEFINITION_SITES)]
+}
+
+/// Move only named definitions outside the default ten-row page. Smaller
+/// pages still describe the same canonical first page in the header.
+pub(crate) fn place_header_definitions<T>(
+    rows: &mut Vec<T>,
+    sites: &[(PathBuf, u32)],
+    path: impl Fn(&T) -> &Path,
+    mut missing: impl FnMut(&Path) -> Option<T>,
+) {
+    let mut promoted = Vec::new();
+    for (definition, _) in named_definition_sites(sites) {
+        match rows.iter().position(|row| path(row) == definition) {
+            Some(index) if index < super::paging::DEFAULT_TOP_K => (),
+            Some(index) => promoted.push(rows.remove(index)),
+            None => promoted.extend(missing(definition)),
+        }
+    }
+    if !promoted.is_empty() {
+        let insertion = 3.min(rows.len());
+        rows.splice(insertion..insertion, promoted);
+    }
+}
+
 /// (threshold / matched files) ^ decay past the threshold, 1 up to it. It
 /// depends on the alternative's file list alone, never on the page.
 pub(crate) fn damping_multiplier(matched_files: usize) -> f32 {
@@ -206,9 +232,8 @@ impl PatternSummary {
             "[pattern `{pattern}`: {files} file{} matched the regex, {overlap} also found by the query",
             if *files == 1 { "" } else { "s" }
         );
-        let sites = sites
+        let sites = named_definition_sites(sites)
             .iter()
-            .take(SUMMARY_DEFINITION_SITES)
             .map(|(path, line)| {
                 format!(
                     "{}:{line}",
@@ -270,6 +295,7 @@ pub(crate) struct PatternList {
     pub coverage_complete: bool,
     /// The pattern's top-level alternatives, each judged on its own.
     pub alternatives: Vec<PatternAlternative>,
+    sites: Vec<(PathBuf, u32)>,
 }
 
 impl PatternList {
@@ -304,14 +330,17 @@ impl PatternList {
                 file,
             })
             .collect();
-        Self {
+        let mut list = Self {
             index_read_gaps: Vec::new(),
             pattern: pattern.to_string(),
             files,
             examination,
             coverage_complete,
             alternatives,
-        }
+            sites: Vec::new(),
+        };
+        list.sites = list.collect_definition_sites();
+        list
     }
 
     pub(crate) fn from_index_failure(pattern: &str, error: std::io::Error) -> Self {
@@ -326,6 +355,7 @@ impl PatternList {
             },
             coverage_complete: false,
             alternatives: Vec::new(),
+            sites: Vec::new(),
         }
     }
 
@@ -451,15 +481,7 @@ impl PatternList {
     pub(crate) fn admission_candidates(paths: &[PathBuf]) -> Vec<CandidateResult> {
         paths
             .iter()
-            .map(|path| CandidateResult {
-                path: path.clone(),
-                symbol_range: None,
-                evidence: EvidenceDescriptor::for_non_exact(false, false),
-                fusion_score: None,
-                // The admission lane carries presence, not a graded score.
-                lane_score: Some(0.0),
-                best_lane: Some(SearchLaneKind::PatternDefinition),
-            })
+            .map(|path| definition_candidate(path))
             .collect()
     }
 
@@ -474,7 +496,7 @@ impl PatternList {
                 .iter()
                 .filter(|file| prose_found.contains(file.path()))
                 .count(),
-            sites: self.definition_sites(),
+            sites: self.sites.clone(),
             examination: self.examination,
         }
     }
@@ -486,6 +508,10 @@ impl PatternList {
         project_root: &Path,
     ) -> String {
         self.summary(prose_found).line(&self.pattern, project_root)
+    }
+
+    pub(crate) fn definition_sites(&self) -> &[(PathBuf, u32)] {
+        &self.sites
     }
 
     /// Every file that defines something the pattern names, one site per
@@ -503,7 +529,7 @@ impl PatternList {
     ///    here, so a name that merely contains it is not listed.
     /// 3. Only when both are empty, the local variables from step 2, so the
     ///    line still names the one declaration there is.
-    pub(crate) fn definition_sites(&self) -> Vec<(PathBuf, u32)> {
+    fn collect_definition_sites(&self) -> Vec<(PathBuf, u32)> {
         let rank = |path: &Path| {
             self.files
                 .iter()
@@ -538,6 +564,82 @@ impl PatternList {
         let mut seen = HashSet::new();
         sites.retain(|(path, _)| seen.insert(path.clone()));
         sites
+    }
+}
+
+fn definition_candidate(path: &Path) -> CandidateResult {
+    CandidateResult {
+        path: path.to_path_buf(),
+        symbol_range: None,
+        evidence: EvidenceDescriptor::for_non_exact(false, false),
+        fusion_score: None,
+        // The admission lane carries presence, not a graded score.
+        lane_score: Some(0.0),
+        best_lane: Some(SearchLaneKind::PatternDefinition),
+    }
+}
+
+/// Apply the split ranking to the canonical list before cutting any page.
+pub(super) fn apply_placements(
+    list: &mut super::blocks::CanonicalList,
+    placements: &mut Vec<Placement>,
+    sites: &[(PathBuf, u32)],
+) {
+    let Some((head, later)) = list.blocks.split_first_mut() else {
+        return;
+    };
+    let mut entries = std::mem::take(&mut head.entries);
+    // Definitions outside the first block use verified pattern evidence,
+    // even if a deeper request happens to retrieve their query evidence.
+    place_header_definitions(
+        placements,
+        sites,
+        |row| &row.path,
+        |path| {
+            let entry = entries
+                .iter()
+                .position(|row| row.result.path == path)
+                .unwrap_or_else(|| {
+                    let index = entries.len();
+                    entries.push(super::blocks::BlockEntry {
+                        result: definition_candidate(path),
+                        tier_index: 0,
+                        admitted_contributions: Vec::new(),
+                        lane_attribution: Vec::new(),
+                        r3_order_index: index,
+                    });
+                    index
+                });
+            Some(Placement {
+                path: path.to_path_buf(),
+                entry,
+                base_position: None,
+                anchor_bonus: 0.0,
+                admitted: true,
+                supports: None,
+                score: 0.0,
+            })
+        },
+    );
+    // Pattern-only candidates not selected by either placement step are dropped.
+    head.entries = placements
+        .iter()
+        .map(|row| entries[row.entry].clone())
+        .collect();
+    for block in later {
+        block.entries.retain(|row| {
+            !named_definition_sites(sites)
+                .iter()
+                .any(|(path, _)| *path == row.result.path)
+        });
+    }
+    for (index, row) in list
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.entries)
+        .enumerate()
+    {
+        row.r3_order_index = index;
     }
 }
 

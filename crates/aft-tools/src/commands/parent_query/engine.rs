@@ -132,7 +132,7 @@ fn prefix_row(row: &mut Value, parent: &Path, child: &Child) {
 /// (combined score, or an individual search score when available) gives its
 /// next row. Ties prefer the higher semantic similarity, which uses the same
 /// model in every child, then the earlier child.
-fn merge(mut lists: Vec<VecDeque<Row>>, limit: usize) -> Vec<Row> {
+fn merge(lists: &mut [VecDeque<Row>], limit: usize) -> Vec<Row> {
     let mut merged = Vec::new();
     while merged.len() < limit {
         let best = lists
@@ -392,6 +392,12 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         return Response::success(&req.id, body);
     }
     let wanted = offset.saturating_add(top_k);
+    let split = pattern.is_some() && query_for_embedding.is_some();
+    let merge_limit = if split {
+        wanted.max(DEFAULT_TOP_K)
+    } else {
+        wanted
+    };
     // With semantic search on, the session embeds the query once with its
     // one model; every child engine then runs in parallel with that vector in
     // place of its own embedding, so no child starts a model. If the query
@@ -465,7 +471,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         for key in ["topK", "offset", "includeTests", "path"] {
             params.remove(key);
         }
-        params.insert("top_k".into(), json!(wanted));
+        params.insert("top_k".into(), json!(merge_limit));
         params.insert("include_tests".into(), json!(include_tests));
         if scope != session.root() && scope.starts_with(&child.root) {
             params.insert("path".into(), json!(scope));
@@ -614,7 +620,21 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     let scope_gaps = scope_gaps.into_values();
 
     let total = lists.iter().map(VecDeque::len).sum::<usize>();
-    let merged = merge(lists, wanted);
+    let mut merged = merge(&mut lists, merge_limit);
+    if split {
+        // A definition can be on its child's first page but below the merged
+        // prefix. The remaining child rows still carry it, ready to promote.
+        fn path(row: &Row) -> &Path {
+            Path::new(row.wire["file"].as_str().unwrap_or_default())
+        }
+        split_query::place_header_definitions(&mut merged, &rendering.split.sites, path, |site| {
+            lists.iter_mut().find_map(|rows| {
+                let index = rows.iter().position(|row| path(row) == site)?;
+                rows.remove(index)
+            })
+        });
+        merged.truncate(wanted);
+    }
     let ranked = merged.iter().any(|row| {
         row.regex_rank().is_some()
             || row.wire["score"].is_number()

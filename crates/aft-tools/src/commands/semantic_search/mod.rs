@@ -5678,25 +5678,17 @@ fn run_engine_ranking(
                 exact: candidate.result.evidence.tier == EvidenceTier::Exact,
             })
             .collect::<Vec<_>>();
-        let placements = split_query::query_primary_order(
+        let mut placements = split_query::query_primary_order(
             &candidates,
             &split.patterns.alternatives,
             &qualified_definitions,
             semantic_absent,
         );
-        let entries = std::mem::take(&mut block.entries);
-        // Entries the placement left out (carried definitions it did not
-        // admit) are dropped from the list.
-        block.entries = placements
-            .iter()
-            .enumerate()
-            .map(|(order_index, placement)| {
-                let mut entry = entries[placement.entry].clone();
-                // The first block starts the list, so its order indices start at 0.
-                entry.r3_order_index = order_index;
-                entry
-            })
-            .collect();
+        split_query::apply_placements(
+            &mut page.reply.canonical_list,
+            &mut placements,
+            split.patterns.definition_sites(),
+        );
         page.reply.page = page
             .reply
             .canonical_list
@@ -16408,6 +16400,16 @@ mod split_request_tests {
         let mut expected = query_order;
         expected.splice(3..3, ["loader.rs".to_string(), "secondary.rs".to_string()]);
         assert_eq!(file_names(&page1), expected[..10], "{text}");
+
+        let narrow = search(
+            &ctx,
+            serde_json::json!({"query": query, "pattern": "load_config", "topK": 3}),
+        );
+        assert_eq!(file_names(&narrow), expected[..3]);
+        assert_eq!(
+            narrow["text"].as_str().unwrap().lines().next(),
+            Some(header)
+        );
 
         let page2 = search(
             &ctx,
