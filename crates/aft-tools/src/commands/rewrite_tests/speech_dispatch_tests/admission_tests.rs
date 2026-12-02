@@ -595,10 +595,17 @@ async fn existing_storage_and_project_aliases_keep_capture_and_path_spellings() 
         })
         .await
         .unwrap();
-        for raw in [pending.value().unwrap(), call.value().unwrap()] {
+        for (kind, raw) in [
+            ("pending", pending.value().unwrap()),
+            ("scoped", call.value().unwrap()),
+        ] {
             let attached = aft_engine::test_bridge::bash_remote::speech_for_ticket(raw)
                 .expect("equivalent existing path aliases must retain launch context");
-            assert!(attached.failure().unwrap().is_none());
+            let failure = attached.failure().unwrap();
+            assert!(
+                failure.is_none(),
+                "{kind} ticket recorded a launch failure (seed {seed_project}, ticket {ticket_project}): {failure:?}"
+            );
             assert!(attached.prepared().policy().is_some());
             assert_eq!(
                 attached.prepared().context().seed().project_root,
