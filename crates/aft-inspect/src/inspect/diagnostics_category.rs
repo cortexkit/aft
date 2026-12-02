@@ -647,11 +647,7 @@ pub fn run_diagnostics_category(
         // scoped reply must not label a cached, unanswered file as complete.
         let row_is_uncovered = |row: &CollectedDiagnostic| {
             let file = &row.diagnostic.file;
-            if let Some(key) = row
-                .producer
-                .as_ref()
-                .filter(|_| collection.saved_files.contains_key(file))
-            {
+            if let Some(key) = row.producer.as_ref() {
                 causes_by_file.get(file).is_some_and(|causes| {
                     causes
                         .iter()
@@ -2190,6 +2186,50 @@ mod payload_count_tests {
             payload["gaps"][0]["cause"]["producer"], "rust",
             "{payload:#}"
         );
+    }
+
+    #[test]
+    fn ready_rust_analyzer_still_answers_native_pull_when_saved_compiler_check_covers_file() {
+        let (_temp, snapshot, file, [rust, _]) = saved_rust_fixture();
+        let ctx = super::super::test_support::DiagnosticsFixture::default();
+        {
+            let mut lsp = ctx.lsp();
+            lsp.override_binary(
+                ServerKind::Rust,
+                crate::fake_lsp_test_helper::fake_server_binary(),
+            );
+            lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+            lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        crate::lsp::manager::start_servers_for_file_unlocked(|| ctx.lsp(), &file, &snapshot.config);
+        loop {
+            let mut lsp = ctx.lsp();
+            lsp.drain_events();
+            if lsp.has_client(&rust) && !lsp.server_is_warming(&rust) {
+                assert!(lsp.server_supports_pull_for_file(&rust, &file));
+                assert!(!lsp.has_current_native_rust_report(&rust, &file));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake Rust analyzer did not become ready"
+            );
+            drop(lsp);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
+        let sweep = super::sweep_scoped_files(
+            &ctx,
+            &snapshot.config,
+            &rust.root,
+            std::slice::from_ref(&file),
+            std::slice::from_ref(&rust),
+            |_, file| check.covers(file),
+            deadline,
+        );
+        assert!(sweep.unanswered.is_empty(), "{:?}", sweep.unanswered);
+        assert!(ctx.lsp().has_current_native_rust_report(&rust, &file));
     }
 
     #[test]
