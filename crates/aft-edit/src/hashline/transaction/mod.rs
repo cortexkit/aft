@@ -818,52 +818,30 @@ fn execute_mv(
     }
 
     // Destination journal first: existing content backup or created-file tombstone.
-    let dest_backup_id = if mv.dest_existed {
-        match ctx.backups.snapshot_with_op(
+    let dest_backup = if mv.dest_existed {
+        ctx.backups.snapshot_with_op(
             ctx.session,
             &mv.dest_canonical,
             "hashline: MV destination backup",
             Some(op_id),
-        ) {
-            Ok(Some(id)) => {
-                *journaled = true;
-                Some(id)
-            }
-            Ok(None) => None,
-            Err(_) => {
-                return StepExec::Stopped {
-                    outcomes: mv_failed_pair(
-                        &mv,
-                        FileClassification::FailedBackup,
-                        FileClassification::NotAttempted,
-                    ),
-                    reason: "failed_backup",
-                };
-            }
-        }
+        )
     } else {
-        match ctx.backups.snapshot_op_tombstone(
+        ctx.backups.snapshot_op_tombstone(
             ctx.session,
             op_id,
             &mv.dest_canonical,
             "hashline: MV created destination",
-        ) {
-            Ok(Some(id)) => {
-                *journaled = true;
-                Some(id)
-            }
-            Ok(None) => None,
-            Err(_) => {
-                return StepExec::Stopped {
-                    outcomes: mv_failed_pair(
-                        &mv,
-                        FileClassification::FailedBackup,
-                        FileClassification::NotAttempted,
-                    ),
-                    reason: "failed_backup",
-                };
-            }
-        }
+        )
+    };
+    let Ok(dest_backup_id) = dest_backup else {
+        return StepExec::Stopped {
+            outcomes: mv_failed_pair(
+                &mv,
+                FileClassification::FailedBackup,
+                FileClassification::NotAttempted,
+            ),
+            reason: "failed_backup",
+        };
     };
 
     // Source content backup so undo can restore it after unlink.
@@ -873,12 +851,11 @@ fn execute_mv(
         "hashline: MV source backup",
         Some(op_id),
     ) {
-        Ok(Some(id)) => {
-            *journaled = true;
-            Some(id)
-        }
-        Ok(None) => None,
+        Ok(id) => id,
         Err(_) => {
+            if dest_backup_id.is_some() {
+                discard_mv_undo_entry(ctx, op_id, &mv.dest_canonical);
+            }
             return StepExec::Stopped {
                 outcomes: mv_failed_pair(
                     &mv,
@@ -890,51 +867,49 @@ fn execute_mv(
         }
     };
 
-    // Baseline recheck on source (and existing destination).
-    if fault_is(ctx, ExecuteFault::BaselineDrift { step: step_index })
+    // Recheck the source and any existing destination before writing.
+    let written = if fault_is(ctx, ExecuteFault::BaselineDrift { step: step_index })
         || !baseline_matches(&mv.source_canonical, &mv.source_baseline_bytes)
         || mv
             .dest_baseline_bytes
             .as_ref()
             .is_some_and(|expected| !baseline_matches(&mv.dest_canonical, expected))
     {
-        return StepExec::Stopped {
-            outcomes: mv_failed_pair(
-                &mv,
-                FileClassification::FailedBaselineDrift,
-                FileClassification::NotAttempted,
-            ),
-            reason: "hashline_baseline_drift",
-        };
-    }
-
-    if fault_is(ctx, ExecuteFault::Write { step: step_index }) {
-        return StepExec::Stopped {
-            outcomes: mv_failed_pair(
-                &mv,
-                FileClassification::FailedWrite,
-                FileClassification::NotAttempted,
-            ),
-            reason: "failed_write",
-        };
-    }
-
-    // Destination durability precedes source unlink.
-    let written = ensure_parent_dirs(&mv.dest_canonical)
-        .and_then(|_| durable_write(&mv.dest_canonical, &mv.final_bytes));
-    if let Ok(write_warnings) = written.as_ref() {
-        mv.warnings.extend(write_warnings.iter().cloned());
-    }
-    if let Err(error) = written {
-        let classification = if error.to_string().contains("durability") {
-            FileClassification::FailedDurability
-        } else {
-            FileClassification::FailedWrite
-        };
-        return StepExec::Stopped {
-            outcomes: mv_failed_pair(&mv, classification, FileClassification::NotAttempted),
-            reason: classification.as_str(),
-        };
+        Err(FileClassification::FailedBaselineDrift)
+    } else if fault_is(ctx, ExecuteFault::Write { step: step_index }) {
+        Err(FileClassification::FailedWrite)
+    } else {
+        // Destination durability precedes source unlink.
+        durable_write(&mv.dest_canonical, &mv.final_bytes).map_err(|error| {
+            if error.to_string().contains("durability") {
+                FileClassification::FailedDurability
+            } else {
+                FileClassification::FailedWrite
+            }
+        })
+    };
+    match written {
+        Ok(write_warnings) => {
+            *journaled |= dest_backup_id.is_some() || source_backup_id.is_some();
+            mv.warnings.extend(write_warnings);
+        }
+        Err(classification) => {
+            // Undo should still target the most recent change that was applied.
+            if dest_backup_id.is_some() {
+                discard_mv_undo_entry(ctx, op_id, &mv.dest_canonical);
+            }
+            if source_backup_id.is_some() {
+                discard_mv_undo_entry(ctx, op_id, &mv.source_canonical);
+            }
+            return StepExec::Stopped {
+                outcomes: mv_failed_pair(&mv, classification, FileClassification::NotAttempted),
+                reason: if classification == FileClassification::FailedBaselineDrift {
+                    "hashline_baseline_drift"
+                } else {
+                    classification.as_str()
+                },
+            };
+        }
     }
 
     if fault_is(ctx, ExecuteFault::Durability { step: step_index }) {
@@ -1032,6 +1007,15 @@ fn execute_mv(
             tag_notice: Some("source path removed; no final tag".into()),
         },
     ])
+}
+
+fn discard_mv_undo_entry(ctx: &mut ExecuteContext<'_>, op_id: &str, path: &Path) {
+    if let Err(error) =
+        ctx.backups
+            .try_discard_latest_operation_entry_for_path(ctx.session, op_id, path)
+    {
+        log::warn!("hashline: could not discard stale undo snapshot: {error}");
+    }
 }
 
 fn observe_dest_tag(
@@ -1814,6 +1798,73 @@ mod tests {
         assert_eq!(restored2.op_id, envelope2.op_id.unwrap());
         assert_eq!(fs::read(&src2).unwrap(), b"from\n");
         assert_eq!(fs::read(&dest2).unwrap(), b"old-dest\n");
+    }
+
+    fn plan_mv_to_absent_destination(source: &Path, dest: &Path) -> TransactionPlan {
+        let bytes = fs::read(source).unwrap();
+        let snapshot = whole_snapshot(&bytes);
+        let baseline = Baseline::from_bytes(bytes);
+        let operation = Operation::Mv(MvOperation {
+            destination: "dest.txt".into(),
+            line: 1,
+        });
+        let resolved = resolve_one(&snapshot, &operation);
+        let sections = [TransactionSectionInput {
+            canonical_path: source,
+            requested_path: "src.txt",
+            baseline: &baseline,
+            snapshot: &snapshot,
+            operations: &[operation],
+            resolved: &[resolved],
+            mv_destination: Some(MvDestinationInput {
+                canonical_path: dest,
+                requested_path: "dest.txt",
+                baseline_bytes: None,
+            }),
+        }];
+        plan_transaction(&sections, &RegisterStore::new(), true).unwrap()
+    }
+
+    #[test]
+    fn mv_noop_stop_leaves_previous_undo_on_top() {
+        for fault in [
+            ExecuteFault::BaselineDrift { step: 0 },
+            ExecuteFault::Write { step: 0 },
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let source = temp.path().join("src.txt");
+            let dest = temp.path().join("dest.txt");
+            let previous = temp.path().join("previous.txt");
+            write_file(&source, b"source\n");
+            write_file(&previous, b"before\n");
+            let plan = plan_mv_to_absent_destination(&source, &dest);
+            let mut backups = backup_store(&temp.path().join("backups"));
+            assert!(backups
+                .snapshot_with_op(SESSION, &previous, "previous edit", Some("previous-op"))
+                .unwrap()
+                .is_some());
+            write_file(&previous, b"after\n");
+
+            let result = execute_transaction(
+                plan,
+                &mut ctx(
+                    &mut backups,
+                    &mut SnapshotStore::new(),
+                    &mut RegisterStore::new(),
+                    true,
+                    Some(fault.clone()),
+                ),
+            );
+            assert!(!result.success, "{fault:?}");
+            assert!(result.op_id.is_none(), "{fault:?}: {:?}", result.op_id);
+            assert!(backups.history(SESSION, &source).is_empty());
+            assert!(backups.history(SESSION, &dest).is_empty());
+            let undo = backups.restore_last_operation(SESSION).unwrap();
+            assert_eq!(undo.op_id, "previous-op");
+            assert_eq!(fs::read(&previous).unwrap(), b"before\n");
+            assert_eq!(fs::read(&source).unwrap(), b"source\n");
+            assert!(!dest.exists());
+        }
     }
 
     /// A8: failed source unlink leaves destination applied under shared op_id.
