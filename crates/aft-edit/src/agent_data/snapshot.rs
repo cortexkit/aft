@@ -195,10 +195,27 @@ pub enum SnapshotGroup {
     },
 }
 
+/// Names the stored history a snapshot group comes from: the undo operation
+/// its entries share, or the checkpoint's name. Unlike a group's file order
+/// or a checkpoint file's id, it is the same however often the stores are
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GroupKey {
+    Undo(String),
+    Checkpoint(String),
+}
+
 impl SnapshotGroup {
     pub fn files(&self) -> &[FileRecord] {
         match self {
             Self::Undo { files, .. } | Self::Checkpoint { files, .. } => files,
+        }
+    }
+
+    pub fn key(&self) -> GroupKey {
+        match self {
+            Self::Undo { id, .. } => GroupKey::Undo(id.clone()),
+            Self::Checkpoint { name, .. } => GroupKey::Checkpoint(name.clone()),
         }
     }
 }

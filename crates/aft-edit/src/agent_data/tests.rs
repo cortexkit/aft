@@ -113,8 +113,8 @@ fn discovery_is_off_until_operator_enables_it() {
 }
 
 #[derive(Debug)]
-struct Registry {
-    roots: Vec<std::path::PathBuf>,
+pub(super) struct Registry {
+    pub(super) roots: Vec<std::path::PathBuf>,
 }
 impl super::ProjectRegistry for Registry {
     fn resolve(&self, path: &Path) -> Result<ResolveReply, String> {
@@ -505,6 +505,15 @@ impl super::participant::SessionStores for NeverStores {
     ) -> Result<super::SessionSnapshot, String> {
         panic!("state read before admission")
     }
+    fn held_paths(
+        &self,
+        _: &super::participant::ResolvedSession,
+    ) -> Result<
+        std::collections::BTreeMap<super::GroupKey, std::collections::BTreeSet<std::path::PathBuf>>,
+        String,
+    > {
+        panic!("state read before admission")
+    }
     fn publish(
         &self,
         _: &super::participant::ResolvedSession,
@@ -625,7 +634,7 @@ fn published_agent_data_contract_vectors_are_used() {
     }
 }
 
-struct FixtureResolver(super::participant::ResolvedSession);
+pub(super) struct FixtureResolver(pub(super) super::participant::ResolvedSession);
 impl super::participant::RefResolver for FixtureResolver {
     fn resolve(
         &self,
@@ -666,7 +675,7 @@ impl super::participant::SessionBarrier for FixtureBarrier {
         &mut self,
         _: &str,
         _: &[super::participant::ResolvedSession],
-        _: &str,
+        _: &cortexkit_role_agent_data::release::ReleaseTarget,
     ) -> Result<bool, String> {
         Ok(false)
     }
@@ -701,11 +710,11 @@ fn release_holder_box_matches_published_contract() {
     };
     let requests = read_vectors(
         "requests.json",
-        "1f09e1ce476f4db143536c9900fd7e9906460a3f839fd3928fa490cbd8a472b0",
+        "a791ae30a9cf2d1957758cef2b507791a491bf3f3873c4bce15cbde4b3a54086",
     );
     let replies = read_vectors(
         "replies.json",
-        "7431aab0a16df7b36974d0ad0499b0a524dac2496d3786bc58a2030a8488366c",
+        "674456a4bdcdc7fa7022366bb72fc7ac2dae57b0df6e324996e8aa10d932aa74",
     );
     fn example<'a>(group: &'a Value, name: &str) -> &'a Value {
         group
