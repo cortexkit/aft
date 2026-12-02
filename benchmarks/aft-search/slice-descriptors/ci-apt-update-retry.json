@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "CI workflows retry apt-get update while an Ubuntu mirror syncs. No search code or ranking input changes."
+}
