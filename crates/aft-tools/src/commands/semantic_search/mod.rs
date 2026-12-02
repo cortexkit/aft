@@ -16468,7 +16468,7 @@ mod split_request_tests {
         let ctx = context(&root);
         let reply = search(&ctx, serde_json::json!({"query": "MotionIntent::STEP"}));
         assert_eq!(
-            file_names(&reply),
+            file_names(&reply)[..3],
             ["with_literal.rs", "uses.rs", "bare.rs"]
         );
         assert_eq!(

@@ -1057,9 +1057,12 @@ fn split_search_places_parent_header_definitions_before_cutting_pages() {
             .collect::<Vec<_>>()
     };
     let definition = "beta/src/definition.rs";
-    let mut expected = (0..12)
+    let queries = (0..12)
         .map(|i| format!("alpha/builder{i:02}.md"))
         .collect::<Vec<_>>();
+    let mut expected = names(&search(&parent, json!({"query": query, "topK": 20})));
+    assert_eq!(expected[..12], queries);
+    assert!(!expected.iter().any(|file| file == definition));
     expected.insert(3, definition.into());
     let first = page(0, 10);
     assert!(first.data["text"]
