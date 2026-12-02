@@ -135,14 +135,14 @@ fn remote_shell_wire_holds_and_settles_after_scope_end_revoke_and_timeout() {
 }
 
 async fn exercise_shell_lifetime() {
+    let transport = consent::TestTransportGuard::lock().await;
     let _env = crate::test_env::process_env_lock();
-    let _transport = RestoreTransport;
     let (opened, mut cards) = mpsc::unbounded_channel();
-    consent::install_test_transport(Some(Arc::new(Cards {
+    transport.install(Arc::new(Cards {
         opened,
         answers: StdMutex::default(),
         count: AtomicU64::new(0),
-    })));
+    }));
     let storage = tempfile::tempdir().unwrap();
     let (_project, root) = test_root("remote-shell-on-b");
     let folder = root.as_path().to_str().unwrap();

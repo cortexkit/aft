@@ -278,6 +278,41 @@ static TRANSPORT: LazyLock<StdMutex<Option<Arc<dyn ConsentTransport>>>> =
 static TEST_TRANSPORT: LazyLock<StdMutex<Option<Arc<dyn ConsentTransport>>>> =
     LazyLock::new(|| StdMutex::new(None));
 
+/// Serializes tests that change the process-wide consent transport or timing overrides.
+#[cfg(test)]
+static CONSENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub(super) struct TestTransportGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestTransportGuard {
+    pub(super) async fn lock() -> Self {
+        Self {
+            _lock: CONSENT_TEST_LOCK.lock().await,
+        }
+    }
+
+    pub(super) fn blocking_lock() -> Self {
+        Self {
+            _lock: CONSENT_TEST_LOCK.blocking_lock(),
+        }
+    }
+
+    pub(super) fn install(&self, transport: Arc<dyn ConsentTransport>) {
+        install_test_transport(Some(transport));
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTransportGuard {
+    fn drop(&mut self) {
+        install_test_transport(None);
+    }
+}
+
 /// Install the production transport for this process's daemon connection.
 pub(super) fn install_subc_transport(connection_file: &Path) {
     crate::secret::transport::install_connection_file(connection_file);
@@ -290,10 +325,10 @@ pub(super) fn install_subc_transport(connection_file: &Path) {
     super::secret_consent::install_subc_transport(transport);
 }
 
-/// Replace the transport for consent tests; the module loop's production
-/// install never overrides it.
+/// Replace the test transport while holding `CONSENT_TEST_LOCK`. The module
+/// loop's production install never overrides it.
 #[cfg(test)]
-pub(super) fn install_test_transport(transport: Option<Arc<dyn ConsentTransport>>) {
+fn install_test_transport(transport: Option<Arc<dyn ConsentTransport>>) {
     *TEST_TRANSPORT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = transport;

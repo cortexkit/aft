@@ -32,13 +32,6 @@ impl consent::ConsentTransport for Deny {
     }
 }
 
-struct RestoreTransport;
-impl Drop for RestoreTransport {
-    fn drop(&mut self) {
-        consent::install_test_transport(None);
-    }
-}
-
 fn tool_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     if request.command == "configure" {
         return crate::commands::configure::handle_configure(&request, ctx);
@@ -147,10 +140,10 @@ async fn hello(daemon: &mut tokio::io::DuplexStream, ops: Vec<String>) {
 
 #[tokio::test]
 async fn remote_wire_admission_audit_read_and_pairing_custody() {
+    let transport = consent::TestTransportGuard::lock().await;
     let _env = crate::test_env::process_env_lock();
-    let _transport = RestoreTransport;
     let card_count = Arc::new(AtomicU64::new(0));
-    consent::install_test_transport(Some(Arc::new(Deny(card_count.clone()))));
+    transport.install(Arc::new(Deny(card_count.clone())));
     READS.lock().unwrap().clear();
     let storage = tempfile::tempdir().unwrap();
     let (_project, root) = test_root("remote-wire-on-b");
