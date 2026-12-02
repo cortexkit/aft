@@ -9503,9 +9503,14 @@ pub(in crate::subc) mod route_tests {
 
     /// A v1 route for `root` bound under a head scope, as Broca opens one for a
     /// runner head: with the runner's authenticated principal, so the head's
-    /// catalog can record its edit mode under the route's key.
+    /// catalog can record its edit mode under the route's key. The scope is
+    /// owned by Prefrontal's current module id: every writable aft.db open
+    /// moves rows saved under the retired `prefrontal-core` owner to it, so a
+    /// route stamped with the old owner would not find its own record after a
+    /// restart.
     fn head_route(root: &ProjectRootId, session: &str) -> RouteIdentity {
-        let scope = serde_json::from_value(json!({"owner": {"kind": "reserved", "module_id": "prefrontal-core"}, "ref": "head-scope", "scope_epoch": 1, "kind": "head", "owner_authorized": true})).unwrap();
+        let owner = crate::access_policy::prefrontal::MODULE_ID;
+        let scope = serde_json::from_value(json!({"owner": {"kind": "reserved", "module_id": owner}, "ref": "head-scope", "scope_epoch": 1, "kind": "head", "owner_authorized": true})).unwrap();
         RouteIdentity::new(Arc::new(RouteIdentityData {
             output_scope: Default::default(),
             root: root.clone(),
