@@ -268,6 +268,52 @@ fn server_capacity_evicts_global_lru_without_spreading_a_project_limit_to_peers(
 }
 
 #[test]
+fn diagnostic_authority_capacity_counts_a_server_until_its_child_exits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("main.ts");
+    std::fs::write(&file, "export const value = 1;").unwrap();
+    std::fs::write(tmp.path().join("tsconfig.json"), "{}").unwrap();
+    let shared = Arc::new(parking_lot::Mutex::new(ServerCapacity::default()));
+    let owner = capacity_manager(&shared);
+    let peer = capacity_manager(&shared);
+    let config = Config::default();
+    {
+        let mut manager = owner.lock();
+        manager.set_extra_env("AFT_FAKE_LSP_IGNORE_SHUTDOWN", "1");
+        manager.set_extra_env("AFT_FAKE_LSP_EXIT_DELAY_MS", "3000");
+        assert_eq!(
+            settled_lsp(&mut manager, |lsp| lsp
+                .ensure_server_for_file(&file, &config))
+            .len(),
+            1
+        );
+
+        let error = manager.make_server_capacity(1, 2).unwrap_err();
+        assert_eq!(error.durability, FailureDurability::Capacity);
+        assert!(
+            manager.clients.is_empty(),
+            "the idle server should be retiring"
+        );
+        assert_eq!(manager.server_count(), 1, "its child still counts locally");
+    }
+    let error = peer.lock().make_server_capacity(2, 1).unwrap_err();
+    assert_eq!(error.durability, FailureDurability::Capacity);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if peer.lock().make_server_capacity(2, 1).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "retired child did not release its slot"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(owner.lock().server_count(), 0);
+}
+
+#[test]
 fn server_capacity_prepare_failure_releases_its_process_slot() {
     let tmp = tempfile::tempdir().unwrap();
     let shared = Arc::new(parking_lot::Mutex::new(ServerCapacity::default()));
