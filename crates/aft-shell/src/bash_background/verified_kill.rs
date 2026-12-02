@@ -227,16 +227,14 @@ pub(super) fn terminate_piped_task(
     #[cfg(windows)]
     {
         let _ = pgid;
-        if let Some(pid) = child.as_ref().map(|child| child.id()).or(child_pid) {
-            log_bash_kill(task_id, Some(pid), None, reason);
-            before_first_signal();
-        }
-        if let Some(child) = child {
-            super::super::process::terminate_process(child);
-        } else if let Some(pid) = child_pid {
-            terminate_pid(pid);
-        }
-        None
+        let pid = child.as_ref().map(|child| child.id()).or(child_pid)?;
+        log_bash_kill(task_id, Some(pid), None, reason);
+        before_first_signal();
+        let taskkill_succeeded = terminate_pid(pid);
+        taskkill_outcome_note(taskkill_succeeded, || match child {
+            Some(child) => child.try_wait().is_ok_and(|status| status.is_some()),
+            None => !is_process_alive(pid),
+        })
     }
 }
 
@@ -261,8 +259,26 @@ pub(super) fn terminate_pty_task(
     {
         let _ = metadata;
         before_first_signal();
-        terminate_pid(pid);
+        let taskkill_succeeded = terminate_pid(pid);
+        taskkill_outcome_note(taskkill_succeeded, || !is_process_alive(pid))
+    }
+}
+
+/// The note a Windows kill carries once `taskkill` has run on the command's
+/// process tree. A kill counts as confirmed when taskkill reported success, or
+/// when it failed but the process it was aimed at is gone anyway (it may have
+/// exited on its own); `process_gone` is checked only after a failure.
+/// Otherwise the command may still be running, so the kill is reported as
+/// unconfirmed rather than killed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn taskkill_outcome_note(
+    taskkill_succeeded: bool,
+    process_gone: impl FnOnce() -> bool,
+) -> Option<String> {
+    if taskkill_succeeded || process_gone() {
         None
+    } else {
+        Some(NOTHING_SENT_NOTE.to_string())
     }
 }
 
@@ -1043,6 +1059,33 @@ pub(crate) static KILL_PANICS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::ne
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taskkill_success_confirms_the_kill() {
+        let mut checked = false;
+        let note = taskkill_outcome_note(true, || {
+            checked = true;
+            false
+        });
+        assert_eq!(note, None);
+        assert!(!checked, "a successful taskkill needs no liveness check");
+    }
+
+    #[test]
+    fn failed_taskkill_with_process_gone_confirms_the_kill() {
+        assert_eq!(taskkill_outcome_note(false, || true), None);
+    }
+
+    #[test]
+    fn failed_taskkill_with_process_alive_is_unconfirmed() {
+        let note = taskkill_outcome_note(false, || false).expect("an unconfirmed note");
+        assert!(note_is_unconfirmed(&note), "{note}");
+        assert_eq!(
+            unconfirmed_kill_reason(&Ok(()), Some(&note)).as_deref(),
+            Some(note.as_str()),
+            "the kill must end with an unknown outcome, not killed"
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
