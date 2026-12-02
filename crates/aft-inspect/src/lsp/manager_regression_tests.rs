@@ -1869,6 +1869,52 @@ fn flycheck_overflow_leaves_no_running_or_completed_check_and_rearms() {
 }
 
 #[test]
+fn dynamic_pull_survives_same_text_versioned_push_while_in_flight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_lsp(tmp.path()).unwrap();
+    let file = root.join("main.py");
+    std::fs::write(&file, "n = 1\n").unwrap();
+    let key = ServerKey {
+        kind: ServerKind::Python,
+        root,
+    };
+    let mut manager = LspManager::new();
+    let mut client =
+        lifecycle_fake_client_with_env(&manager, &key, [("AFT_FAKE_LSP_MULTIPLE_PULL", "1")]);
+    client
+        .send_request::<lsp_types::request::HoverRequest>(idle_hover_params(&file))
+        .unwrap();
+    manager.clients.insert(key.clone(), client);
+    manager
+        .open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
+    let pull = manager
+        .begin_document_pull(&key, &file, Instant::now() + Duration::from_secs(5))
+        .unwrap();
+    assert!(matches!(&pull.state, DocumentPullState::Registered(_)));
+    let version = manager.documents[&key].version(&file).unwrap();
+    queue_scoped_publish(&manager, &key, &file, Some(version), json!([]));
+    manager.drain_events();
+    let outcome = manager.finish_document_pull(pull);
+    assert!(
+        matches!(outcome, PullFileOutcome::Full { .. }),
+        "{outcome:?}"
+    );
+    let report = manager
+        .diagnostics
+        .report_for_server_file(&key, &file)
+        .unwrap();
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .map(|item| item.message.as_str())
+            .collect::<Vec<_>>(),
+        ["lint", "types"]
+    );
+}
+
+#[test]
 fn review_opus9_pulls_all_matching_dynamic_providers_with_their_own_result_ids() {
     let tmp = tempfile::tempdir().unwrap();
     let root = canonicalize_for_lsp(tmp.path()).unwrap();
