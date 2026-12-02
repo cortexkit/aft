@@ -1019,6 +1019,35 @@ fn diagnostic_authority_delayed_older_push_does_not_replace_current_report() {
 }
 
 #[test]
+fn diagnostic_authority_quiet_post_edit_wait_keeps_syncing_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_lsp(tmp.path()).unwrap();
+    let file = root.join("main.ts");
+    let key = ServerKey {
+        kind: ServerKind::Biome,
+        root,
+    };
+    let mut manager = LspManager::new();
+    let client =
+        lifecycle_fake_client_with_env(&manager, &key, [("AFT_FAKE_LSP_SILENT_FIRST_CHANGE", "1")]);
+    manager.clients.insert(key.clone(), client);
+    let mut edit = |text, timeout| {
+        std::fs::write(&file, text).unwrap();
+        let pre = manager.snapshot_pre_edit_state(&file);
+        let sent = manager
+            .notify_file_changed_for_server_keys(file.clone(), text, vec![key.clone()])
+            .expect("a quiet post-edit wait must not prevent the next sync");
+        manager.wait_for_post_edit_diagnostics(&file, &Config::default(), &sent, &pre, timeout)
+    };
+    assert!(edit("const n = 1;", Duration::from_secs(5)).complete());
+    let quiet = edit("const n = 2;", Duration::from_millis(100));
+    assert_eq!(quiet.pending_servers, vec![key.clone()]);
+    let next = edit("const n = 3;", Duration::from_secs(5));
+    assert!(next.complete(), "{next:?}");
+    assert!(quiet.unresponsive_servers.is_empty(), "{quiet:?}");
+}
+
+#[test]
 fn diagnostic_authority_rename_retires_old_document_in_every_server() {
     let (_tmp, mut manager, key, file) = scoped_publish_fixture();
     let other = ServerKey {
