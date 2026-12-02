@@ -212,3 +212,53 @@ async fn connection_close_settles_admitted_undispatched_calls_not_started() {
     assert!(call.replies.try_recv().is_err(), "the connection is gone");
     assert!(call.ready.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn detached_terminal_whose_projection_fails_still_settles_its_row() {
+    let (dir, root) = test_support::test_root("detached-projection-failure");
+    let ctx = ledger_ctx(&dir);
+    let executor = Arc::new(crate::context::Executor::new());
+    executor.register_actor(root.clone(), ctx.clone());
+    let key = fixture_key("detached-unprojectable");
+    admit_running(&ctx, &key);
+    let (edge, _) = LedgerEdge::new();
+    edge.calls
+        .lock()
+        .unwrap()
+        .insert((route_key(42, 3), 7), ledger_call(&root, &key, false, true));
+    let storage = tempfile::tempdir().unwrap();
+    let scope_ctx = crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config {
+            storage_dir: Some(storage.path().into()),
+            ..Default::default()
+        },
+    )
+    .with_test_checkpoint_store();
+    let mut policy = crate::subc::wire::ToolResponsePolicy::from(BindTrust::FirstParty);
+    policy.output_scope = Some(Arc::new(crate::output_store::OutputScope::new(
+        &scope_ctx,
+        "projection-session",
+        Some("opencode"),
+    )));
+    // Projection reparses an oversized text reply under an output scope; a
+    // body that is not JSON makes it fail.
+    let body = vec![b'x'; crate::tool_output::TEXT_LIMIT + 1];
+    let frame = Frame::build(FrameType::Response, control_flags(), 42, 3, 7, body).unwrap();
+    let outgoing = WriterFrame::retained_tool_response(frame, policy, None);
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+    let (writer, proxy) = edge.proxy(actual, executor.clone(), metrics.clone());
+    send_reliable_writer_frame(&writer, &metrics, outgoing, "test").await.unwrap();
+    let settled = wait_for_settled(&ctx, &key).await;
+    let frame = settled.frame.unwrap();
+    let recorded: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(frame.ty, FrameType::Response);
+    assert_eq!(recorded["errorCode"], "outcome_unknown", "{recorded}");
+    drop(writer);
+    proxy.await.unwrap();
+    assert!(
+        socket.recv().await.is_none(),
+        "a detached call's request was already answered"
+    );
+}

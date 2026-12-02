@@ -4068,22 +4068,26 @@ impl LedgerEdge {
                 let detached = call.detached;
                 // Save the complete tool-result data before projecting the
                 // outgoing frame for a detached held call's terminal body.
-                let (tool_body_for_job, projection_error) =
+                let (mut tool_body_for_job, projection_error) =
                     match outgoing.tool_result_source_for_retention() {
                         Ok(body) => (body, None),
                         Err(error) => (None, Some(error.to_string())),
                     };
+                let mut record_for_job = None;
                 if detached {
                     if let Err(error) = outgoing.project_tool_result() {
+                        // Nothing is sent: the request was already answered.
+                        // The row still settles, or its late result is never
+                        // published and the call later reads as unknown.
                         log::warn!("held terminal projection failed: {error}");
-                        continue;
+                        record_for_job = Some(ledger::unknown_held_result());
+                        tool_body_for_job = None;
                     }
                 }
-                let recorded = RecordedFrame {
+                let record_for_job = record_for_job.unwrap_or_else(|| RecordedFrame {
                     ty: outgoing.header.ty,
                     body: copy_terminal_body(&outgoing.body),
-                };
-                let record_for_job = recorded;
+                });
                 // The reply is held until this settlement commits. On the
                 // call-ledger lane it does not wait for the root's reads,
                 // maintenance or a running writer.
