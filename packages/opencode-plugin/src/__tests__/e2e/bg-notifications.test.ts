@@ -35,10 +35,7 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
 
   beforeAll(async () => {
     preparedBinary = await prepareBinary();
-    // Two tests below run on the shared subc rig. Starting it here keeps a slow
-    // daemon start (two 20 s attempts at worst) out of those tests' 30 s limits.
-    await startSharedSubcRig(preparedBinary);
-  }, 120_000);
+  });
 
   afterEach(async () => {
     __resetBgNotificationStateForTests();
@@ -108,7 +105,14 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
     expect(output.output).not.toContain(": printf done");
   });
 
+  // Only the two subc tests start the shared rig, so the standalone tests can
+  // still be run by name on a machine without subc-core. A slow daemon start
+  // (two 20 s attempts at worst) is why those two tests get a 150 s limit:
+  // 120 s for the rig, then the 30 s the test itself needs.
+  const SUBC_TEST_TIMEOUT_MS = 150_000;
+
   async function subcPluginHarness() {
+    await startSharedSubcRig(preparedBinary);
     const h = await createHarness(preparedBinary, {
       fixtureNames: [],
       transport: "subc",
@@ -240,7 +244,7 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
     );
     expect(footerCount).toBe(1);
     expect(afterExit.map((output) => output.output).join("\n")).toContain(`- task ${taskId} (`);
-  }, 30_000);
+  }, SUBC_TEST_TIMEOUT_MS);
 
   test("auto-promotion response leaves an earlier completion queued for the next tool result", async () => {
     const { h, ctx, bash, pool, rawBashResponses } = await subcPluginHarness();
@@ -302,7 +306,7 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
       await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, output);
       return output.output.includes(`- task ${taskId} (`);
     });
-  }, 30_000);
+  }, SUBC_TEST_TIMEOUT_MS);
 
   test("turn-end wake sends promptAsync through OpenCode client", async () => {
     const { h, ctx, bash } = await pluginHarness();
