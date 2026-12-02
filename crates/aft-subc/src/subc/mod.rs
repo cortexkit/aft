@@ -11933,8 +11933,8 @@ async fn deliver_resolved_subc_response(
     let trace = ToolResponseWriteTrace::new(
         std::mem::replace(&mut entry.phase_trace, PhaseTrace::new(Instant::now())),
         entry.bare_name.clone(),
-        // Only `inspect` and LSP navigation take the deferred-response path,
-        // and both are agent tools.
+        // Deferred agent tools, including a yielded watch, use this shared
+        // receive-loop writer path. Stop changes the watch wait, not delivery.
         crate::logging::ToolCallCaller::Agent,
         identity.project_root.clone(),
         entry.session_id.clone(),

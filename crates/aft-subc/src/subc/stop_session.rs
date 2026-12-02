@@ -287,7 +287,8 @@ pub(super) fn spawn_refusal(
 
 // Daemon forwarding (subc-daemon 0.54.21, DEFAULT_MODULE_MANAGED_WINDOW)
 // admits at most 32 ordinary requests per tool route and holds each credit
-// until its terminal frame. Stop replays and refusals use that same window.
+// until its terminal frame. Stop senders, including replays and refusals, add
+// no new kind of outstanding reply beyond the ordinary per-route window.
 pub(super) fn spawn(
     writer: &WriterSender,
     metrics: &Arc<DispatchPathMetrics>,
@@ -555,8 +556,8 @@ async fn stop_shells_before_saved(
                 tool_provider::LedgerStopOutcome::Settled => ledger_items[index] = None,
             },
             Ok(None) => break,
-            // Only the reply stops waiting. The detached worker must finish
-            // discovery and schedule every saved kill even after this deadline.
+            // Only the reply stops waiting. Saved discovery and kills keep
+            // running independently of this reply and its replay-cache entry.
             Err(_) => break,
         }
     }
