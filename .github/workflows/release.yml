@@ -95,7 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -183,7 +183,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -293,7 +293,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -377,7 +377,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -450,7 +450,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -674,7 +674,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -851,7 +851,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ needs.build-darwin-arm64.outputs.rust_version }}
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -953,7 +953,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1030,7 +1030,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ needs.build-linux-x64.outputs.rust_version }}
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1114,7 +1114,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1308,7 +1308,7 @@ jobs:
       - name: Ensure latest npm (for trusted publishing)
         run: npm install -g npm@latest
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
