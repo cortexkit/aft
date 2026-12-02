@@ -1,0 +1,20 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "crates/aft-base/src/file_kind.rs::reply_quality_rust_test_modules_are_test_files",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs::reply_quality_split_row_uses_the_header_definition_and_first_mention",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs::reply_quality_search_hides_test_vectors_unless_requested",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs::reply_quality_search_hides_untargeted_checksum_manifests"
+  ],
+  "fenced_files": [
+    "crates/aft-tools/src/commands/semantic_search/anchored_lane.rs",
+    "crates/aft-tools/src/commands/semantic_search/exact_lane.rs",
+    "crates/aft-tools/src/commands/semantic_search/folder_scope.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs",
+    "crates/aft-tools/src/commands/semantic_search/split_query.rs"
+  ],
+  "note": "Require strict row equality against the separately recorded Linux reference; no drift or row exceptions are allowed. The previous reference changed in 32 of 108 rows: default Rust test-file filtering changes lower page-zero positions, retrieval depth, or pattern counts, and four split replies show the symbol that contains their pattern match. All top-ten paths, all scores and all includeTests:true rows are unchanged. The pinned real-query tree contains neither test-vectors fixtures nor checksum manifests, so the unit fixtures cover those exclusions."
+}
