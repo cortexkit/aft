@@ -12628,15 +12628,10 @@ mod ledger_terminal_tests {
         assert!(edge.sweep_due(&root, now));
         assert!(!edge.sweep_due(&root, now));
         assert!(edge.sweep_due(&root, now + crate::subc::DRAIN_TICK_PERIOD));
-        let source = include_str!("tool_provider.rs");
-        let admission = source
-            .split("let now = ledger::now_ms();")
-            .nth(1)
-            .unwrap()
-            .split("let _ = result_tx.send")
-            .next()
-            .unwrap();
-        assert!(admission.contains("ledger::reduce_expired"));
+        let admission = include_str!("tool_provider/ledger_admission.rs");
+        let targeted_expiry = admission.find("ledger::reduce_expired").unwrap();
+        let decide = admission.find("ledger::admit_or_probe").unwrap();
+        assert!(targeted_expiry < decide);
     }
 
     #[test]
