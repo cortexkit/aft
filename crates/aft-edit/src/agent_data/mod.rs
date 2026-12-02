@@ -27,6 +27,8 @@ pub trait ProjectRegistry: Send + Sync + std::fmt::Debug {
 pub const CATALOG_ENABLED: bool = false;
 
 #[cfg(test)]
+mod archive_tests;
+#[cfg(test)]
 mod door_tests;
 #[cfg(test)]
 mod tests;

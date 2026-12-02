@@ -24,7 +24,7 @@ content_inspector = "0.2.4"
 cortexkit-agent-identity = "=0.1.1"
 cortexkit-paths = "0.1"
 cortexkit-project-identity = "=0.1.6"
-cortexkit-role-agent-data = "=0.3.3"
+cortexkit-role-agent-data = "=0.4.2"
 getrandom = "0.3"
 libc = "0.2"
 log = "0.4"
@@ -57,7 +57,7 @@ windows-sys = { version = "0.61", features = [
 aft-base = { path = "../aft-base", version = "0.68.1", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.68.1", features = ["test-support"] }
 aft-parse = { path = "../aft-parse", version = "0.68.1", features = ["test-support"] }
-cortexkit-role-agent-data = { version = "=0.3.3", features = ["test-vectors"] }
+cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 filetime = "0.2"
 tempfile = "3"
 tree-sitter-python = "0.25"
