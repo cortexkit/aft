@@ -306,8 +306,7 @@ impl Checkout {
             .is_some_and(|current| Arc::ptr_eq(current, &published))
         {
             if let Some((overlay, refreshed)) = served {
-                let graph: Arc<dyn SliceSource + Send + Sync> = Arc::new(overlay);
-                live.graph = Some(graph);
+                live.graph = Some(Arc::new(overlay));
                 live.refreshed = Some(Arc::new(refreshed));
                 self.refresh_counts.refreshes.fetch_add(1, Relaxed);
             }

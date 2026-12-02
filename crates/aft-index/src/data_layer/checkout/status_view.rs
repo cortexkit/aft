@@ -15,10 +15,10 @@ impl Checkout {
 
     fn view_from_live(&self, live: &Live) -> Option<CheckoutView> {
         let published = Arc::clone(live.published.as_ref()?);
-        let graph = live.graph.clone().unwrap_or_else(|| {
-            let graph: Arc<dyn SliceSource + Send + Sync> = published.graph.clone();
-            graph
-        });
+        let graph: Arc<dyn SliceSource + Send + Sync> = match &live.graph {
+            Some(graph) => graph.clone(),
+            None => published.graph.clone(),
+        };
         Some(CheckoutView {
             memory_epoch: Arc::clone(&self.memory_epoch),
             published,

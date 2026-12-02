@@ -16,6 +16,75 @@ impl Checkout {
         self.adopt_publication(true)
     }
 
+    /// Advances the served snapshot when a sibling publishes a newer copy
+    /// of the same checkout state, without scanning or changing readiness.
+    pub(crate) fn advance_idle_publication(
+        &self,
+        generation: aft_store::ids::Generation,
+    ) -> Result<(), DataError> {
+        let current = {
+            let Ok(live) = self.live.try_read() else {
+                return Ok(());
+            };
+            let Some(current) = &live.published else {
+                return Ok(());
+            };
+            if live.building || live.rescanning || current._snapshot.generation() >= generation {
+                return Ok(());
+            }
+            Arc::clone(current)
+        };
+        let snapshot = self.family.snapshot().map_err(DataError::store)?;
+        if !self.same_state_in(&current, &snapshot) {
+            return Ok(());
+        }
+        let Some(next) = self.open_published(snapshot)? else {
+            return Ok(());
+        };
+        if next.graph_built != current.graph_built
+            || (self.planes.text && next.membership.missing() != 0)
+        {
+            return Ok(());
+        }
+
+        let (Ok(_recording), Ok(mut slot)) = (self.recording.try_lock(), self.engine.try_lock())
+        else {
+            return Ok(());
+        };
+        let Ok(mut live) = self.live.try_write() else {
+            return Ok(());
+        };
+        if live.building
+            || live.rescanning
+            || !live
+                .published
+                .as_ref()
+                .is_some_and(|served| Arc::ptr_eq(served, &current))
+        {
+            return Ok(());
+        }
+        if let Some(graph) = &live.graph {
+            live.graph = Some(Arc::new(
+                graph.over_equivalent_base(Arc::clone(&next.graph)),
+            ));
+        }
+        live.published = Some(Arc::new(next));
+        live.generation += 1;
+        // Text membership and the incremental engine refer to the old
+        // segments. They can be rebuilt on demand from the new publication;
+        // the overlays served to readers are independent of those caches.
+        live.text_members = Arc::default();
+        self.clear_engine_slot(&mut slot);
+        self.touch_memory();
+        Ok(())
+    }
+
+    fn same_state_in(&self, current: &Published, next: &Snapshot) -> bool {
+        let before = current._snapshot.manifest();
+        before.generation() < next.generation()
+            && before.checkout(self.checkout) == next.manifest().checkout(self.checkout)
+    }
+
     fn adopt_publication(&self, only_newer: bool) -> Result<bool, DataError> {
         // A recording waits, so none lands between the scan and the swap.
         let recording = self.recording.lock().expect("no panics while holding it");
@@ -45,12 +114,7 @@ impl Checkout {
             }
             live.published
                 .as_ref()
-                .filter(|current| {
-                    let before = current._snapshot.manifest();
-                    before.generation() < snapshot.generation()
-                        && before.checkout(self.checkout)
-                            == snapshot.manifest().checkout(self.checkout)
-                })
+                .filter(|current| self.same_state_in(current, &snapshot))
                 .cloned()
         };
         if let Some(current) = same_state {

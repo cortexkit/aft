@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use aft_store::ids::{Digest128, FamilyId};
+use aft_store::ids::{Digest128, FamilyId, Generation};
 
 use super::checkout::{
     Checkout, CheckoutView, DataError, DataLayer, DeltaReport, Folded, Planes, WriteClass,
@@ -44,6 +44,24 @@ fn layer() -> Arc<DataLayer> {
         let layer = DataLayer::with_memory_profile(threads);
         Arc::new(layer)
     }))
+}
+
+pub(super) fn family_published(publisher: &Checkout, generation: Generation) {
+    // The daemon owns the storage directory. A checkout in another process
+    // keeps serving and protecting its old generation until it refreshes.
+    for sibling in super::bound_checkouts::newest_bound_checkouts() {
+        let work = &sibling.work;
+        if !std::ptr::eq(publisher, sibling.checkout())
+            && publisher.family_dir() == sibling.checkout().family_dir()
+            && work.maintains_folds()
+            && !work.running()
+            && !work.filling.load(Ordering::Acquire)
+        {
+            // This is opportunistic. A busy sibling or failed read keeps its
+            // original lease and can advance on the next publication.
+            let _ = sibling.checkout().advance_idle_publication(generation);
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -3127,6 +3145,121 @@ pub(crate) mod tests {
         );
         let view = fixture.handle.view().unwrap();
         assert!(view.state().get(b"src/pending0.rs").is_some());
+    }
+
+    #[test]
+    fn sibling_publications_release_idle_leases_but_keep_in_flight_views() {
+        use super::super::checkout::Folded;
+        use std::process::Command;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let busy = sandbox.path().join("busy");
+        let idle = sandbox.path().join("idle");
+        let storage = sandbox.path().join("store");
+        std::fs::create_dir(&busy).unwrap();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .args(args)
+                .current_dir(&busy)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        };
+        git(&["init"]);
+        git(&[
+            "-c",
+            "user.name=AFT Test",
+            "-c",
+            "user.email=aft@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Initial commit",
+        ]);
+        git(&["worktree", "add", "--detach", idle.to_str().unwrap()]);
+
+        let open = |root: &Path, content: &str| {
+            let root = root.canonicalize().unwrap();
+            std::fs::write(root.join("lib.rs"), content).unwrap();
+            let handle = DataCheckout::open_with_periods(
+                &root,
+                &storage,
+                None,
+                Planes::ALL,
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+            assert!(matches!(
+                handle.fresh_view(Duration::from_secs(60)),
+                Fresh::Ready(_)
+            ));
+            wait_until(|| !handle.work.running());
+            handle.quiet.use_manual_clock_for_test();
+            handle.work.settle.use_manual_clock_for_test();
+            handle
+        };
+        let busy = open(&busy, "pub fn publisher() {}\n");
+        let idle = open(&idle, "pub fn original() {}\n");
+        assert_eq!(busy.checkout().family_dir(), idle.checkout().family_dir());
+
+        std::fs::write(idle.root().join("overlay.rs"), "pub fn idle_edit() {}\n").unwrap();
+        idle.checkout()
+            .record_paths(&[b"overlay.rs".to_vec()])
+            .unwrap();
+        idle.checkout().refresh_callgraph().unwrap();
+        let held = idle.view().unwrap();
+        assert!(held.callgraph_has_file("overlay.rs"));
+
+        for revision in 0..5 {
+            std::fs::write(
+                busy.root().join("lib.rs"),
+                format!("pub fn publisher_{revision}() {{}}\n"),
+            )
+            .unwrap();
+            busy.checkout().record_paths(&[b"lib.rs".to_vec()]).unwrap();
+            busy.checkout().refresh_callgraph().unwrap();
+            assert!(busy.checkout().publish_changes().unwrap().is_some());
+            assert!(matches!(busy.checkout().fold().unwrap(), Folded::Done(_)));
+        }
+
+        let family = busy.checkout().vector_parts().family;
+        let latest = family.snapshot().unwrap().manifest().segments().len();
+        let count = || {
+            std::fs::read_dir(family.dir().join("segments"))
+                .unwrap()
+                .count()
+        };
+        let reclaim = || family.try_write().unwrap().unwrap().reclaim().unwrap();
+        reclaim();
+        let with_view = count();
+        assert!(
+            with_view > latest,
+            "the in-flight view still fences reclaim"
+        );
+        assert!(held.callgraph_has_file("lib.rs"));
+        assert!(held.callgraph_has_file("overlay.rs"));
+        drop(held);
+        reclaim();
+        let without_view = count();
+        eprintln!("retained segments with in-flight view: {with_view}; after dropping it: {without_view}; latest manifest: {latest}");
+        assert_eq!(
+            without_view, latest,
+            "the idle sibling must not pin old generations"
+        );
+
+        assert!(!pending(idle.checkout()));
+        let new_view = idle.view().unwrap();
+        assert!(new_view.callgraph_has_file("overlay.rs"));
+        let query = aft_store::text::plan_pattern("idle_edit", false).unwrap();
+        assert_eq!(
+            new_view
+                .text_candidates(&query, aft_store::text::Scope::All)
+                .unwrap(),
+            [b"overlay.rs".to_vec()]
+        );
     }
 
     #[test]

@@ -118,6 +118,7 @@ pub(in crate::data_layer) struct DiskWrite<'a> {
     retry: Option<u64>,
     recoveries: Option<[u64; 2]>,
     published: Option<PublishSync>,
+    generation: Option<Generation>,
     adopted_state: Option<bool>,
 }
 
@@ -153,6 +154,7 @@ impl DiskWrite<'_> {
     ) -> Result<Generation, DataError> {
         let outcome = session.publish(change).map_err(DataError::store)?;
         self.published = Some(outcome.sync);
+        self.generation = Some(outcome.generation);
         match outcome.sync {
             // Admit siblings as soon as the writer is released, even if
             // installing the new live view takes longer.
@@ -404,6 +406,7 @@ impl Checkout {
             retry,
             recoveries: None,
             published: None,
+            generation: None,
             adopted_state: None,
         })
     }
@@ -436,13 +439,21 @@ impl Checkout {
         })();
         // A successful sync lets writes resume, but opening the published
         // view can still run out of space while writing its lease.
-        if write.published == Some(PublishSync::DiskFull)
-            || matches!(result, Err(DataError::DiskFull))
-        {
+        let full = write.published == Some(PublishSync::DiskFull)
+            || matches!(result, Err(DataError::DiskFull));
+        if full {
             write.finish_disk_full();
-            return Err(DataError::DiskFull);
         }
-        result
+        let generation = write.generation;
+        drop(write);
+        if let Some(generation) = generation {
+            super::super::runtime::family_published(self, generation);
+        }
+        if full {
+            Err(DataError::DiskFull)
+        } else {
+            result
+        }
     }
 
     fn record_disk_write_success(&self, class: WriteClass) {
