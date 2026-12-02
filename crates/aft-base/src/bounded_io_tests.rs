@@ -79,6 +79,9 @@ static HELPER_GATES: LazyLock<Mutex<HashMap<PathBuf, HelperGate>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static RUNNING_GATES: LazyLock<Mutex<HashMap<PathBuf, HelperGate>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+#[cfg(all(test, unix))]
+static FLOOR_GATES: LazyLock<Mutex<HashMap<PathBuf, HelperGate>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(unix)]
 pub struct HelperStall {
@@ -107,6 +110,16 @@ pub fn stall_helper(path: &Path) -> HelperStall {
 #[cfg(unix)]
 pub fn stall_running_helper(path: &Path) -> HelperStall {
     stall_helper_at(path, &RUNNING_GATES)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn stall_opened_floor(path: &Path) -> HelperStall {
+    stall_helper_at(path, &FLOOR_GATES)
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn pause_opened_floor_if_requested(path: &Path) {
+    wait_at_gate(path, &FLOOR_GATES);
 }
 
 #[cfg(unix)]
