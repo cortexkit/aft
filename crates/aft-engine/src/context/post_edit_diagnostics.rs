@@ -349,3 +349,63 @@ fn collect(
         ),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::UserServerDef;
+    use crate::lsp::registry::ServerKind;
+
+    fn assert_failed_start_is_reported(answering_server: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.aft-edit-test");
+        let marker = "lsp-test-root.toml";
+        std::fs::write(dir.path().join(marker), "").unwrap();
+        std::fs::write(&file, "edited text").unwrap();
+        let server = |id: &str, binary: PathBuf| UserServerDef {
+            id: id.into(),
+            binary: binary.to_str().unwrap().into(),
+            extensions: vec!["aft-edit-test".into()],
+            root_markers: vec![marker.into()],
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        config
+            .lsp_servers
+            .push(server("missing", dir.path().join("missing-binary")));
+        if answering_server {
+            config.lsp_servers.push(server(
+                "answering",
+                crate::fake_lsp_test_helper::fake_server_binary(),
+            ));
+        }
+        assert_eq!(
+            manager::expected_server_keys_for_file(&file, &config).len(),
+            1 + usize::from(answering_server)
+        );
+        let ctx = AppContext::new(Box::new(crate::parser::TreeSitterProvider::new()), config);
+        let outcome =
+            ctx.lsp_notify_and_collect_diagnostics(&file, "edited text", Duration::from_secs(5));
+
+        assert!(!outcome.complete(), "{outcome:?}");
+        assert_eq!(outcome.pending_servers.len(), 1, "{outcome:?}");
+        assert_eq!(
+            outcome.pending_servers[0].kind,
+            ServerKind::Custom("missing".into())
+        );
+        assert_eq!(
+            outcome.diagnostics.len(),
+            if answering_server { 2 } else { 0 }
+        );
+    }
+
+    #[test]
+    fn post_edit_diagnostics_names_the_only_failed_start() {
+        assert_failed_start_is_reported(false);
+    }
+
+    #[test]
+    fn post_edit_diagnostics_names_failed_start_and_keeps_fresh_results() {
+        assert_failed_start_is_reported(true);
+    }
+}
