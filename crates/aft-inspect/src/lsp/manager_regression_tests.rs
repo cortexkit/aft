@@ -1827,6 +1827,36 @@ fn lsp_inbox_overflow_requeues_diagnostic_pulls_for_open_files() {
 }
 
 #[test]
+fn failed_overflow_resync_does_not_prevent_a_healthy_file_pull() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_lsp(tmp.path()).unwrap();
+    let file = root.join("main.ts");
+    std::fs::write(&file, "export const value = 1;").unwrap();
+    std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
+    std::fs::write(root.join("biome.json"), "{}").unwrap();
+    let config = Config { project_root: Some(root.clone()), ..Config::default() };
+    let push = ServerKey { kind: ServerKind::TypeScript(None), root: root.clone() };
+    let pull = ServerKey { kind: ServerKind::Biome, root };
+    let manager = parking_lot::Mutex::new(LspManager::new());
+    {
+        let mut manager = manager.lock();
+        let push_client = lifecycle_fake_client(&manager, &push);
+        let pull_client = lifecycle_fake_client_with_env(&manager, &pull, [("AFT_FAKE_LSP_PULL", "1")]);
+        manager.clients.insert(push.clone(), push_client);
+        manager.clients.insert(pull.clone(), pull_client);
+        manager.open_document_for_servers(&file, &[push.clone(), pull.clone()]).unwrap();
+        assert!(!manager.server_supports_pull_for_file(&push, &file));
+        assert!(manager.server_supports_pull_for_file(&pull, &file));
+        manager.documents.get_mut(&push).unwrap().mark_for_analysis_resync(|_| true);
+        reject_fixture_writes(manager.clients.get_mut(&push).unwrap(), &file);
+    }
+    let results = pull_file_diagnostics_with_cargo_check_unlocked(|| manager.lock(), &file, &config, None).unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().any(|result| result.server_key == push && matches!(result.outcome, PullFileOutcome::RequestFailed { .. })));
+    assert!(results.iter().any(|result| result.server_key == pull && matches!(result.outcome, PullFileOutcome::Full { .. })));
+}
+
+#[test]
 fn diagnostic_authority_overflow_resyncs_unchanged_push_file_on_demand() {
     let (_tmp, mut manager, key) = progress_overflow_client(ServerKind::Biome);
     let file = key.root.join("main.ts");
