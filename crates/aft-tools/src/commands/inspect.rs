@@ -690,9 +690,7 @@ fn handle_inspect_tool_call_with_deadline(
     let snapshot = match inspect_preflight(req, ctx) {
         Ok(snapshot) => snapshot,
         Err(response) => {
-            // An access ask goes back unchanged so the host or the consent
-            // flow can ask and retry; a phase failure would end the call.
-            if crate::access_policy::is_access_request(&response)
+            if is_inspect_request_error(&response)
                 || matches!(
                     response.data.get("code").and_then(Value::as_str),
                     Some("path_not_found" | "path_outside_root" | "root_too_broad")
@@ -700,20 +698,7 @@ fn handle_inspect_tool_call_with_deadline(
             {
                 return response;
             }
-            let detail = response
-                .data
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            return build_inspect_terminal(
-                &req.id,
-                &phase_log,
-                InspectTerminal::PhaseFailed {
-                    failed_phase: None,
-                    failure_reason: "root_resolution_failed",
-                    failure_detail: detail,
-                },
-            );
+            return root_resolution_failure(&req.id, &phase_log, &response);
         }
     };
     let scope = parse_scope(req, ctx, &snapshot.project_root)
@@ -1412,28 +1397,13 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     }
     let snapshot = match inspect_preflight(req, &ctx) {
         Ok(snapshot) => snapshot,
-        // An access ask goes back unchanged so the host or the consent flow
-        // can ask and retry; a phase failure would end the call.
-        Err(response) if crate::access_policy::is_access_request(&response) => {
+        Err(response) if is_inspect_request_error(&response) => {
             return deferred_response(request_id, response);
         }
         Err(response) => {
-            let detail = response
-                .data
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
             return deferred_response(
                 request_id,
-                build_inspect_terminal(
-                    &req.id,
-                    &phase_log,
-                    InspectTerminal::PhaseFailed {
-                        failed_phase: None,
-                        failure_reason: "root_resolution_failed",
-                        failure_detail: detail,
-                    },
-                ),
+                root_resolution_failure(&req.id, &phase_log, &response),
             );
         }
     };
@@ -1604,6 +1574,24 @@ fn inspect_preflight(req: &RawRequest, ctx: &AppContext) -> Result<InspectSnapsh
     let snapshot = build_snapshot(ctx).map_err(|response| response.with_id(&req.id))?;
     parse_scope(req, ctx, &snapshot.project_root)?;
     Ok(snapshot)
+}
+
+// Argument errors need a corrected request, not an analysis retry. Hosts also
+// need the original access request to prompt for consent.
+fn is_inspect_request_error(response: &Response) -> bool {
+    response.data["code"] == "invalid_request" || crate::access_policy::is_access_request(response)
+}
+
+fn root_resolution_failure(id: &str, phase_log: &InspectPhaseLog, response: &Response) -> Response {
+    build_inspect_terminal(
+        id,
+        phase_log,
+        InspectTerminal::PhaseFailed {
+            failed_phase: None,
+            failure_reason: "root_resolution_failed",
+            failure_detail: response.data["message"].as_str().map(str::to_owned),
+        },
+    )
 }
 
 fn deferred_response(request_id: String, response: Response) -> DispatchOutcome {
@@ -1801,21 +1789,7 @@ fn run_blocking_inspect_body(
     }
     let project_root = match build_snapshot(ctx) {
         Ok(snapshot) => snapshot.project_root,
-        Err(response) => {
-            return build_inspect_terminal(
-                &req.id,
-                &phase_log,
-                InspectTerminal::PhaseFailed {
-                    failed_phase: None,
-                    failure_reason: "root_resolution_failed",
-                    failure_detail: response
-                        .data
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                },
-            );
-        }
+        Err(response) => return root_resolution_failure(&req.id, &phase_log, &response),
     };
     catch_up_index_store_with_disk(ctx, &project_root, deadline);
     if inspect_cancellation_requested() {
@@ -3168,9 +3142,15 @@ fn add_section(section: &str, categories: &mut BTreeSet<InspectCategory>) -> Res
         categories.extend(InspectCategory::active().iter().copied());
         return Ok(());
     }
-    let category = section
-        .parse::<InspectCategory>()
-        .map_err(|error| format!("inspect: {error}"))?;
+    let category = section.parse::<InspectCategory>().map_err(|error| {
+        let accepted = InspectCategory::active()
+            .iter()
+            .map(|category| category.as_str())
+            .chain(std::iter::once("all"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("inspect: {error}. Accepted sections: {accepted}. Omit sections for a summary.")
+    })?;
     if !category.is_active() {
         return Err(format!(
             "inspect: category '{category}' is registered but disabled"
@@ -3199,6 +3179,16 @@ fn parse_scope(
     }
 
     let raw_scopes = match value {
+        // Reject encoded arrays before joining them to the project root.
+        Value::String(scope)
+            if crate::subc_translate::inspect_scope_is_stringified_array(scope) =>
+        {
+            return Err(Response::error(
+                &req.id,
+                "invalid_request",
+                "inspect: scope accepts one path string or a JSON array of paths; pass the array without quotes",
+            ));
+        }
         Value::String(scope) => vec![scope.clone()],
         Value::Array(scopes) => {
             let mut values = Vec::new();
@@ -8755,6 +8745,52 @@ mod deferred_terminal_tests {
             (deferred.poll)(&ctx).is_none(),
             "terminal response must be emitted once"
         );
+    }
+
+    #[test]
+    fn inspect_reply_unknown_category_is_an_argument_error() {
+        for sections in [
+            serde_json::json!("summary"),
+            serde_json::json!(["file_size"]),
+        ] {
+            check_inspect_argument_reply(
+                serde_json::json!({"sections": sections}),
+                "Accepted sections: diagnostics, metrics, todos, dead_code, unused_exports, duplicates, cycles, complexity, all",
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_reply_stringified_scope_array_is_an_argument_error() {
+        let params = serde_json::json!({"scope": " [\"src/lib.rs\", \"src/main.rs\"] "});
+        let expected =
+            "scope accepts one path string or a JSON array of paths; pass the array without quotes";
+        let dir = tempfile::tempdir().unwrap();
+        let translated = crate::subc_translate::subc_translate("inspect", &params, dir.path())
+            .expect("translate inspect arguments");
+        check_inspect_argument_reply(params, expected);
+        check_inspect_argument_reply(Value::Object(translated.args), expected);
+    }
+
+    fn check_inspect_argument_reply(mut params: Value, expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = deferred_test_context(dir.path());
+        params["id"] = serde_json::json!("inspect-arguments");
+        params["command"] = serde_json::json!("inspect");
+        let req: RawRequest = serde_json::from_value(params).unwrap();
+        let blocking = handle_inspect_tool_call(&req, &ctx);
+        let deferred = match handle_inspect_deferred(&req, Arc::clone(&ctx)) {
+            DispatchOutcome::Deferred(mut pending) => (pending.poll)(&ctx).unwrap(),
+            DispatchOutcome::Immediate(response) => response,
+        };
+        for response in [blocking, deferred] {
+            let text = crate::subc_format::format_inspect_for_test(&response);
+            assert!(!response.success, "{text}");
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("Retry aft_inspect"), "{text}");
+            assert_eq!(response.data["code"], "invalid_request");
+            assert!(response.data.get("inspect_terminal").is_none());
+        }
     }
 
     fn deferred_test_context(root: &Path) -> Arc<AppContext> {
