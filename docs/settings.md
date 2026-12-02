@@ -134,6 +134,10 @@ Per-category computation switches, all true by default. Off categories run no sc
 
 Intentional mirror paths for duplicate suppression. Each source and mirror glob matches project-root-relative forward-slash paths; groups fully straddling the pair are counted as suppressed instead of reported.
 
+## idle
+
+Idle cleanup evicts indexes for a folder that no session is using and releases an unused checkout's in-memory indexes without removing its on-disk state.
+
 ## idle.root_ttl_minutes
 
 Minutes without tool traffic before an unbound root's indexes are evicted. Default 30; values outside 5..=30 are clamped. Reclaimed state rebuilds on the next request. User and project tiers.
@@ -181,6 +185,10 @@ Pi and OMP tool presentation mode. 'top_level' registers tools with loadMode: es
 ## pi.external_access_ask
 
 Plain Pi only: ask before an AFT tool reaches a path outside the project. On (default), Pi's own terminal UI asks; print, JSON and RPC sessions have no screen to ask on and allow it without asking. Off, outside access is allowed without asking. Credentials, AFT's data folder, sandbox.read_deny and restrict_to_project_root: true refuse either way. Does not apply on OMP, where OMP's approval mode (tools.approvalMode) decides through the tools' declared approval tiers. A project config may turn it on, never off.
+
+## sandbox
+
+When AFT verifies that a shell command came from an Alfonso worker, the default sandbox profile is `relaxed`. Other sessions default to `off`. Untrusted routes always use `strict`.
 
 ## sandbox.profile
 

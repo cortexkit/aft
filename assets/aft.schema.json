@@ -337,7 +337,7 @@
       }
     },
     "idle": {
-      "description": "Idle windows: when an unbound root's indexes are evicted, and when an unused checkout drops its in-memory index state.",
+      "description": "Set how long AFT keeps index data for folders and checkouts that no session is using.",
       "type": "object",
       "properties": {
         "root_ttl_minutes": {
@@ -355,6 +355,7 @@
       }
     },
     "backup": {
+      "description": "Set how AFT keeps undo backups of the files that agents change.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -404,7 +405,7 @@
       }
     },
     "git": {
-      "description": "Agent-child Git attribution injected through environment-scoped core.hooksPath configuration.",
+      "description": "Choose how commits that agents make name a co-author.",
       "type": "object",
       "properties": {
         "co_author": {
@@ -414,7 +415,7 @@
       }
     },
     "pi": {
-      "description": "Pi and OMP harness-specific configuration.",
+      "description": "Settings that apply only to the Pi and OMP agent apps.",
       "type": "object",
       "properties": {
         "tool_presentation": {
@@ -428,7 +429,7 @@
       }
     },
     "sandbox": {
-      "description": "Shell sandbox profiles: stamped workers default to relaxed, all other sessions to off; untrusted routes always use strict.",
+      "description": "Choose how strictly AFT limits what agent shell commands can read and write.",
       "type": "object",
       "properties": {
         "profile": {
@@ -646,7 +647,7 @@
       }
     },
     "lsp": {
-      "description": "User-defined and built-in LSP server configuration.",
+      "description": "Set up the language servers that check code for errors.",
       "type": "object",
       "properties": {
         "idle_minutes": {
@@ -764,7 +765,7 @@
       "type": "boolean"
     },
     "semantic": {
-      "description": "External semantic backend configuration for embedding and retrieval.",
+      "description": "Choose the service that powers meaning search, and how AFT connects to it.",
       "type": "object",
       "properties": {
         "backend": {
@@ -1253,7 +1254,7 @@
             }
           },
           "idle": {
-            "description": "Idle windows: when an unbound root's indexes are evicted, and when an unused checkout drops its in-memory index state.",
+            "description": "Set how long AFT keeps index data for folders and checkouts that no session is using.",
             "type": "object",
             "properties": {
               "root_ttl_minutes": {
@@ -1271,6 +1272,7 @@
             }
           },
           "backup": {
+            "description": "Set how AFT keeps undo backups of the files that agents change.",
             "type": "object",
             "properties": {
               "enabled": {
@@ -1320,7 +1322,7 @@
             }
           },
           "git": {
-            "description": "Agent-child Git attribution injected through environment-scoped core.hooksPath configuration.",
+            "description": "Choose how commits that agents make name a co-author.",
             "type": "object",
             "properties": {
               "co_author": {
@@ -1330,7 +1332,7 @@
             }
           },
           "pi": {
-            "description": "Pi and OMP harness-specific configuration.",
+            "description": "Settings that apply only to the Pi and OMP agent apps.",
             "type": "object",
             "properties": {
               "tool_presentation": {
@@ -1344,7 +1346,7 @@
             }
           },
           "sandbox": {
-            "description": "Shell sandbox profiles: stamped workers default to relaxed, all other sessions to off; untrusted routes always use strict.",
+            "description": "Choose how strictly AFT limits what agent shell commands can read and write.",
             "type": "object",
             "properties": {
               "profile": {
@@ -1562,7 +1564,7 @@
             }
           },
           "lsp": {
-            "description": "User-defined and built-in LSP server configuration.",
+            "description": "Set up the language servers that check code for errors.",
             "type": "object",
             "properties": {
               "idle_minutes": {
@@ -1680,7 +1682,7 @@
             "type": "boolean"
           },
           "semantic": {
-            "description": "External semantic backend configuration for embedding and retrieval.",
+            "description": "Choose the service that powers meaning search, and how AFT connects to it.",
             "type": "object",
             "properties": {
               "backend": {

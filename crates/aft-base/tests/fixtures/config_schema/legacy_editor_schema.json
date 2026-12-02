@@ -259,7 +259,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "Idle windows: when an unbound root's indexes are evicted, and when an unused checkout drops its in-memory index state."
+      "description": "Set how long AFT keeps index data for folders and checkouts that no session is using."
     },
     "backup": {
       "type": "object",
@@ -282,7 +282,8 @@
           "description": "Set the largest file, in bytes, that AFT backs up before an edit; zero turns automatic backups off."
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "description": "Set how AFT keeps undo backups of the files that agents change."
     },
     "sandbox": {
       "type": "object",
@@ -330,7 +331,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "Shell sandbox profiles: stamped workers default to relaxed, all other sessions to off; untrusted routes always use strict."
+      "description": "Choose how strictly AFT limits what agent shell commands can read and write."
     },
     "shell": {
       "type": "object",
@@ -678,7 +679,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "User-defined and built-in LSP server configuration."
+      "description": "Set up the language servers that check code for errors."
     },
     "url_fetch_allow_private": {
       "type": "boolean",
@@ -750,7 +751,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "External semantic backend configuration for embedding and retrieval."
+      "description": "Choose the service that powers meaning search, and how AFT connects to it."
     },
     "search": {
       "type": "object",
@@ -887,7 +888,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "Agent-child Git attribution injected through environment-scoped core.hooksPath configuration."
+      "description": "Choose how commits that agents make name a co-author."
     },
     "pi": {
       "type": "object",
@@ -908,7 +909,7 @@
         }
       },
       "additionalProperties": false,
-      "description": "Pi and OMP harness-specific configuration."
+      "description": "Settings that apply only to the Pi and OMP agent apps."
     },
     "auto_update": {
       "type": "boolean",
@@ -1175,7 +1176,7 @@
               }
             },
             "additionalProperties": false,
-            "description": "Idle windows: when an unbound root's indexes are evicted, and when an unused checkout drops its in-memory index state."
+            "description": "Set how long AFT keeps index data for folders and checkouts that no session is using."
           },
           "backup": {
             "type": "object",
@@ -1198,7 +1199,8 @@
                 "description": "Set the largest file, in bytes, that AFT backs up before an edit; zero turns automatic backups off."
               }
             },
-            "additionalProperties": false
+            "additionalProperties": false,
+            "description": "Set how AFT keeps undo backups of the files that agents change."
           },
           "sandbox": {
             "type": "object",
@@ -1246,7 +1248,7 @@
               }
             },
             "additionalProperties": false,
-            "description": "Shell sandbox profiles: stamped workers default to relaxed, all other sessions to off; untrusted routes always use strict."
+            "description": "Choose how strictly AFT limits what agent shell commands can read and write."
           },
           "shell": {
             "type": "object",
@@ -1594,7 +1596,7 @@
               }
             },
             "additionalProperties": false,
-            "description": "User-defined and built-in LSP server configuration."
+            "description": "Set up the language servers that check code for errors."
           },
           "url_fetch_allow_private": {
             "type": "boolean",
@@ -1666,7 +1668,7 @@
               }
             },
             "additionalProperties": false,
-            "description": "External semantic backend configuration for embedding and retrieval."
+            "description": "Choose the service that powers meaning search, and how AFT connects to it."
           },
           "search": {
             "type": "object",
@@ -1803,7 +1805,7 @@
               }
             },
             "additionalProperties": false,
-            "description": "Agent-child Git attribution injected through environment-scoped core.hooksPath configuration."
+            "description": "Choose how commits that agents make name a co-author."
           },
           "pi": {
             "type": "object",
@@ -1824,7 +1826,7 @@
               }
             },
             "additionalProperties": false,
-            "description": "Pi and OMP harness-specific configuration."
+            "description": "Settings that apply only to the Pi and OMP agent apps."
           },
           "auto_update": {
             "type": "boolean",

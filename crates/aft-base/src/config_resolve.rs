@@ -176,22 +176,21 @@ pub struct RawAftConfig {
     #[schemars(description = "Set up code health checks for the project.")]
     pub inspect: Option<RawInspect>,
     #[schemars(
-        description = "Idle windows: when an unbound root's indexes are evicted, and when an unused checkout drops its in-memory index state."
+        description = "Set how long AFT keeps index data for folders and checkouts that no session is using."
     )]
     pub idle: Option<RawIdle>,
+    #[schemars(description = "Set how AFT keeps undo backups of the files that agents change.")]
     pub backup: Option<RawBackup>,
     #[schemars(description = "Choose what agents can do on GitHub.")]
     pub github: Option<RawGithub>,
     #[schemars(description = "Choose which program runs AFT's managed gh command.")]
     pub gh_shim: Option<RawGhShim>,
-    #[schemars(
-        description = "Agent-child Git attribution injected through environment-scoped core.hooksPath configuration."
-    )]
+    #[schemars(description = "Choose how commits that agents make name a co-author.")]
     pub git: Option<RawGit>,
-    #[schemars(description = "Pi and OMP harness-specific configuration.")]
+    #[schemars(description = "Settings that apply only to the Pi and OMP agent apps.")]
     pub pi: Option<RawPi>,
     #[schemars(
-        description = "Shell sandbox profiles: stamped workers default to relaxed, all other sessions to off; untrusted routes always use strict."
+        description = "Choose how strictly AFT limits what agent shell commands can read and write."
     )]
     pub sandbox: Option<RawSandbox>,
     #[schemars(
@@ -204,14 +203,14 @@ pub struct RawAftConfig {
         description = "Turn on features that are still experimental and may change between releases."
     )]
     pub experimental: Option<RawExperimental>,
-    #[schemars(description = "User-defined and built-in LSP server configuration.")]
+    #[schemars(description = "Set up the language servers that check code for errors.")]
     pub lsp: Option<RawLsp>,
     #[schemars(
         description = "Let agents fetch web pages from private network, loopback and link-local addresses."
     )]
     pub url_fetch_allow_private: Option<bool>,
     #[schemars(
-        description = "External semantic backend configuration for embedding and retrieval."
+        description = "Choose the service that powers meaning search, and how AFT connects to it."
     )]
     pub semantic: Option<RawSemantic>,
     #[schemars(description = "Settings for AFT's code search.")]
