@@ -18,6 +18,10 @@ use crate::bash_background::process::GroupTermination;
 /// signal was sent while the group still had members.
 pub(super) const NOTHING_SENT_NOTE: &str = "AFT could not confirm the kill: the command's processes could no longer be identified, so no signal was sent.";
 
+/// Reply note when `taskkill` failed on Windows and the command's process is
+/// still running.
+pub(super) const TASKKILL_FAILED_NOTE: &str = "AFT could not confirm the kill: taskkill did not succeed and the command's process is still running.";
+
 /// Reply note when SIGTERM was sent but nothing proved the group was still
 /// the command's by the time SIGKILL was due.
 #[cfg(unix)]
@@ -278,7 +282,7 @@ fn taskkill_outcome_note(
     if taskkill_succeeded || process_gone() {
         None
     } else {
-        Some(NOTHING_SENT_NOTE.to_string())
+        Some(TASKKILL_FAILED_NOTE.to_string())
     }
 }
 
@@ -321,7 +325,7 @@ fn note_is_unconfirmed(note: &str) -> bool {
     if note == KILL_WITHHELD_NOTE {
         return true;
     }
-    note == NOTHING_SENT_NOTE
+    note == NOTHING_SENT_NOTE || note == TASKKILL_FAILED_NOTE
 }
 
 /// Whether something still answers under the command's saved pid or process
@@ -1079,6 +1083,7 @@ mod tests {
     #[test]
     fn failed_taskkill_with_process_alive_is_unconfirmed() {
         let note = taskkill_outcome_note(false, || false).expect("an unconfirmed note");
+        assert_eq!(note, TASKKILL_FAILED_NOTE);
         assert!(note_is_unconfirmed(&note), "{note}");
         assert_eq!(
             unconfirmed_kill_reason(&Ok(()), Some(&note)).as_deref(),
