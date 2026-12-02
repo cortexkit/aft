@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 use aft_store::ids::{Digest128, FamilyId};
 
 use super::checkout::{
-    Checkout, CheckoutView, DataError, DataLayer, DeltaReport, Folded, Planes, WriteClass,
+    Checkout, CheckoutView, DataError, DataLayer, DeltaReport, Folded, PlaneStatus, Planes,
+    WriteClass,
 };
 use super::meaning::{Meaning, MeaningState, Round};
 use super::vectors::VectorPlane;
@@ -2705,6 +2706,19 @@ impl DataCheckout {
             .meaning
             .state(self.view().as_ref())
             .with_disk_pause(self.work.checkout.disk_paused(WriteClass::Large))
+    }
+
+    /// Scheduling hint only. The handler samples readiness again when it runs.
+    #[doc(hidden)]
+    pub fn search_views_are_warm(&self, semantic_enabled: bool) -> bool {
+        let (status, view, failure) = self.work.checkout.try_status_view();
+        view.is_some_and(|view| {
+            status.text == PlaneStatus::Ready
+                && failure.is_none()
+                && (!semantic_enabled
+                    || (!self.work.checkout.disk_paused(WriteClass::Large)
+                        && self.work.meaning.search_view_is_warm(&view)))
+        })
     }
 
     pub(crate) fn cached_meaning_status(&self, view: Option<&CheckoutView>) -> MeaningState {

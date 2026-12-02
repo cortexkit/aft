@@ -10965,9 +10965,7 @@ async fn handle_tool_call_with_capabilities(
             ctx.disable_rust_cargo_for_worker();
         }
     }
-    let lane = queued_call::lane(&bare_name, &arguments, || {
-        executor.actor_context(&identity.root)
-    });
+    let lane = queued_call::lane(executor, &identity.root, &bare_name, &arguments);
     let tool_call_context = ToolCallContext {
         project_root: identity.project_root.clone(),
         session_id: Some(identity.session.clone()),

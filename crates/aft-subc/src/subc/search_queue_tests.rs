@@ -103,11 +103,21 @@ fn warm_search_burst_does_not_wait_for_cold_root_heavy_permits() {
     let enqueued_at = Instant::now();
     let (_cold_dir, cold_root) = test_support::test_root("cold-search-root");
     let cold_ctx = test_support::test_ctx();
+    cold_ctx.set_canonical_cache_root(cold_root.as_path().to_path_buf());
+    cold_ctx.update_config(|config| {
+        config.project_root = Some(cold_root.as_path().to_path_buf());
+        config.indexes.trigram = true;
+    });
     let mut cold_actor = ActorState::new(cold_ctx.clone());
     for call in 0..HEAVY_PERMITS {
-        let lane = lane("search", &args, || Some(cold_ctx.clone()));
+        let lane = lane_for("search", &args, || Some(cold_ctx.clone()));
+        assert_eq!(lane, Lane::HeavyInit);
         queue(&mut cold_actor, lane, format!("cold-{call}"), enqueued_at);
     }
+    assert!(matches!(
+        cold_ctx.probe_data_checkout(),
+        Some(crate::data_layer::surfaces::DataCheckoutProbe::NotBound)
+    ));
     state.actor_order.push(cold_root.clone());
     state.actors.insert(cold_root, cold_actor);
     dispatch(&mut state);
@@ -123,7 +133,7 @@ fn warm_search_burst_does_not_wait_for_cold_root_heavy_permits() {
         let ctx = warm_context(&root);
         let mut actor = ActorState::new(ctx.clone());
         for call in 0..CALLS_PER_ROOT {
-            let lane = lane("search", &args, || Some(ctx.clone()));
+            let lane = lane_for("search", &args, || Some(ctx.clone()));
             queue(
                 &mut actor,
                 lane,
@@ -162,4 +172,80 @@ fn warm_search_burst_does_not_wait_for_cold_root_heavy_permits() {
     let worst_ms = waits_ms.into_iter().max().unwrap();
     println!("warm searches: {WARM_ROOTS} roots × {CALLS_PER_ROOT} calls, worst queue wait {worst_ms} ms");
     assert_eq!(worst_ms, 0, "warm searches queued behind a cold root");
+}
+
+#[test]
+fn warm_search_lane_requires_resident_local_views() {
+    use aft_engine::data_layer::meaning_query::DataSemantic;
+    use aft_engine::test_bridge::display_data::meaning::fill_with_constant_vectors_for_test;
+
+    let (_dir, root) = test_support::test_root("warm-meaning-search");
+    std::fs::write(
+        root.as_path().join("source.rs"),
+        "pub fn warm_search_fixture() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    let ctx = warm_context(&root);
+    let args = json!({"query": "where is the warm search fixture"});
+    let choose = |arguments: &Value| lane_for("search", arguments, || Some(ctx.clone()));
+    ctx.update_config(|config| config.indexes.semantic = true);
+    assert_eq!(choose(&args), Lane::HeavyInit, "meaning is not open");
+    assert!(
+        !ctx.data_checkout().unwrap().filling(),
+        "admission must not start a fill"
+    );
+
+    let _fill = fill_with_constant_vectors_for_test(root.as_path(), 2);
+    crate::semantic_admission::note_opened("warm-search-test", root.as_path());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !DataSemantic::current(ctx.as_ref())
+        .and_then(|data| data.serving().cloned())
+        .is_some_and(|meaning| meaning.complete() && meaning.coverage().chunks_embedded > 0)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "fixture meaning view did not fill"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let local_lane = choose(&args);
+    let scoped_lane = choose(&json!({"query": args["query"], "path": "../other"}));
+    ctx.data_checkout()
+        .unwrap()
+        .meaning_plane_for_test()
+        .with_members_lock_for_test(|| {
+            assert_eq!(choose(&args), Lane::HeavyInit, "meaning view is contended");
+        });
+    crate::semantic_admission::note_closed("warm-search-test", root.as_path());
+    assert_eq!(local_lane, Lane::WarmSearch);
+    assert_eq!(
+        scoped_lane,
+        Lane::HeavyInit,
+        "a scoped search may open a different checkout"
+    );
+}
+
+#[test]
+fn warm_search_dispatch_runs_without_the_actor_epoch_gate() {
+    let (_dir, root) = test_support::test_root("warm-search-epoch");
+    let ctx = warm_context(&root);
+    let executor = Executor::new();
+    assert!(executor.register_actor(root.clone(), ctx));
+    let lane = lane(&executor, &root, "search", &json!({"query": "fixture"}));
+    assert_eq!(lane, Lane::WarmSearch);
+    let epoch = executor.inner.state.lock().actors[&root].epoch.clone();
+    let writer = epoch.write();
+    let result = executor.submit(
+        root,
+        lane,
+        "warm-search-while-epoch-held".into(),
+        Box::new(|_| Response::success("warm-search-while-epoch-held", json!({}))),
+    );
+    let response = result.recv_timeout(Duration::from_secs(5));
+    drop(writer);
+    assert!(
+        response
+            .expect("search must not wait for the epoch")
+            .success
+    );
 }

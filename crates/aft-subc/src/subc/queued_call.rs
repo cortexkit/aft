@@ -1,13 +1,50 @@
-//! Admission deadlines apply only before a command starts, never to its effects.
+//! Executor lane selection and deadlines for queued tool calls.
 
 use super::*;
 
 pub(super) fn lane(
+    executor: &Executor,
+    root: &ProjectRootId,
     name: &str,
-    _arguments: &Value,
-    _actor_context: impl FnOnce() -> Option<Arc<AppContext>>,
+    arguments: &Value,
 ) -> Lane {
-    command_lane(name)
+    lane_for(name, arguments, || {
+        executor.try_actor_context(root).flatten()
+    })
+}
+
+fn lane_for(
+    name: &str,
+    arguments: &Value,
+    actor_context: impl FnOnce() -> Option<Arc<AppContext>>,
+) -> Lane {
+    use crate::data_layer::surfaces::DataCheckoutProbe;
+
+    // An explicit path may select another checkout. Don't resolve paths or
+    // open views on the transport thread just to pick an executor lane.
+    if name != "search"
+        || !arguments.is_object()
+        || !arguments.get("path").is_none_or(Value::is_null)
+    {
+        return command_lane(name);
+    }
+    let Some(ctx) = actor_context() else {
+        return Lane::HeavyInit;
+    };
+    let config = ctx.config();
+    if config.indexes.trigram {
+        if let Some(DataCheckoutProbe::Bound(checkout)) = ctx.probe_data_checkout() {
+            // Parent sessions don't bind a checkout of their own. A checkout
+            // left over from a different root or index configuration is cold.
+            if config.project_root.as_deref() == Some(checkout.root())
+                && checkout.checkout().planes().callgraph == config.indexes.callgraph
+                && checkout.search_views_are_warm(config.indexes.semantic)
+            {
+                return Lane::WarmSearch;
+            }
+        }
+    }
+    Lane::HeavyInit
 }
 
 #[cfg(test)]

@@ -67,6 +67,7 @@ impl fmt::Display for QueueObservation {
             Lane::PureRead => "pure_read",
             Lane::SerialLspStatus => "serial_lsp_status",
             Lane::HeavyInit => "heavy_init",
+            Lane::WarmSearch => "warm_search",
             Lane::Mutating => "mutating",
             Lane::MaintenanceCommit => "maintenance_commit",
             Lane::ProviderMetadata => "provider_metadata",
