@@ -805,3 +805,117 @@ fn malformed_step_uses_wire_contract_error() {
         );
     }
 }
+
+fn checked_edit(order: &StepOrder, owner: &RouteIdentity, corr: u64) -> Arc<AtomicU8> {
+    let request = frame(
+        corr,
+        body("edit", json!({}), &CallStep::new("msg", 0, vec![], vec![])),
+    );
+    order
+        .begin_key_check(
+            request,
+            owner,
+            LedgerCall {
+                key: super::super::tool_provider::LedgerEdge::key(owner, &format!("key-{corr}")),
+                digest: "digest".into(),
+                scope: None,
+            },
+        )
+        .ok()
+        .expect("check has capacity")
+}
+
+fn queued_follower(order: &StepOrder, owner: &RouteIdentity) {
+    assert!(matches!(
+        admit(
+            order,
+            owner,
+            2,
+            "read",
+            json!({}),
+            CallStep::new("msg", 1, vec![0], vec![])
+        ),
+        Admission::Wait
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_order_withdrawn_preflight_releases_its_follower() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    let check = checked_edit(&order, &owner, 1);
+    queued_follower(&order, &owner);
+    let key = super::super::tool_provider::LedgerEdge::key(&owner, "key-1");
+    assert_eq!(order.withdraw(&key, &owner.root, None).len(), 1);
+    order.key_checked(&check, true); // A withdrawn lookup must not re-enroll the call.
+    order.terminal_reply(route_key(1, 1), 1);
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_order_settled_replay_releases_its_follower() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    let check = checked_edit(&order, &owner, 1);
+    queued_follower(&order, &owner);
+    order.key_checked(&check, false);
+    assert_eq!(poll_ready(&order), Poll::Ready(1));
+    assert!(poll_ready(&order).is_pending());
+    order.terminal_reply(route_key(1, 1), 1);
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_order_custody_claim_retains_its_waiter_budget() {
+    let order = StepOrder::default();
+    let owner = identity("busy");
+    for corr in 1..=16 {
+        checked_edit(&order, &owner, corr);
+    }
+    let key = super::super::tool_provider::LedgerEdge::key(&owner, "key-1");
+    let claims = order.withdraw(&key, &owner.root, None);
+    assert_eq!(claims.len(), 1);
+    let next = |corr| {
+        admit(
+            &order,
+            &owner,
+            corr,
+            "read",
+            json!({}),
+            CallStep::new("overflow", 1, vec![0], vec![]),
+        )
+    };
+    assert!(
+        matches!(next(17), Admission::Ready(_)),
+        "the in-custody frame still occupies a waiter slot"
+    );
+    order.finish_withdrawal(&owner.root, &key);
+    drop(claims);
+    assert!(matches!(next(18), Admission::Wait));
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_order_retains_a_stop_seen_before_cancel_handoff() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            1,
+            "edit",
+            json!({}),
+            CallStep::new("msg", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    queued_follower(&order, &owner);
+    order.stopped_after_handoff(route_key(1, 1), 1);
+    order.handoff(route_key(1, 1), 1);
+    order.terminal_reply(route_key(1, 1), 1);
+    assert_eq!(
+        poll_ready(&order),
+        Poll::Ready(2),
+        "the completion task observed the stop before the frame loop marked handoff"
+    );
+}

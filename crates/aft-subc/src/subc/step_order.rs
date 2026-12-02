@@ -337,6 +337,8 @@ fn shrink_sparse<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
 pub(super) struct StepOrder {
     registry: Mutex<Registry>,
     changed: Notify,
+    #[cfg(test)]
+    waiter_added: Notify,
 }
 
 pub(super) enum Admission {
@@ -555,7 +557,11 @@ impl StepOrder {
                         Some(check.ledger),
                     ) {
                         Admission::Ready(frame) => return frame,
-                        Admission::Wait => continue,
+                        Admission::Wait => {
+                            #[cfg(test)]
+                            self.waiter_added.notify_waiters();
+                            continue;
+                        }
                         Admission::Invalid(_, _) => unreachable!("registered a validated step"),
                     }
                 }
@@ -709,6 +715,17 @@ impl StepOrder {
             .unwrap()
             .waiters
             .contains_key(&(route, corr))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_for_waiter(&self, route: RouteChannel, corr: u64) {
+        loop {
+            let added = self.waiter_added.notified();
+            if self.is_waiting(route, corr) {
+                return;
+            }
+            added.await;
+        }
     }
 
     pub(super) fn clear(&self) {

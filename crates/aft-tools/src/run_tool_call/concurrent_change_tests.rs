@@ -55,6 +55,18 @@ impl Fixture {
         args: Value,
         before_handler: impl Fn(),
     ) -> ToolCallResult {
+        let result = self.call_as_raw(name, identity, args, before_handler);
+        assert!(result.response.success, "{name}: {:?}", result.response);
+        result
+    }
+
+    fn call_as_raw(
+        &self,
+        name: &str,
+        identity: TaskIdentity,
+        args: Value,
+        before_handler: impl Fn(),
+    ) -> ToolCallResult {
         let root = self.dir.path();
         let session = identity.session.clone();
         let _task_identity = task_identity_scope(Some(identity));
@@ -89,7 +101,6 @@ impl Fixture {
             None,
             None,
         );
-        assert!(result.response.success, "{name}: {:?}", result.response);
         result
     }
 
@@ -227,6 +238,34 @@ fn concurrent_change_remembers_writer_that_starts_and_finishes_during_read() {
     });
     assert!(result.text.contains("changed"), "{}", result.text);
     assert_note(&result, true);
+}
+
+#[test]
+fn concurrent_change_refused_edit_does_not_leave_a_note_on_an_active_read() {
+    let f = Fixture::new();
+    let result = std::thread::scope(|scope| {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let fixture = &f;
+        let reader = scope.spawn(move || {
+            fixture.call("read", "session", json!({"path":"first.rs"}), || {
+                entered_tx.send(()).unwrap();
+                let _ = resume_rx.recv_timeout(Duration::from_secs(30));
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let refused = f.call_as_raw(
+            "edit",
+            identity("principal", "opencode", "session"),
+            json!({"path":"first.rs","oldString":"not in this file","newString":"changed"}),
+            || {},
+        );
+        assert!(!refused.response.success);
+        resume_tx.send(()).unwrap();
+        reader.join().unwrap()
+    });
+    assert!(result.text.contains("needle"));
+    assert_note(&result, false);
 }
 
 #[test]

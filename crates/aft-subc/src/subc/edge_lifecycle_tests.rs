@@ -538,6 +538,121 @@ async fn step_order_settled_key_replay_bypasses_the_gate() {
     assert_eq!(std::fs::read_to_string(path).unwrap(), "after-needle\n");
 }
 
+async fn step_order_swept_key_fixture(retransmit: bool) {
+    use crate::db::call_ledger as ledger;
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+
+    let (_dir, root) = test_support::test_root("step-order-swept-key");
+    let ctx = test_support::test_ctx();
+    let path = root.as_path().join("file.txt");
+    std::fs::write(&path, "before-needle\n").unwrap();
+    let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch_step_file).await;
+    daemon.bind(root.as_path(), 1).await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+        .await;
+    let key = ledger::Key {
+        carrier: "direct".into(),
+        call_key: "step-edit".into(),
+    };
+    {
+        let db = ctx.db().unwrap();
+        let conn = db.lock().unwrap();
+        assert!(matches!(
+            ledger::admit(
+                &conn,
+                &key,
+                "old-digest",
+                None,
+                ledger::State::DispatchStarted
+            )
+            .unwrap(),
+            ledger::Admission::New
+        ));
+        assert!(ledger::settle(
+            &conn,
+            &key,
+            &ledger::not_started(&key, "withdrawn"),
+            "not_started",
+            None,
+            1
+        )
+        .unwrap());
+        assert!(ledger::contains_key(&conn, &key).unwrap());
+    }
+
+    let later = step_body(
+        custody_step_edit(),
+        &CallStep::new("msg", 1, vec![0], vec![]),
+    )
+    .unwrap();
+    daemon.send(FrameType::Request, 1, 21, later.clone()).await;
+    if tokio::time::timeout(
+        Duration::from_secs(2),
+        daemon
+            .metrics
+            .step_order
+            .wait_for_waiter(route_key(1, 1), 21),
+    )
+    .await
+    .is_err()
+    {
+        let early = daemon.reply(1, 21).await;
+        assert_eq!(
+            early.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&early.body)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after-needle\n");
+        panic!("the swept key executed a fresh writer before its predecessor arrived");
+    }
+    if retransmit {
+        daemon.send(FrameType::Request, 1, 22, later).await;
+    }
+    let earlier = step_body(
+        json!({"name":"read", "arguments":{"path":"file.txt"}}),
+        &CallStep::new("msg", 0, vec![], vec![]),
+    )
+    .unwrap();
+    daemon.send(FrameType::Request, 1, 20, earlier).await;
+    let mut replies = HashMap::new();
+    while replies.len() < if retransmit { 3 } else { 2 } {
+        let frame = daemon.recv().await;
+        if frame.header.channel == 1 && matches!(frame.header.corr, 20..=22) {
+            assert_eq!(
+                frame.header.ty,
+                FrameType::Response,
+                "{}",
+                String::from_utf8_lossy(&frame.body)
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&frame.body).unwrap()["isError"],
+                false
+            );
+            replies.insert(frame.header.corr, frame.body);
+        }
+    }
+    assert!(String::from_utf8_lossy(&replies[&20]).contains("before-needle"));
+    if retransmit {
+        assert_eq!(
+            replies[&21], replies[&22],
+            "the retransmission replays one execution"
+        );
+    }
+    daemon.finish().await;
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "after-needle\n");
+}
+
+#[tokio::test]
+async fn step_order_swept_key_enters_gate_before_fresh_execution() {
+    step_order_swept_key_fixture(false).await;
+}
+
+#[tokio::test]
+async fn step_order_swept_key_retransmission_during_wait_replays_one_execution() {
+    step_order_swept_key_fixture(true).await;
+}
+
 #[tokio::test]
 async fn fleet_health_names_missing_daemon_settings_capability() {
     let (_dir, root) = test_support::test_root("fleet-health-missing-capability");
