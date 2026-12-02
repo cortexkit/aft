@@ -1,6 +1,6 @@
 //! Reconcile saved grants and registered scopes with daemon lifecycle state,
 //! away from tool calls.
-use super::super::scope_watch::Key;
+use super::super::scope_watch::{Coverage, Key};
 use super::super::{readiness, scope_describe, DispatchPathMetrics, Executor};
 use crate::db::{access_grants as store, TrackedConnection};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -76,7 +76,7 @@ where
     >,
 {
     tick_unwatched(db, &mut None, describe, |stamp| {
-        covered.covers_reference(stamp)
+        covered.covers_grant_reference(stamp)
     })
     .await
 }
@@ -289,20 +289,19 @@ where
 /// under a live route, and those in the lifecycle census (live shells, parked
 /// runs, pending consent, saved grants and held calls), which have their own
 /// scope watch and cleanup. `census` is `None` until the scope worker has
-/// read the census once; until then, and for `warm_up` after this sweep first
-/// sees it read, the paging does not run and every scope counts as
-/// protected, so it cannot end a scope whose watch would have settled its
-/// calls.
+/// read the census once. The paging treats an unread, empty or warming census
+/// as protecting every scope, so it cannot end a scope whose watch would have
+/// settled its calls.
 #[derive(Clone)]
 pub(in crate::subc) struct Protected {
     pub(in crate::subc) census: Arc<Mutex<Option<Arc<HashSet<Key>>>>>,
     /// The scope keys of the connection's live routes.
     pub(in crate::subc) routed: Arc<dyn Fn() -> Arc<HashSet<Key>> + Send + Sync>,
-    /// How long the paging waits after the census is first read before it
-    /// describes anything. Production uses [`UNENDED_WARM_UP`]; the sweep's
+    /// How long the paging waits after it first sees a nonempty census before
+    /// it describes anything. Production uses [`UNENDED_WARM_UP`]; the sweep's
     /// own tests use zero.
     pub(in crate::subc) warm_up: Duration,
-    /// When this sweep first saw the census read. Measured with
+    /// When this sweep first saw a nonempty census. Measured with
     /// `std::time::Instant` (the monotonic clock) rather than tokio's clock,
     /// so a test runtime with paused time does not skip the warm-up.
     pub(in crate::subc) census_seen: Arc<Mutex<Option<std::time::Instant>>>,
@@ -331,14 +330,14 @@ impl Protected {
         }
     }
 
-    /// The census if it has been read and the warm-up since this sweep first
-    /// saw it read has passed.
+    /// A nonempty census after the warm-up has passed.
     fn census(&self) -> Option<Arc<HashSet<Key>>> {
         let census = self
             .census
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()?;
+            .clone()
+            .filter(|keys| !keys.is_empty())?;
         let now = std::time::Instant::now();
         let seen = *self
             .census_seen
@@ -355,12 +354,16 @@ impl Protected {
     fn covers_reference(&self, stamp: &ScopeStamp) -> bool {
         let (owner, scope_ref, _) = scope_describe::stamp_key(stamp);
         let same = |key: &Key| key.0 == owner && key.1 == scope_ref;
-        // Fail closed: an unread census, or one still warming up, protects
-        // everything.
+        // Recheck before describing or queuing an end: the census can become
+        // empty after the pass checked readiness.
         let Some(census) = self.census() else {
             return true;
         };
         census.iter().any(same) || (self.routed)().iter().any(same)
+    }
+
+    fn skips_unended(&self, covered: &Coverage, stamp: &ScopeStamp) -> bool {
+        covered.contains_reference(stamp) || self.covers_reference(stamp)
     }
 }
 
@@ -368,7 +371,7 @@ impl Protected {
 pub(in crate::subc) async fn run(
     control: Arc<readiness::DaemonControl>,
     executor: Arc<Executor>,
-    covered: tokio::sync::watch::Receiver<super::super::scope_watch::Coverage>,
+    covered: tokio::sync::watch::Receiver<Coverage>,
     protected: Protected,
 ) {
     let mut databases: HashMap<String, Database> = HashMap::new();
@@ -430,7 +433,7 @@ pub(in crate::subc) async fn run(
                                 // A snapshot may arrive while the database batch is
                                 // being read. Check coverage at the actual RPC boundary.
                                 let latest = covered.borrow();
-                                latest.covers_reference(stamp)
+                                latest.covers_grant_reference(stamp)
                             },
                         )
                         .await,
@@ -451,10 +454,7 @@ pub(in crate::subc) async fn run(
                         remaining,
                         &mut incarnation,
                         describe,
-                        |stamp| {
-                            covered.borrow().covers_reference(stamp)
-                                || protected.covers_reference(stamp)
-                        },
+                        |stamp| protected.skips_unended(&covered.borrow(), stamp),
                     )
                     .await;
                     // The cursor is unset once the paging has been through

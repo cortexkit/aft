@@ -150,7 +150,7 @@ async fn saved_grant_sweep_defers_end_after_watch_takes_over() {
     let (stats, ()) = tokio::join!(
         tick_unwatched(db.clone(), &mut cursor, describe, |stamp| covered
             .borrow()
-            .covers_reference(stamp)),
+            .covers_grant_reference(stamp)),
         async {
             let (request, answer) = tokio::time::timeout(Duration::from_secs(5), requests.recv())
                 .await
@@ -192,7 +192,7 @@ async fn saved_grant_sweep_older_epoch_is_covered_and_watch_loss_restores_pollin
         db.clone(),
         &mut None,
         |_| async { panic!("a watched ref must not be described for an older grant epoch") },
-        |stamp| covered.covers_reference(stamp),
+        |stamp| covered.covers_grant_reference(stamp),
     )
     .await;
     assert_eq!(stats.described, 0);
@@ -201,7 +201,7 @@ async fn saved_grant_sweep_older_epoch_is_covered_and_watch_loss_restores_pollin
         db.clone(),
         &mut None,
         |_| std::future::ready(Ok(reply(ScopeStatus::Ended, true))),
-        |stamp| Coverage::default().covers_reference(stamp),
+        |stamp| Coverage::default().covers_grant_reference(stamp),
     )
     .await;
     assert_eq!(stats.described, 1);
@@ -245,7 +245,7 @@ async fn saved_grant_sweep_live_table_shape_describe_counts() {
                     calls.fetch_add(1, Ordering::Relaxed);
                     std::future::ready(Ok(reply(ScopeStatus::Live, true)))
                 },
-                |stamp| coverage.covers_reference(stamp),
+                |stamp| coverage.covers_grant_reference(stamp),
             )
             .await;
             per_tick.push(calls.load(Ordering::Relaxed) - before);
@@ -565,10 +565,35 @@ fn protected(census: &[&store::ScopeKey], routed: &[&store::ScopeKey]) -> Protec
     }
 }
 
+// A usable census with a scope other than the one the test is trying to end.
+fn census_with_neighbor(key: &store::ScopeKey) -> Protected {
+    let neighbor = store::ScopeKey {
+        scope_ref: "census-neighbor".into(),
+        ..key.clone()
+    };
+    protected(&[&neighbor], &[])
+}
+
 async fn unended_tick<F, Fut>(
     db: &Db,
     incarnation: &mut Option<String>,
     protected: &Protected,
+    describe: F,
+) -> Stats
+where
+    F: Fn(ScopeStamp) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<ModuleControlResponseToModule, readiness::ControlError>,
+    >,
+{
+    unended_tick_with_coverage(db, incarnation, protected, &Coverage::default(), describe).await
+}
+
+async fn unended_tick_with_coverage<F, Fut>(
+    db: &Db,
+    incarnation: &mut Option<String>,
+    protected: &Protected,
+    covered: &Coverage,
     describe: F,
 ) -> Stats
 where
@@ -584,7 +609,7 @@ where
         PER_TICK,
         incarnation,
         describe,
-        |stamp| protected.covers_reference(stamp),
+        |stamp| protected.skips_unended(covered, stamp),
     )
     .await
 }
@@ -601,11 +626,57 @@ fn agent_rows(db: &Db, key: &store::ScopeKey) -> i64 {
 }
 
 #[tokio::test]
+async fn sweep_coverage_regression_unended_reaches_an_orphan_when_all_census_scopes_are_watched() {
+    let (_dir, db) = fixture();
+    let orphan = register(&db, "orphan", 1);
+    let held = register(&db, "held", 1);
+    let guard = protected(&[&held], &[]);
+    let covered = Coverage {
+        keys: [scope_describe::stamp_key(&stamp(&held).unwrap())]
+            .into_iter()
+            .collect(),
+        all: true,
+    };
+    let stats = unended_tick_with_coverage(&db, &mut None, &guard, &covered, |stamp| {
+        assert_eq!(stamp.scope_ref, "orphan");
+        std::future::ready(Ok(reply(ScopeStatus::NotLive, true)))
+    })
+    .await;
+
+    assert_eq!((stats.described, stats.ended), (1, 1));
+    let conn = db.lock().unwrap();
+    assert!(store::scope_ended(&conn, &orphan).unwrap());
+    assert!(!store::scope_ended(&conn, &held).unwrap());
+}
+
+#[tokio::test]
+async fn sweep_coverage_regression_unended_protects_every_scope_with_an_empty_census() {
+    let (_dir, db) = fixture();
+    let first = register(&db, "first", 1);
+    let second = register(&db, "second", 2);
+    let guard = protected(&[], &[]);
+    // The census and watch coverage are published separately. Even before
+    // coverage catches up, an empty census must protect every scope.
+    let stats = unended_tick(&db, &mut None, &guard, |_| {
+        std::future::ready(Ok(reply(ScopeStatus::NotLive, true)))
+    })
+    .await;
+
+    assert_eq!((stats.described, stats.ended), (0, 0));
+    assert!(!guard.ready());
+    let conn = db.lock().unwrap();
+    for key in [&first, &second] {
+        assert!(!store::scope_ended(&conn, key).unwrap());
+    }
+}
+
+#[tokio::test]
 async fn unended_scope_sweep_ends_a_registered_scope_after_a_confirmed_describe() {
     for (status, synced) in [(ScopeStatus::Ended, false), (ScopeStatus::NotLive, true)] {
         let (_dir, db) = fixture();
         let key = register(&db, "worker", 1);
-        let stats = unended_tick(&db, &mut None, &protected(&[], &[]), |stamp| {
+        let guard = census_with_neighbor(&key);
+        let stats = unended_tick(&db, &mut None, &guard, |stamp| {
             assert_eq!(stamp.scope_ref, "worker");
             std::future::ready(Ok(reply(status, synced)))
         })
@@ -614,7 +685,7 @@ async fn unended_scope_sweep_ends_a_registered_scope_after_a_confirmed_describe(
         assert!(store::scope_ended(&db.lock().unwrap(), &key).unwrap());
         assert_eq!(agent_rows(&db, &key), 0);
         // The ended scope leaves the paging: the next pass describes nothing.
-        let next = unended_tick(&db, &mut None, &protected(&[], &[]), |_| async {
+        let next = unended_tick(&db, &mut None, &guard, |_| async {
             panic!("an ended scope was described again")
         })
         .await;
@@ -627,7 +698,7 @@ async fn unended_scope_sweep_keeps_scopes_without_a_definite_end() {
     let (_dir, db) = fixture();
     for name in ["unsynced", "error", "timeout", "live", "unconfigured"] {
         let key = register(&db, name, 1);
-        let stats = unended_tick(&db, &mut None, &protected(&[], &[]), |_| async {
+        let stats = unended_tick(&db, &mut None, &census_with_neighbor(&key), |_| async {
             match name {
                 "unsynced" => Ok(reply(ScopeStatus::NotLive, false)),
                 "error" => Err(readiness::ControlError::ConnectionClosed),
@@ -644,7 +715,7 @@ async fn unended_scope_sweep_keeps_scopes_without_a_definite_end() {
             }
         })
         .await;
-        assert_eq!(stats.ended, 0, "{name}");
+        assert_eq!((stats.described, stats.ended), (1, 0), "{name}");
         assert!(
             !store::scope_ended(&db.lock().unwrap(), &key).unwrap(),
             "{name}"
@@ -699,7 +770,6 @@ async fn unended_scope_sweep_skips_a_scope_a_route_takes_over_during_its_describ
     let key = register(&db, "rebound", 1);
     let bound = Arc::new(AtomicBool::new(false));
     let guard = Protected {
-        census: Arc::new(Mutex::new(Some(Arc::default()))),
         routed: {
             let bound = bound.clone();
             let routed: Arc<HashSet<Key>> = Arc::new(
@@ -715,8 +785,7 @@ async fn unended_scope_sweep_skips_a_scope_a_route_takes_over_during_its_describ
                 }
             })
         },
-        warm_up: Duration::ZERO,
-        census_seen: Arc::default(),
+        ..census_with_neighbor(&key)
     };
     let stats = unended_tick(&db, &mut None, &guard, |_| {
         bound.store(true, Ordering::SeqCst);
@@ -746,7 +815,7 @@ async fn unended_scope_sweep_ignores_answers_across_a_daemon_restart() {
     // The sweep last heard from incarnation "before"; the first answer from
     // another incarnation is not acted on.
     let mut seen = Some("before".to_string());
-    let guard = protected(&[], &[]);
+    let guard = census_with_neighbor(&key);
     let stats = unended_tick(&db, &mut seen, &guard, answer("after")).await;
     assert_eq!(
         (stats.described, stats.ended, stats.indeterminate),
@@ -781,14 +850,11 @@ async fn unended_scope_sweep_leaves_scopes_with_saved_grants_to_the_grant_paging
 async fn unended_scope_sweep_waits_out_the_warm_up_after_the_census_is_read() {
     let (_dir, db) = fixture();
     let key = register(&db, "worker", 1);
-    let census: Arc<Mutex<Option<Arc<HashSet<Key>>>>> = Arc::default();
-    let no_routes: Arc<dyn Fn() -> Arc<HashSet<Key>> + Send + Sync> =
-        Arc::new(|| Arc::new(HashSet::new()));
+    let guard = census_with_neighbor(&key);
     // The production guard waits minutes after the census is first read.
-    let production = Protected::new(census.clone(), no_routes.clone());
+    let production = Protected::new(guard.census, guard.routed);
     assert_eq!(production.warm_up, UNENDED_WARM_UP);
     assert!(UNENDED_WARM_UP >= Duration::from_secs(60));
-    *census.lock().unwrap() = Some(Arc::default());
     let stats = unended_tick(&db, &mut None, &production, |_| async {
         panic!("described during the warm-up")
     })
@@ -819,8 +885,10 @@ async fn unended_scope_sweep_waits_out_the_warm_up_after_the_census_is_read() {
 /// never-ended paging.
 #[tokio::test(start_paused = true)]
 async fn unended_scope_sweep_warm_up_ignores_paused_test_time() {
-    let census: Arc<Mutex<Option<Arc<HashSet<Key>>>>> = Arc::new(Mutex::new(Some(Arc::default())));
-    let guard = Protected::new(census, Arc::new(|| Arc::new(HashSet::new())));
+    let (_dir, db) = fixture();
+    let key = register(&db, "worker", 1);
+    let guard = census_with_neighbor(&key);
+    let guard = Protected::new(guard.census, guard.routed);
     assert!(!guard.ready());
     tokio::time::sleep(UNENDED_WARM_UP * 2).await;
     assert!(!guard.ready());
@@ -830,7 +898,7 @@ async fn unended_scope_sweep_warm_up_ignores_paused_test_time() {
 async fn unended_scope_sweep_defers_an_end_while_another_writer_holds_the_database() {
     let (dir, db) = fixture();
     let key = register(&db, "worker", 1);
-    let guard = protected(&[], &[]);
+    let guard = census_with_neighbor(&key);
     let ended = |_| std::future::ready(Ok(reply(ScopeStatus::Ended, true)));
     // Another process holds the write lock. Waiting for it would hold the
     // connection mutex through the steady busy wait, so the end is deferred.

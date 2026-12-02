@@ -342,16 +342,21 @@ pub(super) struct Health {
 pub(super) struct Coverage {
     // Poll protection includes a bounded replacement handoff, not just health.
     pub(super) keys: HashSet<Key>,
+    // Every active census key is protected, including when there are none.
     pub(super) all: bool,
 }
 impl Coverage {
-    pub(super) fn covers_reference(&self, stamp: &ScopeStamp) -> bool {
-        let key = scope_describe::stamp_key(stamp);
-        self.all
-            || self
-                .keys
-                .iter()
-                .any(|watched| watched.0 == key.0 && watched.1 == key.1)
+    pub(super) fn contains_reference(&self, stamp: &ScopeStamp) -> bool {
+        let (owner, scope_ref, _) = scope_describe::stamp_key(stamp);
+        self.keys
+            .iter()
+            .any(|watched| watched.0 == owner && watched.1 == scope_ref)
+    }
+
+    pub(super) fn covers_grant_reference(&self, stamp: &ScopeStamp) -> bool {
+        // The census enumerates saved grants, so full coverage parks the
+        // grant fallback. Registration alone does not add a census entry.
+        self.all || self.contains_reference(stamp)
     }
 }
 
