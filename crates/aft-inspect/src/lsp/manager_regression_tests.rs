@@ -1019,6 +1019,65 @@ fn diagnostic_authority_delayed_older_push_does_not_replace_current_report() {
 }
 
 #[test]
+fn diagnostic_authority_rename_retires_old_document_in_every_server() {
+    let (_tmp, mut manager, key, file) = scoped_publish_fixture();
+    let other = ServerKey {
+        kind: ServerKind::Custom("second-producer".into()),
+        root: key.root.clone(),
+    };
+    let client = lifecycle_fake_client(&manager, &other);
+    manager.clients.insert(other.clone(), client);
+    let keys = [key, other];
+    manager.open_document_for_servers(&file, &keys).unwrap();
+    let old_version = manager.documents[&keys[0]].version(&file).unwrap();
+    let renamed = file.with_file_name("renamed.ts");
+    std::fs::rename(&file, &renamed).unwrap();
+
+    manager.clear_diagnostics_for_file(&file);
+    for key in &keys {
+        assert!(!manager.documents[key].is_open(&file));
+        assert!(manager.documents[key].next_open_version() > old_version);
+        queue_scoped_publish(
+            &manager,
+            key,
+            &file,
+            Some(old_version),
+            new_closed_diagnostics(),
+        );
+    }
+    let mut closed = HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while closed.len() < keys.len() {
+        for event in manager.drain_events().events {
+            if let LspEvent::Notification {
+                server_kind,
+                method,
+                params,
+                ..
+            } = event
+            {
+                if method == "custom/documentClosed" {
+                    assert_eq!(
+                        params.unwrap()["uri"],
+                        uri_for_path(&file).unwrap().as_str()
+                    );
+                    closed.insert(server_kind);
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "servers that received didClose: {closed:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::copy(&renamed, &file).unwrap();
+    for key in &keys {
+        assert!(manager.report_content_hash(key, &file).is_none());
+    }
+}
+
+#[test]
 fn scoped_publish_teaches_close_reply_support_before_new_diagnostics() {
     let (_tmp, mut manager, key, file) = scoped_publish_fixture();
     let mut lease = manager.scoped_report_lease();
