@@ -262,3 +262,48 @@ async fn detached_terminal_whose_projection_fails_still_settles_its_row() {
         "a detached call's request was already answered"
     );
 }
+
+#[tokio::test]
+async fn detached_terminal_does_not_hold_other_routes_behind_a_running_read() {
+    let (dir, root) = test_support::test_root("detach-behind-read");
+    let ctx = ledger_ctx(&dir);
+    let executor = Arc::new(crate::context::Executor::new());
+    executor.register_actor(root.clone(), ctx.clone());
+    let key = fixture_key("held-shell");
+    admit_running(&ctx, &key);
+    let (release, read) = hold_lane(&executor, &root, Lane::PureRead).await;
+    let (edge, _) = LedgerEdge::new();
+    edge.calls
+        .lock()
+        .unwrap()
+        .insert((route_key(42, 3), 7), ledger_call(&root, &key, true, false));
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (actual, mut socket) = tokio::sync::mpsc::channel(8);
+    let (writer, proxy) = edge.proxy(actual, executor.clone(), metrics.clone());
+    let detached = build_error_frame(
+        PROTOCOL_VERSION,
+        42,
+        3,
+        7,
+        control_flags(),
+        "detached",
+        "request detached",
+    )
+    .unwrap();
+    send_reliable_writer_frame(&writer, &metrics, detached, "test").await.unwrap();
+    send_reliable_writer_frame(&writer, &metrics, response(50, 1, 9, json!({})), "test")
+        .await
+        .unwrap();
+    // The detach job waits for the root's read; another route's frame must not.
+    let first = next_frame(&mut socket).await;
+    assert_eq!((first.header.channel, first.header.corr), (50, 9));
+    release.send(()).unwrap();
+    read.await.unwrap();
+    let second = next_frame(&mut socket).await;
+    assert_eq!(
+        (second.header.channel, second.header.corr, second.header.ty),
+        (42, 7, FrameType::Error)
+    );
+    drop(writer);
+    proxy.await.unwrap();
+}

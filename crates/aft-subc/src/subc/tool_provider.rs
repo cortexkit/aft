@@ -4039,6 +4039,8 @@ impl LedgerEdge {
                 {
                     // ERROR detached ends the waiting request, not the running
                     // command. A terminal task write will record its real result.
+                    // The job is a writer, so it waits for the root's reads: it
+                    // runs off this loop, and the frame follows once it is done.
                     let rx = executor.submit_async(
                         call.root,
                         Lane::Mutating,
@@ -4048,10 +4050,11 @@ impl LedgerEdge {
                             Response::success("ledger-detach", json!({}))
                         }),
                     );
-                    let _ = await_executor_response(rx, "ledger-detach".into()).await;
-                    if actual.send(outgoing).await.is_err() {
-                        break;
-                    }
+                    let actual = actual.clone();
+                    tokio::spawn(async move {
+                        let _ = await_executor_response(rx, "ledger-detach".into()).await;
+                        let _ = actual.send(outgoing).await;
+                    });
                     continue;
                 }
                 let display_result =
