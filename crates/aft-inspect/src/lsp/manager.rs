@@ -577,7 +577,14 @@ pub fn pull_file_diagnostics_unlocked<G>(
 where
     G: std::ops::DerefMut<Target = LspManager>,
 {
-    pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, false)
+    pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, false, false)
+}
+
+/// File inspection recovers lost pushes without merging Cargo-check results.
+pub fn pull_file_diagnostics_recovering_unlocked<G>(lock: impl Fn() -> G, file_path: &Path, config: &Config, timeout: Option<Duration>) -> Result<Vec<PullFileResult>, LspError>
+where G: std::ops::DerefMut<Target = LspManager>,
+{
+    pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, false, true)
 }
 
 /// [`pull_file_diagnostics_unlocked`], storing each rust-analyzer report
@@ -596,7 +603,7 @@ pub fn pull_file_diagnostics_with_cargo_check_unlocked<G>(
 where
     G: std::ops::DerefMut<Target = LspManager>,
 {
-    pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, true)
+    pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, true, true)
 }
 
 fn pull_file_diagnostics_unlocked_inner<G>(
@@ -605,6 +612,7 @@ fn pull_file_diagnostics_unlocked_inner<G>(
     config: &Config,
     timeout: Option<Duration>,
     with_cargo_check: bool,
+    recover_dropped_pushes: bool,
 ) -> Result<Vec<PullFileResult>, LspError>
 where
     G: std::ops::DerefMut<Target = LspManager>,
@@ -633,10 +641,11 @@ where
         }
         // Standalone file diagnostics can resync dropped pushes. The post-edit
         // pull must not advance the versions its waiter was given.
-        if with_cargo_check {
-            manager.recover_dropped_push_diagnostics(file_path, &outcomes.successful)?;
-        }
-        pulls = Some(manager.begin_file_pulls(file_path, config, deadline)?);
+        pulls = Some(if recover_dropped_pushes {
+            manager.begin_recovering_file_pulls(file_path, &outcomes.successful, deadline)?
+        } else {
+            manager.begin_file_pulls(file_path, config, deadline)?
+        });
         break;
     }
     let pulls = pulls.ok_or_else(|| LspError::ServerNotReady(START_IN_PROGRESS_REASON.into()))?;

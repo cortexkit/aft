@@ -60,7 +60,7 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut pull_results = Vec::new();
     if !outcomes.successful.is_empty() {
         pull_results = {
-            match crate::lsp::manager::pull_file_diagnostics_unlocked(
+            match crate::lsp::manager::pull_file_diagnostics_recovering_unlocked(
                 || ctx.lsp(),
                 &canonical,
                 &config,

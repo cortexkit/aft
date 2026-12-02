@@ -20,22 +20,6 @@ pub(super) fn reused_content_matches(
 }
 
 impl LspManager {
-    pub(super) fn recover_dropped_push_diagnostics(
-        &mut self,
-        file: &Path,
-        keys: &[ServerKey],
-    ) -> Result<(), LspError> {
-        self.apply_ingress_overflows();
-        if keys.iter().any(|key| {
-            self.documents
-                .get(key)
-                .is_some_and(|store| store.needs_analysis_resync(file))
-        }) {
-            self.resync_drifted_document(file, keys)?;
-        }
-        Ok(())
-    }
-
     /// Like `notify_file_changed`, but returns the target document version
     /// per server so the post-edit waiter can match `publishDiagnostics`
     /// against the exact version that this notification carried.

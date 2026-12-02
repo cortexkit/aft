@@ -301,15 +301,18 @@ pub(crate) fn sweep_scoped_files(
         // the current text first, so the decisions below are about the
         // file as it is. If that fails the server analyzes old text, so the
         // file is reported unknown rather than certified from it.
-        if lsp.resync_drifted_document(file, keys).is_err() {
-            for key in keys {
+        let keys = keys.iter().filter(|key| {
+            if lsp.resync_drifted_document(file, std::slice::from_ref(*key)).is_ok() {
+                true
+            } else {
                 sweep.unanswered.insert(
                     file.clone(),
-                    (key.clone(), DRIFT_RESYNC_FAILED_REASON.to_string()),
+                    ((*key).clone(), DRIFT_RESYNC_FAILED_REASON.to_string()),
                 );
+                sweep.requested_reports.insert((file.clone(), (*key).clone()), Err(DRIFT_RESYNC_FAILED_REASON.into()));
+                false
             }
-            continue;
-        }
+        }).cloned().collect::<Vec<_>>();
         let before = keys
             .iter()
             .map(|key| {
@@ -320,7 +323,7 @@ pub(crate) fn sweep_scoped_files(
                 )
             })
             .collect::<Vec<_>>();
-        let opened = match lsp.open_document_for_servers(file, keys) {
+        let opened = match lsp.open_document_for_servers(file, &keys) {
             Ok(opened) => opened,
             Err(err) => {
                 for key in keys {

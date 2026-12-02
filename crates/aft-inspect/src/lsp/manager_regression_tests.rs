@@ -2355,7 +2355,7 @@ fn per_file_pulls_close_temporary_documents_at_each_open_version() {
         let file = root.join("src").join(name);
         std::fs::write(&file, "pub fn f() {}\n").unwrap();
         let results =
-            pull_file_diagnostics_unlocked_inner(|| manager.lock(), &file, &config, None, false)
+            pull_file_diagnostics_unlocked_inner(|| manager.lock(), &file, &config, None, false, false)
                 .unwrap();
         let mut manager = manager.lock();
         assert_eq!(results.len(), 1);

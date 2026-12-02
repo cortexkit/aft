@@ -416,6 +416,7 @@ mod tests {
                 &config,
                 None,
                 false,
+                false,
             )
             .unwrap();
             assert!(matches!(
