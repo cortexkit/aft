@@ -48,6 +48,7 @@ const REPO = "cortexkit/aft";
 const DOWNLOAD_TIMEOUT_MS = 300_000;
 const LATEST_TAG_TIMEOUT_MS = 30_000;
 const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES = 64 * 1024;
 const DOWNLOAD_LOCK_STALE_MS = 10 * 60_000;
 // A waiter must remain active past the stale threshold so a lock held by a
 // crashed or unreachable writer can be reclaimed without a second launch.
@@ -274,7 +275,7 @@ export async function downloadBinary(version?: string): Promise<string | null> {
       return null;
     }
 
-    const checksumText = await checksumResponse.text();
+    const checksumText = await readChecksumManifest(checksumResponse);
     clearTimeout(checksumTimeout);
     checksumTimeout = null;
     const expectedHash = parseChecksumForAsset(checksumText, assetName);
@@ -355,6 +356,37 @@ export async function downloadBinary(version?: string): Promise<string | null> {
       clearTimeout(checksumTimeout);
     }
     releaseLock?.();
+  }
+}
+
+/** Limit decoded body bytes, even if a compressed or chunked response has a smaller header. */
+async function readChecksumManifest(response: Response): Promise<string> {
+  const advertised = Number.parseInt(response.headers.get("content-length") ?? "", 10);
+  if (advertised > MAX_CHECKSUM_BYTES) {
+    void response.body?.cancel().catch(() => undefined);
+    throw new Error(`Content-Length ${advertised} exceeds max ${MAX_CHECKSUM_BYTES}`);
+  }
+  if (!response.body) return "";
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > MAX_CHECKSUM_BYTES) {
+        void reader.cancel().catch(() => undefined);
+        throw new Error(
+          `download exceeded ${MAX_CHECKSUM_BYTES} bytes after streaming (server lied about size or sent unbounded body)`,
+        );
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
   }
 }
 

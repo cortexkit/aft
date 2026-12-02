@@ -272,6 +272,46 @@ describe("downloadBinary hardened transport", () => {
     });
   }
 
+  for (const header of ["oversized", "omitted", "underreported"] as const) {
+    test(`checksum manifest is bounded when Content-Length is ${header}`, async () => {
+      const { downloadBinary } = await import("../downloader.js");
+      const body = "verified fixture binary";
+      const sha256 = createHash("sha256").update(body).digest("hex");
+      const chunks = [
+        new Uint8Array(64 * 1024).fill(10),
+        new TextEncoder().encode(`${sha256}  ${currentAssetName()}\n`),
+      ];
+      let reads = 0;
+      let cancelled = false;
+      const manifest = new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              const chunk = chunks[reads++];
+              if (chunk) controller.enqueue(chunk);
+              else controller.close();
+            },
+            cancel() {
+              cancelled = true;
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        {
+          headers:
+            header === "omitted"
+              ? {}
+              : { "content-length": header === "oversized" ? "65537" : "42" },
+        },
+      );
+      globalThis.fetch = (async (url: string | URL | Request) =>
+        String(url).endsWith("checksums.sha256") ? manifest : new Response(body)) as typeof fetch;
+      await expect(downloadBinary("1.3.0")).resolves.toBeNull();
+      expect(reads).toBe(header === "oversized" ? 0 : 2);
+      expect(cancelled).toBe(true);
+    });
+  }
+
   test("sweeps stale partial download artifacts after acquiring the lock", async () => {
     const { downloadBinary, getBinaryName } = await import(
       `../downloader.js?stale-temp-sweep-${Date.now()}`
