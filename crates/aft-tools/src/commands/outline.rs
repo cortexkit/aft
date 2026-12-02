@@ -4684,6 +4684,69 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
     use crate::symbols::SymbolKind;
 
     #[test]
+    fn reply_quality_swift_outline_lists_declarations_not_local_bindings() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("Counter.swift");
+        std::fs::write(
+            &path,
+            "@MainActor\nclass Counter {\n    var count: Int\n    init(count: Int) { self.count = count }\n    deinit {}\n    subscript(index: Int) -> Int { count + index }\n    @discardableResult\n    func bump() -> Int {\n        let localOnly = 1\n        var temporary = count\n        temporary += localOnly\n        return temporary\n    }\n}\n",
+        )
+        .unwrap();
+        let ctx = crate::test_context(
+            Box::new(TreeSitterProvider::new()),
+            crate::config::Config::default(),
+        );
+        for (single_file, params) in [
+            (true, serde_json::json!({"file": &path})),
+            (false, serde_json::json!({"files": [&path]})),
+        ] {
+            let request = RawRequest {
+                id: "swift-outline".into(),
+                command: "outline".into(),
+                params,
+                lsp_hints: None,
+                session_id: None,
+            };
+            let outline = handle_outline(&request, &ctx);
+            assert!(outline.success, "{outline:?}");
+            let text = outline.data["text"].as_str().expect("outline text");
+            assert!(
+                !text.contains("localOnly") && !text.contains("temporary"),
+                "{text}"
+            );
+            for name in ["Counter", "init", "deinit", "subscript"] {
+                assert!(text.contains(name), "missing {name}: {text}");
+            }
+            if single_file {
+                assert!(text.contains("class Counter 1:14"), "{text}");
+                assert!(text.contains("var count: Int 3:3"), "{text}");
+                assert!(text.contains("func bump() -> Int 7:13"), "{text}");
+                assert!(!text.contains('@'), "{text}");
+            }
+        }
+
+        for (symbol, content) in [
+            ("Counter.init", "init(count: Int)"),
+            ("Counter.deinit", "deinit {}"),
+            ("Counter.subscript", "subscript(index: Int)"),
+            ("Counter.bump", "@discardableResult"),
+            ("localOnly", "let localOnly = 1"),
+        ] {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "swift-zoom", "command": "zoom", "file": path, "symbol": symbol,
+            }))
+            .unwrap();
+            let zoom = crate::commands::zoom::handle_zoom(&request, &ctx);
+            assert!(
+                zoom.data["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(content)),
+                "{symbol}: {zoom:?}"
+            );
+        }
+    }
+
+    #[test]
     fn outline_files_mode_refuses_raw_url_array_targets() {
         let ctx = crate::test_context(
             Box::new(TreeSitterProvider::new()),

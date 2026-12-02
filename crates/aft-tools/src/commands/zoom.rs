@@ -3194,6 +3194,108 @@ mod tests {
     }
 
     #[test]
+    fn reply_quality_zoom_counts_ambiguity_without_numbering_the_menu() {
+        let ctx = make_ctx();
+        let file = fixture_path("zoom_ambiguous_publish.ts");
+        for request in [
+            serde_json::json!({
+                "id": "same-file", "command": "zoom", "file": &file,
+                "symbols": ["publish", "Runtime.publish"],
+            }),
+            serde_json::json!({
+                "id": "multi-target", "command": "zoom", "targets": [
+                    {"file": &file, "symbols": "publish"},
+                    {"file": &file, "symbols": "Runtime.publish"},
+                ],
+            }),
+        ] {
+            let response = handle_zoom(&serde_json::from_value(request).unwrap(), &ctx);
+            let text = crate::subc_format::format_response("zoom", &response, false);
+            assert!(
+                text.starts_with("Incomplete zoom results: 1 of 2 symbols unresolved."),
+                "{text}"
+            );
+            assert!(text.contains("- `Runtime.publish` — publish(receipt: string, rawPatch: string): string (lines 2-4)"), "{text}");
+            assert!(text.contains("- `SnapshotStore.publish` — publish(receipt: string, rawPatch: string): string (lines 8-10)"), "{text}");
+            assert!(
+                !text.contains(":1-1 [ambiguous_symbol") && !text.contains("1: symbol"),
+                "{text}"
+            );
+            assert!(text.contains("3:     return `runtime:"), "{text}");
+            assert_eq!(response.data["complete"], false);
+            let entries = response.data["symbols"]
+                .as_array()
+                .or_else(|| response.data["targets"].as_array())
+                .unwrap();
+            assert_eq!(entries[0]["response"]["success"], true);
+            assert_eq!(
+                entries[0]["response"]["candidates"][0]["qualified_name"],
+                "Runtime.publish"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_quality_url_zoom_heading_miss_offers_a_working_heading() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("converted.md");
+        let url = "https://example.com/src/source.rs.html";
+        let source = "# crate\\_name/\n\nsource.rs\n\n# crate\\_name/\n\nsecond section\n";
+        let lines = source.lines().collect::<Vec<_>>();
+        std::fs::write(&path, source).unwrap();
+        let req = make_zoom_request("heading-miss", url, "source.rs", None);
+        let ask = |name: &str| {
+            zoom_one_symbol(
+                &req,
+                &ctx,
+                &path,
+                url,
+                source,
+                &lines,
+                name,
+                0,
+                false,
+                &mut ZoomAnalysisMemo::default(),
+            )
+        };
+
+        for truncated in [false, true] {
+            std::fs::write(
+                path.with_extension("meta.json"),
+                serde_json::json!({
+                    "url": url, "contentType": "text/markdown", "extension": ".md", "fetchedAt": 0,
+                    "download_truncated": truncated, "downloaded_bytes": 64, "total_bytes": 128,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let miss = ask("source.rs");
+            assert!(!miss.success);
+            let text = miss.data["message"].as_str().unwrap();
+            assert!(
+                text.contains("URL zoom looks up HTML/Markdown headings."),
+                "{text}"
+            );
+            assert_eq!(text.contains("downloaded prefix"), truncated, "{text}");
+            let selector = text
+                .lines()
+                .find_map(|line| line.strip_prefix("- `")?.split('`').next())
+                .unwrap();
+            assert_eq!(selector, "crate\\_name/#L1");
+            let found = ask(selector);
+            assert!(
+                found.success && found.data["kind"] == "heading",
+                "{found:?}"
+            );
+            assert!(found.data["content"]
+                .as_str()
+                .unwrap()
+                .contains("source.rs"));
+        }
+    }
+
+    #[test]
     fn zoom_read_manifest_tracks_reexports_and_masks_only_affected_results() {
         let root = tempfile::tempdir().unwrap();
         // Without a project root, a manifest names each file at its canonical
