@@ -28,6 +28,89 @@ pub(super) fn configure_background_scope(registry: &BgTaskRegistry, app: &App, c
 }
 
 impl AppContext {
+    pub(super) fn try_evict_idle_artifacts_for_root(
+        &self,
+        deleted_root: Option<&crate::path_identity::ProjectRootId>,
+        allow_standing: bool,
+    ) -> bool {
+        if self
+            .try_artifact_eviction_blocker_for_root(true, deleted_root, allow_standing)
+            .is_some()
+        {
+            return false;
+        }
+        let Some(mut semantic_index) = try_write_unpoisoned(&self.semantic_index) else {
+            return false;
+        };
+        let Some(mut backup) = self.backup.try_lock() else {
+            return false;
+        };
+        let Some(mut embedding_model) = self.semantic_embedding_model.try_lock() else {
+            return false;
+        };
+        let Some(mut refresh_events) = self.semantic_refresh_event_rx.try_lock() else {
+            return false;
+        };
+        let Some(mut refresh_requests) = self.semantic_refresh_tx.try_lock() else {
+            return false;
+        };
+        let Some(mut refresh_worker) = self.semantic_refresh_worker.try_lock() else {
+            return false;
+        };
+        // The checkouts rebuild their in-memory state from disk on the next use.
+        let Some(mut data_checkout) = self.data_checkout.try_lock() else {
+            return false;
+        };
+        let Some(mut data_external) = self.data_external.try_lock() else {
+            return false;
+        };
+        let Some(data_children) = self.data_children.try_lock_for_idle_release() else {
+            return false;
+        };
+        if !self.search_exact_memo.try_clear_idle() {
+            return false;
+        }
+        if !allow_standing
+            && !self.canonical_cache_root.try_lock().is_some_and(|root| {
+                root.as_deref()
+                    .is_none_or(crate::semantic_index::try_retire_root_embedding_state)
+            })
+        {
+            return false;
+        }
+        semantic_index.take();
+        backup.release_memory();
+        let released = (
+            embedding_model.take(),
+            refresh_events.take(),
+            refresh_requests.take(),
+            refresh_worker.take(),
+            data_checkout.take(),
+            std::mem::take(&mut *data_external),
+            data_children.take(),
+        );
+        self.semantic_refresh_epoch.fetch_add(1, Ordering::SeqCst);
+        self.semantic_refresh_build_epoch.store(0, Ordering::SeqCst);
+        self.invalidate_semantic_refresh_probe();
+        drop((
+            embedding_model,
+            refresh_events,
+            refresh_requests,
+            refresh_worker,
+            data_checkout,
+            data_external,
+        ));
+        // Checkout, native session and worker teardown may block the frame loop.
+        let _ = std::thread::Builder::new()
+            .name("aft-embedding-release".into())
+            .spawn(move || drop(released));
+        drop((semantic_index, backup));
+        self.inspect_manager.evict_idle_caches();
+        self.reset_symbol_cache();
+        self.clear_tsconfig_membership_cache();
+        true
+    }
+
     #[doc(hidden)]
     pub fn watcher_gap_pending(&self) -> bool {
         self.watcher_gap_epoch() & 1 != 0

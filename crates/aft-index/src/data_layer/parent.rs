@@ -52,7 +52,24 @@ struct Children {
     slots: HashMap<PathBuf, Slot>,
 }
 
+/// Held while committing idle artifact release. Only the slot map moves out;
+/// rebinds still know which parent folder this context represents.
+#[doc(hidden)]
+pub struct ChildCheckoutRelease<'a>(parking_lot::MutexGuard<'a, Children>);
+
+impl ChildCheckoutRelease<'_> {
+    #[doc(hidden)]
+    pub fn take(mut self) -> impl Send + 'static + use<> {
+        std::mem::take(&mut self.0.slots)
+    }
+}
+
 impl ChildCheckouts {
+    #[doc(hidden)]
+    pub fn try_lock_for_idle_release(&self) -> Option<ChildCheckoutRelease<'_>> {
+        self.inner.try_lock().map(ChildCheckoutRelease)
+    }
+
     /// Drops every child checkout unless they belong to `parent`: the
     /// parent folder the context is bound to now, or `None` when it is
     /// bound to anything else.
