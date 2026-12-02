@@ -319,6 +319,17 @@ where
     }
     let worker = tokio::spawn(async move {
         let (coverage, covered) = tokio::sync::watch::channel(scope_watch::Coverage::default());
+        let census: Arc<StdMutex<Option<Arc<HashSet<scope_watch::Key>>>>> = Arc::default();
+        let protected = access_grants::sweep::Protected::new(census.clone(), {
+            let routed = routed.clone();
+            Arc::new(move || {
+                routed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .keys
+                    .clone()
+            })
+        });
         let sweep_control = control.clone();
         let sweep_executor = executor.clone();
         let mut grant_sweep = Box::pin(async move {
@@ -329,7 +340,7 @@ where
             } else {
                 sweep_control
             };
-            access_grants::sweep::run(sweep_control, sweep_executor, covered).await
+            access_grants::sweep::run(sweep_control, sweep_executor, covered, protected).await
         });
         if !control.advertises(subc_protocol::scope::SCOPE_DESCRIBE_OP) {
             grant_sweep.await;
@@ -391,6 +402,11 @@ where
                 refreshed.retain_unread(&inventory);
                 indexed.refresh(&inventory, &refreshed);
                 inventory = refreshed;
+                // The saved-grant sweep's never-ended paging skips these.
+                *census
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(Arc::new(indexed.all().keys().cloned().collect()));
                 refresh.at = None;
             }
             let all_scopes = indexed.all();

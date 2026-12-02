@@ -32,18 +32,34 @@ const LEGACY_PARENT_PENDING: &str = concat!(
     "' AND NOT (owner=?1 AND ended!=0)"
 );
 
+pub(in crate::db) fn prefrontal_owner_keys() -> (&'static str, String) {
+    let current = super::owner_key(&subc_protocol::Principal::Reserved {
+        module_id: MODULE_ID.into(),
+    });
+    (OLD_OWNER, current)
+}
+
+/// A retired-owner row at or below the current owner's pruning mark must
+/// not be moved, even if a rolled-back build wrote it back after pruning.
+fn covered_by_prune_mark(row: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM access_scope_pruned_through AS p
+         WHERE p.owner=?2 AND p.scope_ref={row}.scope_ref
+         AND (length({row}.epoch),{row}.epoch) <= (length(p.epoch),p.epoch))"
+    )
+}
+
 /// Move saved grants, their scope registrations, and saved catalog launch
 /// parameters, remote-exec policies and edit modes on the owning connection.
 /// Roll back by restoring the previous AFT release; no database changes are
 /// needed. The previous AFT looks up the old key, so it won't find the
 /// moved grants and affected agents get one approval card per folder again;
 /// it also finds no saved catalog parameters and fetches them again.
-/// Keep tombstones under both keys so neither version can revive an ended scope.
+/// Keep unpruned tombstones under both keys so neither version can revive them.
 pub(crate) fn migrate_prefrontal_owner(conn: &mut Connection) -> rusqlite::Result<()> {
-    let new_owner = super::owner_key(&subc_protocol::Principal::Reserved {
-        module_id: MODULE_ID.into(),
-    });
-    let owners = params![OLD_OWNER, new_owner];
+    let (old_owner, new_owner) = prefrontal_owner_keys();
+    let owners = params![old_owner, new_owner];
+    let old_scope_pruned = covered_by_prune_mark("old");
 
     // After the first successful open, the legacy key is only in already
     // copied tombstones. Don't take the write lock on routine opens.
@@ -51,10 +67,10 @@ pub(crate) fn migrate_prefrontal_owner(conn: &mut Connection) -> rusqlite::Resul
         &format!(
             "SELECT EXISTS (
             SELECT 1 FROM access_scopes AS old WHERE old.owner=?1 AND (
-                old.ended=0 OR NOT EXISTS (
+                old.ended=0 OR (NOT EXISTS (
                     SELECT 1 FROM access_scopes AS new WHERE new.owner=?2
                     AND new.scope_ref=old.scope_ref AND new.epoch=old.epoch AND new.ended!=0
-                )
+                ) AND NOT {old_scope_pruned})
             )
             UNION ALL SELECT 1 FROM access_scopes WHERE {LEGACY_PARENT_PENDING}
             UNION ALL SELECT 1 FROM access_grants WHERE owner=?1
@@ -82,11 +98,13 @@ pub(crate) fn migrate_prefrontal_owner(conn: &mut Connection) -> rusqlite::Resul
         owners,
     )?;
     tx.execute(
-        "INSERT INTO access_scopes(owner,scope_ref,epoch,parent_owner,parent,parent_epoch,config,ended)
-         SELECT ?2,scope_ref,epoch,parent_owner,parent,parent_epoch,config,ended
-         FROM access_scopes WHERE owner=?1
-         ON CONFLICT(owner,scope_ref,epoch) DO UPDATE SET ended=1
-         WHERE excluded.ended!=0 AND access_scopes.ended=0",
+        &format!(
+            "INSERT INTO access_scopes(owner,scope_ref,epoch,parent_owner,parent,parent_epoch,config,ended)
+             SELECT ?2,scope_ref,epoch,parent_owner,parent,parent_epoch,config,ended
+             FROM access_scopes AS old WHERE old.owner=?1 AND NOT {old_scope_pruned}
+             ON CONFLICT(owner,scope_ref,epoch) DO UPDATE SET ended=1
+             WHERE excluded.ended!=0 AND access_scopes.ended=0"
+        ),
         owners,
     )?;
     tx.execute(
@@ -100,13 +118,15 @@ pub(crate) fn migrate_prefrontal_owner(conn: &mut Connection) -> rusqlite::Resul
         "access_scope_agents",
         "access_materialized",
     ] {
-        // Don't retain authority from a live row that lost to a tombstone.
+        // Don't retain authority from an ended or pruned scope.
+        let pruned = covered_by_prune_mark(table);
         tx.execute(
             &format!(
-                "DELETE FROM {table} WHERE owner IN (?1,?2) AND EXISTS (
-                SELECT 1 FROM access_scopes AS old WHERE old.owner=?1 AND old.ended!=0
-                AND old.scope_ref={table}.scope_ref AND old.epoch={table}.epoch
-            )"
+                "DELETE FROM {table} WHERE owner IN (?1,?2) AND (
+                    EXISTS (SELECT 1 FROM access_scopes AS old WHERE old.owner=?1 AND old.ended!=0
+                        AND old.scope_ref={table}.scope_ref AND old.epoch={table}.epoch)
+                    OR (owner=?1 AND {pruned})
+                )"
             ),
             owners,
         )?;
@@ -121,15 +141,17 @@ pub(crate) fn migrate_prefrontal_owner(conn: &mut Connection) -> rusqlite::Resul
     // Saved catalog parameters and edit modes are keyed by bind identity as
     // well as scope. Scope end deletes them by the scope's current owner key,
     // so rows left under the old key would never be deleted. Rows under an
-    // ended scope of either key are dropped instead of moved: their scope end
+    // ended or pruned scope are dropped instead of moved: their scope end
     // already ran and will not run again.
     for table in CATALOG_TABLES {
+        let pruned = covered_by_prune_mark(table);
         tx.execute(
             &format!(
-                "DELETE FROM {table} WHERE owner IN (?1,?2) AND EXISTS (
-                SELECT 1 FROM access_scopes AS s WHERE s.owner IN (?1,?2) AND s.ended!=0
-                AND s.scope_ref={table}.scope_ref AND s.epoch={table}.epoch
-            )"
+                "DELETE FROM {table} WHERE owner IN (?1,?2) AND (
+                    EXISTS (SELECT 1 FROM access_scopes AS s WHERE s.owner IN (?1,?2) AND s.ended!=0
+                        AND s.scope_ref={table}.scope_ref AND s.epoch={table}.epoch)
+                    OR (owner=?1 AND {pruned})
+                )"
             ),
             owners,
         )?;
@@ -221,6 +243,83 @@ mod tests {
             params![owner, scope_ref, epoch, ended],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn owner_move_does_not_restore_pruned_scope_epochs() {
+        use crate::db::access_scope_ends::{sweep, RETENTION_MS};
+
+        let new = new_owner();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let has_scope = |conn: &Connection, owner: &str, epoch: &str| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM access_scopes
+                 WHERE owner=?1 AND scope_ref='w' AND epoch=?2)",
+                params![owner, epoch],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+
+        let conn = crate::db::open(&path).unwrap();
+        scope(&conn, OLD_OWNER, "w", "10", true);
+        scope(&conn, &new, "w", "10", true);
+        scope(&conn, &new, "w", "11", false);
+        conn.execute(
+            "INSERT INTO access_scope_ends(owner,scope_ref,epoch,ended_at_ms)
+             VALUES (?1,'w','10',0)",
+            [&new],
+        )
+        .unwrap();
+        sweep(&conn, RETENTION_MS + 1).unwrap();
+        assert!(
+            !has_scope(&conn, &new, "10"),
+            "the current tombstone was pruned"
+        );
+        drop(conn);
+
+        let conn = crate::db::open(&path).unwrap();
+        assert!(
+            !has_scope(&conn, &new, "10"),
+            "open restored the pruned tombstone"
+        );
+        assert!(!has_scope(&conn, OLD_OWNER, "10"));
+        let ends: i64 = conn
+            .query_row("SELECT count(*) FROM access_scope_ends", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            ends, 0,
+            "both copies lost their end time with their tombstone"
+        );
+
+        // A rolled-back build can still write under the retired owner. A
+        // newer scope makes the move run again, without reviving older rows.
+        scope(&conn, OLD_OWNER, "w", "9", false);
+        scope(&conn, OLD_OWNER, "w", "10", true);
+        scope(&conn, OLD_OWNER, "w", "12", false);
+        for table in CATALOG_TABLES {
+            insert(&conn, table, (OLD_OWNER, "w", "9", "stale", 1));
+        }
+        conn.execute(
+            "INSERT INTO access_materialized(owner,scope_ref,epoch) VALUES (?1,'w','9')",
+            [OLD_OWNER],
+        )
+        .unwrap();
+        drop(conn);
+
+        let conn = crate::db::open(&path).unwrap();
+        assert!(!has_scope(&conn, &new, "9"));
+        assert!(!has_scope(&conn, &new, "10"));
+        assert!(has_scope(&conn, &new, "11"));
+        assert!(has_scope(&conn, &new, "12"));
+        for table in CATALOG_TABLES {
+            assert!(rows(&conn, table).is_empty(), "{table}");
+        }
+        let materialized: i64 = conn
+            .query_row("SELECT count(*) FROM access_materialized", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(materialized, 0);
     }
 
     #[test]

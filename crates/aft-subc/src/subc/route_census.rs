@@ -78,6 +78,7 @@ impl ScopeDescriptions {
         let sweep = &self.saved_grant_sweep;
         json!({"scopes_checked": sweep.described, "grants_deleted": sweep.deleted_grants,
             "cant_tell": sweep.indeterminate, "errors": sweep.errors + sweep.timeouts + sweep.database_errors,
+            "ended": sweep.ended, "deferred": sweep.deferred, "live": sweep.live,
             "last_pass_at_ms": sweep.last_pass_at_ms})
     }
 

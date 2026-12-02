@@ -271,6 +271,53 @@ mod tests {
     }
 
     #[test]
+    fn scope_end_times_table_is_ignored_by_a_rollback_open() {
+        use crate::db::access_grants::{end_scope_grants, register_scope, scope_ended, ScopeKey};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let fresh = open(&path).unwrap();
+        // Model a file the build without the optional end-time table wrote.
+        fresh
+            .execute_batch(
+                "DROP TABLE access_scope_ends;
+                 DROP INDEX idx_access_scopes_tombstones;",
+            )
+            .unwrap();
+        drop(fresh);
+        assert!(crate::reader_floor::prepare(dir.path()).is_empty());
+        let floor_path = crate::reader_floor::floor_path(dir.path());
+        let floor_before = std::fs::read(&floor_path).unwrap();
+
+        let upgraded = open(&path).unwrap();
+        assert_eq!(schema_version(&upgraded), CURRENT_SCHEMA_VERSION);
+        let key = ScopeKey {
+            owner: "owner".into(),
+            scope_ref: "worker".into(),
+            epoch: 1,
+        };
+        register_scope(&upgraded, &key, None, &crate::config::Config::default()).unwrap();
+        end_scope_grants(&upgraded, &key).unwrap();
+        let recorded: i64 = upgraded
+            .query_row("SELECT COUNT(*) FROM access_scope_ends", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(recorded, 1);
+        drop(upgraded);
+
+        // The previous build uses the same version check, knows nothing of
+        // the side table, and still sees the tombstone.
+        assert_eq!(peek_schema_version(&path), Some(CURRENT_SCHEMA_VERSION));
+        let mut rollback = Connection::open(&path).unwrap();
+        assert_eq!(
+            run_migrations_supported(&mut rollback, CURRENT_SCHEMA_VERSION).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        assert!(scope_ended(&rollback, &key).unwrap());
+        assert_eq!(std::fs::read(&floor_path).unwrap(), floor_before);
+    }
+
+    #[test]
     fn result_source_migration_preserves_legacy_frames_and_sets_reader_floor() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("aft.db");
