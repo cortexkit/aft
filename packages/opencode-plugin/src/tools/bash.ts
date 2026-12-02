@@ -25,6 +25,7 @@ import {
   runBashHostFallback,
   runningTaskStatusHint,
   sleep,
+  type WatchCallerRole,
   withBashPermissionLoop,
   workerBackgroundTaskNote,
 } from "@cortexkit/aft-bridge";
