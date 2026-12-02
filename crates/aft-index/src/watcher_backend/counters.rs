@@ -167,6 +167,10 @@ pub struct WatcherCounters {
     /// Legacy rescan work coalesces repeated drops, but a newly installed views
     /// snapshot must still learn that delivery was lost during that work.
     pub(crate) checkout_watcher_gap_pending: AtomicBool,
+    #[cfg(target_os = "linux")]
+    native_watch_loss: AtomicU64,
+    #[cfg(target_os = "linux")]
+    native_watch_repaired: AtomicU64,
     fsevents_stream_creations_total: AtomicU64,
     raw_events_total: AtomicU64,
     raw_events_since_last_rescan: AtomicU64,
@@ -509,6 +513,34 @@ impl WatcherCounters {
     #[cfg(target_os = "linux")]
     pub(crate) fn note_watch_lost_race(&self) {
         self.watch_lost_races_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub fn note_native_watch_loss(&self) {
+        // The raw inbox can itself be full. Preserve the need for watch
+        // repair independently of the notification it forwards to the drain.
+        self.native_watch_loss.fetch_add(1, Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    pub fn pending_native_watch_loss(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let loss = self.native_watch_loss.load(Ordering::Acquire);
+            return (loss > self.native_watch_repaired.load(Ordering::Acquire)).then_some(loss);
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    #[doc(hidden)]
+    pub fn finish_native_watch_repair(&self, sequence: u64) {
+        #[cfg(target_os = "linux")]
+        self.native_watch_repaired
+            .fetch_max(sequence, Ordering::AcqRel);
+        #[cfg(not(target_os = "linux"))]
+        let _ = sequence;
     }
 
     #[doc(hidden)]

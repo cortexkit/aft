@@ -1719,9 +1719,6 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     }
                 }
                 Ok(WatcherDispatchEvent::RescanRequired(reason)) => {
-                    // Bound checkout views are not current until a disk scan
-                    // covers the edits lost by the watcher.
-                    ctx.mark_watcher_gap_pending();
                     dispatch_events_received += 1;
                     // A rescan means the watcher dropped the individual
                     // changed paths, so any of them may have changed the
@@ -1733,7 +1730,6 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     state.rescan_required = true;
                     ctx.watcher_counters().start_rescan();
                     state.rescan_ignore_checked = false;
-                    state.watch_repair = None;
                     state.rescan_reason = reason;
                     state.pending_paths.clear();
                     state.phase = WatcherDrainPhase::Collect;
@@ -1752,7 +1748,6 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     ctx.lsp_note_watcher_ignore_change(&paths);
                     if state.rescan_required {
                         state.rescan_ignore_checked = false;
-                        state.watch_repair = None;
                     }
                     if !state.rescan_required {
                         let heavy_root_work_allowed = ctx.heavy_root_work_allowed();
@@ -1848,6 +1843,19 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
     }
 
     if state.rescan_required {
+        if let Some(sequence) = ctx.watcher_counters().pending_native_watch_loss() {
+            if state
+                .native_watch_loss
+                .is_none_or(|(tracked, _)| tracked != sequence)
+            {
+                // A native Linux drop can lose the creation of a directory
+                // the backend has not armed yet.
+                ctx.mark_watcher_gap_pending();
+                state.native_watch_loss = Some((sequence, ctx.watcher_gap_epoch()));
+                state.watch_repair = None;
+                state.rescan_ignore_checked = false;
+            }
+        }
         let _ = ctx.run_if_subc_bound_generation(configure_generation, || {
             // Exact candidate sets were proven against files whose changes
             // were lost; none of them may be reused.
@@ -1919,19 +1927,25 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         // Even when ignore rules are unchanged, Linux may have missed a
         // directory's creation. Compare file contents only after the backend
         // has reconciled its watches against the published matcher.
-        if !state
-            .watch_repair
-            .get_or_insert_with(|| {
-                ctx.watcher_counters()
-                    .request_watch_repair(&ctx.gitignore_generation())
-            })
-            .is_complete()
-        {
-            outcome.has_more = true;
-            *ctx.watcher_drain_slice().lock() = Some(state);
-            return outcome;
+        if state.native_watch_loss.is_some() {
+            let matcher = ctx.gitignore_generation();
+            let generation = matcher.load(std::sync::atomic::Ordering::Acquire);
+            if state
+                .watch_repair
+                .as_ref()
+                .is_none_or(|(prepared, _)| *prepared != generation)
+            {
+                state.watch_repair = Some((
+                    generation,
+                    ctx.watcher_counters().request_watch_repair(&matcher),
+                ));
+            }
+            if !state.watch_repair.as_ref().unwrap().1.is_complete() {
+                outcome.has_more = true;
+                *ctx.watcher_drain_slice().lock() = Some(state);
+                return outcome;
+            }
         }
-        let checkout_gap = ctx.watcher_gap_epoch();
         crate::logging::note_watcher_overflow();
         let root = ctx
             .canonical_cache_root_opt()
@@ -1978,12 +1992,19 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         // The refresh boolean reports status changes, not completion: a root
         // with no cache-backed work also returns false and must be acknowledged.
         let _ = ctx.run_if_subc_bound_generation(configure_generation, || {
+            let native_loss = watcher_counters.pending_native_watch_loss();
+            if native_loss.is_some()
+                && native_loss != state.native_watch_loss.map(|(sequence, _)| sequence)
+            {
+                // The backend saw another native drop while the scan ran.
+                // The filter might not have forwarded that notice yet.
+                return;
+            }
             // At most one pass per dispatch slice. Event loss during this
             // pass leaves rescan_required set for the next slice.
             let deferred_rescan = watcher_counters.finish_rescan_walk();
             state.rescan_required = deferred_rescan.is_some();
             state.rescan_ignore_checked = false;
-            state.watch_repair = None;
             if let Some(reason) = deferred_rescan {
                 state.rescan_reason = reason;
             }
@@ -1996,7 +2017,13 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
             // Schedule the bound checkout scan only once the final legacy
             // walk confirms no loss was deferred. Its own gap epoch stays
             // open until every bound checkout has finished comparing disk.
-            ctx.rescan_after_watcher_gap(configure_generation, checkout_gap);
+            if let Some((sequence, checkout_gap)) = state.native_watch_loss.take() {
+                watcher_counters.finish_native_watch_repair(sequence);
+                state.watch_repair = None;
+                ctx.rescan_after_watcher_gap(configure_generation, checkout_gap);
+            } else {
+                ctx.data_rescan();
+            }
         }
         state.status_changed = false;
         state.scheduler_changed_path_count = 0;
@@ -3370,6 +3397,50 @@ pub(crate) mod tests {
                 .is_some_and(|state| state.rescan_required),
             "a fully-bound rescan must be acknowledged"
         );
+    }
+
+    #[test]
+    fn watcher_review_non_native_rescan_keeps_checkout_views_eligible() {
+        assert!(!watcher_gap_during_rescan(false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watcher_review_native_rescan_holds_checkout_views_until_covered() {
+        assert!(watcher_gap_during_rescan(true));
+    }
+
+    fn watcher_gap_during_rescan(native: bool) -> bool {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (ctx, watcher_tx) = watcher_context(&root);
+        let ctx = Arc::new(ctx);
+        let reason = RescanReason::UserDropped;
+        #[cfg(target_os = "linux")]
+        if native {
+            ctx.watcher_counters().note_native_watch_loss();
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(!native);
+        ctx.watcher_counters().note_overflow(reason, Vec::new());
+        watcher_tx
+            .send(WatcherDispatchEvent::RescanRequired(reason))
+            .unwrap();
+        let (reached, release) = install_watcher_rescan_gate_for_test(&ctx);
+        let drain_ctx = Arc::clone(&ctx);
+        let drain = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while drain_watcher_events_bounded(&drain_ctx, usize::MAX).has_more {
+                assert!(Instant::now() < deadline, "rescan never finished");
+                std::thread::yield_now();
+            }
+        });
+        reached.recv_timeout(Duration::from_secs(5)).unwrap();
+        let gap = ctx.watcher_gap_pending();
+        release.send(()).unwrap();
+        drain.join().unwrap();
+        assert!(!ctx.watcher_gap_pending(), "the scan should cover its loss");
+        gap
     }
 
     #[test]
