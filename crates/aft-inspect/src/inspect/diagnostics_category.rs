@@ -15,8 +15,11 @@ use crate::config::{
     Config, MAX_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MIN_INSPECT_DIAGNOSTICS_TIMEOUT_MS,
 };
 use crate::lsp::client::RustCheckState;
+use crate::lsp::completed_rust_check::SavedCheck;
 use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
-use crate::lsp::manager::{ApplicableServerFailure, NotApplicableServer, ServerAttemptResult};
+use crate::lsp::manager::{
+    ApplicableServerFailure, LspManager, NotApplicableServer, ServerAttemptResult,
+};
 use crate::lsp::registry::{servers_for_file, ServerKind};
 use crate::lsp::roots::ServerKey;
 use crate::lsp::tsconfig_membership::TsconfigMembershipCache;
@@ -349,20 +352,7 @@ pub fn run_diagnostics_category(
             ))
         }
         (None, Some(deadline)) if !applicability_is_empty && !warm_files.is_empty() => {
-            let refresh = {
-                let lsp = manager.lock();
-                warm_files
-                    .iter()
-                    .filter(|file| {
-                        !lsp.has_diagnostic_report_for_file(file)
-                            || saved.keys().any(|key| {
-                                lsp.server_supports_pull_for_file(key, file)
-                                    && !lsp.has_current_native_rust_report(key, file)
-                            })
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
+            let refresh = warm_diagnostics_refresh_files(&manager.lock(), &warm_files, &saved);
             Some(sweep_scoped_files(
                 ctx,
                 &snapshot.config,
@@ -1984,6 +1974,24 @@ fn server_id(key: &ServerKey) -> String {
     key.kind.id_str().to_string()
 }
 
+fn warm_diagnostics_refresh_files(
+    lsp: &LspManager,
+    warm_files: &[PathBuf],
+    saved: &HashMap<ServerKey, SavedCheck>,
+) -> Vec<PathBuf> {
+    warm_files
+        .iter()
+        .filter(|file| {
+            !lsp.has_diagnostic_report_for_file(file)
+                || saved.keys().any(|key| {
+                    lsp.server_supports_pull_for_file(key, file)
+                        && !lsp.has_current_native_rust_report(key, file)
+                })
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod payload_count_tests {
     use std::path::PathBuf;
@@ -2187,6 +2195,76 @@ mod payload_count_tests {
             payload["gaps"][0]["cause"]["producer"], "rust",
             "{payload:#}"
         );
+    }
+
+    #[test]
+    fn saved_rust_check_does_not_repull_current_typescript_in_a_mixed_project() {
+        use crate::lsp::manager::{
+            pull_file_diagnostics_recovering_unlocked, start_servers_for_file_unlocked,
+            PullFileOutcome,
+        };
+
+        let (_temp, snapshot, rust_file, [rust, _]) = saved_rust_fixture();
+        let ts_file = rust.root.join("main.ts");
+        std::fs::write(&ts_file, "export const value = 1;\n").unwrap();
+        std::fs::write(rust.root.join("tsconfig.json"), "{}").unwrap();
+        let ctx = super::super::test_support::DiagnosticsFixture::default();
+        {
+            let mut lsp = ctx.lsp();
+            for kind in [ServerKind::Rust, ServerKind::TypeScript(None)] {
+                lsp.override_binary(kind, crate::fake_lsp_test_helper::fake_server_binary());
+            }
+            lsp.set_extra_env("AFT_FAKE_LSP_PULL", "1");
+            lsp.set_extra_env("AFT_FAKE_LSP_DISABLE_PUSH", "1");
+        }
+        start_servers_for_file_unlocked(|| ctx.lsp(), &rust_file, &snapshot.config);
+        let pulls = pull_file_diagnostics_recovering_unlocked(
+            || ctx.lsp(),
+            &ts_file,
+            &snapshot.config,
+            None,
+        )
+        .unwrap();
+        let ts = pulls
+            .iter()
+            .find(|result| matches!(result.server_key.kind, ServerKind::TypeScript(_)))
+            .unwrap();
+        assert!(matches!(ts.outcome, PullFileOutcome::Full { .. }));
+        let saved = std::collections::HashMap::from([(
+            rust.clone(),
+            super::SavedCheck::fixture(&rust.root),
+        )]);
+        assert!(saved[&rust].covers(&rust_file));
+        assert!(!saved[&rust].covers(&ts_file));
+        let (refresh, before) = {
+            let lsp = ctx.lsp();
+            assert!(lsp.server_supports_pull_for_file(&rust, &ts_file));
+            assert!(lsp.has_diagnostic_report_for_file(&ts_file));
+            let before = lsp.diagnostic_epoch(&ts.server_key, &ts_file).unwrap();
+            (
+                super::warm_diagnostics_refresh_files(
+                    &lsp,
+                    &[rust_file.clone(), ts_file.clone()],
+                    &saved,
+                ),
+                before,
+            )
+        };
+        super::sweep_scoped_files(
+            &ctx,
+            &snapshot.config,
+            &rust.root,
+            &refresh,
+            &[rust.clone(), ts.server_key.clone()],
+            |key, path| saved.get(key).is_some_and(|check| check.covers(path)),
+            Instant::now() + std::time::Duration::from_secs(8),
+        );
+        assert_eq!(
+            ctx.lsp().diagnostic_epoch(&ts.server_key, &ts_file),
+            Some(before),
+            "the warm TypeScript file should not be re-pulled"
+        );
+        assert_eq!(refresh, [rust_file]);
     }
 
     #[test]
