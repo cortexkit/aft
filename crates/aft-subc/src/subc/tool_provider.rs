@@ -73,6 +73,7 @@ pub(super) fn recognized_operation(op: &str) -> bool {
             | "tool.call"
             | "tool.withdraw"
             | "tool.yield"
+            | cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION
             | "late_results"
             | "late_results.ack"
             | "grants.list"
@@ -213,6 +214,7 @@ pub(super) fn describe() -> Value {
                     "tool.call".into(),
                     "tool.withdraw".into(),
                     super::call_yield::TOOL_YIELD.into(),
+                    cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION.into(),
                     "late_results".into(),
                     "late_results.ack".into(),
                 ],
@@ -228,6 +230,7 @@ pub(super) fn describe() -> Value {
             cortexkit_role_tool_provider::SYSTEM_TEXT_FACTS_V1.into(),
             SESSION_NOTICES.into(),
             super::call_yield::CALL_YIELD.into(),
+            cortexkit_role_tool_provider::STOP_SESSION_V1.into(),
         ]),
     )
     .expect("the commons role declaration is JSON")
@@ -3547,9 +3550,18 @@ impl LedgerEdge {
     /// Marks a held request withdrawn before its question was filed. Returns
     /// false when the request already ended.
     pub(super) fn mark_withdrawn(&self, route: super::RouteChannel, corr: u64) -> bool {
+        self.mark_not_started(route, corr, "withdrawn")
+    }
+
+    pub(super) fn mark_not_started(
+        &self,
+        route: super::RouteChannel,
+        corr: u64,
+        reason: &'static str,
+    ) -> bool {
         match self.calls.lock().unwrap().get_mut(&(route, corr)) {
             Some(call) => {
-                call.withdrawn.get_or_insert("withdrawn");
+                call.withdrawn.get_or_insert(reason);
                 true
             }
             None => false,
@@ -3604,6 +3616,23 @@ impl LedgerEdge {
         } else {
             false
         }
+    }
+
+    pub(super) fn stop_waiting_for_routes(
+        &self,
+        routes: &std::collections::HashSet<super::RouteChannel>,
+    ) -> Vec<(super::RouteChannel, u64)> {
+        self.waiting
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&key, wait)| {
+                routes.contains(&key.0).then(|| {
+                    wait.cancel.cancel();
+                    key
+                })
+            })
+            .collect()
     }
 
     pub(super) fn close(&self) {
@@ -3969,18 +3998,28 @@ impl LedgerEdge {
                                     );
                                 };
                                 let row = ledger::get(&conn, &call.key).ok().flatten();
+                                let not_started = call.withdrawn == Some("cancelled");
                                 let reason = row
                                     .as_ref()
                                     .filter(|row| row.state == State::Prepared && !detached)
                                     .map(|_| {
-                                        if std::time::Instant::now() >= call.expires_at {
+                                        if not_started {
+                                            "cancelled"
+                                        } else if std::time::Instant::now() >= call.expires_at {
                                             "expired"
                                         } else {
                                             "denied"
                                         }
                                     });
                                 let inferred = ledger::outcome(&record_for_job);
-                                let outcome = if reason.is_some() {
+                                let reason = if not_started {
+                                    Some("cancelled")
+                                } else {
+                                    reason
+                                };
+                                let outcome = if not_started {
+                                    "not_started".into()
+                                } else if reason.is_some() {
                                     "bash_denied_untrusted".into()
                                 } else if record_for_job.ty == FrameType::Response
                                     && inferred == "unknown"

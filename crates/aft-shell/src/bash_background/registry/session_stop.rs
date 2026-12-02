@@ -1,0 +1,293 @@
+use super::*;
+use crate::bash_background::TaskIdentity;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionStopKind {
+    Shell,
+    Pty,
+    RemoteBuild,
+}
+
+pub enum SessionStopOutcome {
+    Stopped,
+    AlreadyFinished,
+    Unconfirmed,
+}
+
+/// A task selected by the principal, harness and session recorded at launch.
+pub struct SessionStopTask {
+    registry: BgTaskRegistry,
+    task: Arc<BgTask>,
+    owner: TaskIdentity,
+    already_finished: bool,
+    pub kind: SessionStopKind,
+    pub description: Option<String>,
+}
+
+impl SessionStopTask {
+    pub fn id(&self) -> &str {
+        &self.task.task_id
+    }
+
+    pub fn stop(self) -> SessionStopOutcome {
+        use SessionStopOutcome::*;
+        if self.already_finished {
+            return AlreadyFinished;
+        }
+        let _owner = crate::bash_background::task_identity_scope(Some(self.owner));
+        let killed = self
+            .registry
+            .kill(&self.task.task_id, &self.task.session_id);
+        match killed {
+            Ok(snapshot) => {
+                #[cfg(unix)]
+                if self.kind == SessionStopKind::RemoteBuild
+                    && self.task.lock_state().is_ok_and(|state| {
+                        state
+                            .metadata
+                            .remote
+                            .as_ref()
+                            .is_some_and(|remote| remote.cancel_pending)
+                    })
+                {
+                    return Unconfirmed;
+                }
+                if snapshot.info.status == BgTaskStatus::FateUnknown
+                    || snapshot.live_descendants_omitted > 0
+                    || snapshot
+                        .live_descendants
+                        .as_ref()
+                        .is_some_and(|members| !members.is_empty())
+                {
+                    Unconfirmed
+                } else if snapshot.info.status == BgTaskStatus::Killed || snapshot.kill_signaled {
+                    Stopped
+                } else if snapshot.info.status.is_terminal() {
+                    AlreadyFinished
+                } else {
+                    Unconfirmed
+                }
+            }
+            Err(error) => {
+                log::debug!("session stop task {}: {error}", self.task.task_id);
+                Unconfirmed
+            }
+        }
+    }
+}
+
+fn owns(metadata: &PersistedTask, owner: &TaskIdentity, raw_harness: &str) -> bool {
+    metadata.launching_identity.as_ref() == Some(owner)
+        && metadata.session_id == owner.session
+        && metadata
+            .launching_raw_harness
+            .as_deref()
+            .unwrap_or(&owner.harness)
+            == raw_harness
+}
+
+fn possibly_running(metadata: &PersistedTask) -> bool {
+    !metadata.is_terminal()
+        || metadata.live_descendants_omitted > 0
+        || metadata
+            .live_descendants
+            .as_ref()
+            .is_some_and(|members| !members.is_empty())
+        || cfg!(unix) && metadata.status == BgTaskStatus::FateUnknown && metadata.remote.is_some()
+}
+
+impl BgTaskRegistry {
+    /// Recover this scope's unfinished saved tasks from projects that have not
+    /// replayed them. The caller saves the scope's pause on each task before
+    /// starting any recovered remote workers, then detaches the private registries.
+    pub fn recover_saved_scope_tasks(
+        storage_root: &Path,
+        scope: &subc_protocol::scope::ScopeStamp,
+        live: &[BgTaskRegistry],
+    ) -> (Vec<BgTaskRegistry>, Vec<String>) {
+        Self::recover_saved_stop_tasks(storage_root, live, |dir| {
+            let Ok(entries) = fs::read_dir(dir.join("bash-tasks")) else {
+                return Vec::new();
+            };
+            let mut session_dirs: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect();
+            session_dirs.sort();
+            saved_task_records(session_dirs, |metadata| {
+                !metadata.is_terminal()
+                    && metadata.lifecycle_scope().is_some_and(|stamp| {
+                        stamp.owner == scope.owner
+                            && stamp.scope_ref == scope.scope_ref
+                            && stamp.scope_epoch == scope.scope_epoch
+                    })
+            })
+        })
+    }
+
+    pub fn session_stop_tasks(
+        &self,
+        owner: &TaskIdentity,
+        raw_harness: &str,
+        cutoff: u64,
+    ) -> Vec<SessionStopTask> {
+        self.task_arcs()
+            .into_iter()
+            .filter_map(|task| {
+                if task.launching_identity.as_ref() != Some(owner) {
+                    return None;
+                }
+                let state = task.lock_state().ok()?;
+                let metadata = &state.metadata;
+                if !owns(metadata, owner, raw_harness) || metadata.started_at > cutoff {
+                    return None;
+                }
+                let kind = if metadata.remote.is_some() {
+                    SessionStopKind::RemoteBuild
+                } else if metadata.mode == BgMode::Pty {
+                    SessionStopKind::Pty
+                } else {
+                    SessionStopKind::Shell
+                };
+                let description = metadata
+                    .shell_call
+                    .as_ref()
+                    .and_then(|shell| shell.description.as_deref())
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty() && *text != metadata.command.trim())
+                    .map(|text| crate::log_redact::redact_command(text).into_owned());
+                let already_finished = !possibly_running(metadata);
+                drop(state);
+                Some(SessionStopTask {
+                    registry: self.clone(),
+                    task,
+                    owner: owner.clone(),
+                    already_finished,
+                    kind,
+                    description,
+                })
+            })
+            .collect()
+    }
+
+    /// Recover only saved work owned by this exact session. Remote workers
+    /// resume only after the cancel intent is saved, so recovery cannot submit
+    /// another job or start a local fallback on behalf of this stop request.
+    pub fn recover_saved_session_tasks(
+        storage_root: &Path,
+        owner: &TaskIdentity,
+        raw_harness: &str,
+        cutoff: u64,
+        live: &[BgTaskRegistry],
+    ) -> (Vec<BgTaskRegistry>, Vec<String>) {
+        let _owner = crate::bash_background::task_identity_scope(Some(owner.clone()));
+        let (recovered, errors) = Self::recover_saved_stop_tasks(storage_root, live, |dir| {
+            saved_task_records([session_tasks_dir(dir, &owner.session)], |metadata| {
+                owns(metadata, owner, raw_harness)
+                    && metadata.started_at <= cutoff
+                    && possibly_running(metadata)
+            })
+        });
+        for registry in &recovered {
+            #[cfg(unix)]
+            for task in registry.task_arcs() {
+                if let Err(error) = registry.record_remote_cancel_owed(&task, true) {
+                    log::warn!("saved session task {}: {error}", task.task_id);
+                }
+            }
+            registry.start_held_remote_workers();
+        }
+        (recovered, errors)
+    }
+
+    fn recover_saved_stop_tasks(
+        storage_root: &Path,
+        live: &[BgTaskRegistry],
+        select: impl Fn(&Path) -> Vec<PersistedTask>,
+    ) -> (Vec<BgTaskRegistry>, Vec<String>) {
+        let mut storage_dirs = vec![storage_root.to_path_buf()];
+        if let Ok(entries) = fs::read_dir(storage_root) {
+            let mut harness_dirs: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.join("bash-tasks").is_dir())
+                .collect();
+            harness_dirs.sort();
+            storage_dirs.extend(harness_dirs);
+        }
+        let mut recovered = Vec::new();
+        let mut errors = Vec::new();
+        for storage_dir in storage_dirs {
+            let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+            // Revoke speech tickets in the storage root's aft.db, not a harness subdirectory.
+            let speech_db = storage_root.join("aft.db");
+            if speech_db.is_file() {
+                *registry
+                    .inner
+                    .speech_db_path
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(speech_db);
+            }
+            registry
+                .inner
+                .saved_task_recovery
+                .store(true, Ordering::Release);
+            *registry
+                .inner
+                .held_remote_workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+            for metadata in select(&storage_dir) {
+                if live
+                    .iter()
+                    .chain(&recovered)
+                    .any(|other| other.task(&metadata.task_id).is_some())
+                {
+                    continue;
+                }
+                if let Err(error) = registry.recover_watch_task(
+                    &storage_dir,
+                    &metadata.session_id,
+                    &metadata.task_id,
+                    metadata.project_root.as_deref(),
+                    metadata.harness.as_deref(),
+                ) {
+                    errors.push(format!(
+                        "{}: saved task could not be recovered: {error}",
+                        metadata.task_id
+                    ));
+                }
+            }
+            if registry.task_arcs().is_empty() {
+                registry.detach();
+            } else {
+                recovered.push(registry);
+            }
+        }
+        (recovered, errors)
+    }
+}
+
+fn saved_task_records(
+    sessions: impl IntoIterator<Item = PathBuf>,
+    select: impl Fn(&PersistedTask) -> bool,
+) -> Vec<PersistedTask> {
+    let mut records = Vec::new();
+    for session_dir in sessions {
+        let Ok((task_ids, _invalid)) = discover_task_ids(&session_dir) else {
+            continue;
+        };
+        for task_id in task_ids {
+            let Ok(metadata) =
+                resolve_task_layout(&session_dir, &task_id).and_then(|task| read_task_at(&task))
+            else {
+                continue;
+            };
+            if metadata.task_id == task_id && select(&metadata) {
+                records.push(metadata);
+            }
+        }
+    }
+    records
+}

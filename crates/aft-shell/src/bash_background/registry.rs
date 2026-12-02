@@ -86,6 +86,8 @@ mod composition;
 mod git_blob;
 mod recovered_output;
 mod saved_delivery;
+mod session_stop;
+pub use session_stop::{SessionStopKind, SessionStopOutcome, SessionStopTask};
 mod terminal_preview;
 use saved_delivery::list_delivery_gaps;
 use terminal_preview::append_bash_output_envelope;
@@ -12099,96 +12101,6 @@ impl BgTaskRegistry {
         running
     }
 
-    /// Recover this scope's unfinished tasks that an earlier module instance
-    /// saved under `storage_root`, so that an owner's pause can stop them.
-    ///
-    /// After a module restart, saved tasks come back only when their project
-    /// binds and replays them, yet their processes (and runner jobs) keep
-    /// running meanwhile. Each task already held by a `live` registry is left
-    /// to that registry. Every other unfinished record stamped with this exact
-    /// scope is restored through the same rules a replay applies, into a
-    /// private registry per storage directory. The caller pauses the scope in
-    /// the returned registries, then calls `start_held_remote_workers` on each,
-    /// and finally detaches them.
-    ///
-    /// Restored remote tasks get no worker here. A worker started now could
-    /// act before the caller records the pause: a saved draining retry that is
-    /// already due would send `exec.run` again, and a refused job would start
-    /// its local fallback, which is the very command the owner meant to stop.
-    ///
-    /// The storage root's own task directory (the layout before harness
-    /// namespaces) and every harness directory beneath it are searched.
-    /// Records that cannot be read are skipped, as replay skips them; a
-    /// record of this scope that cannot be restored is returned as an error.
-    pub fn recover_saved_scope_tasks(
-        storage_root: &Path,
-        scope: &subc_protocol::scope::ScopeStamp,
-        live: &[BgTaskRegistry],
-    ) -> (Vec<BgTaskRegistry>, Vec<String>) {
-        let mut storage_dirs = vec![storage_root.to_path_buf()];
-        if let Ok(entries) = fs::read_dir(storage_root) {
-            let mut harness_dirs = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.join("bash-tasks").is_dir())
-                .collect::<Vec<_>>();
-            harness_dirs.sort();
-            storage_dirs.extend(harness_dirs);
-        }
-        let mut recovered = Vec::new();
-        let mut errors = Vec::new();
-        for storage_dir in storage_dirs {
-            let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
-            // Harness task directories share the module-root authority database.
-            // Deriving a database beside a harness's bash-tasks would revoke in
-            // the wrong store (or silently fall back to warm tickets only).
-            let speech_db = storage_root.join("aft.db");
-            if speech_db.is_file() {
-                *registry
-                    .inner
-                    .speech_db_path
-                    .write()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(speech_db);
-            }
-            registry
-                .inner
-                .saved_task_recovery
-                .store(true, Ordering::Release);
-            *registry
-                .inner
-                .held_remote_workers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
-            for metadata in saved_scope_task_records(&storage_dir, scope) {
-                if live
-                    .iter()
-                    .chain(&recovered)
-                    .any(|other| other.task(&metadata.task_id).is_some())
-                {
-                    continue;
-                }
-                if let Err(error) = registry.recover_watch_task(
-                    &storage_dir,
-                    &metadata.session_id,
-                    &metadata.task_id,
-                    metadata.project_root.as_deref(),
-                    metadata.harness.as_deref(),
-                ) {
-                    errors.push(format!(
-                        "{}: saved task could not be recovered: {error}",
-                        metadata.task_id
-                    ));
-                }
-            }
-            if registry.task_arcs().is_empty() {
-                registry.detach();
-            } else {
-                recovered.push(registry);
-            }
-        }
-        (recovered, errors)
-    }
-
     /// Keep a restored remote task without a worker while this registry
     /// holds them (see `recover_saved_scope_tasks`). Returns false when the
     /// worker should start now.
@@ -15540,45 +15452,6 @@ fn session_recovery_key(storage_dir: &Path, session_id: &str) -> Option<String> 
         .file_name()
         .and_then(|name| name.to_str())
         .map(str::to_string)
-}
-
-/// Unfinished saved task records under `storage_dir` that carry exactly this
-/// scope stamp (owner, reference and epoch), from every session directory.
-fn saved_scope_task_records(
-    storage_dir: &Path,
-    scope: &subc_protocol::scope::ScopeStamp,
-) -> Vec<PersistedTask> {
-    let Ok(sessions) = fs::read_dir(storage_dir.join("bash-tasks")) else {
-        return Vec::new();
-    };
-    let mut session_dirs = sessions
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect::<Vec<_>>();
-    session_dirs.sort();
-    let mut records = Vec::new();
-    for session_dir in session_dirs {
-        let Ok((task_ids, _invalid)) = discover_task_ids(&session_dir) else {
-            continue;
-        };
-        for task_id in task_ids {
-            let Ok(metadata) =
-                resolve_task_layout(&session_dir, &task_id).and_then(|task| read_task_at(&task))
-            else {
-                continue;
-            };
-            let same_scope = metadata.lifecycle_scope().is_some_and(|stamp| {
-                stamp.owner == scope.owner
-                    && stamp.scope_ref == scope.scope_ref
-                    && stamp.scope_epoch == scope.scope_epoch
-            });
-            if same_scope && !metadata.is_terminal() && metadata.task_id == task_id {
-                records.push(metadata);
-            }
-        }
-    }
-    records
 }
 
 /// A live task can replace its metadata during every optimistic open attempt.

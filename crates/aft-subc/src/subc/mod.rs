@@ -215,6 +215,7 @@ mod call_policy;
 pub(crate) mod call_yield;
 mod carrier_read_only;
 pub(crate) mod lower_hooks;
+mod stop_session;
 #[cfg(test)]
 mod straddling_tests;
 #[cfg(test)]
@@ -1616,6 +1617,7 @@ struct PendingBind {
 struct ManagementIdentity {
     principal: Option<Principal>,
     harness: Option<String>,
+    stop_session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     scope: Option<subc_protocol::scope::ScopeStamp>,
     admission: ManagementAdmission,
     shells_cancel: ShellsRouteLifetime,
@@ -4816,6 +4818,7 @@ where
     let mut live_roots: HashMap<ProjectRootId, RootMeta> = HashMap::new();
     let mut pending_binds: HashMap<RouteChannel, PendingBind> = HashMap::new();
     let mut pending_bash_asks: HashMap<ReverseCorrKey, PendingBashAsk> = HashMap::new();
+    let mut session_stops = stop_session::Requests::default();
     let mut next_bash_ask_corr: u64 = 1;
     let mut route_bash_cancels: HashMap<RouteChannel, bash::RouteBashCancel> = HashMap::new();
     let active_tool_calls: ActiveToolCalls = Arc::new(StdMutex::new(HashMap::new()));
@@ -5446,6 +5449,33 @@ where
                                 break Err(error);
                             }
                             continue;
+                        }
+                        if let Ok(body) = decoded.body() {
+                            if stop_session::is_request(body) {
+                                let key = routes.get(&route)
+                                    .filter(|identity| identity.role == tool_provider::RouteRole::ToolProviderV1)
+                                    .and_then(stop_session::key_for_route)
+                                    .or_else(|| management_routes.get(&route).and_then(|identity| identity.stop_session.clone()));
+                                match session_stops.begin(body, key) {
+                                    Ok(key) => {
+                                        let calls = if let Some(key) = &key {
+                                            match stop_session::stop_calls(key, &writer_tx, &dispatch_path_metrics,
+                                                &routes, &executor, &active_tool_calls, &pending_responses, &ledger_edge,
+                                                &mut pending_bash_asks, &mut live_roots, &mut route_bash_cancels, &shutdown).await {
+                                                Ok(calls) => calls,
+                                                Err(error) => break Err(error),
+                                            }
+                                        } else { Vec::new() };
+                                        stop_session::spawn(&writer_tx, &dispatch_path_metrics, &decoded.frame, &executor, storage_dir, key, calls);
+                                    }
+                                    Err(refusal) => {
+                                        if let Err(error) = send_provider_error(&writer_tx, &dispatch_path_metrics, &decoded.frame, refusal).await {
+                                            break Err(error);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                         }
                         if let Some(identity @ ManagementIdentity { admission: ManagementAdmission::RemoteTools(binding), .. }) = management_routes.get(&route) {
                             let body = decoded.body().ok().cloned();
@@ -7806,6 +7836,16 @@ async fn handle_control_request(
                         ControlCompletion::ManagementAckWritten {
                             route: route_id,
                             identity: ManagementIdentity {
+                                stop_session: (project_free
+                                    && route_role == tool_provider::RouteRole::ToolProviderV1)
+                                    .then(|| {
+                                        stop_session::key(
+                                            principal_id(&principal),
+                                            &identity.harness,
+                                            &identity.session,
+                                        )
+                                    })
+                                    .flatten(),
                                 principal,
                                 harness: Some(identity.harness.clone()),
                                 scope,
@@ -8427,7 +8467,7 @@ async fn handle_management_request(
                 .and_then(|v| v.get("params"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            spawn_bash_kill_scope(
+            stop_session::spawn_bash_kill_scope(
                 tx,
                 frame,
                 executor,
@@ -8933,59 +8973,6 @@ fn spawn_page_operation(
         };
         if let Err(error) = sent {
             log::warn!("{operation}: could not queue the reply: {error}");
-        }
-    });
-}
-
-fn spawn_bash_kill_scope(
-    tx: &WriterSender,
-    frame: &Frame,
-    executor: &Arc<Executor>,
-    metrics: &Arc<DispatchPathMetrics>,
-    principal: Option<Principal>,
-    params: Value,
-    storage_dir: PathBuf,
-) {
-    let tx = tx.clone();
-    let frame = frame.clone();
-    let executor = Arc::clone(executor);
-    let metrics = Arc::clone(metrics);
-    // Signal grace periods and remote cancellation must not hold the frame loop.
-    tokio::spawn(async move {
-        let _response_task = ResponseTaskGuard::new(&metrics);
-        let result = tokio::task::spawn_blocking(move || {
-            let registries = executor
-                .actor_contexts()
-                .iter()
-                .map(|ctx| ctx.bash_background().clone())
-                .collect::<Vec<_>>();
-            // Projects not bound since the module started hold their saved
-            // tasks only on disk, under the module's storage root.
-            crate::commands::bash_kill_scope::handle_bash_kill_scope_with_saved_tasks(
-                params,
-                principal.as_ref(),
-                &registries,
-                Some(&storage_dir),
-            )
-        })
-        .await
-        .unwrap_or_else(|error| {
-            Response::error(
-                "management-bash-kill-scope",
-                "internal_error",
-                error.to_string(),
-            )
-        });
-        if let Err(error) = send_management_response(
-            &tx,
-            &frame,
-            crate::commands::bash_kill_scope::BASH_KILL_SCOPE_OPERATION,
-            result,
-            &metrics,
-        )
-        .await
-        {
-            log::warn!("bash.kill_scope: could not queue the reply: {error}");
         }
     });
 }

@@ -657,6 +657,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "tool-provider protocol feed pagination uses entries, cursor and more, not an AFT ListEnvelope; the existing 256-entry limit and encoded reply-byte bound retain continuation through the shared cursor",
     },
     ExclusionEntry {
+        file: "subc/stop_session.rs",
+        enclosing_item: "bounded_reply, display_label",
+        location_or_primitive: "MAX_ITEMS, MAX_LABEL_CHARS",
+        reason: "The tool-provider stop-session/v1 control reply counts omitted items in more and limits its display labels; all selected work is still stopped regardless of the reply size.",
+    },
+    ExclusionEntry {
         file: "db/display_records.rs",
         enclosing_item: "sweep, persist",
         location_or_primitive: "SWEEP_LIMIT, SQL LIMIT, MAX_RECORDS, MAX_BYTES",

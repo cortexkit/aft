@@ -310,6 +310,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 super::tool_provider::SESSION_NOTICES.to_string(),
                 super::scope_background_tasks::CAPABILITY.to_string(),
                 super::call_yield::CALL_YIELD.to_string(),
+                cortexkit_role_tool_provider::STOP_SESSION_V1.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::scope::WORKER_RUNS_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.to_string(),
