@@ -117,16 +117,15 @@ fn oversized_match_reply_names_the_file_and_line_instead_of_paging() {
     assert_eq!(body["errorCode"], "response_too_large");
     let text = body["content"][0]["text"].as_str().unwrap();
     assert!(
-        text.contains("largest match record: long.txt:57. Use read at that line."),
+        text.contains("largest match record: long.txt:57. Narrow the call with paths, pattern, or offset/limit, or use read at that line."),
         "{text}"
     );
-    assert!(!text.contains("offset/limit"), "{text}");
 
     let legacy = wire::tests::legacy_tool_response_body(&result, true);
     let retained = super::retained_result::encode(&result, &legacy, 4096).unwrap();
     assert_eq!(
         super::retained_result::oversized_match_action(&retained.bytes).as_deref(),
-        Some("largest match record: long.txt:57. Use read at that line.")
+        Some("largest match record: long.txt:57. Narrow the call with paths, pattern, or offset/limit, or use read at that line.")
     );
 }
 

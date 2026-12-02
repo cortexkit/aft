@@ -36,7 +36,7 @@ pub(super) fn oversized_match_rows_action(rows: &[serde_json::Value]) -> Option<
         })
         .max_by_key(|(bytes, _, _)| *bytes)?;
     Some(format!(
-        "largest match record: {file}:{line}. Use read at that line."
+        "largest match record: {file}:{line}. Narrow the call with paths, pattern, or offset/limit, or use read at that line."
     ))
 }
 
