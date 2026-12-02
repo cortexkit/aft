@@ -391,6 +391,49 @@ fn checkpoint_explicit_gitignored_file_is_counted_stored_and_restored() {
 }
 
 #[test]
+fn safety_test_can_list_every_checkpoint_path_without_restoring() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let mut aft = AftProcess::spawn();
+    configure_unrestricted_with_storage(&mut aft, project.path(), storage.path(), "cfg-list-paths");
+    let call = |aft: &mut AftProcess, arguments| {
+        aft.send(
+            &serde_json::json!({"id":"safety-list-paths", "command":"tool_call", "name":"safety", "arguments":arguments})
+                .to_string(),
+        )
+    };
+    let files: Vec<_> = (0..12).map(|i| format!("file-{i:02}.txt")).collect();
+    for file in &files {
+        fs::write(project.path().join(file), "before").unwrap();
+    }
+    let created = call(
+        &mut aft,
+        serde_json::json!({"op":"checkpoint", "name":"many", "files":files}),
+    );
+    let last = project.path().join(&files[11]);
+    fs::write(&last, "after").unwrap();
+
+    let listed = call(&mut aft, serde_json::json!({"op":"list", "name":"many"}));
+    assert_eq!(listed["success"], true, "{listed:?}");
+    assert_eq!(listed["file_count"], 12, "{listed:?}");
+    let listed_text = listed["text"].as_str().unwrap();
+    for file in &files {
+        assert!(listed_text.contains(file), "missing {file}: {listed_text}");
+    }
+    assert_eq!(fs::read_to_string(&last).unwrap(), "after");
+
+    let restored = call(&mut aft, serde_json::json!({"op":"restore", "name":"many"}));
+    for receipt in [created, restored] {
+        assert_eq!(receipt["file_count"], 12, "{receipt:?}");
+        let text = receipt["text"].as_str().unwrap();
+        assert!(text.contains("… and 2 more"), "{text}");
+        assert!(text.contains(r#"op: "list", name: "many""#), "{text}");
+    }
+    assert_eq!(fs::read_to_string(&last).unwrap(), "before");
+    assert!(aft.shutdown().success());
+}
+
+#[test]
 fn checkpoint_restart_hydrates_durable_checkpoint_and_explains_empty_session() {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
