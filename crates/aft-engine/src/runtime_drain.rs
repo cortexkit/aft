@@ -2480,7 +2480,7 @@ pub(crate) mod tests {
         let (ctx, tx) = watcher_context(&root);
         ctx.mark_subc_bound();
         ctx.lsp().override_binary(
-            ServerKind::Python,
+            crate::lsp::registry::ServerKind::Python,
             crate::fake_lsp_test_helper::fake_server_binary(),
         );
         let config = ctx.config();
