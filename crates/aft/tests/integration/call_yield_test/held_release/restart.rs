@@ -145,6 +145,7 @@ async fn accept(daemon: &mut Daemon, ops: &[&str]) -> tokio::net::TcpStream {
                 subc_capabilities: Vec::new(),
                 storage: None,
                 machine_id: None,
+                resume_token: None,
             })
             .unwrap(),
         )
