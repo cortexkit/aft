@@ -4751,6 +4751,7 @@ fn registry_manifest_lock_fixture_equalities_and_independent_declaration() {
             "tool.call",
             "tool.withdraw",
             "tool.yield",
+            "tool.stop_session",
             "late_results",
             "late_results.ack"
         ])

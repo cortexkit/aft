@@ -87,7 +87,7 @@ mod git_blob;
 mod recovered_output;
 mod saved_delivery;
 mod session_stop;
-pub use session_stop::{SessionStopKind, SessionStopOutcome, SessionStopTask};
+pub use session_stop::{SessionStopEntry, SessionStopKind, SessionStopOutcome, SessionStopTask};
 mod terminal_preview;
 use saved_delivery::list_delivery_gaps;
 use terminal_preview::append_bash_output_envelope;

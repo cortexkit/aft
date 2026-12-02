@@ -77,6 +77,21 @@ impl BudgetWaits {
             .map(|wait| wait.meta)
     }
 
+    pub(super) fn stop_for_routes(
+        &self,
+        routes: &std::collections::HashSet<RouteChannel>,
+    ) -> Vec<(RouteChannel, u64, RequestFrameMeta)> {
+        let mut stopped = Vec::new();
+        self.0.lock().unwrap().retain(|&(route, corr), wait| {
+            if !routes.contains(&route) {
+                return true;
+            }
+            stopped.push((route, corr, wait.meta));
+            false
+        });
+        stopped
+    }
+
     pub(super) fn release(&self, route: RouteChannel) -> Result<Vec<Frame>, SubcError> {
         let mut pending = self.0.lock().unwrap();
         let mut replies = Vec::new();

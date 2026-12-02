@@ -216,6 +216,7 @@ pub(crate) mod call_yield;
 mod carrier_read_only;
 pub(crate) mod lower_hooks;
 mod stop_session;
+use stop_session::cancel_active_tool_call;
 #[cfg(test)]
 mod straddling_tests;
 #[cfg(test)]
@@ -640,6 +641,7 @@ struct RequestFrameMeta {
 #[derive(Clone)]
 struct ActiveToolCall {
     root_id: ProjectRootId,
+    stop_key: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     cancellation: JobCancellation,
     detach_policy: RouteDetachPolicy,
     /// Tool name and submission time, reported by the drain census.
@@ -1002,6 +1004,7 @@ fn submit_active_tool_call(
     active: &ActiveToolCalls,
     route: RouteChannel,
     corr: u64,
+    stop_key: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     root_id: ProjectRootId,
     lane: Lane,
     request_id: String,
@@ -1020,6 +1023,7 @@ fn submit_active_tool_call(
         (route, corr),
         ActiveToolCall {
             root_id: root_id.clone(),
+            stop_key,
             cancellation: cancellation.clone(),
             detach_policy,
             tool: tool.to_string(),
@@ -1109,44 +1113,6 @@ fn active_tool_call_is_registered(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains_key(&(route, corr))
-}
-
-/// Stops tracking a call and cancels its job. Returns the request's frame
-/// metadata when the caller now owns the call's terminal frame: the call's own
-/// response task will find it gone and send nothing. Returns `None` when the
-/// call is not tracked, or when its response task has already claimed it and
-/// will answer it itself. Incremental deletes also answer themselves after
-/// cancellation, with the removed counts and remaining tree location.
-fn cancel_active_tool_call(
-    active: &ActiveToolCalls,
-    executor: &Executor,
-    route: RouteChannel,
-    corr: u64,
-    reason: &str,
-) -> Option<RequestFrameMeta> {
-    let call = {
-        let mut calls = active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if calls.get(&(route, corr)).is_none_or(|call| call.answering) {
-            return None;
-        }
-        if let Some(call) = calls
-            .get(&(route, corr))
-            .filter(|call| call.tool == "delete")
-        {
-            // Keep both the active call and its deferred response tracked. The
-            // next delete checkpoint returns the detailed cancellation result.
-            executor.cancel_job(&call.root_id, &call.cancellation);
-            return None;
-        }
-        calls.remove(&(route, corr))?
-    };
-    let outcome = executor.cancel_job(&call.root_id, &call.cancellation);
-    log::debug!(
-        "subc attach: cancelled active tool call route={route} corr={corr} reason={reason} outcome={outcome:?}"
-    );
-    Some(call.request)
 }
 
 /// Stops tracking every call on a route whose project root is being reclaimed,
@@ -5459,12 +5425,15 @@ where
                                 match session_stops.begin(body, key) {
                                     Ok(key) => {
                                         let calls = if let Some(key) = &key {
+                                            let mut calls = remote_calls.stop_session(key);
                                             match stop_session::stop_calls(key, &writer_tx, &dispatch_path_metrics,
                                                 &routes, &executor, &active_tool_calls, &pending_responses, &ledger_edge,
-                                                &mut pending_bash_asks, &mut live_roots, &mut route_bash_cancels, &shutdown).await {
-                                                Ok(calls) => calls,
+                                                &mut database_waits, &run_scopes, &mut pending_bash_asks,
+                                                &mut live_roots, &mut route_bash_cancels, &shutdown).await {
+                                                Ok(local) => calls.extend(local),
                                                 Err(error) => break Err(error),
                                             }
+                                            calls
                                         } else { Vec::new() };
                                         stop_session::spawn(&writer_tx, &dispatch_path_metrics, &decoded.frame, &executor, storage_dir, key, calls);
                                     }
@@ -9245,6 +9214,7 @@ async fn submit_provider_read(
         active,
         route,
         corr,
+        stop_session::key_for_route(&identity),
         identity.root.clone(),
         Lane::ProviderMetadata,
         request_id.clone(),
@@ -11279,6 +11249,7 @@ async fn handle_tool_call_with_capabilities(
             active_tool_calls,
             route_id,
             frame.header.corr,
+            stop_session::key_for_route(&identity),
             identity.root.clone(),
             lane,
             request_id.clone(),
@@ -11489,6 +11460,7 @@ async fn handle_tool_call_with_capabilities(
         active_tool_calls,
         route_id,
         frame.header.corr,
+        stop_session::key_for_route(&identity),
         identity.root.clone(),
         lane,
         request_id.clone(),
@@ -13661,6 +13633,7 @@ pub(crate) mod test_support {
             &active,
             route,
             41,
+            None,
             root.clone(),
             Lane::Mutating,
             "delete-cancel".into(),
@@ -13755,6 +13728,7 @@ pub(crate) mod test_support {
             (route, 41),
             ActiveToolCall {
                 root_id: root.clone(),
+                stop_key: None,
                 cancellation,
                 detach_policy: RouteDetachPolicy::CancelOnDetach,
                 tool: "inspect".to_string(),
@@ -13876,6 +13850,7 @@ pub(crate) mod test_support {
             &active,
             route,
             42,
+            None,
             root.clone(),
             Lane::PureRead,
             "tracked-search".to_string(),
@@ -13920,6 +13895,7 @@ pub(crate) mod test_support {
             &active,
             route,
             43,
+            None,
             root.clone(),
             Lane::PureRead,
             "teardown-terminal".to_string(),
@@ -14041,6 +14017,7 @@ pub(crate) mod test_support {
             (route, 42),
             ActiveToolCall {
                 root_id: root.clone(),
+                stop_key: None,
                 cancellation,
                 detach_policy: RouteDetachPolicy::CancelOnDetach,
                 tool: "inspect".to_string(),
@@ -14154,6 +14131,7 @@ pub(crate) mod test_support {
         ));
         let active_call = |root: &ProjectRootId, cancellation, tool: &str| ActiveToolCall {
             root_id: root.clone(),
+            stop_key: None,
             cancellation,
             detach_policy: RouteDetachPolicy::CancelOnDetach,
             tool: tool.to_string(),
@@ -15672,6 +15650,7 @@ mod tests {
                 (route, corr),
                 ActiveToolCall {
                     root_id: root.clone(),
+                    stop_key: None,
                     cancellation: JobCancellation::new(),
                     detach_policy: RouteDetachPolicy::RetainForReplay,
                     tool: "grep".to_string(),
@@ -15796,6 +15775,7 @@ mod tests {
                 (route, 78),
                 ActiveToolCall {
                     root_id: root.clone(),
+                    stop_key: None,
                     cancellation: JobCancellation::new(),
                     detach_policy: RouteDetachPolicy::RetainForReplay,
                     tool: "edit".to_string(),
@@ -15897,6 +15877,7 @@ mod tests {
                 (route, corr),
                 ActiveToolCall {
                     root_id: root.clone(),
+                    stop_key: None,
                     cancellation: JobCancellation::new(),
                     detach_policy: RouteDetachPolicy::RetainForReplay,
                     tool: "grep".to_string(),
@@ -21823,6 +21804,7 @@ mod terminal_lifecycle_tests {
             (route, corr),
             ActiveToolCall {
                 root_id: root.clone(),
+                stop_key: None,
                 cancellation: cancellation.clone(),
                 detach_policy: RouteDetachPolicy::CancelOnDetach,
                 tool: tool.into(),

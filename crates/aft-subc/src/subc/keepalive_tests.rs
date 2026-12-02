@@ -368,6 +368,7 @@ fn completed_call_keepalive_cannot_follow_a_reused_correlation() {
     let token = JobCancellation::new();
     let call = |cancellation| ActiveToolCall {
         root_id: root.clone(),
+        stop_key: None,
         cancellation,
         detach_policy: RouteDetachPolicy::CancelOnDetach,
         tool: "grep".into(),

@@ -334,6 +334,13 @@ impl RunScopes {
         self.waits.cancel(route, corr)
     }
 
+    pub(super) fn stop_for_routes(
+        &self,
+        routes: &std::collections::HashSet<RouteChannel>,
+    ) -> Vec<(RouteChannel, u64, RequestFrameMeta)> {
+        self.waits.stop_for_routes(routes)
+    }
+
     pub(super) fn resume(&self, ready: Ready) -> Option<DecodedFrame> {
         self.waits.resume(ready)
     }

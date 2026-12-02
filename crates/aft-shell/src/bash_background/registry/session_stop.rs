@@ -14,21 +14,47 @@ pub enum SessionStopOutcome {
     Unconfirmed,
 }
 
+pub struct SessionStopEntry {
+    pub id: String,
+    pub kind: SessionStopKind,
+    pub description: Option<String>,
+}
+
+impl SessionStopEntry {
+    fn for_task(metadata: &PersistedTask) -> Self {
+        let kind = if metadata.remote.is_some() {
+            SessionStopKind::RemoteBuild
+        } else if metadata.mode == BgMode::Pty {
+            SessionStopKind::Pty
+        } else {
+            SessionStopKind::Shell
+        };
+        let command = metadata.command.trim();
+        let description = metadata
+            .shell_call
+            .as_ref()
+            .and_then(|shell| shell.description.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty() && (command.is_empty() || !text.contains(command)))
+            .map(|text| crate::log_redact::redact_command(text).into_owned());
+        Self {
+            id: metadata.task_id.clone(),
+            kind,
+            description,
+        }
+    }
+}
+
 /// A task selected by the principal, harness and session recorded at launch.
 pub struct SessionStopTask {
     registry: BgTaskRegistry,
     task: Arc<BgTask>,
     owner: TaskIdentity,
     already_finished: bool,
-    pub kind: SessionStopKind,
-    pub description: Option<String>,
+    pub display: SessionStopEntry,
 }
 
 impl SessionStopTask {
-    pub fn id(&self) -> &str {
-        &self.task.task_id
-    }
-
     pub fn stop(self) -> SessionStopOutcome {
         use SessionStopOutcome::*;
         if self.already_finished {
@@ -41,7 +67,7 @@ impl SessionStopTask {
         match killed {
             Ok(snapshot) => {
                 #[cfg(unix)]
-                if self.kind == SessionStopKind::RemoteBuild
+                if self.display.kind == SessionStopKind::RemoteBuild
                     && self.task.lock_state().is_ok_and(|state| {
                         state
                             .metadata
@@ -105,7 +131,7 @@ impl BgTaskRegistry {
         scope: &subc_protocol::scope::ScopeStamp,
         live: &[BgTaskRegistry],
     ) -> (Vec<BgTaskRegistry>, Vec<String>) {
-        Self::recover_saved_stop_tasks(storage_root, live, |dir| {
+        let (recovered, errors) = Self::recover_saved_stop_tasks(storage_root, live, |dir| {
             let Ok(entries) = fs::read_dir(dir.join("bash-tasks")) else {
                 return Vec::new();
             };
@@ -123,7 +149,16 @@ impl BgTaskRegistry {
                             && stamp.scope_epoch == scope.scope_epoch
                     })
             })
-        })
+        });
+        (
+            recovered,
+            errors
+                .into_iter()
+                .map(|(entry, error)| {
+                    format!("{}: saved task could not be recovered: {error}", entry.id)
+                })
+                .collect(),
+        )
     }
 
     pub fn session_stop_tasks(
@@ -143,20 +178,7 @@ impl BgTaskRegistry {
                 if !owns(metadata, owner, raw_harness) || metadata.started_at > cutoff {
                     return None;
                 }
-                let kind = if metadata.remote.is_some() {
-                    SessionStopKind::RemoteBuild
-                } else if metadata.mode == BgMode::Pty {
-                    SessionStopKind::Pty
-                } else {
-                    SessionStopKind::Shell
-                };
-                let description = metadata
-                    .shell_call
-                    .as_ref()
-                    .and_then(|shell| shell.description.as_deref())
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty() && *text != metadata.command.trim())
-                    .map(|text| crate::log_redact::redact_command(text).into_owned());
+                let display = SessionStopEntry::for_task(metadata);
                 let already_finished = !possibly_running(metadata);
                 drop(state);
                 Some(SessionStopTask {
@@ -164,8 +186,7 @@ impl BgTaskRegistry {
                     task,
                     owner: owner.clone(),
                     already_finished,
-                    kind,
-                    description,
+                    display,
                 })
             })
             .collect()
@@ -180,7 +201,7 @@ impl BgTaskRegistry {
         raw_harness: &str,
         cutoff: u64,
         live: &[BgTaskRegistry],
-    ) -> (Vec<BgTaskRegistry>, Vec<String>) {
+    ) -> (Vec<BgTaskRegistry>, Vec<(SessionStopEntry, String)>) {
         let _owner = crate::bash_background::task_identity_scope(Some(owner.clone()));
         let (recovered, errors) = Self::recover_saved_stop_tasks(storage_root, live, |dir| {
             saved_task_records([session_tasks_dir(dir, &owner.session)], |metadata| {
@@ -205,7 +226,7 @@ impl BgTaskRegistry {
         storage_root: &Path,
         live: &[BgTaskRegistry],
         select: impl Fn(&Path) -> Vec<PersistedTask>,
-    ) -> (Vec<BgTaskRegistry>, Vec<String>) {
+    ) -> (Vec<BgTaskRegistry>, Vec<(SessionStopEntry, String)>) {
         let mut storage_dirs = vec![storage_root.to_path_buf()];
         if let Ok(entries) = fs::read_dir(storage_root) {
             let mut harness_dirs: Vec<_> = entries
@@ -253,10 +274,7 @@ impl BgTaskRegistry {
                     metadata.project_root.as_deref(),
                     metadata.harness.as_deref(),
                 ) {
-                    errors.push(format!(
-                        "{}: saved task could not be recovered: {error}",
-                        metadata.task_id
-                    ));
+                    errors.push((SessionStopEntry::for_task(&metadata), error));
                 }
             }
             if registry.task_arcs().is_empty() {

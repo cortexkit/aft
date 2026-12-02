@@ -9,6 +9,8 @@ pub(super) const CASES: [&str; 5] = [
     "stop_session_items_bounded",
 ];
 
+const RUNNER: &str = "reserved:broca";
+
 fn stop_body(id: &str) -> Value {
     json!({"name":"tool.stop_session", "arguments":{"request_id": id}})
 }
@@ -27,18 +29,23 @@ async fn task_route(
     session: &str,
     principal: &str,
 ) -> Result<Route, HarnessError> {
-    let route = bind_route_stamped(
+    let mut route = bind_route_stamped(
         process,
         &process.root.join("project"),
-        "runner",
+        "broca",
         session,
         Some(BTreeMap::from([("tool-provider".into(), "v1".into())])),
         &RouteStamp {
             principal: principal.to_owned(),
-            scope: None,
+            scope: Some(cortexkit_role_harness::ScopeStamp {
+                owner: RUNNER.to_owned(),
+                scope_ref: format!("head/{session}"),
+                scope_epoch: 1,
+            }),
         },
     )
     .await?;
+    route.scoped_preset = Some("head");
     wait_for_route_ready(&route, ("glob".into(), json!({"pattern":"*"}))).await;
     Ok(route)
 }
@@ -55,6 +62,17 @@ async fn run_background(
     task_body(response.clone())["task_id"]
         .as_str()
         .map(str::to_owned)
+        .or_else(|| {
+            let prefix = if pty {
+                "PTY task started: "
+            } else {
+                "Background task started: "
+            };
+            model_text(&response)
+                .strip_prefix(prefix)?
+                .split_once('.')
+                .map(|(id, _)| id.to_owned())
+        })
         .ok_or_else(|| HarnessError::new(format!("fixture shell did not launch: {response}")))
 }
 
@@ -68,14 +86,25 @@ fn task_body(reply: Value) -> Value {
         .unwrap_or(reply)
 }
 
+fn model_text(reply: &Value) -> &str {
+    reply["content"][0]["text"].as_str().unwrap_or_default()
+}
+
 async fn status(route: &Route, id: &str) -> Result<String, HarnessError> {
     let frame = route
-        .terminal(json!({"name":"bash_status", "arguments":{"task_id":id}}))
+        .terminal(json!({"name":"bash_status", "arguments":{"taskId":id}}))
         .await;
     let response = response_json(&frame);
     task_body(response.clone())["status"]
         .as_str()
         .map(str::to_owned)
+        .or_else(|| {
+            model_text(&response)
+                .strip_prefix(&format!("Task {id}: "))?
+                .split_whitespace()
+                .next()
+                .map(str::to_owned)
+        })
         .ok_or_else(|| HarnessError::new(format!("no status for {id}: {response}")))
 }
 
@@ -89,14 +118,14 @@ pub(super) async fn fixture(
     let previous = std::mem::take(&mut *process.stop_work.lock().unwrap());
     for (id, route) in previous {
         let _ = route
-            .terminal(json!({"name":"bash_kill", "arguments":{"task_id":id}}))
+            .terminal(json!({"name":"bash_kill", "arguments":{"taskId":id}}))
             .await;
     }
     let seq = process.wire.corr();
     let session = format!("stop-primary-{seq}");
-    let runner = task_route(process, &session, "direct").await?;
+    let runner = task_route(process, &session, RUNNER).await?;
     let other_principal = task_route(process, &session, "reserved:conformance-peer").await?;
-    let other_session = task_route(process, &format!("stop-other-{seq}"), "direct").await?;
+    let other_session = task_route(process, &format!("stop-other-{seq}"), RUNNER).await?;
     let primary = run_background(&runner, &"é".repeat(150), false).await?;
     let other = run_background(&other_session, "Other session's shell", false).await?;
     process.stop_work.lock().unwrap().extend([
@@ -153,8 +182,8 @@ async fn stop_session_stops_background_and_pty_without_touching_another_session(
     let subject = Subject::head();
     let dir = tempfile::tempdir().unwrap();
     let process = subject.spawn(dir.path()).await.unwrap();
-    let route = task_route(&process, "stop-own", "direct").await.unwrap();
-    let other = task_route(&process, "stop-peer", "direct").await.unwrap();
+    let route = task_route(&process, "stop-own", RUNNER).await.unwrap();
+    let other = task_route(&process, "stop-peer", RUNNER).await.unwrap();
     let shell_id = run_background(&route, &"é".repeat(150), false)
         .await
         .unwrap();
@@ -191,9 +220,7 @@ async fn stop_session_idempotency_leaves_new_work_running_on_another_route() {
     let subject = Subject::head();
     let dir = tempfile::tempdir().unwrap();
     let process = subject.spawn(dir.path()).await.unwrap();
-    let first = task_route(&process, "same-session", "direct")
-        .await
-        .unwrap();
+    let first = task_route(&process, "same-session", RUNNER).await.unwrap();
     let first_task = run_background(&first, "First shell", false).await.unwrap();
     assert_eq!(
         stop(&first, "same-id").await["items"][0]["outcome"],
@@ -201,9 +228,7 @@ async fn stop_session_idempotency_leaves_new_work_running_on_another_route() {
     );
     assert_eq!(status(&first, &first_task).await.unwrap(), "killed");
 
-    let next = task_route(&process, "same-session", "direct")
-        .await
-        .unwrap();
+    let next = task_route(&process, "same-session", RUNNER).await.unwrap();
     let new_task = run_background(&next, "New shell", false).await.unwrap();
     assert_eq!(stop(&next, "same-id").await["items"], json!([]));
     assert_eq!(status(&next, &new_task).await.unwrap(), "running");
@@ -217,7 +242,7 @@ async fn stop_session_ends_a_foreground_shell_while_the_call_is_waiting() {
     let subject = Subject::head();
     let dir = tempfile::tempdir().unwrap();
     let process = subject.spawn(dir.path()).await.unwrap();
-    let route = task_route(&process, "stop-foreground", "direct")
+    let route = task_route(&process, "stop-foreground", RUNNER)
         .await
         .unwrap();
     let ready = dir.path().join("project/foreground-ready");
@@ -258,7 +283,7 @@ async fn stop_session_recovers_saved_tasks_without_rebinding_the_project() {
     let subject = Subject::head();
     let dir = tempfile::tempdir().unwrap();
     let process = subject.spawn(dir.path()).await.unwrap();
-    let route = task_route(&process, "stop-saved", "direct").await.unwrap();
+    let route = task_route(&process, "stop-saved", RUNNER).await.unwrap();
     let task = run_background(&route, "Stop a recovered shell", false)
         .await
         .unwrap();
@@ -267,9 +292,19 @@ async fn stop_session_recovers_saved_tasks_without_rebinding_the_project() {
     drop(process);
 
     let process = subject.restart(dir.path()).await.unwrap();
-    let project_free = bind_route(&process, Path::new("/"), "runner", "stop-saved")
-        .await
-        .unwrap();
+    let project_free = bind_route_stamped(
+        &process,
+        Path::new("/"),
+        "broca",
+        "stop-saved",
+        Some(BTreeMap::from([("tool-provider".into(), "v1".into())])),
+        &RouteStamp {
+            principal: RUNNER.into(),
+            scope: None,
+        },
+    )
+    .await
+    .unwrap();
     let reply = stop(&project_free, "stop-without-project").await;
     assert_eq!(
         reply["items"],
@@ -278,6 +313,6 @@ async fn stop_session_recovers_saved_tasks_without_rebinding_the_project() {
         }]),
         "{reply}"
     );
-    let route = task_route(&process, "stop-saved", "direct").await.unwrap();
+    let route = task_route(&process, "stop-saved", RUNNER).await.unwrap();
     assert_eq!(status(&route, &task).await.unwrap(), "killed");
 }

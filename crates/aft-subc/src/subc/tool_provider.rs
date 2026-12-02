@@ -4851,7 +4851,7 @@ mod tests {
 
     /// `role.describe` serves exactly the declaration pinned in the
     /// conformance fixture: `role.describe`, `tool.catalog` and `tool.call`
-    /// plus `tool.withdraw`, `tool.yield`, `late_results` and `late_results.ack`,
+    /// plus `tool.withdraw`, `tool.yield`, `tool.stop_session`, `late_results` and `late_results.ack`,
     /// and the root-confinement capability used for worker admission.
     #[test]
     fn slice_b_declaration_matches_independent_fixture_without_normalizing_other_fields() {
@@ -13249,6 +13249,7 @@ mod metadata_lane_tests {
             &active,
             route,
             7,
+            None,
             root,
             Lane::ProviderMetadata,
             "metadata".into(),

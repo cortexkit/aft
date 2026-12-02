@@ -1,14 +1,19 @@
 use super::*;
-use crate::bash_background::registry::{BgTaskRegistry, SessionStopKind, SessionStopOutcome};
+use crate::bash_background::registry::{
+    BgTaskRegistry, SessionStopEntry, SessionStopKind, SessionStopOutcome,
+};
+use crate::executor::JobCancelOutcome;
 use cortexkit_role_tool_provider::call::ToolCallRequest;
 use cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION;
 use cortexkit_role_tool_provider::stop_session::{
     self as stop_contract, outcomes, SessionKey, StopItem, StopSessionReply, MAX_ITEMS,
     MAX_LABEL_CHARS,
 };
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 const STOP_BUDGET: Duration = Duration::from_secs(3);
+const RECEIPT_RETENTION: Duration = Duration::from_secs(10 * 60);
+const MAX_SESSION_RECEIPTS: usize = 4096;
 
 pub(super) fn key(principal: Option<String>, harness: &str, session: &str) -> Option<SessionKey> {
     let principal = principal.filter(|principal| principal != "unverified")?;
@@ -34,11 +39,16 @@ pub(super) fn is_request(body: &Value) -> bool {
 }
 
 #[derive(Default)]
-pub(super) struct Requests(BTreeSet<(SessionKey, String)>);
+pub(super) struct Requests {
+    seen: BTreeSet<(SessionKey, String)>,
+    counts: BTreeMap<SessionKey, usize>,
+    expiry: VecDeque<(Instant, (SessionKey, String))>,
+}
 
 impl Requests {
-    /// Validate before reserving the request ID. A repeat does not select tasks
-    /// again, even if the first request is still collecting confirmations.
+    /// Tool-provider §5.1 requires remembering a stop ID for at least 10 minutes
+    /// from its first request within one AFT process. Repeats never select work
+    /// during that window, even while the first request is still in progress.
     pub(super) fn begin(
         &mut self,
         body: &Value,
@@ -57,10 +67,44 @@ impl Requests {
         })?;
         let arguments = stop_contract::check_request(&request, key.as_ref())?;
         let key = key.expect("checked bound session");
-        Ok(self
-            .0
-            .insert((key.clone(), arguments.request_id))
-            .then_some(key))
+        self.record(key, arguments.request_id, Instant::now())
+    }
+
+    fn record(
+        &mut self,
+        key: SessionKey,
+        request_id: String,
+        now: Instant,
+    ) -> Result<Option<SessionKey>, subc_protocol::ErrorBody> {
+        while self
+            .expiry
+            .front()
+            .is_some_and(|(expires, _)| *expires <= now)
+        {
+            let (_, id) = self.expiry.pop_front().expect("expired receipt");
+            self.seen.remove(&id);
+            let count = self.counts.get_mut(&id.0).expect("session has a receipt");
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(&id.0);
+            }
+        }
+        let id = (key.clone(), request_id);
+        if self.seen.contains(&id) {
+            return Ok(None);
+        }
+        let count = self.counts.entry(key.clone()).or_default();
+        if *count == MAX_SESSION_RECEIPTS {
+            // Refuse a new ID at capacity rather than evicting an ID early.
+            return Err(subc_protocol::ErrorBody::new(
+                "busy",
+                "AFT has received too many stop requests for this session. Try again later.",
+            ));
+        }
+        *count += 1;
+        self.seen.insert(id.clone());
+        self.expiry.push_back((now + RECEIPT_RETENTION, id));
+        Ok(Some(key))
     }
 }
 
@@ -112,6 +156,10 @@ pub(super) async fn stop_shells(
     deadline: tokio::time::Instant,
     mut items: Vec<StopItem>,
 ) -> StopSessionReply {
+    enum Progress {
+        Task(StopItem),
+        DiscoveryComplete,
+    }
     let (progress, mut receive) = mpsc::unbounded_channel();
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -136,44 +184,21 @@ pub(super) async fn stop_shells(
                 .iter()
                 .flat_map(|registry| registry.session_stop_tasks(&owner, &key.harness, cutoff))
             {
-                if !seen.insert(task.id().to_owned()) {
+                if !seen.insert(task.display.id.clone()) {
                     continue;
                 }
-                let (kind, fallback, reason) = match task.kind {
-                    SessionStopKind::Shell => (
-                        "shell",
-                        "Shell command",
-                        "The shell has not confirmed that it stopped.",
-                    ),
-                    SessionStopKind::Pty => (
-                        "pty",
-                        "Terminal session",
-                        "The terminal has not confirmed that it stopped.",
-                    ),
-                    SessionStopKind::RemoteBuild => (
-                        "remote_build",
-                        "Remote build",
-                        "The build server has not confirmed that the job stopped.",
-                    ),
-                };
-                let label = display_label(task.description.as_deref(), fallback);
-                let id = task.id().to_owned();
-                let item = StopItem::new(kind, label, outcomes::COULD_NOT_STOP)
-                    .with_id(id.clone())
-                    .with_reason(reason);
-                let _ = progress.send((Some(id.clone()), item.clone()));
+                let mut item = unconfirmed_task(&task.display, None);
+                let _ = progress.send(Progress::Task(item.clone()));
                 let progress = progress.clone();
                 kills.push(runtime.spawn_blocking(move || {
-                    let result = match task.stop() {
-                        SessionStopOutcome::Stopped => {
-                            StopItem::new(kind, item.label, outcomes::STOPPED).with_id(&id)
-                        }
-                        SessionStopOutcome::AlreadyFinished => {
-                            StopItem::new(kind, item.label, outcomes::ALREADY_FINISHED).with_id(&id)
-                        }
-                        SessionStopOutcome::Unconfirmed => item,
+                    let outcome = match task.stop() {
+                        SessionStopOutcome::Stopped => outcomes::STOPPED,
+                        SessionStopOutcome::AlreadyFinished => outcomes::ALREADY_FINISHED,
+                        SessionStopOutcome::Unconfirmed => return,
                     };
-                    let _ = progress.send((Some(id), result));
+                    item.outcome = outcome.into();
+                    item.reason = None;
+                    let _ = progress.send(Progress::Task(item));
                 }));
             }
         };
@@ -186,14 +211,14 @@ pub(super) async fn stop_shells(
             &live,
         );
         schedule(&saved);
-        for failure in failures {
-            log::warn!("session stop: {failure}");
-            let _ = progress.send((
-                None,
-                StopItem::new("shell", "Shell command", outcomes::COULD_NOT_STOP)
-                    .with_reason("AFT could not recover the saved task."),
-            ));
+        for (task, error) in failures {
+            log::warn!("session stop could not recover {}: {error}", task.id);
+            let _ = progress.send(Progress::Task(unconfirmed_task(
+                &task,
+                Some("AFT could not recover the saved task."),
+            )));
         }
+        let _ = progress.send(Progress::DiscoveryComplete);
         // Keep private recovery registries alive until their stops have settled.
         runtime.spawn(async move {
             for kill in kills {
@@ -204,32 +229,56 @@ pub(super) async fn stop_shells(
             }
         });
     });
-    let mut shells = std::collections::BTreeMap::new();
+    let mut shells = BTreeMap::new();
+    let mut discovered = false;
     loop {
         match tokio::time::timeout_at(deadline, receive.recv()).await {
-            Ok(Some((Some(id), item))) => {
-                shells.insert(id, item);
+            Ok(Some(Progress::Task(item))) => {
+                shells.insert(item.id.clone().expect("task items carry a task ID"), item);
             }
-            Ok(Some((None, item))) => items.push(item),
+            Ok(Some(Progress::DiscoveryComplete)) => discovered = true,
             Ok(None) => break,
-            Err(_) => {
-                // Recovery can still find work after the reply budget. Do not
-                // imply there was nothing to stop if discovery is still busy.
-                if shells.is_empty() && items.is_empty() {
-                    items.push(
-                        StopItem::new("shell", "Shell command", outcomes::COULD_NOT_STOP)
-                            .with_reason("AFT could not finish checking for running tasks."),
-                    );
-                }
-                break;
-            }
+            Err(_) => break,
         }
+    }
+    if !discovered {
+        items.push(
+            StopItem::new("shell", "Shell command", outcomes::COULD_NOT_STOP)
+                .with_reason("AFT could not finish checking for running tasks."),
+        );
     }
     items.extend(shells.into_values());
     bounded_reply(items)
 }
 
-fn display_label(description: Option<&str>, fallback: &str) -> String {
+fn unconfirmed_task(task: &SessionStopEntry, reason: Option<&str>) -> StopItem {
+    let (kind, fallback, default_reason) = match task.kind {
+        SessionStopKind::Shell => (
+            "shell",
+            "Shell command",
+            "The shell has not confirmed that it stopped.",
+        ),
+        SessionStopKind::Pty => (
+            "pty",
+            "Terminal session",
+            "The terminal has not confirmed that it stopped.",
+        ),
+        SessionStopKind::RemoteBuild => (
+            "remote_build",
+            "Remote build",
+            "The build server has not confirmed that the job stopped.",
+        ),
+    };
+    StopItem::new(
+        kind,
+        display_label(task.description.as_deref(), fallback),
+        outcomes::COULD_NOT_STOP,
+    )
+    .with_id(&task.id)
+    .with_reason(reason.unwrap_or(default_reason))
+}
+
+pub(super) fn display_label(description: Option<&str>, fallback: &str) -> String {
     let label: String = description
         .unwrap_or(fallback)
         .chars()
@@ -267,15 +316,16 @@ pub(super) async fn stop_calls(
     metrics: &DispatchPathMetrics,
     routes: &HashMap<RouteChannel, RouteIdentity>,
     executor: &Executor,
-    active: &ActiveToolCalls,
+    active_calls: &ActiveToolCalls,
     deferred: &PendingSubcResponses,
     ledger: &tool_provider::LedgerEdge,
+    database_waits: &mut persistence::DatabaseWaits,
+    run_scopes: &run_scope::RunScopes,
     asks: &mut HashMap<ReverseCorrKey, PendingBashAsk>,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
     shutdown: &Arc<Notify>,
 ) -> Result<Vec<StopItem>, SubcError> {
-    use crate::executor::JobCancelOutcome;
     let owned: HashSet<_> = routes
         .iter()
         .filter_map(|(route, identity)| {
@@ -287,6 +337,22 @@ pub(super) async fn stop_calls(
     for (route, corr) in ledger.stop_waiting_for_routes(&owned) {
         seen.insert((route, corr));
         items.push(call_item(route, corr, outcomes::STOPPED, None));
+    }
+    for (route, corr, request) in database_waits
+        .stop_for_routes(&owned)
+        .into_iter()
+        .chain(run_scopes.stop_for_routes(&owned))
+    {
+        if seen.insert((route, corr)) {
+            send_reliable_writer_frame(
+                writer,
+                metrics,
+                queued_call::cancelled_frame(route, corr, request)?,
+                "session-stopped admission",
+            )
+            .await?;
+            items.push(call_item(route, corr, outcomes::STOPPED, None));
+        }
     }
     let asks_to_stop: Vec<_> = asks
         .iter()
@@ -321,19 +387,39 @@ pub(super) async fn stop_calls(
             .await?;
         }
     }
-    let active: Vec<_> = active
+    let active: Vec<_> = active_calls
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .filter_map(|(&(route, corr), call)| {
-            (owned.contains(&route) && !call.answering).then(|| (route, corr, call.clone()))
+            (call.stop_key.as_ref() == Some(key) && !call.answering).then_some((route, corr))
         })
         .collect();
-    for (route, corr, call) in active {
+    let active_keys: HashSet<_> = active.iter().copied().collect();
+    for (route, corr) in active {
         if !seen.insert((route, corr)) {
             continue;
         }
-        let (outcome, reason) = match executor.cancel_job(&call.root_id, &call.cancellation) {
+        if deferred
+            .entries
+            .iter()
+            .any(|entry| entry.route == route && entry.corr == corr)
+        {
+            seen.remove(&(route, corr));
+            continue;
+        }
+        let (request, cancelled) =
+            cancel_active_executor_call(active_calls, executor, route, corr, "session stop");
+        if let Some(request) = request {
+            send_reliable_writer_frame(
+                writer,
+                metrics,
+                queued_call::cancelled_frame(route, corr, request)?,
+                "session-stopped tool call",
+            )
+            .await?;
+        }
+        let (outcome, reason) = match cancelled {
             JobCancelOutcome::QueuedRemoved => (outcomes::STOPPED, None),
             JobCancelOutcome::RunningCommitted => (
                 outcomes::COULD_NOT_STOP,
@@ -343,21 +429,14 @@ pub(super) async fn stop_calls(
                 outcomes::COULD_NOT_STOP,
                 Some("The tool call has not confirmed that it stopped."),
             ),
-            JobCancelOutcome::NotFound
-                if deferred
-                    .entries
-                    .iter()
-                    .any(|entry| entry.route == route && entry.corr == corr) =>
-            {
-                seen.remove(&(route, corr));
-                continue;
-            }
             JobCancelOutcome::NotFound => (outcomes::ALREADY_FINISHED, None),
         };
         items.push(call_item(route, corr, outcome, reason));
     }
     for entry in &deferred.entries {
-        if !owned.contains(&entry.route) || !seen.insert((entry.route, entry.corr)) {
+        if !(owned.contains(&entry.route) || active_keys.contains(&(entry.route, entry.corr)))
+            || !seen.insert((entry.route, entry.corr))
+        {
             continue;
         }
         let reason = if let Some(cancellation) = &entry.pending.cancellation {
@@ -374,6 +453,45 @@ pub(super) async fn stop_calls(
         ));
     }
     Ok(items)
+}
+
+/// Stops tracking a call and cancels its executor job. A returned frame means
+/// the caller now owns the terminal reply. Directory deletes that remove entries
+/// in batches stay tracked so their reply can report what was already removed.
+pub(super) fn cancel_active_tool_call(
+    active: &ActiveToolCalls,
+    executor: &Executor,
+    route: RouteChannel,
+    corr: u64,
+    reason: &str,
+) -> Option<RequestFrameMeta> {
+    cancel_active_executor_call(active, executor, route, corr, reason).0
+}
+
+fn cancel_active_executor_call(
+    active: &ActiveToolCalls,
+    executor: &Executor,
+    route: RouteChannel,
+    corr: u64,
+    reason: &str,
+) -> (Option<RequestFrameMeta>, JobCancelOutcome) {
+    let call = {
+        let mut calls = active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(call) = calls.get(&(route, corr)).filter(|call| !call.answering) else {
+            return (None, JobCancelOutcome::NotFound);
+        };
+        if call.tool == "delete" {
+            return (None, executor.cancel_job(&call.root_id, &call.cancellation));
+        }
+        calls
+            .remove(&(route, corr))
+            .expect("the active call is locked")
+    };
+    let outcome = executor.cancel_job(&call.root_id, &call.cancellation);
+    log::debug!("subc attach: cancelled active tool call route={route} corr={corr} reason={reason} outcome={outcome:?}");
+    (Some(call.request), outcome)
 }
 
 fn call_item(route: RouteChannel, corr: u64, outcome: &str, reason: Option<&str>) -> StopItem {
@@ -441,6 +559,40 @@ pub(super) fn spawn_bash_kill_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_session_receipts_expire_from_first_request_without_evicting_early() {
+        let mut requests = Requests::default();
+        let key = SessionKey::new("direct", "runner", "session");
+        let other = SessionKey::new("reserved:other", "runner", "session");
+        let now = Instant::now();
+        for id in 0..MAX_SESSION_RECEIPTS {
+            assert!(requests
+                .record(key.clone(), id.to_string(), now)
+                .unwrap()
+                .is_some());
+        }
+        let before_expiry = now + RECEIPT_RETENTION - Duration::from_secs(1);
+        assert_eq!(
+            requests
+                .record(key.clone(), "fresh".into(), before_expiry)
+                .unwrap_err()
+                .code,
+            "busy"
+        );
+        assert!(requests
+            .record(key.clone(), "0".into(), before_expiry)
+            .unwrap()
+            .is_none());
+        assert!(requests
+            .record(other, "0".into(), before_expiry)
+            .unwrap()
+            .is_some());
+        assert!(requests
+            .record(key, "0".into(), now + RECEIPT_RETENTION)
+            .unwrap()
+            .is_some());
+    }
 
     #[test]
     fn stop_session_reply_counts_all_omitted_items_and_preserves_failures() {

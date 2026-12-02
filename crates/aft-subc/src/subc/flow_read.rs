@@ -362,6 +362,7 @@ async fn dispatch_with_wait(
             (route, corr),
             ActiveToolCall {
                 root_id: parent.root.clone(),
+                stop_key: super::stop_session::key_for_route(&parent),
                 cancellation: JobCancellation::new(),
                 detach_policy: RouteDetachPolicy::CancelOnDetach,
                 tool: operation.into(),

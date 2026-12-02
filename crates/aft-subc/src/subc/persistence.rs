@@ -731,6 +731,21 @@ impl DatabaseWaits {
         Some(meta.meta)
     }
 
+    pub(super) fn stop_for_routes(
+        &mut self,
+        routes: &std::collections::HashSet<RouteChannel>,
+    ) -> Vec<(RouteChannel, u64, RequestFrameMeta)> {
+        let keys: Vec<_> = self
+            .pending
+            .keys()
+            .copied()
+            .filter(|(route, _)| routes.contains(route))
+            .collect();
+        keys.into_iter()
+            .filter_map(|(route, corr)| self.cancel(route, corr).map(|meta| (route, corr, meta)))
+            .collect()
+    }
+
     pub(super) fn held_since(&self) -> Vec<Instant> {
         self.pending
             .values()
