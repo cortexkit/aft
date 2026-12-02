@@ -1562,10 +1562,7 @@ impl LspManager {
             // Drop kills the old process group, including any check it started
             // before the worker arrived. The next request starts a safe instance.
             self.clients.remove(&key);
-            self.retire_capacity_slots(Some(&key));
-            self.server_binaries.remove(&key);
-            self.documents.remove(&key);
-            self.diagnostics.clear_server_instance(&key);
+            self.forget_server_state(Some(&key));
         }
         self.inspect_rust_checks.clear();
         self.failed_spawns

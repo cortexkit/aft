@@ -1340,8 +1340,6 @@ impl DiagnosticsStore {
     /// Remove the least-recently-used entry, returning its key for telemetry.
     fn evict_lru(&mut self) -> Option<(ServerKey, PathBuf)> {
         let evicted = self.order.first_key_value()?.1.clone();
-        self.latest_push_for_pull_servers.remove(&evicted);
-        self.latest_pull_for_rust.remove(&evicted);
         self.remove_cached_entry(&evicted);
         self.debug_assert_index_consistent();
         Some(evicted)
@@ -1438,9 +1436,10 @@ impl DiagnosticsStore {
             }))
     }
 
-    // All report-removal paths retire the payload and its three secondary
-    // indexes together, so the running totals never retain evicted bytes.
+    // Drop the report, its merge inputs and its secondary indexes together.
     fn remove_cached_entry(&mut self, key: &(ServerKey, PathBuf)) -> bool {
+        self.latest_push_for_pull_servers.remove(key);
+        self.latest_pull_for_rust.remove(key);
         let removed = if let Some((stored_key, entry)) = self.entries.remove_entry(key) {
             self.memory_bytes = self
                 .memory_bytes
