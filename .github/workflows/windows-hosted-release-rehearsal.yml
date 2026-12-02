@@ -1,0 +1,265 @@
+name: Windows hosted release rehearsal
+
+on:
+  push:
+    branches: [train/aft-win-hosted-rehearsal]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  AFT_BUILD_GIT_SHA: ${{ github.sha }}
+  CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  SCCACHE_IDLE_TIMEOUT: "0"
+  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+
+jobs:
+  build-win32-arm64:
+    name: Build Windows ARM64
+    if: ${{ github.ref_name == 'train/aft-win-hosted-rehearsal' }}
+    runs-on: windows-11-arm
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: aarch64-pc-windows-msvc
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+          token: ${{ github.token }}
+          no-cache: true
+
+      - uses: ./.github/actions/windows-ci-defender
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # Install a native ARM64 toolchain, not just ARM64 target libraries.
+          toolchain: stable-aarch64-pc-windows-msvc
+          targets: aarch64-pc-windows-msvc
+
+      - name: Check CMake for wasm-grammars
+        shell: bash
+        run: bash scripts/check-cmake.sh
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        continue-on-error: true
+      - name: Start compiler cache (fall back to uncached)
+        shell: bash
+        run: bash scripts/ci-sccache-start.sh
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: release-win32-arm64
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Verify MSVC ARM64 tools
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "Visual Studio discovery is missing at $vswhere"
+          }
+          $installations = & $vswhere -all -products '*' -property installationPath
+          if ($LASTEXITCODE -ne 0) { throw "Visual Studio discovery failed" }
+          $ready = $false
+          foreach ($installation in $installations) {
+            $toolBin = "$installation/VC/Tools/MSVC/*/bin"
+            $compilers = Get-ChildItem -Path "$toolBin/Hostarm64/arm64/cl.exe", "$toolBin/Hostx64/arm64/cl.exe" -ErrorAction SilentlyContinue
+            foreach ($compiler in $compilers) {
+              $toolset = $compiler.Directory.Parent.Parent.Parent.FullName
+              if ((Test-Path "$($compiler.Directory.FullName)/link.exe") -and (Test-Path "$toolset/lib/arm64/vcruntime.lib")) {
+                Write-Host "MSVC ARM64 compiler, linker and libraries: $toolset"
+                $ready = $true
+              }
+            }
+          }
+          if (-not $ready) {
+            throw "MSVC v143 ARM64 compiler/linker/libraries are missing from the runner image"
+          }
+
+      - name: Verify LLVM ARM64 support
+        shell: pwsh
+        run: |
+          $clang = Get-Command clang -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $clang) {
+            throw "clang is missing from the runner PATH"
+          }
+          & $clang.Source --version
+          if ($LASTEXITCODE -ne 0) { throw "clang cannot report its version: $($clang.Source)" }
+          $source = Join-Path $env:AFT_CI_JOB_DIR "llvm-arm64-probe.c"
+          $object = Join-Path $env:AFT_CI_JOB_DIR "llvm-arm64-probe.obj"
+          try {
+            Set-Content -LiteralPath $source -Value 'int aft_ci_arm64_probe(void) { return 0; }' -Encoding ascii
+            & $clang.Source --target=aarch64-pc-windows-msvc -c $source -o $object
+            if ($LASTEXITCODE -ne 0) {
+              throw "clang cannot compile for aarch64-pc-windows-msvc"
+            }
+            $bytes = [System.IO.File]::ReadAllBytes($object)
+            if ($bytes.Length -lt 2 -or $bytes[0] -ne 0x64 -or $bytes[1] -ne 0xaa) {
+              throw "clang did not produce a Windows ARM64 COFF object"
+            }
+            Write-Host "Verified Windows ARM64 LLVM code generation: $($clang.Source)"
+          } finally {
+            Remove-Item -LiteralPath $source, $object -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Build
+        # MSVC keeps debug info in a PDB, not in the shipped executable.
+        run: python scripts/ci-stage-aft.py --pdb --legacy-msvc-profile-dir aarch64-pc-windows-msvc/release cargo rustc --release --bin aft --target aarch64-pc-windows-msvc -p agent-file-tools --config 'profile.release.strip=false' --features wasm-grammars
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ env.AFT_CI_JOB_DIR }}/cargo-target
+          CARGO_BUILD_BUILD_DIR: ${{ env.AFT_CI_TARGET_DIR || format('{0}/target', github.workspace) }}
+
+      - name: Stage the built binary for the existing artifact contract
+        shell: pwsh
+        run: |
+          $source = "$env:AFT_CI_JOB_DIR/aft.exe"
+          $destination = Join-Path $env:GITHUB_WORKSPACE "target/aarch64-pc-windows-msvc/release/aft.exe"
+          $null = New-Item -ItemType Directory -Force -Path (Split-Path $destination)
+          Copy-Item -LiteralPath $source -Destination $destination -Force
+          if ((Get-FileHash $source).Hash -ne (Get-FileHash $destination).Hash) {
+            throw "Staged release binary differs from the compiled bytes"
+          }
+
+      - name: Verify and package Windows PDB
+        shell: pwsh
+        run: python scripts/release-debug-symbols.py windows --binary target/aarch64-pc-windows-msvc/release/aft.exe --pdb "$env:AFT_CI_JOB_DIR/aft.pdb" --archive release-debug/aft-windows-arm64-pdb.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64-pdb
+          retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
+          path: release-debug/aft-windows-arm64-pdb.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win32-arm64
+          retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
+          path: target/aarch64-pc-windows-msvc/release/aft.exe
+          if-no-files-found: error
+
+      - uses: ./.github/actions/native-ci-state
+        if: always()
+        with:
+          phase: cleanup
+
+  build-win32-x64:
+    name: Build Windows x64
+    if: ${{ github.ref_name == 'train/aft-win-hosted-rehearsal' }}
+    runs-on: windows-2025
+    timeout-minutes: 300
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: ./.github/actions/native-ci-state
+        with:
+          rust-target: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+          token: ${{ github.token }}
+          no-cache: true
+
+      - uses: ./.github/actions/windows-ci-defender
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Check CMake for wasm-grammars
+        shell: bash
+        run: bash scripts/check-cmake.sh
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        continue-on-error: true
+      - name: Start compiler cache (fall back to uncached)
+        shell: bash
+        run: bash scripts/ci-sccache-start.sh
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: release-win32-x64
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Release library codegen (shipped profile)
+        run: cargo build --release --lib --target x86_64-pc-windows-msvc -p agent-file-tools --timings --config 'profile.release.strip=false' --features wasm-grammars
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ env.AFT_CI_TARGET_DIR || format('{0}/target', github.workspace) }}
+
+      - name: Build
+        run: python scripts/ci-stage-aft.py --pdb --legacy-msvc-profile-dir x86_64-pc-windows-msvc/release cargo rustc --release --bin aft --target x86_64-pc-windows-msvc -p agent-file-tools --timings --config 'profile.release.strip=false' --features wasm-grammars
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ env.AFT_CI_JOB_DIR }}/cargo-target
+          CARGO_BUILD_BUILD_DIR: ${{ env.AFT_CI_TARGET_DIR || format('{0}/target', github.workspace) }}
+
+      - name: Stage the built binary for the existing artifact contract
+        shell: pwsh
+        run: |
+          $source = "$env:AFT_CI_JOB_DIR/aft.exe"
+          $destination = Join-Path $env:GITHUB_WORKSPACE "target/x86_64-pc-windows-msvc/release/aft.exe"
+          $null = New-Item -ItemType Directory -Force -Path (Split-Path $destination)
+          Copy-Item -LiteralPath $source -Destination $destination -Force
+          if ((Get-FileHash $source).Hash -ne (Get-FileHash $destination).Hash) {
+            throw "Staged release binary differs from the compiled bytes"
+          }
+
+      - name: Verify and package Windows PDB
+        shell: pwsh
+        run: python scripts/release-debug-symbols.py windows --binary target/x86_64-pc-windows-msvc/release/aft.exe --pdb "$env:AFT_CI_JOB_DIR/aft.pdb" --archive release-debug/aft-windows-x64-pdb.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-pdb
+          retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
+          path: release-debug/aft-windows-x64-pdb.zip
+          if-no-files-found: error
+
+      # Execute the exact bytes that go into the rehearsal artifact.
+      - name: Smoke-test binary
+        run: target/x86_64-pc-windows-msvc/release/aft.exe --version
+        shell: pwsh
+
+      - name: Bundle shipped Windows binary
+        id: bundle
+        run: python scripts/native-release-artifact.py pack-binary --target x86_64-pc-windows-msvc --archive "$env:RUNNER_TEMP/release.tar"
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shipped-win32-x64-${{ github.sha }}
+          retention-days: ${{ github.event_name == 'schedule' && 2 || 90 }}
+          path: ${{ runner.temp }}/release.tar
+          compression-level: 1
+          if-no-files-found: error
+
+      - uses: ./.github/actions/native-ci-state
+        if: always()
+        with:
+          phase: cleanup

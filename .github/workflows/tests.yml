@@ -29,6 +29,8 @@ on:
     branches:
       - main
       - "train/**"
+      # This branch runs only the hosted Windows release build rehearsal.
+      - "!train/aft-win-hosted-rehearsal"
       - "ci-speed/**"
       # Retry fixes for a failed release tag; see scripts/lib/release_retry.py.
       - "release/**"
