@@ -176,6 +176,61 @@ async fn stop_session_rejects_body_addressing() {
     assert_eq!(body["detail"]["field"], "arguments.session", "{body}");
 }
 
+#[tokio::test]
+async fn stop_session_settles_a_pending_permission_as_not_started() {
+    let subject = Subject::head();
+    let dir = tempfile::tempdir().unwrap();
+    let process = subject.spawn(dir.path()).await.unwrap();
+    let route = subject
+        .route(
+            &process,
+            &scoped_stamp("stop-carrier", "stop-owner", "stop-scope"),
+        )
+        .await
+        .unwrap();
+    let marker = dir.path().join("project/not-started-stop-marker");
+    let mut held = route
+        .start(json!({"name":"bash","arguments":{
+        "description":"Wait for permission", "command":marker_command(&marker)
+    },"call_key":"stop-before-permission"}))
+        .await;
+    let ask = route.wire.lock().await.next().await.unwrap();
+    assert_eq!(ask.header.ty, FrameType::Request);
+
+    let reply = stop(&route, "stop-approval").await;
+    assert_eq!(reply["items"][0]["kind"], "call", "{reply}");
+    assert_eq!(reply["items"][0]["outcome"], "stopped", "{reply}");
+    let ended = held.terminal(Duration::from_secs(8)).await;
+    assert_eq!(ended.header.ty, FrameType::Error);
+    let ended = response_json(&ended);
+    assert_eq!(ended["code"], "not_started", "{ended}");
+    assert_eq!(ended["detail"]["reason"], "cancelled", "{ended}");
+
+    route
+        .wire
+        .send(
+            &Frame::build(
+                FrameType::Response,
+                flags(),
+                ask.header.channel,
+                ask.header.epoch,
+                ask.header.corr,
+                serde_json::to_vec(&json!({"decision":"allow"})).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let page = late_results_page(&route).await;
+    let entries = entries_for(&page, "stop-before-permission");
+    assert_eq!(entries.len(), 1, "{page}");
+    assert_eq!(entries[0]["kind"], "not_started", "{page}");
+    assert!(
+        !marker.exists(),
+        "late approval launched the shell after stop"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stop_session_stops_background_and_pty_without_touching_another_session() {

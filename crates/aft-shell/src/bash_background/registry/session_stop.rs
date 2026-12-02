@@ -21,7 +21,10 @@ pub struct SessionStopEntry {
 }
 
 impl SessionStopEntry {
-    fn for_task(metadata: &PersistedTask) -> Self {
+    fn for_task(
+        metadata: &PersistedTask,
+        secrets: Option<&crate::log_redact::SecretValues>,
+    ) -> Self {
         let kind = if metadata.remote.is_some() {
             SessionStopKind::RemoteBuild
         } else if metadata.mode == BgMode::Pty {
@@ -36,7 +39,22 @@ impl SessionStopEntry {
             .and_then(|shell| shell.description.as_deref())
             .map(str::trim)
             .filter(|text| !text.is_empty() && (command.is_empty() || !text.contains(command)))
-            .map(|text| crate::log_redact::redact_command(text).into_owned());
+            .and_then(|text| {
+                if secrets.is_none() && !metadata.has_safe_completion_redaction_after_restart() {
+                    return None;
+                }
+                let text = crate::log_redact::redact_command(text);
+                let text = crate::log_redact::redact_ticket_digest(
+                    &text,
+                    metadata.completion_ticket_digest.as_deref(),
+                )
+                .ok()?;
+                Some(if let Some(secrets) = secrets {
+                    secrets.redact(&text).into_owned()
+                } else {
+                    text.into_owned()
+                })
+            });
         Self {
             id: metadata.task_id.clone(),
             kind,
@@ -61,6 +79,17 @@ impl SessionStopTask {
             return AlreadyFinished;
         }
         let _owner = crate::bash_background::task_identity_scope(Some(self.owner));
+        #[cfg(unix)]
+        if self.display.kind == SessionStopKind::RemoteBuild {
+            // Save the owed cancel before the runner confirms it, so a new
+            // AFT process can retry even if the project never opens again.
+            if let Err(error) = self.registry.record_remote_cancel_owed(&self.task, true) {
+                log::warn!(
+                    "session stop could not record remote cancel for {}: {error}",
+                    self.task.task_id
+                );
+            }
+        }
         let killed = self
             .registry
             .kill(&self.task.task_id, &self.task.session_id);
@@ -178,8 +207,13 @@ impl BgTaskRegistry {
                 if !owns(metadata, owner, raw_harness) || metadata.started_at > cutoff {
                     return None;
                 }
-                let display = SessionStopEntry::for_task(metadata);
+                let secrets = task.completion_secrets.try_lock().ok();
+                let display = SessionStopEntry::for_task(
+                    metadata,
+                    secrets.as_deref().and_then(Option::as_ref),
+                );
                 let already_finished = !possibly_running(metadata);
+                drop(secrets);
                 drop(state);
                 Some(SessionStopTask {
                     registry: self.clone(),
@@ -274,7 +308,7 @@ impl BgTaskRegistry {
                     metadata.project_root.as_deref(),
                     metadata.harness.as_deref(),
                 ) {
-                    errors.push((SessionStopEntry::for_task(&metadata), error));
+                    errors.push((SessionStopEntry::for_task(&metadata, None), error));
                 }
             }
             if registry.task_arcs().is_empty() {

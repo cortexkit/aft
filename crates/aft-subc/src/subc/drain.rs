@@ -306,6 +306,15 @@ struct HeldBashCall {
     detach: Option<BashDetachTarget>,
     _progress: Option<RequestProgress>,
     keepalive_key: Option<usize>,
+    startup: Option<BashStartup>,
+}
+
+#[derive(Clone)]
+pub(super) struct BashStartup {
+    pub(super) session: cortexkit_role_tool_provider::stop_session::SessionKey,
+    pub(super) root: ProjectRootId,
+    pub(super) receipt: Arc<crate::bash_background::SpawnReceipt>,
+    pub(super) cancel: JobCancellation,
 }
 
 struct RequestProgress {
@@ -356,9 +365,48 @@ impl HeldBashCalls {
                 detach: None,
                 _progress: None,
                 keepalive_key: None,
+                startup: None,
             },
         );
         claim
+    }
+
+    pub(super) fn record_startup(&self, route: RouteChannel, corr: u64, startup: BashStartup) {
+        if let Some(call) = self.lock().get_mut(&(route, corr)) {
+            call.startup = Some(startup);
+        }
+    }
+
+    pub(super) fn stop_startups(
+        &self,
+        session: &cortexkit_role_tool_provider::stop_session::SessionKey,
+        executor: &Executor,
+    ) -> Vec<(RouteChannel, u64, bool)> {
+        use crate::bash_background::StartupOutcome;
+        let starting: Vec<_> = self
+            .lock()
+            .iter()
+            .filter_map(|(&(route, corr), call)| {
+                let startup = call.startup.as_ref()?;
+                (&startup.session == session && call.detach.is_none())
+                    .then(|| (route, corr, startup.clone()))
+            })
+            .collect();
+        starting
+            .into_iter()
+            .filter_map(|(route, corr, startup)| {
+                // Expiring the existing startup receipt prevents a queued shell
+                // from publishing a task after the registry scan. A committed task
+                // instead belongs to the registry's process-kill path.
+                let stopped = match startup.receipt.expire() {
+                    StartupOutcome::Task(_) => return None,
+                    StartupOutcome::Refused => true,
+                    StartupOutcome::Inline => false,
+                };
+                executor.cancel_job(&startup.root, &startup.cancel);
+                Some((route, corr, stopped))
+            })
+            .collect()
     }
 
     pub(super) fn record_keepalive(

@@ -2740,6 +2740,18 @@ pub(super) fn submit_deferred_bash(
     let task_requester = cancel.ledger_carrier.clone();
     let submit_executor = executor.clone();
     let spawn_cancel = JobCancellation::new();
+    if let Some(session) = super::stop_session::key_for_principal(&spawn_principal) {
+        metrics.held_bash_calls.record_startup(
+            route,
+            corr,
+            drain::BashStartup {
+                session,
+                root: root.clone(),
+                receipt: receipt.clone(),
+                cancel: spawn_cancel.clone(),
+            },
+        );
+    }
     let submit_cancel = spawn_cancel.clone();
     let submit_request_id = request_id.clone();
     let awaited_for_spawn = awaited.clone();

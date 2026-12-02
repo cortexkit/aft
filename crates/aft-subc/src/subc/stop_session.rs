@@ -22,12 +22,16 @@ pub(super) fn key(principal: Option<String>, harness: &str, session: &str) -> Op
 }
 
 pub(super) fn key_for_route(identity: &RouteIdentity) -> Option<SessionKey> {
+    key_for_principal(&identity.spawn_principal)
+}
+
+pub(super) fn key_for_principal(principal: &AuthenticatedPrincipal) -> Option<SessionKey> {
     if let AuthenticatedPrincipal::RouteBind {
         principal_id,
         harness,
         session_id,
         ..
-    } = &identity.spawn_principal
+    } = principal
     {
         return key(principal_id.clone(), harness, session_id);
     }
@@ -55,6 +59,9 @@ impl Requests {
         key: Option<SessionKey>,
     ) -> Result<Option<SessionKey>, subc_protocol::ErrorBody> {
         let invalid = cortexkit_role_tool_provider::errors::invalid_request;
+        if key.is_some() && body.get("call_key").is_some_and(Value::is_null) {
+            return Err(invalid("call_key", "stop_session is not a held call"));
+        }
         let request: ToolCallRequest = serde_json::from_value(body.clone()).map_err(|error| {
             let field = if key.is_none() {
                 "route"
@@ -334,6 +341,19 @@ pub(super) async fn stop_calls(
         .collect();
     let mut items = Vec::new();
     let mut seen = HashSet::new();
+    for (route, corr, stopped) in metrics.held_bash_calls.stop_startups(key, executor) {
+        seen.insert((route, corr));
+        items.push(if stopped {
+            call_item(route, corr, outcomes::STOPPED, None)
+        } else {
+            call_item(
+                route,
+                corr,
+                outcomes::COULD_NOT_STOP,
+                Some("The tool call has not confirmed that it stopped."),
+            )
+        });
+    }
     for (route, corr) in ledger.stop_waiting_for_routes(&owned) {
         seen.insert((route, corr));
         items.push(call_item(route, corr, outcomes::STOPPED, None));
