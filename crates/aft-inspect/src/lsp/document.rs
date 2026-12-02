@@ -39,6 +39,8 @@ pub struct DocumentEntry {
     pub sync_order: Option<u64>,
     /// Capture time of the last acknowledged text, not when the send finished.
     pub(crate) last_synced_capture_at: Option<Instant>,
+    /// Dropped push diagnostics need a fresh input even if the bytes match.
+    needs_analysis_resync: bool,
 }
 
 /// Tracks document state for LSP synchronization.
@@ -118,6 +120,7 @@ impl DocumentStore {
             content_hash: snapshot.content_hash(&path),
             sync_order: snapshot.sync_order,
             last_synced_capture_at: snapshot.sync_order.and(snapshot.captured_at),
+            needs_analysis_resync: false,
         };
         if !self.entries.contains_key(&path) {
             self.entry_bytes = self.entry_bytes.saturating_add(Self::entry_bytes(&path));
@@ -153,7 +156,23 @@ impl DocumentStore {
             .sync_order
             .and(snapshot.captured_at)
             .or(entry.last_synced_capture_at);
+        if snapshot.sync_order.is_some() {
+            entry.needs_analysis_resync = false;
+        }
         Some(entry.version)
+    }
+
+    pub(crate) fn mark_for_analysis_resync(&mut self, needs_push: impl Fn(&Path) -> bool) {
+        for (file, entry) in &mut self.entries {
+            if needs_push(file) {
+                entry.needs_analysis_resync = true;
+            }
+        }
+    }
+
+    pub(crate) fn needs_analysis_resync(&self, path: &Path) -> bool {
+        self.entry(path)
+            .is_some_and(|entry| entry.needs_analysis_resync)
     }
 
     /// Get current version, or None if not open.

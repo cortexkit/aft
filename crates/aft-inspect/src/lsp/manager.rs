@@ -629,6 +629,11 @@ where
         {
             continue;
         }
+        // Standalone file diagnostics can resync dropped pushes. The post-edit
+        // pull must not advance the versions its waiter was given.
+        if with_cargo_check {
+            manager.recover_dropped_push_diagnostics(file_path, &outcomes.successful)?;
+        }
         pulls = Some(manager.begin_file_pulls(file_path, config, deadline)?);
         break;
     }
@@ -2854,10 +2859,9 @@ impl LspManager {
     /// Bring a document that is open in `server_keys` up to date with the file
     /// on disk when it changed there since AFT last sent its text: a write by
     /// another tool or a shell, which only the project watcher reports, and
-    /// nothing reports for a file outside the project. The current text goes
-    /// through the normal change notification, which also marks the
-    /// server's pulled report stale. Servers that do not have the document
-    /// open, or whose copy matches the disk, are left alone.
+    /// nothing reports for a file outside the project. Also resync open, push-only
+    /// documents whose diagnostics may have been dropped. The change notification
+    /// invalidates earlier reports and assigns a new document version.
     ///
     /// On failure (the file cannot be read as text, or the server rejects
     /// the change) the error is returned so the caller can report the file
@@ -2875,7 +2879,8 @@ impl LspManager {
                 self.clients.contains_key(*key)
                     && self.documents.get(*key).is_some_and(|store| {
                         store.is_open(&canonical_path)
-                            && store.is_stale_against(&canonical_path, &disk)
+                            && (store.needs_analysis_resync(&canonical_path)
+                                || store.is_stale_against(&canonical_path, &disk))
                     })
             })
             .cloned()

@@ -447,6 +447,14 @@ impl LspManager {
                         "discarded language server events for {key:?}: event queue overflow"
                     );
                     self.invalidate_server_diagnostics(&key);
+                    if let Some(store) = self.documents.get_mut(&key) {
+                        let client = &self.clients[&key];
+                        // Wait for a diagnostics request before asking push-only
+                        // servers to analyze open text again.
+                        store.mark_for_analysis_resync(|file| {
+                            !client.uses_document_pull(Some(file))
+                        });
+                    }
                     if let Some(status) = rust_status {
                         self.handle_rust_status(&status);
                     }
@@ -455,7 +463,7 @@ impl LspManager {
                     // provider. The reader already recorded which providers
                     // the server offers, but the nudge to pull again may be
                     // gone, and the diagnostics were just invalidated. So
-                    // pull again for every open file.
+                    // queue pull recovery for the clients that support it.
                     self.queue_open_document_pulls(&key);
                 }
                 IngressOverflow::ProgressLimit => {
