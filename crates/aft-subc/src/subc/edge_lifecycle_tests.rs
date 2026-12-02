@@ -461,8 +461,7 @@ async fn step_order_settled_key_replay_bypasses_the_gate() {
         let frame = daemon.recv().await;
         if (frame.header.channel, frame.header.corr) == (1, 22) {
             result = Some(frame);
-        }
-        if frame.header.ty == FrameType::Pong && frame.header.corr == 1000 {
+        } else if frame.header.ty == FrameType::Pong && frame.header.corr == 1000 {
             break;
         }
     }
