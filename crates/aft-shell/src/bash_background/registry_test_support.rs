@@ -75,8 +75,14 @@ pub fn task_count(registry: &BgTaskRegistry) -> usize {
 
 #[cfg(unix)]
 pub(super) const LONG_RUNNING_COMMAND: &str = "sleep 5";
+/// About five seconds that print nothing, in every Windows task shell. It must
+/// stay silent: tests append to the task's stdout through their own handle,
+/// and the child writes through the task's non-append capture handle from
+/// offset 0, so anything it printed would overwrite their bytes. The tests
+/// module's copy in `registry.rs` explains the choice of command.
 #[cfg(windows)]
-pub(super) const LONG_RUNNING_COMMAND: &str = "ping -n 6 127.0.0.1";
+pub(super) const LONG_RUNNING_COMMAND: &str =
+    "powershell -NoProfile -NonInteractive -Command Start-Sleep -Seconds 5";
 
 pub fn register_unpersisted_watch(
     registry: &BgTaskRegistry,
