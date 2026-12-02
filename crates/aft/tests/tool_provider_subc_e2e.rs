@@ -106,6 +106,171 @@ impl Drop for HermeticDaemon {
     }
 }
 
+#[tokio::test]
+async fn stop_session_repeats_are_bounded_by_daemon_tool_route_credit() {
+    use subc_protocol::manifest::{Concurrency, IdentityScope, ModuleManifest, ProviderRole};
+    use subc_protocol::session::{ModuleControlRequest, ModuleControlResponse};
+    use subc_protocol::{ModuleHelloBody, PROTOCOL_VERSION};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    for subdir in ["config/cortexkit", "runtime", "data", "logs"] {
+        std::fs::create_dir_all(home.join(subdir)).unwrap();
+    }
+    std::fs::write(
+        home.join("config/cortexkit/subc.jsonc"),
+        json!({
+            "version":1,"storage":{"backend":"sqlite","data_home":home.join("data")},"modules":{}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let daemon = HermeticDaemon::start(home).await;
+    let info = subc_transport::read_for_client(&daemon.connection_file).unwrap();
+    let endpoint = &info.endpoints[0];
+    let connect = || async {
+        let mut socket = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
+            .await
+            .unwrap();
+        authenticate_client(&mut socket, &info, Duration::from_secs(5))
+            .await
+            .unwrap();
+        socket
+    };
+    async fn receive(socket: &mut TcpStream) -> Frame {
+        tokio::time::timeout(Duration::from_secs(5), read_frame(socket))
+            .await
+            .expect("daemon delivered the expected frame")
+            .unwrap()
+            .unwrap()
+    }
+    let flags = Flags::new(false, Priority::Interactive, false);
+    let frame = |ty, channel, epoch, corr, body: Value| {
+        Frame::build(
+            ty,
+            flags,
+            channel,
+            epoch,
+            corr,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap()
+    };
+    let mut module = connect().await;
+    let mut manifest = ModuleManifest::builder("credit-fixture", "0.0.0")
+        .provides(vec![ProviderRole::ToolProvider {
+            tools: Vec::new(),
+            identity_scope: vec![IdentityScope::Session],
+            concurrency: Concurrency::ModuleManaged,
+            emits_push: false,
+            sub_supervises: false,
+        }])
+        .build();
+    manifest.ready = Some(true);
+    write_frame(
+        &mut module,
+        &frame(
+            FrameType::Hello,
+            0,
+            0,
+            1,
+            json!(ModuleHelloBody {
+                manifest,
+                protocol_ver: PROTOCOL_VERSION,
+                control_ops: None,
+                launch_nonce: None,
+                module_capabilities: None,
+                resume_token: None,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receive(&mut module).await.header.ty, FrameType::HelloAck);
+
+    let mut client = connect().await;
+    write_frame(
+        &mut client,
+        &frame(
+            FrameType::Request,
+            0,
+            0,
+            1,
+            json!({
+                "op":"route.open","target":{"kind":"tool_provider","module_id":"credit-fixture"},
+                "identity":{"harness":"runner","session":"credit-fixture"},"busy_refusals":true
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let bind = receive(&mut module).await;
+    let ModuleControlRequest::RouteBind {
+        route_channel,
+        epoch,
+        ..
+    } = serde_json::from_slice(&bind.body).unwrap()
+    else {
+        panic!("expected a route bind")
+    };
+    write_frame(
+        &mut module,
+        &frame(
+            FrameType::Response,
+            0,
+            0,
+            bind.header.corr,
+            json!(ModuleControlResponse::RouteBindAck {}),
+        ),
+    )
+    .await
+    .unwrap();
+    let reply = receive(&mut client).await;
+    assert_eq!(reply.header.ty, FrameType::Response, "{reply:?}");
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    let channel = body["route_channel"].as_u64().unwrap() as u16;
+    let client_epoch = body["route_epoch"].as_u64().unwrap() as u32;
+    assert_eq!(body["request_window"], 32, "{body}");
+
+    let request = |corr| {
+        frame(
+            FrameType::Request,
+            channel,
+            client_epoch,
+            corr,
+            json!({
+                "name":"tool.stop_session", "arguments":{"request_id":"duplicate"}
+            }),
+        )
+    };
+    for corr in 1..=32 {
+        write_frame(&mut client, &request(corr)).await.unwrap();
+        assert_eq!(receive(&mut module).await.header.corr, corr);
+    }
+    write_frame(&mut client, &request(33)).await.unwrap();
+    let busy = receive(&mut client).await;
+    let body: Value = serde_json::from_slice(&busy.body).unwrap();
+    assert_eq!(busy.header.corr, 33);
+    assert_eq!(body["code"], "route_busy", "{body}");
+    assert_eq!(body["detail"]["request_in_flight"], 32, "{body}");
+
+    write_frame(
+        &mut module,
+        &frame(
+            FrameType::Response,
+            route_channel,
+            epoch,
+            1,
+            json!({"items":[]}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receive(&mut client).await.header.corr, 1);
+    write_frame(&mut client, &request(34)).await.unwrap();
+    assert_eq!(receive(&mut module).await.header.corr, 34);
+}
+
 fn hermetic_home() -> (tempfile::TempDir, PathBuf, PathBuf) {
     // The CI runner owns cleanup while it retains logs for its failure report.
     let temp = tempfile::Builder::new()

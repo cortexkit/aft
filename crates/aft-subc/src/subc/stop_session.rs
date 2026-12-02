@@ -275,6 +275,9 @@ pub(super) fn spawn_refusal(
     });
 }
 
+// Daemon forwarding (subc-daemon 0.54.21, DEFAULT_MODULE_MANAGED_WINDOW)
+// admits at most 32 ordinary requests per tool route and holds each credit
+// until its terminal frame. Stop replays and refusals use that same window.
 pub(super) fn spawn(
     writer: &WriterSender,
     metrics: &Arc<DispatchPathMetrics>,
