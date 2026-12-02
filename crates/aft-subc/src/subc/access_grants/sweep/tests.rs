@@ -407,8 +407,17 @@ async fn saved_grant_sweep_deadline_and_database_failure_keep_grants() {
     );
     assert_eq!(health["scopes_checked"], 2);
     assert_eq!(health["cant_tell"], 0);
+    // A confirmed end whose write failed is not counted as ended.
+    assert_eq!(
+        (&health["ended"], &health["deferred"], &health["live"]),
+        (
+            &serde_json::json!(0),
+            &serde_json::json!(0),
+            &serde_json::json!(0)
+        )
+    );
     assert!(health["last_pass_at_ms"].as_i64().unwrap() > 0);
-    assert_eq!(health.as_object().unwrap().len(), 5);
+    assert_eq!(health.as_object().unwrap().len(), 8);
 }
 
 #[cfg(unix)]
@@ -802,8 +811,9 @@ async fn unended_scope_sweep_waits_out_the_warm_up_after_the_census_is_read() {
 }
 
 /// Test runtimes with paused time jump their clock forward whenever every
-/// task waits. The warm-up uses the wall clock, so such a fixture running the
-/// scope worker still never reaches the never-ended paging.
+/// task waits. The warm-up uses `std::time::Instant`, not tokio's clock, so
+/// such a fixture running the scope worker still never reaches the
+/// never-ended paging.
 #[tokio::test(start_paused = true)]
 async fn unended_scope_sweep_warm_up_ignores_paused_test_time() {
     let census: Arc<Mutex<Option<Arc<HashSet<Key>>>>> = Arc::new(Mutex::new(Some(Arc::default())));
@@ -824,16 +834,82 @@ async fn unended_scope_sweep_defers_an_end_while_another_writer_holds_the_databa
     let foreign = rusqlite::Connection::open(dir.path().join("aft.db")).unwrap();
     foreign.execute_batch("BEGIN IMMEDIATE").unwrap();
     let stats = unended_tick(&db, &mut None, &guard, ended).await;
+    // The describe confirmed the end, but nothing was ended yet.
     assert_eq!(
         (stats.ended, stats.deferred, stats.database_errors),
-        (1, 1, 0)
+        (0, 1, 0)
     );
     assert!(!store::scope_ended(&db.lock().unwrap(), &key).unwrap());
     assert_eq!(agent_rows(&db, &key), 1);
+    // Health shows the deferral, so one that never clears is visible.
+    let metrics = DispatchPathMetrics::new();
+    report(&metrics, stats);
+    let health = metrics
+        .scope_descriptions
+        .lock()
+        .unwrap()
+        .grant_sweep_health();
+    assert_eq!(
+        (&health["ended"], &health["deferred"]),
+        (&0.into(), &1.into())
+    );
     // A later pass ends it once the write lock is free.
     foreign.execute_batch("COMMIT").unwrap();
     let stats = unended_tick(&db, &mut None, &guard, ended).await;
     assert_eq!((stats.ended, stats.deferred), (1, 0));
     assert!(store::scope_ended(&db.lock().unwrap(), &key).unwrap());
     assert_eq!(agent_rows(&db, &key), 0);
+}
+
+#[test]
+fn unended_paging_slows_after_a_cycle_that_ends_nothing() {
+    let start = std::time::Instant::now();
+    let at = |secs: u64| start + Duration::from_secs(secs);
+    let mut pace = UnendedPace::default();
+    // Full speed until a cycle completes.
+    assert!(pace.due(None, at(0)));
+    pace.after_page(0, false, None, at(0));
+    assert!(!pace.is_slow() && pace.due(None, at(5)));
+    // The cycle wrapped and ended nothing: one page per idle interval.
+    pace.after_page(0, true, Some(7), at(5));
+    assert!(pace.is_slow());
+    assert!(!pace.due(Some(7), at(10)));
+    assert!(!pace.due(None, at(64)));
+    assert!(pace.due(Some(7), at(65)));
+    pace.after_page(0, false, Some(7), at(65));
+    assert!(
+        !pace.due(Some(7), at(70)),
+        "the slow page restarts the interval"
+    );
+    // A new registration restores full speed at once.
+    assert!(pace.due(Some(8), at(70)));
+    assert!(!pace.is_slow());
+
+    // A cycle in which a page ended (or deferred) a scope keeps full speed,
+    // and one found while slow restores it at the end of that cycle.
+    pace.after_page(1, false, None, at(75));
+    pace.after_page(0, true, Some(8), at(80));
+    assert!(!pace.is_slow());
+    pace.after_page(0, true, Some(8), at(85));
+    assert!(pace.is_slow());
+    assert!(pace.due(Some(8), at(145)));
+    pace.after_page(1, false, Some(8), at(145));
+    assert!(pace.is_slow(), "slow until the cycle completes");
+    pace.after_page(0, true, Some(8), at(205));
+    assert!(!pace.is_slow());
+}
+
+#[test]
+fn registration_mark_changes_only_for_a_new_scope_row() {
+    let (_dir, db) = fixture();
+    let mark = || store::scope_registration_mark(&db.lock().unwrap()).unwrap();
+    let empty = mark();
+    let key = register(&db, "worker", 1);
+    let registered = mark();
+    assert_ne!(registered, empty);
+    // A bind registers the same scope again: no new row.
+    store::register_scope(&db.lock().unwrap(), &key, None, &Config::default()).unwrap();
+    assert_eq!(mark(), registered);
+    register(&db, "worker", 2);
+    assert_ne!(mark(), registered);
 }

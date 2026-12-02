@@ -236,7 +236,8 @@ where
                     .as_ref()
                     .is_ok_and(scope_describe::describe_answer_ends_scope);
             match &reply {
-                Ok(_) if ends => stats.ended += 1,
+                // Counted as ended only once the end commits, below.
+                Ok(_) if ends => {}
                 Ok(ModuleControlResponseToModule::ScopeDescribe {
                     status: subc_protocol::scope::ScopeStatus::Live,
                     ..
@@ -269,7 +270,10 @@ where
             })
             .await;
             match ended {
-                Ok(Ok(Some(deleted))) => stats.deleted_grants += deleted as u64,
+                Ok(Ok(Some(deleted))) => {
+                    stats.ended += 1;
+                    stats.deleted_grants += deleted as u64;
+                }
                 Ok(Ok(None)) => stats.deferred += 1,
                 _ => stats.database_errors += 1,
             }
@@ -295,7 +299,8 @@ pub(in crate::subc) struct Protected {
     /// describes anything. Production uses [`UNENDED_WARM_UP`]; the sweep's
     /// own tests use zero.
     pub(in crate::subc) warm_up: Duration,
-    /// When this sweep first saw the census read. Measured on the wall clock,
+    /// When this sweep first saw the census read. Measured with
+    /// `std::time::Instant` (the monotonic clock) rather than tokio's clock,
     /// so a test runtime with paused time does not skip the warm-up.
     pub(in crate::subc) census_seen: Arc<Mutex<Option<std::time::Instant>>>,
 }
@@ -363,8 +368,7 @@ pub(in crate::subc) async fn run(
     covered: tokio::sync::watch::Receiver<super::super::scope_watch::Coverage>,
     protected: Protected,
 ) {
-    let mut cursors: HashMap<String, (Option<store::ScopeKey>, Option<store::ScopeKey>)> =
-        HashMap::new();
+    let mut databases: HashMap<String, Database> = HashMap::new();
     let mut incarnation = None;
     let mut database = 0usize;
     loop {
@@ -397,7 +401,11 @@ pub(in crate::subc) async fn run(
             Ok(dbs) if !dbs.is_empty() => {
                 let (path, db) = &dbs[database % dbs.len()];
                 database = database.wrapping_add(1);
-                let (grant_cursor, unended_cursor) = cursors.entry(path.clone()).or_default();
+                let Database {
+                    grant_cursor,
+                    unended_cursor,
+                    pace,
+                } = databases.entry(path.clone()).or_default();
                 let describe = |stamp: ScopeStamp| {
                     let control = control.clone();
                     async move { control.describe(&stamp).await }
@@ -427,22 +435,39 @@ pub(in crate::subc) async fn run(
                 }
                 // Both pagings share one describe budget per pass.
                 let remaining = PER_TICK.saturating_sub(stats.described as usize);
-                if unended && remaining > 0 {
-                    stats.add(
-                        tick_page(
-                            db.clone(),
-                            Paging::Unended,
-                            unended_cursor,
-                            remaining,
-                            &mut incarnation,
-                            describe,
-                            |stamp| {
-                                covered.borrow().covers_reference(stamp)
-                                    || protected.covers_reference(stamp)
-                            },
-                        )
-                        .await,
+                let mark = if unended && remaining > 0 && pace.is_slow() {
+                    registration_mark(db).await
+                } else {
+                    None
+                };
+                if unended && remaining > 0 && pace.due(mark, std::time::Instant::now()) {
+                    let page = tick_page(
+                        db.clone(),
+                        Paging::Unended,
+                        unended_cursor,
+                        remaining,
+                        &mut incarnation,
+                        describe,
+                        |stamp| {
+                            covered.borrow().covers_reference(stamp)
+                                || protected.covers_reference(stamp)
+                        },
+                    )
+                    .await;
+                    // An empty page leaves the cursor unset: the paging
+                    // has been through every row and starts over next time.
+                    let wrapped = unended_cursor.is_none() && page.database_errors == 0;
+                    let mark = match (wrapped, mark) {
+                        (true, None) => registration_mark(db).await,
+                        _ => mark,
+                    };
+                    pace.after_page(
+                        page.ended + page.deferred,
+                        wrapped,
+                        mark,
+                        std::time::Instant::now(),
                     );
+                    stats.add(page);
                 }
                 report(&control.metrics, stats);
             }
@@ -457,6 +482,97 @@ pub(in crate::subc) async fn run(
         }
         tokio::time::sleep(INTERVAL).await;
     }
+}
+
+/// The sweep's state for one `aft.db`.
+#[derive(Default)]
+struct Database {
+    grant_cursor: Option<store::ScopeKey>,
+    unended_cursor: Option<store::ScopeKey>,
+    pace: UnendedPace,
+}
+
+/// How long the never-ended paging waits between pages once a full cycle
+/// has ended nothing.
+const IDLE_PAGE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Pace of the never-ended paging. Once the backlog is gone, a full cycle
+/// over the unended scopes finds only scopes that are still live elsewhere
+/// (unrouted here), and describing them at the full budget forever, in
+/// every AFT process sharing the storage, would load the daemon for nothing.
+/// After a cycle that ends nothing, the paging runs one page per
+/// [`IDLE_PAGE_INTERVAL`] instead, until a scope is registered (the
+/// registration mark changes) or a cycle ends something again.
+#[derive(Default)]
+struct UnendedPace {
+    /// Whether a page of the current cycle ended a scope, or found one ended
+    /// and deferred its end.
+    ended_in_cycle: bool,
+    /// Set while the paging is slowed.
+    slow: Option<SlowPace>,
+}
+
+struct SlowPace {
+    /// The registration mark when the paging slowed down.
+    mark: Option<i64>,
+    last_page: std::time::Instant,
+}
+
+impl UnendedPace {
+    fn is_slow(&self) -> bool {
+        self.slow.is_some()
+    }
+
+    /// Whether to run a page now. `mark` is the current registration mark,
+    /// or `None` if it could not be read.
+    fn due(&mut self, mark: Option<i64>, now: std::time::Instant) -> bool {
+        let Some(slow) = &self.slow else {
+            return true;
+        };
+        if mark.is_some() && slow.mark.is_some() && mark != slow.mark {
+            self.slow = None;
+            return true;
+        }
+        now.saturating_duration_since(slow.last_page) >= IDLE_PAGE_INTERVAL
+    }
+
+    /// Record a page that ended (or deferred) `ended` scopes. `wrapped` means
+    /// the page found no more rows, so the cycle is complete.
+    fn after_page(
+        &mut self,
+        ended: u64,
+        wrapped: bool,
+        mark: Option<i64>,
+        now: std::time::Instant,
+    ) {
+        self.ended_in_cycle |= ended > 0;
+        if let Some(slow) = &mut self.slow {
+            slow.last_page = now;
+        }
+        if wrapped {
+            if self.ended_in_cycle {
+                self.slow = None;
+            } else if self.slow.is_none() {
+                self.slow = Some(SlowPace {
+                    mark,
+                    last_page: now,
+                });
+            }
+            self.ended_in_cycle = false;
+        }
+    }
+}
+
+/// The current registration mark of `db`, or `None` if it can't be read.
+async fn registration_mark(db: &Db) -> Option<i64> {
+    let db = db.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.lock().ok()?;
+        store::scope_registration_mark(&conn).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn report(metrics: &DispatchPathMetrics, mut stats: Stats) {

@@ -568,6 +568,18 @@ pub fn unended_scope_batch(
     )
 }
 
+/// A number that changes when a new scope row is written, such as a new
+/// registration: the newest `access_scopes` rowid. Registering a scope that
+/// already has a row keeps its rowid. Deleting the newest row (tombstone
+/// pruning) also changes it.
+pub fn scope_registration_mark(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(rowid), 0) FROM access_scopes",
+        [],
+        |row| row.get(0),
+    )
+}
+
 /// Run a keyset page query whose parameters are the cursor's owner, scope
 /// reference and epoch text, then the page size.
 fn scope_batch(
