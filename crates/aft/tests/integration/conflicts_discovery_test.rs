@@ -187,7 +187,7 @@ fn over_budget_conflicts_keep_each_file_and_allow_narrowing() {
     assert!(!text.contains("[output cut"));
     for i in 0..FILES {
         let (_, section) = text
-            .split_once(&format!("── file-{i:02}.txt [2 conflicts] ──\n"))
+            .split_once(&format!("── file-{i:02}.txt [2 marker regions] ──\n"))
             .expect("each file must be shown");
         let section = section.split("\n── ").next().unwrap();
         for line in [
@@ -228,7 +228,7 @@ fn over_budget_conflicts_keep_each_file_and_allow_narrowing() {
 
     let narrow = call_conflicts(&mut aft, json!({"path": "file-11.txt"}));
     let narrow = response_text(&narrow);
-    assert!(narrow.contains("── file-11.txt [2 conflicts] ──"));
+    assert!(narrow.contains("── file-11.txt [2 marker regions] ──"));
     assert!(!narrow.contains("file-00.txt"));
     assert_eq!(numbered_rows(narrow), LINES_PER_FILE);
     assert!(!narrow.contains(" · narrow: "));
@@ -258,6 +258,29 @@ const MARKERS: &str = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n";
 const INSIDE: &str = "packages/scope[1]/inside.txt";
 const OUTSIDE: &str = "packages/scope1/outside.txt";
 
+#[test]
+fn conflicts_discovery_separates_literal_markers_from_index_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    create_merge_conflict(repo, "z-unmerged.txt");
+    write_file(repo, "a-fixture.txt", MARKERS);
+    git(repo, &["add", "a-fixture.txt"]);
+
+    let (aft, mixed) = configure_and_conflicts(repo);
+    assert_eq!(mixed["file_count"], 1, "{mixed:?}");
+    assert_eq!(mixed["conflict_count"], 1, "{mixed:?}");
+    assert_eq!(mixed["unmerged_count"], 1, "{mixed:?}");
+    let text = response_text(&mixed);
+    let (confirmed, possible) = text
+        .split_once("Possible leftover conflict markers")
+        .unwrap();
+    assert!(confirmed.contains("z-unmerged.txt"), "{text}");
+    assert!(!confirmed.contains("a-fixture.txt"), "{text}");
+    assert!(possible.contains("a-fixture.txt"), "{text}");
+    assert!(possible.contains("<<<<<<< HEAD"), "{text}");
+    assert!(aft.shutdown().success());
+}
+
 fn stage_files_with_conflict_markers(repo: &Path) {
     init_repo(repo);
     write_file(repo, INSIDE, MARKERS);
@@ -283,10 +306,11 @@ fn explicit_worktree_root_preserves_default_conflicts_from_worktree_and_parent()
     let (mut aft, default) = configure_and_conflicts(&worktree);
     assert_eq!(default["success"], true);
     assert_eq!(default["checked_root"], repo_toplevel(&worktree));
-    assert_eq!(default["file_count"], 2);
-    assert_eq!(default["conflict_count"], 2);
+    assert_eq!(default["file_count"], 0);
+    assert_eq!(default["conflict_count"], 0);
     assert_eq!(default["unmerged_count"], 0);
     let text = response_text(&default);
+    assert!(text.contains("Possible leftover conflict markers: 2 files, 2 regions"));
     assert!(text.contains(INSIDE));
     assert!(text.contains(OUTSIDE));
     assert!(!text.contains("primary-only.txt"));
@@ -308,7 +332,8 @@ fn explicit_worktree_root_preserves_default_conflicts_from_worktree_and_parent()
 
     let (mut scoped_aft, scoped) = configure_and_conflicts(&worktree.join("packages/scope[1]"));
     assert_eq!(scoped["success"], true);
-    assert_eq!(scoped["file_count"], 1);
+    assert_eq!(scoped["file_count"], 0);
+    assert!(response_text(&scoped).contains("Possible leftover conflict markers: 1 file, 1 region"));
     assert!(response_text(&scoped).contains(INSIDE));
     assert!(!response_text(&scoped).contains(OUTSIDE));
     assert_eq!(scoped_aft.send(&request), scoped);
@@ -332,8 +357,9 @@ fn marker_sweep_does_not_open_unreadable_file_outside_project_subdir() {
     let (aft, resp) = configure_and_conflicts(&dir.path().join("packages/scope[1]"));
 
     assert_eq!(resp["success"], true, "conflicts response: {resp:?}");
-    assert_eq!(resp["file_count"], 1, "conflicts response: {resp:?}");
-    assert_eq!(resp["conflict_count"], 1, "conflicts response: {resp:?}");
+    assert_eq!(resp["file_count"], 0, "conflicts response: {resp:?}");
+    assert_eq!(resp["conflict_count"], 0, "conflicts response: {resp:?}");
+    assert!(response_text(&resp).contains("Possible leftover conflict markers: 1 file, 1 region"));
     assert!(response_text(&resp).contains(INSIDE));
     assert!(!response_text(&resp).contains(OUTSIDE));
     assert!(
@@ -348,7 +374,7 @@ fn marker_sweep_does_not_open_unreadable_file_outside_project_subdir() {
 }
 
 #[test]
-fn repository_root_conflicts_reply_matches_existing_bytes() {
+fn repository_root_marker_only_reply_matches_expected_bytes() {
     use aft::config::Config;
     use aft::context::{default_language_provider_factory, AppContext};
     use aft::protocol::{RawRequest, Response};
@@ -376,14 +402,15 @@ fn repository_root_conflicts_reply_matches_existing_bytes() {
         "conflicts",
         json!({
             "text": format!(concat!(
-                "2 files, 2 conflicts\nChecked repo root: {}\n\n",
-                "── packages/scope1/outside.txt [1 conflict] ──\n",
+                "No merge conflicts found.\nChecked repo root: {}\n\n",
+                "Possible leftover conflict markers: 2 files, 2 regions\n\n",
+                "── packages/scope1/outside.txt [1 marker region] ──\n",
                 "   1: <<<<<<< HEAD\n   2: ours\n   3: =======\n   4: theirs\n   5: >>>>>>> branch\n\n",
-                "── packages/scope[1]/inside.txt [1 conflict] ──\n",
+                "── packages/scope[1]/inside.txt [1 marker region] ──\n",
                 "   1: <<<<<<< HEAD\n   2: ours\n   3: =======\n   4: theirs\n   5: >>>>>>> branch"
             ), root),
-            "file_count": 2,
-            "conflict_count": 2,
+            "file_count": 0,
+            "conflict_count": 0,
             "unmerged_count": 0,
             "checked_root": root,
         }),
@@ -419,7 +446,7 @@ fn deleted_unmerged_file_is_reported_as_incomplete() {
     let text = response_text(&resp);
     assert!(text.contains("unreadable — see skipped_files"));
     assert!(text.contains("deleted.txt [error:"));
-    assert!(!text.contains("0 files, 0 conflicts\n"));
+    assert!(text.starts_with("1 unmerged file, 0 conflict regions"));
 
     assert!(aft.shutdown().success());
 }
@@ -495,7 +522,8 @@ fn staged_but_still_marked_file_is_reported() {
     let (aft, resp) = configure_and_conflicts(dir.path());
 
     assert_eq!(resp["success"], true, "conflicts response: {resp:?}");
-    assert_eq!(resp["file_count"], 1, "conflicts response: {resp:?}");
+    assert_eq!(resp["file_count"], 0, "conflicts response: {resp:?}");
+    assert!(response_text(&resp).contains("Possible leftover conflict markers: 1 file, 1 region"));
     assert!(response_text(&resp).contains("packages/a/x.txt"));
     assert!(response_text(&resp).contains(">>>>>>> theirs"));
     assert!(aft.shutdown().success());
@@ -654,10 +682,12 @@ fn optional_path_can_inspect_external_repo_and_reports_checked_root() {
         "external response: {conflict_resp:?}"
     );
     assert_eq!(
-        conflict_resp["file_count"], 1,
+        conflict_resp["file_count"], 0,
         "external response: {conflict_resp:?}"
     );
     assert_eq!(conflict_resp["checked_root"], r1_root);
+    assert!(response_text(&conflict_resp)
+        .contains("Possible leftover conflict markers: 1 file, 1 region"));
     assert!(response_text(&conflict_resp).contains(INSIDE));
     assert!(!response_text(&conflict_resp).contains(OUTSIDE));
     assert!(response_text(&conflict_resp).contains("Checked repo root:"));
@@ -675,9 +705,11 @@ fn optional_path_can_inspect_external_repo_and_reports_checked_root() {
         "{external_root_resp:?}"
     );
     assert_eq!(
-        external_root_resp["file_count"], 2,
+        external_root_resp["file_count"], 0,
         "{external_root_resp:?}"
     );
+    assert!(response_text(&external_root_resp)
+        .contains("Possible leftover conflict markers: 2 files, 2 regions"));
 
     assert!(aft.shutdown().success());
 }

@@ -34,9 +34,9 @@
       "comparison": {
         "mode": "shape",
         "rules": [
-          { "kind": "field", "field": "summary", "pattern": "^(?<value>1 file, 1 conflict)\\n[\\s\\S]+$", "min_lines": 2, "max_lines": 200 }
+          { "kind": "field", "field": "summary", "pattern": "^No merge conflicts found\\.\\n[^\\n]*\\n\\n(?<value>Possible leftover conflict markers: 1 file, 1 region)\\n[\\s\\S]+$", "min_lines": 2, "max_lines": 200 }
         ],
-        "expected": { "summary": "1 file, 1 conflict" }
+        "expected": { "summary": "Possible leftover conflict markers: 1 file, 1 region" }
       },
       "metadata": {
         "t6": {
@@ -78,9 +78,9 @@
       "comparison": {
         "mode": "shape",
         "rules": [
-          { "kind": "field", "field": "summary", "pattern": "^(?<value>6 files, 6 conflicts)\\n[\\s\\S]+$", "min_lines": 2, "max_lines": 200 }
+          { "kind": "field", "field": "summary", "pattern": "^No merge conflicts found\\.\\n[^\\n]*\\n\\n(?<value>Possible leftover conflict markers: 6 files, 6 regions)\\n[\\s\\S]+$", "min_lines": 2, "max_lines": 200 }
         ],
-        "expected": { "summary": "6 files, 6 conflicts" }
+        "expected": { "summary": "Possible leftover conflict markers: 6 files, 6 regions" }
       },
       "metadata": {
         "t6": {

@@ -37,13 +37,15 @@ impl FileSection {
         content: &str,
         regions: &[ConflictRegion],
         context_lines: usize,
+        unmerged: bool,
     ) -> Self {
-        let word = if regions.len() == 1 {
+        let word = if unmerged {
             "conflict"
         } else {
-            "conflicts"
+            "marker region"
         };
-        let mut file = Self::diagnostic(format!("── {path} [{} {word}] ──", regions.len()));
+        let suffix = if regions.len() == 1 { "" } else { "s" };
+        let mut file = Self::diagnostic(format!("── {path} [{} {word}{suffix}] ──", regions.len()));
         let lines: Vec<_> = content.lines().collect();
         let mut next_line = 1;
         for (i, region) in regions.iter().enumerate() {
@@ -233,16 +235,21 @@ fn select_conflict_lines(files: &mut [FileSection], mut bytes_left: usize) {
 pub(super) fn render_conflicts(
     header: &str,
     mut files: Vec<FileSection>,
+    possible_header: Option<(usize, &str)>,
 ) -> (String, Option<ListEnvelope>) {
     let mut output = clip_heading(header);
-    let remaining = MAX_DISPLAY_CONFLICT_BYTES.saturating_sub(output.len());
+    let remaining = MAX_DISPLAY_CONFLICT_BYTES
+        .saturating_sub(output.len() + possible_header.map_or(0, |(_, text)| text.len()));
     let full = files.iter().map(FileSection::full_bytes).sum::<usize>() <= remaining;
     if !full {
         select_conflict_lines(&mut files, remaining);
     }
     let (mut shown, mut total) = (0, 0);
     let body_start = output.len();
-    for file in &files {
+    for (i, file) in files.iter().enumerate() {
+        if let Some((_, text)) = possible_header.filter(|(start, _)| i == *start) {
+            output.push_str(text);
+        }
         let (file_shown, file_total) = file.write(&mut output, full);
         shown += file_shown;
         total += file_total;
@@ -274,7 +281,9 @@ mod tests {
         );
         let regions = super::super::find_conflict_regions(&conflict);
         let mut files: Vec<_> = (0..4)
-            .map(|i| FileSection::from_regions(&format!("file-{i}.txt"), &conflict, &regions, 0))
+            .map(|i| {
+                FileSection::from_regions(&format!("file-{i}.txt"), &conflict, &regions, 0, true)
+            })
             .collect();
         // There is enough for one full preview, but not enough for it and the other headings.
         let first = &files[0];
