@@ -84,6 +84,10 @@ struct Row {
 }
 
 impl Row {
+    fn path(&self) -> &Path {
+        Path::new(self.wire["file"].as_str().unwrap_or_default())
+    }
+
     fn regex_rank(&self) -> Option<regex_route::RankKey> {
         match &self.text {
             Some(RowText::Ranked(file)) => Some(file.rank),
@@ -624,15 +628,17 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     if split {
         // A definition can be on its child's first page but below the merged
         // prefix. The remaining child rows still carry it, ready to promote.
-        fn path(row: &Row) -> &Path {
-            Path::new(row.wire["file"].as_str().unwrap_or_default())
-        }
-        split_query::place_header_definitions(&mut merged, &rendering.split.sites, path, |site| {
-            lists.iter_mut().find_map(|rows| {
-                let index = rows.iter().position(|row| path(row) == site)?;
-                rows.remove(index)
-            })
-        });
+        split_query::place_header_definitions(
+            &mut merged,
+            &rendering.split.sites,
+            Row::path,
+            |site| {
+                lists.iter_mut().find_map(|rows| {
+                    let index = rows.iter().position(|row| row.path() == site)?;
+                    rows.remove(index)
+                })
+            },
+        );
         merged.truncate(wanted);
     }
     let ranked = merged.iter().any(|row| {
