@@ -902,6 +902,7 @@ impl Work {
                 }
                 match &result {
                     Err(DataError::Cancelled) => return,
+                    Err(DataError::DiskFull | DataError::DiskFullWaiting) => {}
                     Err(error) => crate::slog_warn!(
                         "data layer call-graph refresh failed for {}: {error}",
                         work.checkout.root().display()
@@ -925,6 +926,10 @@ impl Work {
                 match result {
                     Err(DataError::Damaged(_)) => {
                         work.start_build(requested);
+                        return;
+                    }
+                    Err(error @ (DataError::DiskFull | DataError::DiskFullWaiting)) => {
+                        work.retry_build_later(&error);
                         return;
                     }
                     // The changes stay pending; the next change or query
@@ -2995,6 +3000,41 @@ pub(crate) mod tests {
         fixture.handle.set_background_refresh(true);
         wait_until(|| work.checkout.last_failure().is_none());
         wait_until(|| work.fold_retry.lock().next.is_none());
+    }
+
+    #[test]
+    fn disk_full_cold_refresh_arms_the_bound_build_retry() {
+        for already_paused in [false, true] {
+            let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+            fixture.handle.quiet.use_manual_clock_for_test();
+            fixture.handle.work.settle.use_manual_clock_for_test();
+            let work = &fixture.handle.work;
+            let family = work.checkout.vector_parts().family;
+            let before = family.newest_generation().unwrap();
+            let space = crate::disk_full::free_bytes_for_test(fixture.storage(), Some(100));
+            let full = crate::disk_full::fail_write_for_test(fixture.storage(), "scratch");
+            if already_paused {
+                assert!(matches!(work.checkout.build(), Err(DataError::DiskFull)));
+            }
+            // More paths than the refresh budget admits for this two-file checkout.
+            fixture.add("cold", 1025);
+            assert!(fixture.pending());
+            work.start_refresh(Publish::Always, false);
+            wait_until(|| work.retry.lock().unwrap().timer.is_some());
+            assert_eq!(work.checkout.refresh_counts().precheck_fallbacks, 1);
+            assert_eq!(
+                work.retry.lock().unwrap().in_a_row,
+                u32::from(!already_paused)
+            );
+            assert_eq!(family.newest_generation().unwrap(), before);
+            assert!(!work.start_build(true), "a request cannot bypass the retry");
+
+            drop(full);
+            space.set(Some(100 + (1 << 30)));
+            // No edit, explicit build, or fresh query is needed to recover.
+            wait_until(|| !fixture.pending());
+            assert!(family.newest_generation().unwrap() > before);
+        }
     }
 
     #[test]
