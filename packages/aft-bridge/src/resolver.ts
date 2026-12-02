@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { log, warn } from "./active-logger.js";
 import {
+  binaryStampKey,
   isTrustedCachedBinary,
   recordBinaryIdentity,
   removeBinaryIdentitySidecar,
@@ -20,7 +21,7 @@ import {
 import { getAftBinaryCacheDir } from "./cache-paths.js";
 import { ensureBinary, readBinaryVersion } from "./downloader.js";
 import { PLATFORM_ARCH_MAP } from "./platform.js";
-import { readBinaryVersionOffThread } from "./version-probe.js";
+import { probeBinaryVersionWithStamp } from "./version-probe.js";
 
 type EnsureBinary = typeof ensureBinary;
 
@@ -154,18 +155,21 @@ async function probeBinaryCandidateOffThread(
   binaryPath: string,
   source: string,
   expectedVersion?: string | null,
+  recordIdentity = false,
 ): Promise<string | null> {
-  const actual = await readBinaryVersionOffThread(binaryPath);
-  if (actual === null) {
+  const probe = await probeBinaryVersionWithStamp(binaryPath);
+  if (!probe || binaryStampKey(binaryPath) !== probe.stampKey) {
     warn(`${source} binary at ${binaryPath} did not report a version; skipping`);
     return null;
   }
+  const actual = probe.version;
   if (expectedVersion && actual !== normalizeBareVersion(expectedVersion)) {
     warn(
       `${source} binary at ${binaryPath} reports ${actual}, expected ${normalizeBareVersion(expectedVersion)}; skipping`,
     );
     return null;
   }
+  if (recordIdentity) void recordBinaryIdentity(binaryPath, actual, probe.stampKey);
   return binaryPath;
 }
 
@@ -427,9 +431,8 @@ async function findProbedBinary(
     const tag = pluginVersion.startsWith("v") ? pluginVersion : `v${pluginVersion}`;
     const cached = cachedBinaryPathFromEnv(tag, env, ext);
     if (cached) {
-      const usable = await probeBinaryCandidateOffThread(cached, "Cached", pluginVersion);
+      const usable = await probeBinaryCandidateOffThread(cached, "Cached", pluginVersion, true);
       if (usable) {
-        void recordBinaryIdentity(usable, pluginVersion);
         return { path: usable, source: "versioned cache" };
       }
     }

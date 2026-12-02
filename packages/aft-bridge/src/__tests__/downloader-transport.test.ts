@@ -16,7 +16,11 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { getActiveLogger } from "../active-logger.js";
-import { isTrustedCachedBinary, readBinaryIdentity } from "../binary-identity.js";
+import {
+  __waitForIdentityWritesForTests,
+  isTrustedCachedBinary,
+  readBinaryIdentity,
+} from "../binary-identity.js";
 import { enableNodeEnvProxy, formatFetchError } from "../fetch-proxy.js";
 import { PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "../platform.js";
 import { __setOffThreadVersionProbeForTests } from "../version-probe.js";
@@ -188,6 +192,32 @@ describe("downloadBinary hardened transport", () => {
       await expect(ensureBinary("1.2.6")).resolves.toBe(expectedPath);
       expect(binaryFetches).toBe(1);
       expect(probes).toEqual([]);
+    } finally {
+      __setOffThreadVersionProbeForTests(null);
+    }
+  });
+
+  test("downloader rejects a cache file replaced during its version probe", async () => {
+    const { downloadBinary, getBinaryName } = await import("../downloader.js");
+    const dir = join(tmpDir, "aft", "bin", "v1.2.7");
+    const cached = join(dir, getBinaryName());
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(cached, "first binary");
+    let probes = 0;
+    __setOffThreadVersionProbeForTests(async (path) => {
+      expect(path).toBe(cached);
+      if (++probes !== 1) return "0.1.0";
+      writeFileSync(path, "replacement binary");
+      return "1.2.7";
+    });
+    globalThis.fetch = (async () => new Response(null, { status: 404 })) as typeof fetch;
+    try {
+      const resolved = await downloadBinary("1.2.7");
+      await __waitForIdentityWritesForTests();
+      expect({ resolved, trusted: isTrustedCachedBinary(cached, "1.2.7") }).toEqual({
+        resolved: null,
+        trusted: false,
+      });
     } finally {
       __setOffThreadVersionProbeForTests(null);
     }

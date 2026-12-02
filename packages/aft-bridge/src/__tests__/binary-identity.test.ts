@@ -141,7 +141,9 @@ describe("sidecar writes", () => {
   });
 
   test("recordBinaryIdentity hashes the bytes without the caller supplying them", async () => {
-    await expect(recordBinaryIdentity(binary, "1.2.3")).resolves.toBe(true);
+    await expect(recordBinaryIdentity(binary, "1.2.3", binaryStampKey(binary)!)).resolves.toBe(
+      true,
+    );
 
     const expected = createHash("sha256").update(readFileSync(binary)).digest("hex");
     expect(readBinaryIdentity(binary)?.sha256).toBe(expected);
@@ -149,10 +151,18 @@ describe("sidecar writes", () => {
   });
 
   test("recordBinaryIdentity never writes a sidecar for a missing binary", async () => {
+    const stamp = binaryStampKey(binary)!;
     rmSync(binary);
-    await expect(recordBinaryIdentity(binary, "1.2.3")).resolves.toBe(false);
+    await expect(recordBinaryIdentity(binary, "1.2.3", stamp)).resolves.toBe(false);
     await __waitForIdentityWritesForTests();
     expect(readdirSync(join(dir, "v1.2.3"))).toEqual([]);
+  });
+
+  test("recordBinaryIdentity refuses a stamp from before the file changed", async () => {
+    const stamp = binaryStampKey(binary)!;
+    appendFileSync(binary, "replacement");
+    await expect(recordBinaryIdentity(binary, "1.2.3", stamp)).resolves.toBe(false);
+    expect(readBinaryIdentity(binary)).toBeNull();
   });
 });
 

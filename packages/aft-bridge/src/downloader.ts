@@ -34,6 +34,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { error, log, warn } from "./active-logger.js";
 import {
+  binaryStampKey,
   isTrustedCachedBinary,
   recordBinaryIdentity,
   removeBinaryIdentitySidecar,
@@ -43,7 +44,7 @@ import { getAftBinaryCacheDir } from "./cache-paths.js";
 import { spawnSync } from "./child-process.js";
 import { formatFetchError } from "./fetch-proxy.js";
 import { PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "./platform.js";
-import { parseAftVersionOutput, readBinaryVersionOffThread } from "./version-probe.js";
+import { parseAftVersionOutput, probeBinaryVersionWithStamp } from "./version-probe.js";
 
 const REPO = "cortexkit/aft";
 const DOWNLOAD_TIMEOUT_MS = 300_000;
@@ -97,13 +98,13 @@ function expectedVersionFromTag(tag: string): string {
 async function isExpectedCachedBinary(binaryPath: string, tag: string): Promise<boolean> {
   const expected = expectedVersionFromTag(tag);
   if (isTrustedCachedBinary(binaryPath, expected)) return true;
-  const actual = await readBinaryVersionOffThread(binaryPath);
-  if (actual === expected) {
-    void recordBinaryIdentity(binaryPath, expected);
+  const probe = await probeBinaryVersionWithStamp(binaryPath);
+  if (probe?.version === expected && binaryStampKey(binaryPath) === probe.stampKey) {
+    void recordBinaryIdentity(binaryPath, expected, probe.stampKey);
     return true;
   }
   warn(
-    `Cached binary at ${binaryPath} reports ${actual ?? "no version"}, expected ${expected}; refreshing cache entry`,
+    `Cached binary at ${binaryPath} reports ${probe?.version ?? "no version"}, expected ${expected}; refreshing cache entry`,
   );
   return false;
 }
