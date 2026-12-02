@@ -139,6 +139,7 @@ enum BashSpawnControl {
 
 enum BashPollControl {
     Done,
+    HandedOff,
     Promote,
     Wait,
     /// The module loop already answered the call; the poll changed nothing.
@@ -1992,22 +1993,20 @@ fn finish_bash_poll_done(
     format_context: &crate::subc_format::FormatContext,
     text_tx: &mut Option<oneshot::Sender<String>>,
     control_tx: &mut Option<oneshot::Sender<BashPollControl>>,
-    allow_bg_completions: bool,
+    terminal: bool,
 ) -> Response {
-    let result = finalized_bash_result(
-        response,
-        ctx,
-        session_id,
-        format_context,
-        allow_bg_completions,
-        None,
-    );
+    let result = finalized_bash_result(response, ctx, session_id, format_context, terminal, None);
     let ToolCallResult { text, response } = result;
     if let Some(tx) = text_tx.take() {
         let _ = tx.send(text);
     }
     if let Some(tx) = control_tx.take() {
-        let _ = tx.send(BashPollControl::Done);
+        let control = if terminal {
+            BashPollControl::Done
+        } else {
+            BashPollControl::HandedOff
+        };
+        let _ = tx.send(control);
     }
     response
 }
@@ -4539,7 +4538,10 @@ async fn run_deferred_bash_wait(
                 )
                 .await;
                 match poll_control_rx.await.unwrap_or(BashPollControl::Done) {
-                    BashPollControl::Done => {
+                    control @ (BashPollControl::Done | BashPollControl::HandedOff) => {
+                        if matches!(control, BashPollControl::HandedOff) {
+                            metrics.step_order.handoff(route, corr);
+                        }
                         let text = poll_text_rx.await.unwrap_or_else(|_| {
                             crate::subc_format::format_response_with_context(
                                 "bash",
@@ -4591,6 +4593,7 @@ async fn run_deferred_bash_wait(
                         break;
                     }
                     BashPollControl::Promote => {
+                        metrics.step_order.handoff(route, corr);
                         let result = submit_bash_promote(
                             &executor,
                             root.clone(),
