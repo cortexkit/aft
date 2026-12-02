@@ -108,6 +108,7 @@ struct Call {
     index: u32,
     writes: bool,
     background_shell: bool,
+    handed_off: bool,
 }
 
 struct Waiter {
@@ -444,6 +445,7 @@ impl StepOrder {
                 index: step.index,
                 writes,
                 background_shell,
+                handed_off: false,
             },
         );
         let admission = if ready {
@@ -602,6 +604,7 @@ impl StepOrder {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn finish(&self, route: RouteChannel, corr: u64) {
         let mut registry = self.registry.lock().unwrap();
         if registry.finish((route, corr), Instant::now()) {
@@ -609,17 +612,35 @@ impl StepOrder {
         }
     }
 
-    pub(super) fn shell_started(&self, route: RouteChannel, corr: u64) {
+    pub(super) fn handoff(&self, route: RouteChannel, corr: u64) -> bool {
+        let mut registry = self.registry.lock().unwrap();
+        let Some(call) = registry.calls.get_mut(&(route, corr)) else {
+            return false;
+        };
+        call.handed_off = true;
+        true
+    }
+
+    pub(super) fn terminal_reply(&self, route: RouteChannel, corr: u64) {
+        self.finish_if(route, corr, |call| !call.handed_off);
+    }
+
+    pub(super) fn stopped_after_handoff(&self, route: RouteChannel, corr: u64) {
+        self.finish_if(route, corr, |call| call.handed_off);
+    }
+
+    fn finish_if(&self, route: RouteChannel, corr: u64, matches: impl FnOnce(&Call) -> bool) {
         let mut registry = self.registry.lock().unwrap();
         let request = (route, corr);
-        if registry
-            .calls
-            .get(&request)
-            .is_some_and(|call| call.background_shell)
+        if registry.calls.get(&request).is_some_and(matches)
+            && registry.finish(request, Instant::now())
         {
-            registry.finish(request, Instant::now());
             self.changed.notify_one();
         }
+    }
+
+    pub(super) fn shell_started(&self, route: RouteChannel, corr: u64) {
+        self.finish_if(route, corr, |call| call.background_shell);
     }
 
     pub(super) fn cancel(&self, route: RouteChannel, corr: u64) -> Option<RequestFrameMeta> {

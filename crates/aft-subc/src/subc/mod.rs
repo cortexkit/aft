@@ -292,6 +292,7 @@ mod persistence;
 mod prepared_bind_tests;
 mod push;
 mod queued_call;
+use self::queued_call::cancel_active_tool_call;
 use queued_call::AdmissionWait;
 mod readiness;
 mod remote_policy;
@@ -1113,44 +1114,6 @@ fn active_tool_call_is_registered(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains_key(&(route, corr))
-}
-
-/// Stops tracking a call and cancels its job. Returns the request's frame
-/// metadata when the caller now owns the call's terminal frame: the call's own
-/// response task will find it gone and send nothing. Returns `None` when the
-/// call is not tracked, or when its response task has already claimed it and
-/// will answer it itself. Incremental deletes also answer themselves after
-/// cancellation, with the removed counts and remaining tree location.
-fn cancel_active_tool_call(
-    active: &ActiveToolCalls,
-    executor: &Executor,
-    route: RouteChannel,
-    corr: u64,
-    reason: &str,
-) -> Option<RequestFrameMeta> {
-    let call = {
-        let mut calls = active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if calls.get(&(route, corr)).is_none_or(|call| call.answering) {
-            return None;
-        }
-        if let Some(call) = calls
-            .get(&(route, corr))
-            .filter(|call| call.tool == "delete")
-        {
-            // Keep both the active call and its deferred response tracked. The
-            // next delete checkpoint returns the detailed cancellation result.
-            executor.cancel_job(&call.root_id, &call.cancellation);
-            return None;
-        }
-        calls.remove(&(route, corr))?
-    };
-    let outcome = executor.cancel_job(&call.root_id, &call.cancellation);
-    log::debug!(
-        "subc attach: cancelled active tool call route={route} corr={corr} reason={reason} outcome={outcome:?}"
-    );
-    Some(call.request)
 }
 
 /// Stops tracking every call on a route whose project root is being reclaimed,
@@ -5811,13 +5774,15 @@ where
                         // module's terminal frame, never on the client's Cancel.
                         // A call this Cancel stops tracking will never answer
                         // on its own, so it is answered here.
-                        let cancelled_call = cancel_active_tool_call(
+                        let cancelled_native = cancel_active_tool_call(
                             &active_tool_calls,
                             executor.as_ref(),
                             channel,
                             corr,
                             "Cancel frame",
-                        ).or_else(|| step_order.cancel(channel, corr)).or_else(|| database_waits.cancel(channel, corr)).or_else(|| run_scopes.cancel(channel, corr));
+                        );
+                        if cancelled_native.is_some() { step_order.handoff(channel, corr); }
+                        let cancelled_call = cancelled_native.or_else(|| step_order.cancel(channel, corr)).or_else(|| database_waits.cancel(channel, corr)).or_else(|| run_scopes.cancel(channel, corr));
                         let cancelled_deferred = pending_responses.cancel_request(channel, corr);
                         if cancelled_call.is_some() || cancelled_deferred {
                             let request = cancelled_call.unwrap_or(RequestFrameMeta {
@@ -11322,6 +11287,9 @@ async fn handle_tool_call_with_capabilities(
                         None => (response, text, phase_trace),
                     };
                     if !claim_active_tool_call(&active_tool_calls, route, corr) {
+                        completion_metrics
+                            .step_order
+                            .stopped_after_handoff(route, corr);
                         return;
                     }
                     let result = ToolCallResult { text, response };
@@ -11379,6 +11347,9 @@ async fn handle_tool_call_with_capabilities(
                 }
                 Err(_) => {
                     if !claim_active_tool_call(&active_tool_calls, route, corr) {
+                        completion_metrics
+                            .step_order
+                            .stopped_after_handoff(route, corr);
                         return;
                     }
                     let text = crate::subc_format::format_response_with_context(
@@ -11508,6 +11479,9 @@ async fn handle_tool_call_with_capabilities(
         // Claim, not finish: the call stays tracked (and counted by the drain
         // census) until its response is in the writer queue.
         if !claim_active_tool_call(&active_tool_calls, route, corr) {
+            completion_metrics
+                .step_order
+                .stopped_after_handoff(route, corr);
             return;
         }
         let result = ToolCallResult { text, response };

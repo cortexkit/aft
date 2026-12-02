@@ -7,6 +7,10 @@ use crate::bash_background::TaskIdentityAuth;
 mod keepalive_wait_tests;
 
 use super::*;
+mod handoff;
+use self::handoff::build_detached_frame;
+#[cfg(all(test, unix))]
+mod step_order_tests;
 
 #[derive(Clone)]
 pub(super) struct BashWaitCancel {
@@ -960,58 +964,6 @@ pub(super) fn detach_held_bash_in_background(target: drain::BashDetachTarget, ca
     tokio::task::spawn_blocking(move || detach_held_bash_sync(target, cancelled));
 }
 
-/// The `detached` error for a held call the server completes, answered by the
-/// module loop while AFT restarts. The task ID also goes in the message: the
-/// runner shows the agent only the code and message, so a task ID carried
-/// only in `detail` left the caller unable to watch, read or stop the
-/// command that keeps running.
-fn build_detached_frame(
-    target: &drain::BashDetachTarget,
-    channel: u16,
-    epoch: u32,
-    corr: u64,
-) -> Result<Frame, SubcError> {
-    Frame::build_with_version(
-        target.ver,
-        FrameType::Error,
-        target.flags,
-        channel,
-        epoch,
-        corr,
-        serde_json::to_vec(
-            &ErrorBody::new("detached", detached_call_message(target)).with_detail(
-                json!({"task_id": target.task_id, "late_results": target.late_results}),
-            ),
-        )
-        .map_err(SubcError::Json)?,
-    )
-    .map_err(SubcError::FrameBuild)
-}
-
-/// The text of a `detached` error, formatted only from values the task
-/// published with its metadata: the module loop must not read task state.
-fn detached_call_message(target: &drain::BashDetachTarget) -> String {
-    let cached = target.reply_cache.snapshot();
-    format!(
-        "{}{}",
-        format_detached_call_message(
-            &target.task_id,
-            cached.remote.as_ref(),
-            cached.inputs_captured == Some(false),
-            target.worker_session,
-            target
-                .format_context
-                .bash_watch_available
-                .unwrap_or(target.worker_session),
-        ),
-        crate::commands::bash_orchestrate::kill_deadline_note_from_parts(
-            cached.execution_note.as_deref(),
-            cached.deadline,
-            target.worker_session,
-        ),
-    )
-}
-
 fn running_hold_route(identity: &RouteIdentity) -> bool {
     identity.call_mode == subc_protocol::call_mode::CallMode::Codemode
         && identity.held_reply
@@ -1091,9 +1043,16 @@ async fn running_hold_frame(
     }
 }
 
-fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) {
+fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) -> bool {
+    let mut stopped = false;
     if cancelled && target.server_completion {
-        let _ = target.registry.kill(&target.task_id, &target.session_id);
+        stopped = target
+            .registry
+            .kill(&target.task_id, &target.session_id)
+            .is_ok_and(|task| {
+                let status = task.info.status;
+                status.is_terminal() && status != crate::protocol::BgTaskStatus::FateUnknown
+            });
     } else if target.run_scoped {
         // A run's carrier can reconnect without ending the run. Leave its
         // process alive until the daemon's scope.describe response confirms the run ended; the
@@ -1121,6 +1080,7 @@ fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) {
         &target.task_id,
         target.wait_mode,
     );
+    stopped
 }
 
 /// Answers the held bash calls the module loop must answer itself (see
@@ -1193,7 +1153,17 @@ pub(super) async fn answer_held_bash_calls_from_module_loop(
                 .into(),
             ),
         };
-        detach_held_bash_in_background(target, matches!(reason, drain::BashLoopAnswer::Cancel));
+        let observation = metrics
+            .step_order
+            .handoff(route, corr)
+            .then(|| Arc::clone(&metrics.step_order));
+        tokio::task::spawn_blocking(move || {
+            if detach_held_bash_sync(target, matches!(reason, drain::BashLoopAnswer::Cancel)) {
+                if let Some(step_order) = observation {
+                    step_order.stopped_after_handoff(route, corr);
+                }
+            }
+        });
         if let Some(frame) = frame {
             send_reliable_writer_frame(tx, metrics, frame, "held bash answer").await?;
         }
@@ -1356,6 +1326,7 @@ pub(super) async fn answer_yielded_bash_call(
         target.request_id,
         target.task_id,
     );
+    metrics.step_order.handoff(route, corr);
     detach_held_bash_in_background(target, false);
     send_reliable_writer_frame(tx, metrics, frame, "yielded bash answer").await
 }
@@ -3648,6 +3619,7 @@ pub(super) fn submit_deferred_bash(
                         wait_for_bash_reply_deadline(reply_deadline, reply_budget).await;
                     } => {
                         if claim.claim_for_deadline_handoff() {
+                            task_metrics.step_order.handoff(route, corr);
                             if program_held {
                                 let held_frame = match running_hold_frame(&deadline_target, route, corr, !matches!(bind_trust, BindTrust::Untrusted)).await {
                                     Ok(frame) => frame,

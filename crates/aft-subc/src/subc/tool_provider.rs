@@ -4004,7 +4004,7 @@ impl LedgerEdge {
                 if terminal && !permission_hold && !outgoing.held_reply {
                     metrics
                         .step_order
-                        .finish(route, outgoing.header.corr);
+                        .terminal_reply(route, outgoing.header.corr);
                 }
                 if permission_hold {
                     outgoing.held_reply = true;

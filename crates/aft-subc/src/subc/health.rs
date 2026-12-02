@@ -619,7 +619,7 @@ pub(super) struct DispatchPathMetrics {
     pub(super) deferred_bash_waits_in_flight: AtomicUsize,
     /// Bash calls whose route request is still waiting for a terminal frame.
     pub(super) held_bash_calls: super::drain::HeldBashCalls,
-    pub(super) step_order: super::step_order::StepOrder,
+    pub(super) step_order: Arc<super::step_order::StepOrder>,
     /// `bash_watch` calls a `tool.yield` can end early.
     pub(super) watch_yields: super::call_yield::WatchYields,
     /// Test-only probe that learns when a bash call reaches its foreground
