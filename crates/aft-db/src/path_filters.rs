@@ -4,6 +4,7 @@ pub struct PathFilters {
     includes: Option<GlobSet>,
     excludes: Option<GlobSet>,
     directory: Option<PathBuf>,
+    file: Option<PathBuf>,
 }
 
 #[doc(hidden)]
@@ -12,6 +13,7 @@ pub fn build_path_filters(include: &[String], exclude: &[String]) -> Result<Path
         includes: build_globset(include)?,
         excludes: build_globset(exclude)?,
         directory: None,
+        file: None,
     })
 }
 
@@ -28,10 +30,27 @@ impl PathFilters {
         self
     }
 
+    #[doc(hidden)]
+    pub fn with_file(mut self, file: &Path) -> Self {
+        self.file = Some(normalize_path(file));
+        self
+    }
+
     /// Keep ancestors of the selected folder so a project-root walk can
     /// reach it, but never admit files from those ancestors.
     #[doc(hidden)]
     pub fn admits_walk_entry(&self, path: &Path, is_dir: bool) -> bool {
+        if let Some(file) = &self.file {
+            let path = normalize_path(path);
+            let included = if is_dir {
+                file.starts_with(&path)
+            } else {
+                &path == file
+            };
+            if !included {
+                return false;
+            }
+        }
         self.directory.as_ref().is_none_or(|directory| {
             // A Windows walk from a canonical root can return verbatim paths
             // even though the selected folder has an ordinary drive prefix.
@@ -98,3 +117,20 @@ use std::path::{Path, PathBuf};
 
 #[cfg(any(test, feature = "test-support"))]
 use crate::executor::audit::audit_record;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_file_filter_admits_walk_ancestors_but_not_other_results() {
+        let parent = Path::new("project/folder");
+        let file = parent.join("target.ts");
+        let filter = PathFilters::default().with_file(&file);
+        assert!(filter.admits_walk_entry(parent, true));
+        assert!(filter.admits_walk_entry(&file, false));
+        assert!(!filter.admits_walk_entry(parent, false));
+        assert!(!filter.admits_walk_entry(&parent.join("other.ts"), false));
+        assert!(!filter.admits_walk_entry(&file.join("old-descendant.ts"), false));
+    }
+}
