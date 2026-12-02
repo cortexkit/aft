@@ -6120,6 +6120,9 @@ impl LspManager {
         );
         let stored = from_lsp_diagnostics(file.clone(), publish_params.diagnostics, &server);
         let key = ServerKey { kind: server, root };
+        if self.documents.get(&key).is_some_and(|store| store.diagnostic_receipt_is_older(&file, receive_order)) {
+            return None;
+        }
         if self
             .clients
             .get(&key)
@@ -6238,6 +6241,9 @@ impl LspManager {
             proven_version,
             provisional,
         );
+        if let Some(store) = self.documents.get_mut(&key) {
+            store.note_diagnostic_receipt(&file, receive_order);
+        }
         self.certify_report_content(&key, &file, proven_version);
         if from_receive_order && proven_version.is_some() {
             self.begin_versionless_push_settle(&key, &file);

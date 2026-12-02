@@ -25,6 +25,7 @@ pub struct DocumentEntry {
     pub version: i32,
     first_version: i32,
     pub(crate) has_versioned_diagnostics: bool,
+    last_diagnostic_receive_order: Option<u64>,
     /// Filesystem modification time at the moment we last synced this file
     /// to the LSP server (didOpen or didChange). `None` if the file did not
     /// exist on disk when we last synced (e.g. in-memory-only test fixtures
@@ -119,6 +120,7 @@ impl DocumentStore {
             version,
             first_version: version,
             has_versioned_diagnostics: false,
+            last_diagnostic_receive_order: None,
             mtime: snapshot.mtime,
             size: snapshot.size,
             content_hash: snapshot.content_hash(&path),
@@ -202,6 +204,17 @@ impl DocumentStore {
             entry.has_versioned_diagnostics = true;
         }
         Some((entry.version, entry.has_versioned_diagnostics))
+    }
+
+    pub(crate) fn diagnostic_receipt_is_older(&self, path: &Path, order: Option<u64>) -> bool {
+        order.zip(self.entry(path).and_then(|entry| entry.last_diagnostic_receive_order))
+            .is_some_and(|(received, accepted)| received <= accepted)
+    }
+
+    pub(crate) fn note_diagnostic_receipt(&mut self, path: &Path, order: Option<u64>) {
+        if let (Some(entry), Some(order)) = (self.entries.get_mut(path), order) {
+            entry.last_diagnostic_receive_order = Some(order);
+        }
     }
 
     /// Get the full document entry, or None if not open.
