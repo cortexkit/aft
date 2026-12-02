@@ -1,0 +1,9 @@
+{
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "slice_class": "non_ranking",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Train of #1644; strictest member class, from #1644."
+}
