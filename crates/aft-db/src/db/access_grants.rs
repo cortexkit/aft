@@ -219,11 +219,14 @@ pub fn scope_config(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<Optio
 
 /// Confirmed ends remain authoritative even when cleanup of another table fails.
 pub fn scope_ended(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT EXISTS(
+    conn.query_row(
+        "SELECT EXISTS(
         SELECT 1 FROM access_scopes WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended!=0
         UNION ALL SELECT 1 FROM access_scope_pruned_through AS p WHERE p.owner=?1 AND p.scope_ref=?2
         AND (length(?3),?3) <= (length(p.epoch),p.epoch))",
-        params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0))
+        params![key.owner, key.scope_ref, key.epoch.to_string()],
+        |row| row.get(0),
+    )
 }
 
 /// Resolve a head's last observed policy at or before its attested epoch.
@@ -550,28 +553,39 @@ pub fn saved_scope_batch(
         ORDER BY owner,scope_ref,epoch LIMIT ?4",
         after,
         limit,
+        batch_scope_key,
     )
 }
 
 /// Keyset pagination over registered scopes that are not ended and hold no
 /// saved grant (those are paged by [`saved_scope_batch`]). A scope that only
 /// ever had registration rows is otherwise never described, so nothing would
-/// end it. Like the grant paging, this bounds background lifecycle probes.
+/// end it. Return the candidates and the last live scope examined, which can
+/// be present even when every scope in the page already holds a grant.
 pub fn unended_scope_batch(
     conn: &Connection,
     after: Option<&ScopeKey>,
     limit: usize,
-) -> rusqlite::Result<Vec<ScopeKey>> {
-    scope_batch(
+) -> rusqlite::Result<(Vec<ScopeKey>, Option<ScopeKey>)> {
+    // Test for grants in the result columns, not in WHERE, so grant-bearing
+    // scopes still count toward the limit on live index entries examined.
+    let rows = scope_batch(
         conn,
-        "SELECT owner,scope_ref,epoch FROM access_scopes AS s
-        WHERE (owner,scope_ref,epoch) > (?1,?2,?3) AND ended=0
-        AND NOT EXISTS (SELECT 1 FROM access_grants AS g
+        "SELECT owner,scope_ref,epoch, NOT EXISTS (SELECT 1 FROM access_grants AS g
             WHERE g.owner=s.owner AND g.scope_ref=s.scope_ref AND g.epoch=s.epoch)
+        FROM access_scopes AS s INDEXED BY idx_access_scopes_live
+        WHERE (owner,scope_ref,epoch) > (?1,?2,?3) AND ended=0
         ORDER BY owner,scope_ref,epoch LIMIT ?4",
         after,
         limit,
-    )
+        |row| Ok((batch_scope_key(row)?, row.get::<_, bool>(3)?)),
+    )?;
+    let next = rows.last().map(|(key, _)| key.clone());
+    let candidates = rows
+        .into_iter()
+        .filter_map(|(key, without_grants)| without_grants.then_some(key))
+        .collect();
+    Ok((candidates, next))
 }
 
 /// A number that changes when a new scope row is written, such as a new
@@ -588,12 +602,13 @@ pub fn scope_registration_mark(conn: &Connection) -> rusqlite::Result<i64> {
 
 /// Run a keyset page query whose parameters are the cursor's owner, scope
 /// reference and epoch text, then the page size.
-fn scope_batch(
+fn scope_batch<T>(
     conn: &Connection,
     sql: &str,
     after: Option<&ScopeKey>,
     limit: usize,
-) -> rusqlite::Result<Vec<ScopeKey>> {
+    decode_row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
     let mut stmt = conn.prepare(sql)?;
     let epoch = after.map(|key| key.epoch.to_string()).unwrap_or_default();
     let rows = stmt
@@ -604,23 +619,25 @@ fn scope_batch(
                 epoch,
                 limit as i64
             ],
-            |row| {
-                let epoch: String = row.get(2)?;
-                Ok(ScopeKey {
-                    owner: row.get(0)?,
-                    scope_ref: row.get(1)?,
-                    epoch: epoch.parse().map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            2,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    })?,
-                })
-            },
+            decode_row,
         )?
         .collect();
     rows
+}
+
+fn batch_scope_key(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScopeKey> {
+    let epoch: String = row.get(2)?;
+    Ok(ScopeKey {
+        owner: row.get(0)?,
+        scope_ref: row.get(1)?,
+        epoch: epoch.parse().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+    })
 }
 
 /// A definite daemon end and its saved-row cleanup commit together. The
@@ -830,6 +847,36 @@ pub fn restore_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unended_scope_batch_uses_live_index_for_keyset_paging() {
+        use crate::db::bash_tasks::query_plan_tests::{explain, record};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO access_scopes(owner,scope_ref,epoch,config,ended)
+             SELECT 'owner',printf('ended%03d',i),'1','{}',1 FROM n;
+             INSERT INTO access_scopes(owner,scope_ref,epoch,config)
+             VALUES ('owner','live','1','{}');",
+        )
+        .unwrap();
+        let after = ScopeKey {
+            owner: "owner".into(),
+            scope_ref: "ended001".into(),
+            epoch: 1,
+        };
+        let (_, statements) = record(&mut conn, |conn| {
+            unended_scope_batch(conn, Some(&after), 4).unwrap()
+        });
+        let plan = explain(&conn, &statements[0].sql);
+        assert!(
+            plan.contains("SEARCH s USING COVERING INDEX idx_access_scopes_live ((owner,scope_ref,epoch)>(?,?,?))")
+                && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
+    }
 
     #[test]
     fn access_grants_startup_moves_prefrontal_grants_and_preserves_tombstones() {

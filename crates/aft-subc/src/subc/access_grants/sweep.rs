@@ -174,21 +174,24 @@ where
             .lock()
             .map_err(|_| "grant database lock poisoned".to_string())?;
         match paging {
-            Paging::Grants => store::saved_scope_batch(&conn, after.as_ref(), limit),
+            Paging::Grants => store::saved_scope_batch(&conn, after.as_ref(), limit).map(|keys| {
+                let next = keys.last().cloned();
+                (keys, next)
+            }),
             Paging::Unended => store::unended_scope_batch(&conn, after.as_ref(), limit),
         }
         .map_err(|error| error.to_string())
     })
     .await;
-    let keys = match batch {
-        Ok(Ok(keys)) => keys,
+    let (keys, next) = match batch {
+        Ok(Ok(page)) => page,
         _ => {
             stats.database_errors += 1;
             return stats;
         }
     };
-    // Empty pages wrap on the next tick; live scopes cannot starve later rows.
-    *cursor = keys.last().cloned();
+    // Wrap only when the query examined no rows, not when it found no candidates.
+    *cursor = next;
     let mut replies = HashMap::new();
     for key in keys {
         let request = match stamp(&key) {
@@ -454,8 +457,8 @@ pub(in crate::subc) async fn run(
                         },
                     )
                     .await;
-                    // An empty page leaves the cursor unset: the paging
-                    // has been through every row and starts over next time.
+                    // The cursor is unset once the paging has been through
+                    // every row and will start over next time.
                     let wrapped = unended_cursor.is_none() && page.database_errors == 0;
                     let mark = match (wrapped, mark) {
                         (true, None) => registration_mark(db).await,

@@ -764,9 +764,12 @@ async fn unended_scope_sweep_ignores_answers_across_a_daemon_restart() {
 async fn unended_scope_sweep_leaves_scopes_with_saved_grants_to_the_grant_paging() {
     let (dir, db) = fixture();
     let saved = save(&db, dir.path(), "saved", 1);
-    let registered = register(&db, "registered", 1);
+    let registered = register(&db, "unended", 1);
     let conn = db.lock().unwrap();
-    let page = store::unended_scope_batch(&conn, None, PER_TICK).unwrap();
+    let (page, after) = store::unended_scope_batch(&conn, None, 1).unwrap();
+    assert!(page.is_empty(), "the grant-bearing row consumes the page");
+    assert_eq!(after.as_ref(), Some(&saved));
+    let (page, _) = store::unended_scope_batch(&conn, after.as_ref(), 1).unwrap();
     assert_eq!(page, [registered]);
     assert_eq!(
         store::saved_scope_batch(&conn, None, PER_TICK).unwrap(),
