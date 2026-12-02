@@ -66,7 +66,8 @@ impl RegisteredPulls {
 
 impl LspManager {
     /// Validate successful pulls under the same manager lock that reads their
-    /// diagnostics. An exited or replaced producer may have lost the row.
+    /// diagnostics. A language server that exited or was replaced may no
+    /// longer hold a diagnostic report for this file.
     pub fn revalidate_file_pulls(&self, file: &Path, results: &mut [PullFileResult]) {
         let file = normalize_lookup_path(file);
         for result in results {

@@ -673,7 +673,7 @@ pub fn run_diagnostics_category(
         // a count. Keep uncovered files from being mistaken for an empty scope.
         payload["scope_files"] = serde_json::json!(candidates.files.len());
         if let Some(sweep) = sweep.as_mut() {
-            // Include files for which only a compiler snapshot was available,
+            // Include files covered only by a saved `cargo check` result,
             // counting each file once even if the native sweep tried it too.
             let eligible = sweep
                 .eligible_files

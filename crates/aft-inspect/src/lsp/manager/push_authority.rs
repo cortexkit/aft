@@ -41,7 +41,8 @@ impl LspManager {
         rows: &[StoredDiagnostic],
     ) {
         // The completed-check cache tracks the full result independently of
-        // the working-set LRU and the document report that may already be current.
+        // the least-recently-used working set of open documents and the
+        // document report that may already be current.
         if let Some(cache) = self
             .clients
             .get_mut(key)

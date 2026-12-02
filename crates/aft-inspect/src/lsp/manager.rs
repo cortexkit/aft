@@ -581,7 +581,8 @@ where
     pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, false, false)
 }
 
-/// File inspection recovers lost pushes without merging Cargo-check results.
+/// File inspection recovers diagnostics the server's push notifications
+/// missed, without merging Cargo-check results.
 pub fn pull_file_diagnostics_recovering_unlocked<G>(
     lock: impl Fn() -> G,
     file_path: &Path,
