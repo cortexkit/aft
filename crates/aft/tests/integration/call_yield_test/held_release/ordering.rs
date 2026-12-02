@@ -285,6 +285,60 @@ fn held_release_after_a_withdrawal_is_unknown_call() {
 }
 
 #[test]
+fn held_release_under_another_harness_is_refused() {
+    run_claimed_release_test("held-release-other-harness", |input| async move {
+        let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
+        let root = daemon.root1.clone();
+        write_config(&root);
+        let stream = &mut daemon.stream;
+        bind_head(stream, &root, 1, NOTICE_SESSION, broca(), &YIELD_CONSUMER).await;
+        let mut inbox = Inbox::default();
+        wait_for_ledger(stream, &mut inbox, 1, 900).await;
+        let (key, release, pid) = hold_bash(stream, &mut inbox, &root, "other-harness").await;
+        let _release = crate::helpers::ReleaseOnDrop::new(release.clone());
+        bind_scoped(
+            stream,
+            &root,
+            2,
+            BindIdentity::new("pi", NOTICE_SESSION),
+            broca(),
+            &RELEASE_CONSUMER,
+            head_stamp(),
+        )
+        .await;
+        bind_head(stream, &root, 3, NOTICE_SESSION, broca(), &RELEASE_CONSUMER).await;
+
+        send_yield(stream, 2, 300, &key).await;
+        assert_eq!(
+            answer(
+                &inbox
+                    .reply(
+                        stream,
+                        2,
+                        300,
+                        Duration::from_secs(5),
+                        "cross-harness release"
+                    )
+                    .await
+            ),
+            json!({"answer":"not_yieldable","reason":"no_session_notice"})
+        );
+        assert!(alive(pid), "a refused release must not stop the command");
+        assert!(late_entries(stream, &mut inbox, 3, 301, &key)
+            .await
+            .is_empty());
+
+        std::fs::write(&release, "").unwrap();
+        let result = late_result(stream, &mut inbox, 3, &key).await;
+        assert!(
+            result["content"].to_string().contains("released"),
+            "the command's own result settles the call: {result}"
+        );
+        send_connection_goodbye(stream).await;
+    });
+}
+
+#[test]
 fn held_release_under_another_carrier_is_unknown_call() {
     run_claimed_release_test("held-release-other-carrier", |input| async move {
         let (mut daemon, _) = open_fake_daemon_session_with_ops(input, &[]).await;
