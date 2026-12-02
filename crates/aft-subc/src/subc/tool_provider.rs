@@ -2994,7 +2994,9 @@ impl LedgerEdge {
                 }
                 Ok((Admission::Repeat(row), _)) if row.state != State::Settled => {
                     // Repeats observe the same durable execution, including a
-                    // shell recovered after restart. They never dispatch again.
+                    // shell recovered after restart. An ack can retire that
+                    // execution and free its key, even for identical arguments.
+                    let event_id = row.event_id;
                     loop {
                         if terminal_claim.load(Ordering::SeqCst) {
                             break;
@@ -3015,6 +3017,7 @@ impl LedgerEdge {
                             break;
                         }
                         let key = response_key.clone();
+                        let event_id = event_id.clone();
                         let (row_tx, row_rx) = oneshot::channel();
                         let rx = repeat_executor.submit_async(
                             root.clone(),
@@ -3030,6 +3033,7 @@ impl LedgerEdge {
                                         }
                                         .ok()
                                         .flatten()
+                                        .filter(|row| row.event_id == event_id)
                                     })
                                 });
                                 let _ = row_tx.send(row);
