@@ -1219,8 +1219,14 @@ fn diagnostic_authority_quiet_post_edit_wait_keeps_syncing_text() {
         root,
     };
     let mut manager = LspManager::new();
-    let client =
-        lifecycle_fake_client_with_env(&manager, &key, [("AFT_FAKE_LSP_SILENT_FIRST_CHANGE", "1")]);
+    let client = lifecycle_fake_client_with_env(
+        &manager,
+        &key,
+        [
+            ("AFT_FAKE_LSP_DISABLE_PUSH", "0"),
+            ("AFT_FAKE_LSP_SILENT_FIRST_CHANGE", "1"),
+        ],
+    );
     manager.clients.insert(key.clone(), client);
     let mut edit = |text, timeout| {
         std::fs::write(&file, text).unwrap();
