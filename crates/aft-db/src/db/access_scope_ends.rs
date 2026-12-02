@@ -48,6 +48,10 @@ pub(super) fn install(conn: &Connection) -> rusqlite::Result<()> {
              PRIMARY KEY (owner, scope_ref, epoch)
          );
          CREATE INDEX IF NOT EXISTS idx_access_scope_ends_at ON access_scope_ends (ended_at_ms);
+         CREATE TABLE IF NOT EXISTS access_scope_pruned_through (
+             owner TEXT NOT NULL, scope_ref TEXT NOT NULL, epoch TEXT NOT NULL,
+             PRIMARY KEY (owner, scope_ref)
+         ) WITHOUT ROWID;
          -- Finding tombstones without an end time must not read every live
          -- scope's stored configuration. `ended` is a key column only so
          -- the index covers these lookups.
@@ -67,19 +71,13 @@ pub(crate) fn record(conn: &Connection, key: &ScopeKey, now_ms: i64) -> rusqlite
 }
 
 /// A tombstone may go once its end is older than the retention window and a
-/// newer epoch of the same scope reference exists, so the newest epoch's
-/// tombstone always stays as the revival guard. It also stays while an older
+/// newer epoch of the same scope reference exists. It stays while an older
 /// epoch of the reference is still live: without it, `head_policy_scope`
 /// could resolve a request between the two epochs to that older live epoch.
 /// `s` is the tombstone row.
 ///
-/// The newest epoch's tombstone is kept however old it is, although that is
-/// nearly every tombstone (most scope references only ever have one epoch).
-/// Without the row, a late bind of that epoch would register it as a new
-/// live scope: `register_scope` declines to revive an epoch only while its
-/// ended row is still there. Pruning those tombstones after a longer window
-/// would need the daemon to guarantee that it never attests a bind for an
-/// epoch it ended that long ago, and it makes no such guarantee today.
+/// The newest epoch's tombstone is kept however old it is. This preserves
+/// the ended row for builds that do not read the pruning high-water mark.
 const PRUNABLE: &str = "s.ended!=0
     AND EXISTS (SELECT 1 FROM access_scopes AS n WHERE n.owner=s.owner AND n.scope_ref=s.scope_ref
         AND (length(n.epoch)>length(s.epoch) OR (length(n.epoch)=length(s.epoch) AND n.epoch>s.epoch)))
@@ -305,6 +303,15 @@ fn prune(conn: &Connection, now_ms: i64) -> rusqlite::Result<Pruned> {
             params![owner, scope_ref, epoch],
         )?;
         if deleted > 0 {
+            // Epochs are canonical decimal u64 strings. Compare length first
+            // so ordering is numeric without SQLite's signed integer limit.
+            tx.execute(
+                "INSERT INTO access_scope_pruned_through(owner,scope_ref,epoch) VALUES (?1,?2,?3)
+                 ON CONFLICT(owner,scope_ref) DO UPDATE SET epoch=excluded.epoch
+                 WHERE (length(excluded.epoch),excluded.epoch) >
+                       (length(access_scope_pruned_through.epoch),access_scope_pruned_through.epoch)",
+                params![owner, scope_ref, epoch],
+            )?;
             tx.execute(
                 "DELETE FROM access_scope_ends WHERE owner=?1 AND scope_ref=?2 AND epoch=?3",
                 params![owner, scope_ref, epoch],
@@ -388,6 +395,46 @@ mod tests {
             .unwrap();
         end_scope_grants(&conn, &key("w", 1)).unwrap();
         assert_eq!(scopes(&conn), [row("w", "1", true, Some(5))]);
+    }
+
+    #[test]
+    fn pruned_scope_epochs_cannot_be_registered_again() {
+        use crate::db::access_grants::{resolve_scope, scope_config, scope_ended};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let conn = crate::db::open(&path).unwrap();
+        let config = Config::default();
+        for epoch in [9, 10, 11] {
+            register_scope(&conn, &key("w", epoch), None, &config).unwrap();
+            end_scope_grants(&conn, &key("w", epoch)).unwrap();
+        }
+        // Prune 10 before 9: processing the lower epoch must not lower the fence.
+        conn.execute(
+            "UPDATE access_scope_ends SET ended_at_ms=CASE epoch WHEN '10' THEN 0 ELSE 1 END",
+            [],
+        )
+        .unwrap();
+        assert_eq!(sweep(&conn, RETENTION_MS + 2).unwrap(), 2);
+        assert_eq!(scopes(&conn), [row("w", "11", true, Some(1))]);
+        drop(conn);
+
+        let conn = crate::db::open(&path).unwrap();
+        for epoch in [10, 9, 8] {
+            let stale = key("w", epoch);
+            register_scope(&conn, &stale, None, &config).unwrap();
+            assert!(
+                scope_config(&conn, &stale).unwrap().is_none(),
+                "epoch {epoch}"
+            );
+            assert!(scope_ended(&conn, &stale).unwrap(), "epoch {epoch}");
+        }
+        assert_eq!(resolve_scope(&conn, "owner", "w").unwrap(), None);
+
+        for fresh in [key("w", 12), key("other", 8)] {
+            register_scope(&conn, &fresh, None, &config).unwrap();
+            assert!(scope_config(&conn, &fresh).unwrap().is_some());
+        }
     }
 
     #[test]

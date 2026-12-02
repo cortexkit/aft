@@ -195,14 +195,17 @@ fn decode<T: serde::de::DeserializeOwned>(json: &str) -> rusqlite::Result<T> {
 }
 
 /// Only a daemon-attested bind may register the ancestry used by grant operations.
-/// Ended identities are tombstoned so a delayed catalog cannot revive their grants.
+/// A delayed registration cannot revive an ended scope, even after its tombstone is pruned.
 pub fn register_scope(
     conn: &Connection,
     key: &ScopeKey,
     parent: Option<&ScopeKey>,
     config: &Config,
 ) -> rusqlite::Result<()> {
-    conn.execute("INSERT INTO access_scopes(owner,scope_ref,epoch,parent_owner,parent,parent_epoch,config) VALUES (?1,?2,?3,?4,?5,?6,?7)
+    conn.execute("INSERT INTO access_scopes(owner,scope_ref,epoch,parent_owner,parent,parent_epoch,config)
+        SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE NOT EXISTS (
+            SELECT 1 FROM access_scope_pruned_through AS p WHERE p.owner=?1 AND p.scope_ref=?2
+            AND (length(?3),?3) <= (length(p.epoch),p.epoch))
         ON CONFLICT(owner,scope_ref,epoch) DO UPDATE SET parent_owner=excluded.parent_owner, parent=excluded.parent, parent_epoch=excluded.parent_epoch, config=excluded.config WHERE ended=0",
         params![key.owner,key.scope_ref,key.epoch.to_string(),parent.map(|p|&p.owner),parent.map(|p|&p.scope_ref),parent.map(|p|p.epoch.to_string()),serde_json::to_string(config).expect("config serializes")])?;
     Ok(())
@@ -216,7 +219,10 @@ pub fn scope_config(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<Optio
 
 /// Confirmed ends remain authoritative even when cleanup of another table fails.
 pub fn scope_ended(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM access_scopes WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended!=0)",
+    conn.query_row("SELECT EXISTS(
+        SELECT 1 FROM access_scopes WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended!=0
+        UNION ALL SELECT 1 FROM access_scope_pruned_through AS p WHERE p.owner=?1 AND p.scope_ref=?2
+        AND (length(?3),?3) <= (length(p.epoch),p.epoch))",
         params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0))
 }
 
