@@ -126,7 +126,7 @@ fn spawn_aft(dirs: &Dirs) -> ModuleProcess {
     }
 }
 
-async fn accept(daemon: &mut Daemon) -> tokio::net::TcpStream {
+async fn accept(daemon: &mut Daemon, ops: &[&str]) -> tokio::net::TcpStream {
     let (mut stream, hello) = tokio::time::timeout(Duration::from_secs(30), daemon.modules.recv())
         .await
         .expect("AFT never connected")
@@ -141,7 +141,7 @@ async fn accept(daemon: &mut Daemon) -> tokio::net::TcpStream {
             hello.header.corr,
             serde_json::to_vec(&subc_protocol::ModuleHelloAckBody {
                 negotiated_ver: subc_protocol::PROTOCOL_VERSION,
-                subc_ops: Vec::new(),
+                subc_ops: ops.iter().map(|op| (*op).into()).collect(),
                 subc_capabilities: Vec::new(),
                 storage: None,
                 machine_id: None,
@@ -206,7 +206,7 @@ fn held_release_after_aft_restarts_is_the_live_handoff_reply() {
         let mut daemon = start_daemon(dirs.conn.path()).await;
 
         let first = spawn_aft(&dirs);
-        let mut stream = accept(&mut daemon).await;
+        let mut stream = accept(&mut daemon, &[]).await;
         bind_head(
             &mut stream,
             &root,
@@ -226,7 +226,7 @@ fn held_release_after_aft_restarts_is_the_live_handoff_reply() {
         assert!(alive(pid), "AFT's restart must not stop the held command");
 
         let second = spawn_aft(&dirs);
-        let mut stream = accept(&mut daemon).await;
+        let mut stream = accept(&mut daemon, &[]).await;
         let mut inbox = Inbox::default();
         bind_head(&mut stream, &root, 1, SESSION, broca(), &YIELD_CONSUMER).await;
         bind_head(
@@ -368,7 +368,7 @@ fn held_release_of_a_drain_hold_is_refused_after_aft_restarts() {
         .unwrap();
 
         let first = spawn_aft(&dirs);
-        let mut stream = accept(&mut daemon).await;
+        let mut stream = accept(&mut daemon, &[subc_protocol::scope::SCOPE_DESCRIBE_OP]).await;
         bind_mode(
             &mut stream,
             &root,
@@ -398,9 +398,7 @@ fn held_release_of_a_drain_hold_is_refused_after_aft_restarts() {
         ).await;
         let until = Instant::now() + Duration::from_secs(20);
         while !pid_path.is_file() {
-            inbox
-                .collect_for(&mut stream, Duration::from_millis(50))
-                .await;
+            answer_describes(&mut stream, &mut inbox, &[&head, &scope]).await;
             assert!(
                 Instant::now() < until,
                 "the code-mode command never started: {:?}",
@@ -411,9 +409,7 @@ fn held_release_of_a_drain_hold_is_refused_after_aft_restarts() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         send_module_draining(&mut stream).await;
         let held = answer(
-            &inbox
-                .reply(&mut stream, 1, 100, Duration::from_secs(10), "drain hold")
-                .await,
+            &reply_answering_describes(&mut stream, &mut inbox, 1, 100, &[&head, &scope]).await,
         );
         assert_eq!(held["held"]["reason"], "running", "{held}");
         assert!(held["held"].get("yielded").is_none(), "{held}");
@@ -422,14 +418,14 @@ fn held_release_of_a_drain_hold_is_refused_after_aft_restarts() {
         assert!(alive(pid), "AFT's restart must not stop the held command");
 
         let second = spawn_aft(&dirs);
-        let mut stream = accept(&mut daemon).await;
+        let mut stream = accept(&mut daemon, &[subc_protocol::scope::SCOPE_DESCRIBE_OP]).await;
         let mut inbox = Inbox::default();
         bind_mode(
             &mut stream,
             &root,
             3,
             &YIELD_CONSUMER,
-            head,
+            head.clone(),
             subc_protocol::call_mode::CallMode::Classic,
         )
         .await;
@@ -438,7 +434,7 @@ fn held_release_of_a_drain_hold_is_refused_after_aft_restarts() {
             &root,
             2,
             &RELEASE_CONSUMER,
-            scope,
+            scope.clone(),
             subc_protocol::call_mode::CallMode::Classic,
         )
         .await;
@@ -446,15 +442,7 @@ fn held_release_of_a_drain_hold_is_refused_after_aft_restarts() {
         send_yield(&mut stream, 2, 300, &key).await;
         assert_eq!(
             answer(
-                &inbox
-                    .reply(
-                        &mut stream,
-                        2,
-                        300,
-                        Duration::from_secs(10),
-                        "drain hold release"
-                    )
-                    .await
+                &reply_answering_describes(&mut stream, &mut inbox, 2, 300, &[&head, &scope]).await
             ),
             json!({"answer":"not_yieldable","reason":"scope_not_yieldable"})
         );
@@ -542,4 +530,84 @@ async fn send_module_draining(stream: &mut tokio::net::TcpStream) {
         .unwrap(),
     )
     .await;
+}
+
+/// Answer every `scope.describe` AFT has asked so far: a scope in `live` is
+/// live under its stamp, any other is not live.
+async fn answer_describes(
+    stream: &mut tokio::net::TcpStream,
+    inbox: &mut Inbox,
+    live: &[&subc_protocol::scope::ScopeStamp],
+) {
+    inbox.collect_for(stream, Duration::from_millis(50)).await;
+    let (describes, rest): (Vec<Frame>, Vec<Frame>) = std::mem::take(&mut inbox.frames)
+        .into_iter()
+        .partition(|frame| {
+            frame.header.ty == FrameType::Request
+                && frame.header.channel == 0
+                && body(frame)["op"] == "scope.describe"
+        });
+    inbox.frames = rest;
+    for request in describes {
+        let described = body(&request)["ref"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let stamp = live
+            .iter()
+            .find(|stamp| stamp.scope_ref == described)
+            .map(|stamp| (*stamp).clone());
+        let reply = subc_protocol::session::ModuleControlResponseToModule::ScopeDescribe {
+            status: if stamp.is_some() {
+                subc_protocol::scope::ScopeStatus::Live
+            } else {
+                subc_protocol::scope::ScopeStatus::NotLive
+            },
+            scope_epoch: stamp.as_ref().map(|stamp| stamp.scope_epoch),
+            daemon_incarnation: "daemon-a".into(),
+            owner_synced: true,
+            owner_configured: true,
+            scope: stamp,
+        };
+        send_frame(
+            stream,
+            Frame::build(
+                FrameType::Response,
+                control_flags(),
+                0,
+                0,
+                request.header.corr,
+                serde_json::to_vec(&reply).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await;
+    }
+}
+
+/// The terminal frame answering `corr` on `channel`, answering every
+/// `scope.describe` that arrives meanwhile.
+async fn reply_answering_describes(
+    stream: &mut tokio::net::TcpStream,
+    inbox: &mut Inbox,
+    channel: u16,
+    corr: u64,
+    live: &[&subc_protocol::scope::ScopeStamp],
+) -> Frame {
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        answer_describes(stream, inbox, live).await;
+        if let Some(at) = inbox.frames.iter().position(|frame| {
+            frame.header.ty != FrameType::Push
+                && frame.header.channel == channel
+                && frame.header.corr == corr
+        }) {
+            return inbox.frames.remove(at);
+        }
+        assert!(
+            Instant::now() < until,
+            "no reply on {channel}/{corr}: {:?}",
+            inbox.frames.iter().map(body).collect::<Vec<_>>()
+        );
+    }
 }
