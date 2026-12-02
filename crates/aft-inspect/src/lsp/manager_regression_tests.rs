@@ -1438,6 +1438,26 @@ fn diagnostic_authority_rename_retires_old_document_in_every_server() {
 }
 
 #[test]
+fn late_versionless_close_cannot_certify_recreated_document() {
+    let (_tmp, mut manager, key, file) = versionless_push_fixture();
+    std::fs::remove_file(&file).unwrap();
+    manager.clear_diagnostics_for_file(&file);
+    let text = "const n = 2;\n";
+    std::fs::write(&file, text).unwrap();
+    manager.open_document_for_servers(&file, std::slice::from_ref(&key)).unwrap();
+    let entry = manager.documents[&key].entry(&file).unwrap();
+    let version = entry.version;
+    let order = entry.sync_order.unwrap() + 1;
+    let pre = manager.snapshot_pre_edit_state(&file);
+    ordered_versionless_publish(&manager, &key, &file, order, json!([]));
+    let after_close = manager.wait_for_post_edit_diagnostics(&file, &Config::default(), &[(key.clone(), version)], &pre, Duration::from_millis(450));
+    assert_eq!(after_close.pending_servers, [key.clone()], "the close cannot prove that the replacement was analyzed");
+    queue_scoped_publish(&manager, &key, &file, Some(version), json!([]));
+    manager.drain_events();
+    assert!(manager.has_authoritative_report_for_file(&file));
+}
+
+#[test]
 fn scoped_publish_teaches_close_reply_support_before_new_diagnostics() {
     let (_tmp, mut manager, key, file) = scoped_publish_fixture();
     let mut lease = manager.scoped_report_lease();
