@@ -92,7 +92,7 @@ impl SessionStopTask {
         if self.already_finished && !preclaimed {
             return AlreadyFinished;
         }
-        let _owner = crate::bash_background::task_identity_scope(Some(self.owner));
+        let _owner = crate::bash_background::task_identity_scope(Some(self.owner.clone()));
         let owns_remote_cancel = preclaimed || self.claim_remote_cancel();
         let killed = self
             .registry
