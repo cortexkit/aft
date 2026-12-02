@@ -29079,10 +29079,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path();
         let (registry, db, frames) = registry_with_db_and_frames(storage);
+        // On Windows the long-running command is `ping`, which prints to the
+        // task's stdout file through its own non-append handle whose position
+        // starts at 0. Every line it prints therefore overwrites the bytes this
+        // test appended at the start of the file. Send its output to a side
+        // file so this test is the only writer of the task's stdout.
+        #[cfg(windows)]
+        let command = format!("{LONG_RUNNING_COMMAND} > ping-output.txt");
+        #[cfg(unix)]
+        let command = LONG_RUNNING_COMMAND.to_string();
         let task_id = registry
             .spawn(
                 SpawnPlan::Unsandboxed,
-                LONG_RUNNING_COMMAND,
+                &command,
                 "session".to_string(),
                 storage.to_path_buf(),
                 HashMap::new(),
