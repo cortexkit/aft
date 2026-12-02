@@ -23,6 +23,7 @@ import {
   harnessPool,
   type PreparedBinary,
   prepareBinary,
+  startSharedSubcRig,
 } from "./helpers.js";
 
 const initialBinary = await prepareBinary();
@@ -104,7 +105,14 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
     expect(output.output).not.toContain(": printf done");
   });
 
+  // Only the two subc tests start the shared rig, so the standalone tests can
+  // still be run by name on a machine without subc-core. A slow daemon start
+  // (two 20 s attempts at worst) is why those two tests get a 150 s limit:
+  // 120 s for the rig, then the 30 s the test itself needs.
+  const SUBC_TEST_TIMEOUT_MS = 150_000;
+
   async function subcPluginHarness() {
+    await startSharedSubcRig(preparedBinary);
     const h = await createHarness(preparedBinary, {
       fixtureNames: [],
       transport: "subc",
@@ -236,7 +244,7 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
     );
     expect(footerCount).toBe(1);
     expect(afterExit.map((output) => output.output).join("\n")).toContain(`- task ${taskId} (`);
-  }, 30_000);
+  }, SUBC_TEST_TIMEOUT_MS);
 
   test("auto-promotion response leaves an earlier completion queued for the next tool result", async () => {
     const { h, ctx, bash, pool, rawBashResponses } = await subcPluginHarness();
@@ -298,7 +306,7 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
       await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, output);
       return output.output.includes(`- task ${taskId} (`);
     });
-  }, 30_000);
+  }, SUBC_TEST_TIMEOUT_MS);
 
   test("turn-end wake sends promptAsync through OpenCode client", async () => {
     const { h, ctx, bash } = await pluginHarness();
@@ -322,7 +330,7 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
       });
       return promptCalls.length > 0 || hasScheduledBgWake();
     });
-    await waitUntil(() => promptCalls.length > 0, 5_000);
+    await waitUntil(() => promptCalls.length > 0);
 
     expect(promptCalls).toHaveLength(1);
     const text = (promptCalls[0] as { body: { parts: Array<{ text: string }> } }).body.parts[0]
@@ -382,9 +390,13 @@ async function waitForQueuedCompletion(
   });
 }
 
+// Every caller waits for something to become true (a queued completion, a
+// detach, a prompt). A slow hosted runner can take several seconds just to
+// start the background shell, so the limit is generous; it still ends as soon
+// as the condition holds, and stays well inside CI's 30 s per-test timeout.
 async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
-  timeoutMs = 4_000,
+  timeoutMs = 15_000,
 ): Promise<void> {
   const started = Date.now();
   while (!(await predicate())) {
