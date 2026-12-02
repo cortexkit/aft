@@ -1254,29 +1254,61 @@ fn mark_validated(path: &Path) {
     }
 }
 
-/// The probe validating a saved record, if one runs. One probe per record at
-/// a time: a probe that outlived its caller's deadline keeps the slot.
-type ValidationSlot = parking_lot::Mutex<Option<std::sync::mpsc::Receiver<Option<SavedCheck>>>>;
-
-/// A validation started by [`CompletedRustCheck::start_validation`].
-pub(crate) struct ValidationWait {
-    slot: Arc<ValidationSlot>,
+/// One fingerprint probe validating a saved record. Every caller validating
+/// that record while the probe runs waits for the same verdict.
+struct Probe {
     saved: Arc<SavedCheck>,
+    verdict: parking_lot::Mutex<Option<Option<SavedCheck>>>,
+    done: parking_lot::Condvar,
+}
+
+impl Probe {
+    fn new(saved: Arc<SavedCheck>) -> Self {
+        Self {
+            saved,
+            verdict: parking_lot::Mutex::new(None),
+            done: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.verdict.lock().is_some()
+    }
+
+    fn finish(&self, verdict: Option<SavedCheck>) {
+        *self.verdict.lock() = Some(verdict);
+        self.done.notify_all();
+    }
+}
+
+/// The latest probe for a root's saved record. One probe runs at a time: a
+/// probe that outlived its callers' deadlines keeps the slot until it ends.
+type ValidationSlot = parking_lot::Mutex<Option<Arc<Probe>>>;
+
+/// A validation started or joined by [`CompletedRustCheck::start_validation`].
+pub(crate) struct ValidationWait {
+    probe: Arc<Probe>,
     deadline: Instant,
 }
 
 impl ValidationWait {
     /// The saved record, if the inputs still match it. Waits for the probe
-    /// until the deadline the validation started with.
+    /// until this caller's own deadline, however long other callers wait.
     pub(crate) fn wait(&self) -> Option<SavedCheck> {
-        let mut active = self.slot.lock();
-        let result = active
-            .as_ref()?
-            .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
-            .ok()?;
-        *active = None;
+        let mut verdict = self.probe.verdict.lock();
+        while verdict.is_none() {
+            if self
+                .probe
+                .done
+                .wait_until(&mut verdict, self.deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
+        let verdict = verdict.clone().flatten();
         expired(self.deadline)?;
-        result
+        verdict
     }
 
     /// Whether `cache` still holds the record this validation checked.
@@ -1284,7 +1316,7 @@ impl ValidationWait {
         cache
             .saved
             .as_ref()
-            .is_some_and(|saved| Arc::ptr_eq(saved, &self.saved))
+            .is_some_and(|saved| Arc::ptr_eq(saved, &self.probe.saved))
     }
 }
 
@@ -1915,32 +1947,30 @@ impl CompletedRustCheck {
     }
 
     /// Start checking the saved record against the inputs as they are now, on
-    /// a probe thread. The caller can release its own locks before
-    /// [`ValidationWait::wait`] and must not hold them while waiting.
+    /// a probe thread, or join the probe already checking the same record. The
+    /// caller can release its own locks before [`ValidationWait::wait`].
     pub(crate) fn start_validation(&self, deadline: Instant) -> Option<ValidationWait> {
         expired(deadline)?;
         let saved = self.saved.clone()?;
-        // A caller waiting for a probe holds the slot. Never wait for it here:
-        // the caller can hold the language-server manager lock.
-        let mut active = self.validation.try_lock()?;
-        if let Some(receiver) = active.as_ref() {
-            if matches!(
-                receiver.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ) {
-                // An earlier timed-out walk still owns this root's worker.
-                // Never accumulate blocked filesystem workers or reuse its old verdict.
-                return None;
-            }
-            *active = None;
+        // Held only to read or replace the probe, never while one runs, so
+        // taking it under the language-server manager lock cannot wait long.
+        let mut active = self.validation.lock();
+        if let Some(probe) = active.as_ref().filter(|probe| !probe.finished()) {
+            // A probe still runs for this root. Share its verdict when it
+            // checks the same record; never start a second filesystem walk,
+            // and never reuse a verdict about another record.
+            return Arc::ptr_eq(&probe.saved, &saved).then(|| ValidationWait {
+                probe: Arc::clone(probe),
+                deadline,
+            });
         }
+        let probe = Arc::new(Probe::new(Arc::clone(&saved)));
+        *active = Some(Arc::clone(&probe));
         let runtime = self.runtime.clone();
         let root = self.root.clone();
         let path = self.path.clone();
         let persistence_enabled = self.persistence_enabled;
-        let validating = Arc::clone(&saved);
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        *active = Some(rx);
+        let finished = Arc::clone(&probe);
         if std::thread::Builder::new()
             .name("aft-rust-fingerprint".into())
             .spawn(move || {
@@ -1957,18 +1987,22 @@ impl CompletedRustCheck {
                 if persistence_enabled && result.is_some() && expired(deadline).is_some() {
                     mark_validated(&path);
                 }
-                let _ = tx.send(result);
+                finished.finish(result);
             })
             .is_err()
         {
             *active = None;
             return None;
         }
-        Some(ValidationWait {
-            slot: Arc::clone(&self.validation),
-            saved: validating,
-            deadline,
-        })
+        Some(ValidationWait { probe, deadline })
+    }
+
+    /// Occupy the validation slot with a probe that never finishes, checking
+    /// a copy of the saved record rather than the record itself.
+    #[cfg(test)]
+    fn hold_validation_for_test(&self) {
+        let saved = Arc::new(SavedCheck::clone(self.saved.as_ref().unwrap()));
+        *self.validation.lock() = Some(Arc::new(Probe::new(saved)));
     }
 
     pub(crate) fn abort(&mut self) {
@@ -3796,8 +3830,7 @@ mod tests {
         check.runtime.launch_env = Some(check.runtime.effective_env().unwrap());
         // A timed-out fingerprint worker remains owned until its reply arrives.
         // Its pending verdict must not veto a newly certified explicit check.
-        let (_retained_sender, receiver) = std::sync::mpsc::sync_channel(1);
-        *check.validation.lock() = Some(receiver);
+        check.hold_validation_for_test();
         let completed = check
             .run_for_inspect(Instant::now() + Duration::from_secs(30), || false)
             .expect("the new check supplies its own post-check certificate");
@@ -3930,6 +3963,50 @@ mod tests {
         assert!(
             fs::read(&cache.path).unwrap() == before,
             "an input changed during the check, but its result replaced the saved record"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_validations_share_one_probe_and_keep_their_own_deadlines() {
+        let (_temp, mut cache) = live_fixture();
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(4);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        cache.runtime.validation_gate = Some((entered_tx, release_rx));
+        let long = Instant::now() + Duration::from_secs(30);
+        let first = cache
+            .start_validation(long)
+            .expect("the first caller starts a probe");
+        entered_rx
+            .recv_timeout(BUDGET)
+            .expect("the probe reached the gate");
+        let second = cache
+            .start_validation(long)
+            .expect("a second caller shares the running probe");
+        let short = cache
+            .start_validation(Instant::now() + Duration::from_millis(100))
+            .expect("a caller with a short deadline shares it too");
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| first.wait());
+            // Give the long wait time to begin, so the short one runs beside it.
+            std::thread::sleep(Duration::from_millis(50));
+            let started = Instant::now();
+            assert!(short.wait().is_none(), "the probe has not finished");
+            assert!(
+                started.elapsed() < BUDGET,
+                "a caller waited {:?}, past its own deadline, behind another caller",
+                started.elapsed()
+            );
+            release_tx.send(()).unwrap();
+            assert!(waiting.join().unwrap().is_some());
+        });
+        assert!(
+            second.wait().is_some(),
+            "the second caller gets the verdict"
+        );
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "only one probe walked the inputs"
         );
     }
 
