@@ -461,7 +461,10 @@ describe("OpenCode bash adapter", () => {
     expect(bash.args.pty).toBeUndefined();
     expect(bash.args.ptyRows).toBeUndefined();
     expect(bash.args.ptyCols).toBeUndefined();
-    expect(bash.description).toContain("foreground to completion");
+    expect(bash.description).toContain("Commands run in the foreground and return inline.");
+    expect(bash.args.timeout.description).toBe(
+      "Hard kill cap in milliseconds (positive integer). When omitted, the foreground command can run up to 30 minutes and returns inline when it finishes.",
+    );
     expect(bash.description).not.toContain("background: true");
     expect(bash.description).not.toContain("bash_status");
     expect(bash.description).not.toContain("bash_kill");

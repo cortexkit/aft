@@ -320,7 +320,8 @@ describe("bash tool adapter", () => {
     expect(properties?.pty).toBeUndefined();
     expect(properties?.ptyRows).toBeUndefined();
     expect(properties?.ptyCols).toBeUndefined();
-    expect(bashTool!.description).toContain("foreground to completion");
+    expect(bashTool!.description).toContain("Commands run in the foreground and return inline.");
+    expect(properties?.timeout).toMatchObject({ description: "Hard kill timeout in milliseconds" });
     expect(bashTool!.description).not.toContain("bash_status");
     expect(bashTool!.description).not.toContain("bash_kill");
     expect(bashTool!.description).not.toContain("bash_watch");
