@@ -2664,6 +2664,8 @@ mod pending_response_tests {
         attach_bg_completions, finalize_response, PendingResponse, PendingResponses,
     };
     use aft::runtime_registry::RuntimeRegistry;
+    use aft_base::harness::Harness;
+    use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -2724,9 +2726,36 @@ mod pending_response_tests {
         metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
         write_task(&paths.json, &metadata).unwrap();
         std::fs::write(&paths.stdout, "done\n").unwrap();
-        ctx.bash_background()
-            .replay_session_for_project(storage, session_id, root)
+        let registry = ctx.bash_background();
+        let harness = Harness::Opencode;
+        // The first entry opens the session directory; the task is found in a
+        // later batch, regardless of how quickly the filesystem responds.
+        registry.set_project_replay_scan_budget_for_test(1, Duration::from_secs(60));
+        registry
+            .claim_project_replay_batch()
+            .expect("fixture replay batch should be available")
+            .replay_session_for_project(storage, &harness, session_id, root)
             .unwrap();
+
+        // The fixture bypasses configure, which normally resumes the scan in
+        // later maintenance steps. Finish enough batches to queue the completion.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !registry.has_completions_for_session(Some(session_id)) {
+            assert!(
+                registry.project_replay_pending(storage, root),
+                "replay finished without queuing {task_id}"
+            );
+            assert!(
+                registry.project_replay_retry_at().is_none(),
+                "replay could not scan the fixture for {task_id}"
+            );
+            assert!(Instant::now() < deadline, "replay did not queue {task_id}");
+            registry
+                .claim_project_replay_batch()
+                .expect("fixture replay batch should be available")
+                .continue_project_replay(storage, &harness, session_id, root, false)
+                .unwrap();
+        }
     }
 
     fn fixture_with_completion_and_status(session_id: &str, task_id: &str) -> FinalizeFixture {
@@ -2800,7 +2829,7 @@ mod pending_response_tests {
             let mut value = serde_json::to_value(response).unwrap();
             let preview = value["bg_completions"][0]["output_preview"]
                 .as_str()
-                .unwrap();
+                .unwrap_or_else(|| panic!("missing completion preview: {value}"));
             let root = storage.display().to_string();
             assert!(
                 preview.contains(&root),

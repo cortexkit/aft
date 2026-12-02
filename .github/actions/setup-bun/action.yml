@@ -1,0 +1,64 @@
+name: Setup Bun with one retry
+description: >-
+  oven-sh/setup-bun@v2, retried once, so a transient runner failure while
+  downloading or unpacking the Bun archive does not fail the job.
+# Why this exists: a hosted Windows Arm runner once crashed its PowerShell
+# host (a .NET Common Language Runtime error, 0x80131506, exiting
+# PowerShell with code 3221225477) while the setup step unpacked the Bun
+# zip, failing the whole job before any test ran. That is a sick runner,
+# not a bad build, and a failed step gets a real fix, never a manual
+# re-run — so setup itself retries once.
+#
+# Failure stays fail-closed. Only the first attempt may fail without failing
+# this action; if the retry also fails, the calling step fails. Callers must
+# not mark this step continue-on-error when the build needs Bun afterwards.
+inputs:
+  bun-version:
+    description: >-
+      Exact Bun version to install, as for oven-sh/setup-bun. Leave empty to
+      follow bun-version-file; the workflow guard rejects setting this at
+      call sites because a direct version silently overrides the committed pin.
+    required: false
+    default: ""
+  bun-version-file:
+    description: Path to the committed version pin, as for oven-sh/setup-bun.
+    required: false
+    default: ""
+  # An input passed through `with:` replaces the inner action's default even
+  # when it is empty, so these defaults repeat oven-sh/setup-bun's own: an
+  # empty no-cache is not a valid boolean there, and an empty token drops
+  # the API authentication it would otherwise use.
+  no-cache:
+    description: Disable the setup cache, as for oven-sh/setup-bun.
+    required: false
+    default: "false"
+  token:
+    description: GitHub token for API rate limits, as for oven-sh/setup-bun.
+    required: false
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    # continue-on-error keeps a sick-runner failure from failing the job
+    # before the retry below runs. `outcome` (not `conclusion`) still reports
+    # the failure, so the retry runs only when setup really failed.
+    - name: Setup Bun (attempt 1 of 2)
+      id: attempt-1
+      continue-on-error: true
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: ${{ inputs.bun-version }}
+        bun-version-file: ${{ inputs.bun-version-file }}
+        no-cache: ${{ inputs.no-cache }}
+        token: ${{ inputs.token }}
+
+    # No continue-on-error here: if the retry also fails, the job fails.
+    - name: Setup Bun (attempt 2 of 2)
+      id: attempt-2
+      if: ${{ !cancelled() && steps.attempt-1.outcome == 'failure' }}
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: ${{ inputs.bun-version }}
+        bun-version-file: ${{ inputs.bun-version-file }}
+        no-cache: ${{ inputs.no-cache }}
+        token: ${{ inputs.token }}
