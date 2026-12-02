@@ -807,10 +807,12 @@ mod tests {
 
         let rejection = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
         assert!(!rejection.success, "{}", rejection.data);
-        assert!(rejection.data["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("also targeted by another MV section"));
+        // The duplicate-destination refusal names the destination as the agent
+        // wrote it and points at the second move when sections are ordered by canonical source path.
+        assert_eq!(
+            rejection.data["message"].as_str().unwrap_or_default(),
+            "MV at patch line 2 moves a file to destination.txt, and another MV section moves a file there too; give each move its own destination."
+        );
         assert_eq!(fs::read(&source).unwrap(), b"source\n");
         assert_eq!(fs::read(&other).unwrap(), b"other\n");
         assert!(!destination.exists());

@@ -280,8 +280,8 @@ pub fn plan_transaction(
         }
         if !destinations.insert(mv.destination.canonical_path) {
             return Err(HashlineRejection::parse(format!(
-                "{} targets a canonical path that is also targeted by another MV section; use a different destination for each move",
-                mv.operation_label
+                "{} moves a file to {}, and another MV section moves a file there too; give each move its own destination.",
+                mv.operation_label, mv.destination.requested_path
             )));
         }
     }
