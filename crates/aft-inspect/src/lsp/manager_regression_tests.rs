@@ -2164,6 +2164,37 @@ fn reject_fixture_writes(client: &mut LspClient, file: &Path) {
 }
 
 #[test]
+fn rejected_delete_close_immediately_fails_an_unrelated_pending_pull() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_lsp(tmp.path()).unwrap();
+    let removed = root.join("removed.ts");
+    let live = root.join("live.ts");
+    for file in [&removed, &live] {
+        std::fs::write(file, "export const value = 1;").unwrap();
+    }
+    let key = ServerKey { kind: ServerKind::Biome, root };
+    let mut manager = LspManager::new();
+    let client = lifecycle_fake_client_with_env(&manager, &key, [
+        ("AFT_FAKE_LSP_PULL", "1"),
+        ("AFT_FAKE_LSP_PULL_DELAY_MS", "60000"),
+    ]);
+    manager.clients.insert(key.clone(), client);
+    for file in [&removed, &live] {
+        manager.open_document_for_servers(file, std::slice::from_ref(&key)).unwrap();
+    }
+    let pull = manager.begin_document_pull(&key, &live, Instant::now() + Duration::from_secs(3)).unwrap();
+    let DocumentPullState::InFlight { request, .. } = pull.state else {
+        panic!("the fake client should have a pending pull");
+    };
+    let client = &manager.clients[&key];
+    client.mark_unresponsive_if_silent(client.received_message_count());
+    std::fs::remove_file(&removed).unwrap();
+    manager.clear_diagnostics_for_file(&removed);
+    assert!(!manager.clients.contains_key(&key));
+    assert!(matches!(request.wait(Duration::ZERO), Err(LspError::ServerNotReady(_))), "a retired client must disconnect its request channels even before process shutdown");
+}
+
+#[test]
 fn scoped_close_rejected_before_queue_keeps_the_open_document() {
     let tmp = tempfile::tempdir().unwrap();
     let root = canonicalize_for_lsp(tmp.path()).unwrap();
