@@ -31,8 +31,9 @@ pub(super) fn find_target(root: &Rc<Node>, base: &Url) -> Option<Url> {
 }
 
 fn refresh_target(content: &str, base: &Url) -> Option<Url> {
-    let (delay, target) = content.split_once([';', ','])?;
-    let delay = delay.trim();
+    let content = content.trim_start();
+    let separator = content.find(|ch: char| matches!(ch, ';' | ',') || ch.is_ascii_whitespace())?;
+    let (delay, target) = content.split_at(separator);
     let (whole, fractional) = delay.split_once('.').unwrap_or((delay, ""));
     if whole.is_empty()
         || !whole
@@ -44,6 +45,10 @@ fn refresh_target(content: &str, base: &Url) -> Option<Url> {
     }
 
     let target = target.trim();
+    let target = target
+        .strip_prefix([';', ','])
+        .unwrap_or(target)
+        .trim_start();
     let target = match target.split_once('=') {
         Some((name, value)) if name.trim().eq_ignore_ascii_case("url") => value.trim(),
         _ => target,

@@ -46,6 +46,7 @@ pub mod sensitive;
 
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const URL_CACHE_FORMAT: u32 = 1;
 /// Longest a request may take to set up its connection (name lookup, TCP
 /// and TLS), within the fetch deadline.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(10_000);
@@ -318,6 +319,8 @@ impl std::error::Error for UrlFetchError {}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheMeta {
+    #[serde(default)]
+    format_version: u32,
     url: String,
     #[serde(rename = "contentType")]
     content_type: String,
@@ -373,11 +376,11 @@ pub fn fetch_url_to_cache(
     let result = download_to_cache(url, storage_dir, options, &key);
     record_fetch(&result);
     match &result {
-        Ok(_) => forget_failure(&key),
+        Ok(cached) if !cached.needs_html_upgrade => forget_failure(&key),
         Err(error) if error.worth_remembering() => remember_failure(key, error),
-        Err(_) => {}
+        _ => {}
     }
-    result
+    result.map(|document| document.path)
 }
 
 /// Count one document asked for in the call's fetch times, with its error.
@@ -547,7 +550,13 @@ struct CacheCheckInput {
     url: Url,
 }
 
-type CacheCheckResult = Result<Option<PathBuf>, UrlFetchError>;
+#[derive(Clone)]
+struct CachedDocument {
+    path: PathBuf,
+    needs_html_upgrade: bool,
+}
+
+type CacheCheckResult = Result<Option<CachedDocument>, UrlFetchError>;
 
 /// A document-cache check running on a helper thread. Calls that find one
 /// running for their URL wait for it instead of starting another, so a cache
@@ -597,7 +606,7 @@ fn bounded_cache_check(
                 let worker = Arc::clone(&check);
                 let worker_key = key.clone();
                 thread::spawn(move || {
-                    let result = fresh_cached_path(
+                    let result = fresh_cached_document(
                         &input.storage_dir,
                         &input.hash,
                         &input.meta_file,
@@ -647,7 +656,7 @@ fn download_to_cache(
     storage_dir: &Path,
     options: UrlFetchOptions,
     failure_key: &FailureKey,
-) -> Result<PathBuf, UrlFetchError> {
+) -> Result<CachedDocument, UrlFetchError> {
     let parsed = Url::parse(url).map_err(|_| UrlFetchError::new(format!("Invalid URL: {url}")))?;
     let deadline = FetchDeadline::for_current_call();
     let fetch_url = rewrite_url_for_fetch(&parsed);
@@ -683,16 +692,55 @@ fn download_to_cache(
         ))
     })?;
 
-    let cached = fresh_cached_path(storage_dir, &hash, &meta_file, &fetch_url)?;
+    let cached = fresh_cached_document(storage_dir, &hash, &meta_file, &fetch_url)?;
     // A cache hit is checked too: the request may refuse private addresses
     // that the call which filled the cache allowed.
     validate_public_url(&fetch_url, &options, &deadline, &approved)?;
-    if let Some(cached) = cached {
-        timing::record(|times| times.cache_hits += 1);
-        return Ok(cached);
-    }
+    let legacy = match cached {
+        Some(cached) if !cached.needs_html_upgrade => {
+            timing::record(|times| times.cache_hits += 1);
+            return Ok(cached);
+        }
+        legacy => legacy,
+    };
 
-    let response = fetch_with_redirects(&fetch_url, url, &options, &deadline, approved)?;
+    let (body, meta) = match download_for_cache(url, &fetch_url, &options, &deadline, approved) {
+        Ok(downloaded) => downloaded,
+        Err(error) => {
+            // Older cache entries stored the page as Markdown without its
+            // HTML meta tags. If the download fails, serve the still-fresh
+            // copy and remember the failure as for any other download.
+            let Some(cached) = legacy else {
+                return Err(error);
+            };
+            if error.worth_remembering() {
+                remember_failure(failure_key.clone(), &error);
+            }
+            timing::record(|times| times.cache_hits += 1);
+            return Ok(cached);
+        }
+    };
+
+    let content_file = content_path(storage_dir, &hash, &meta.extension);
+    atomic_write(&content_file, &body, &options)?;
+    let meta_bytes = serde_json::to_vec(&meta).map_err(|error| {
+        UrlFetchError::new(format!("Failed to encode URL cache metadata: {error}"))
+    })?;
+    atomic_write(&meta_file, &meta_bytes, &options)?;
+    Ok(CachedDocument {
+        path: content_file,
+        needs_html_upgrade: false,
+    })
+}
+
+fn download_for_cache(
+    url: &str,
+    fetch_url: &Url,
+    options: &UrlFetchOptions,
+    deadline: &FetchDeadline,
+    approved: Arc<ApprovedHosts>,
+) -> Result<(Vec<u8>, CacheMeta), UrlFetchError> {
+    let response = fetch_with_redirects(fetch_url, url, options, deadline, approved)?;
     if !response.status().is_success() {
         return Err(UrlFetchError::http_status(
             response.status().as_u16(),
@@ -709,7 +757,7 @@ fn download_to_cache(
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
     let (extension, from_source_path) =
-        resolve_fetch_extension(&fetch_url, content_type).ok_or_else(|| {
+        resolve_fetch_extension(fetch_url, content_type).ok_or_else(|| {
             let content_type = content_type.unwrap_or("text/plain");
             UrlFetchError::new(format!(
                 "Unsupported content type '{content_type}' for {url}. Supported: text/html, text/markdown, application/json, text/plain; source files via URL path extension (e.g. .rs, .ts, .mjs)"
@@ -719,7 +767,7 @@ fn download_to_cache(
 
     let response_url = response.url().clone();
     let total_bytes = response.content_length();
-    let (mut body, download_truncated) = read_response_body(response, url, &deadline)?;
+    let (mut body, download_truncated) = read_response_body(response, url, deadline)?;
     check_document_work_deadline()?;
     let downloaded_bytes = body.len();
     // A byte ceiling can bisect the final UTF-8 character. Do not turn an
@@ -751,10 +799,8 @@ fn download_to_cache(
             (body, content_type, None, extension, None)
         };
 
-    let content_file = content_path(storage_dir, &hash, extension);
-    atomic_write(&content_file, &body, &options)?;
-
     let meta = CacheMeta {
+        format_version: URL_CACHE_FORMAT,
         url: url.to_string(),
         content_type,
         response_content_type,
@@ -766,12 +812,7 @@ fn download_to_cache(
         downloaded_bytes,
         total_bytes,
     };
-    let meta_bytes = serde_json::to_vec(&meta).map_err(|error| {
-        UrlFetchError::new(format!("Failed to encode URL cache metadata: {error}"))
-    })?;
-    atomic_write(&meta_file, &meta_bytes, &options)?;
-
-    Ok(content_file)
+    Ok((body, meta))
 }
 
 /// The fresh cached copy of `url` under `storage_dir`, if there is one. Reads
@@ -779,6 +820,7 @@ fn download_to_cache(
 /// check is bounded by the call's deadline like a remembered failure's (a
 /// stalled cache drive counts as a miss), and a cached copy passes the same
 /// scheme and private-address checks as a download before it is served.
+/// A fresh pre-upgrade HTML copy is still readable when downloads are unavailable.
 pub fn cached_url_document(
     url: &str,
     storage_dir: &Path,
@@ -800,7 +842,7 @@ pub fn cached_url_document(
     };
     validate_public_url(&fetch_url, options, &deadline, &ApprovedHosts::default())?;
     timing::record(|times| times.cache_hits += 1);
-    Ok(Some(cached))
+    Ok(Some(cached.path))
 }
 
 /// Folder, under the cache root, that holds the private per-call folders of
@@ -1332,6 +1374,7 @@ fn fetch_with_secrets(
     // The metadata sits where `download_notice` looks for it, so a truncated
     // download is disclosed exactly as a cached one is.
     let meta = CacheMeta {
+        format_version: URL_CACHE_FORMAT,
         url: logical_url.to_string(),
         content_type,
         response_content_type: None,
@@ -2148,12 +2191,12 @@ fn content_path(storage_dir: &Path, hash: &str, extension: &str) -> PathBuf {
     cache_dir(storage_dir).join(format!("{hash}{extension}"))
 }
 
-fn fresh_cached_path(
+fn fresh_cached_document(
     storage_dir: &Path,
     hash: &str,
     meta_file: &Path,
     url: &Url,
-) -> Result<Option<PathBuf>, UrlFetchError> {
+) -> CacheCheckResult {
     #[cfg(any(test, feature = "test-support"))]
     stall_cache_read_if_requested(storage_dir);
     if !meta_file.exists() {
@@ -2199,7 +2242,10 @@ fn fresh_cached_path(
     let legacy_oversized = meta.downloaded_bytes == 0
         && fs::metadata(&cached).is_ok_and(|m| m.len() > MAX_RESPONSE_BYTES);
     if age < CACHE_TTL_MS && cached.exists() && !legacy_oversized {
-        return Ok(Some(cached));
+        return Ok(Some(CachedDocument {
+            path: cached,
+            needs_html_upgrade: should_convert && meta.format_version < URL_CACHE_FORMAT,
+        }));
     }
     Ok(None)
 }
@@ -3850,6 +3896,7 @@ mod tests {
         let dir = cache_dir(storage);
         fs::create_dir_all(&dir).unwrap();
         let meta = CacheMeta {
+            format_version: URL_CACHE_FORMAT,
             url: url.to_string(),
             content_type: "text/markdown".to_string(),
             response_content_type: None,
@@ -4050,6 +4097,7 @@ mod tests {
                 (media_type, None)
             };
             let meta = CacheMeta {
+                format_version: URL_CACHE_FORMAT,
                 url: target,
                 content_type: content_type.into(),
                 response_content_type,
@@ -4065,7 +4113,9 @@ mod tests {
             fs::write(&cached, "doc").unwrap();
             fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
             assert_eq!(
-                fresh_cached_path(storage.path(), &hash, &meta_file, &url).unwrap(),
+                fresh_cached_document(storage.path(), &hash, &meta_file, &url)
+                    .unwrap()
+                    .map(|document| document.path),
                 expected_hit.then_some(cached),
                 "{url}, {media_type}, {format}, converted={converted:?}",
             );
