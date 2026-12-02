@@ -3054,8 +3054,9 @@ impl LedgerEdge {
                 }
                 Ok((Admission::Repeat(row), _)) if row.state != State::Settled => {
                     // Repeats observe the same durable execution, including a
-                    // shell recovered after restart. An ack can retire that
-                    // execution and free its key, even for identical arguments.
+                    // bash command that AFT recovered after a restart. An ack
+                    // can retire that execution and free its key, even for
+                    // identical arguments.
                     let event_id = row.event_id;
                     let Some(_attached) = edge.attachers.join(&root, &response_key) else {
                         if !terminal_claim.swap(true, Ordering::SeqCst) {
