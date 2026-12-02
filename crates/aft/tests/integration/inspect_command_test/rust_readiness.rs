@@ -26,10 +26,15 @@ fn explicit_check_pending(response: &Value) -> bool {
     let Some(gaps) = response["summary"]["diagnostics"]["gaps"].as_array() else {
         return false;
     };
+    // On a slow runner the completed check's inputs can also miss the inspect
+    // deadline while they are re-verified. That reply names the delay and asks
+    // for a retry, exactly like a check that is still running.
     let running = |gap: &Value| {
         gap["kind"] == "checking_producer"
             && gap["producer"] == "rust"
-            && gap["reason"] == "cargo check running for aft_inspect; retry"
+            && (gap["reason"] == "cargo check running for aft_inspect; retry"
+                || gap["reason"]
+                    == "cargo check for aft_inspect completed, but Rust inputs could not be re-verified before the inspect deadline; retry aft_inspect")
     };
     // A pending check can also leave the file without a current report. Any
     // other gap must fail the test without retrying.
@@ -62,6 +67,11 @@ fn only_the_named_cargo_delay_is_retried() {
     let pending = json!({"complete": false, "gaps": [copied],
         "summary": {"diagnostics": {"gaps": [running]}}});
     assert!(explicit_check_pending(&pending));
+    let mut verifying = pending.clone();
+    let reason = "cargo check for aft_inspect completed, but Rust inputs could not be re-verified before the inspect deadline; retry aft_inspect";
+    verifying["gaps"][0]["reason"] = json!(reason);
+    verifying["summary"]["diagnostics"]["gaps"][0]["reason"] = json!(reason);
+    assert!(explicit_check_pending(&verifying));
     let mut both = pending.clone();
     both["gaps"]
         .as_array_mut()
