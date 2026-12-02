@@ -109,6 +109,7 @@ struct Call {
     writes: bool,
     background_shell: bool,
     handed_off: bool,
+    stopped: bool,
     gate_checked: bool,
 }
 
@@ -485,6 +486,7 @@ impl StepOrder {
                     writes,
                     background_shell,
                     handed_off: false,
+                    stopped: false,
                     gate_checked: gate,
                 },
             );
@@ -529,8 +531,8 @@ impl StepOrder {
         )
     }
 
-    // A replay or a claimed withdrawal does not wait for dependencies, but
-    // its actual terminal reply still settles a position for later calls.
+    // A replay or a request removed from the queue by withdrawal does not
+    // wait for dependencies. Its reply still settles the position for followers.
     fn observe_check(registry: &mut Registry, check: KeyCheck) -> DecodedFrame {
         let Admission::Ready(frame) = Self::register_check(registry, check, false) else {
             unreachable!("observing a keyed position cannot park it")
@@ -694,10 +696,14 @@ impl StepOrder {
 
     pub(super) fn handoff(&self, route: RouteChannel, corr: u64) -> bool {
         let mut registry = self.registry.lock().unwrap();
-        let Some(call) = registry.calls.get_mut(&(route, corr)) else {
+        let request = (route, corr);
+        let Some(call) = registry.calls.get_mut(&request) else {
             return false;
         };
         call.handed_off = true;
+        if call.stopped && registry.finish(request, Instant::now()) {
+            self.changed.notify_one();
+        }
         true
     }
 
@@ -706,7 +712,17 @@ impl StepOrder {
     }
 
     pub(super) fn stopped_after_handoff(&self, route: RouteChannel, corr: u64) {
-        self.finish_if(route, corr, |call| call.handed_off);
+        let mut registry = self.registry.lock().unwrap();
+        let request = (route, corr);
+        let Some(call) = registry.calls.get_mut(&request) else {
+            return;
+        };
+        // The completion task can observe the stop before the frame loop
+        // records that it took over the reply.
+        call.stopped = true;
+        if call.handed_off && registry.finish(request, Instant::now()) {
+            self.changed.notify_one();
+        }
     }
 
     fn finish_if(&self, route: RouteChannel, corr: u64, matches: impl FnOnce(&Call) -> bool) {
