@@ -143,170 +143,182 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
     return { h, ctx, bash: createBashTool(ctx), pool, rawBashResponses };
   }
 
-  test("detach response leaves an earlier completion queued for the next tool result", async () => {
-    const { h, ctx, bash, pool, rawBashResponses } = await subcPluginHarness();
-    const sessionID = "e2e-session";
-    const bridge = pool.getBridge(h.tempDir);
-    const alreadyFinishedTaskId = await spawnBackground(
-      h,
-      bash,
-      process.platform === "win32"
-        ? "Start-Sleep -Seconds 3; Write-Output older-finished"
-        : "sleep 3; printf older-finished",
-    );
-    expect(sessionBgStates.get(sessionID)?.pendingCompletions ?? []).toHaveLength(0);
-    await waitForQueuedCompletion(bridge, sessionID, alreadyFinishedTaskId);
-    const waitResult = bash.execute(
-      {
-        command:
-          process.platform === "win32"
-            ? "Start-Sleep -Seconds 40; Write-Output finished"
-            : "sleep 40; printf finished",
-        description: "Wait for delayed output",
-        wait: true,
-        timeout: 45_000,
-      },
-      {
-        sessionID,
-        messageID: "e2e-message",
-        agent: "e2e-agent",
-        directory: h.tempDir,
-        worktree: h.tempDir,
-        abort: new AbortController().signal,
-        metadata: () => {},
-        ask: noopAsk,
-        callID: `call-${Date.now()}`,
-      } as ToolContext,
-    );
-
-    await waitUntil(async () => {
-      const response = await bridge.send("bash_wait_detach", { session_id: sessionID });
-      return response.detached === true;
-    });
-    const detached = await waitResult;
-    const detachedResult = detached as { output?: string; metadata?: { taskId?: string } };
-    const taskId = detachedResult.metadata?.taskId;
-    if (!taskId)
-      throw new Error(`detached bash did not return a task id: ${detachedResult.output}`);
-
-    expect(detachedResult.output).not.toContain(`- task ${alreadyFinishedTaskId} (exit 0`);
-    expect(detachedResult.output).not.toContain(`- task ${taskId} (`);
-    const detachedRaw = [...rawBashResponses].reverse().find((result) => result.task_id === taskId);
-    if (!detachedRaw)
-      throw new Error(
-        `raw detach response missing for ${taskId}: ${JSON.stringify(rawBashResponses)}`,
+  test(
+    "detach response leaves an earlier completion queued for the next tool result",
+    async () => {
+      const { h, ctx, bash, pool, rawBashResponses } = await subcPluginHarness();
+      const sessionID = "e2e-session";
+      const bridge = pool.getBridge(h.tempDir);
+      const alreadyFinishedTaskId = await spawnBackground(
+        h,
+        bash,
+        process.platform === "win32"
+          ? "Start-Sleep -Seconds 3; Write-Output older-finished"
+          : "sleep 3; printf older-finished",
       );
-    const detachedSidecars = Array.isArray(detachedRaw.bg_completions)
-      ? detachedRaw.bg_completions
-      : [];
-    expect(detachedSidecars).not.toContainEqual(
-      expect.objectContaining({ task_id: alreadyFinishedTaskId }),
-    );
+      expect(sessionBgStates.get(sessionID)?.pendingCompletions ?? []).toHaveLength(0);
+      await waitForQueuedCompletion(bridge, sessionID, alreadyFinishedTaskId);
+      const waitResult = bash.execute(
+        {
+          command:
+            process.platform === "win32"
+              ? "Start-Sleep -Seconds 40; Write-Output finished"
+              : "sleep 40; printf finished",
+          description: "Wait for delayed output",
+          wait: true,
+          timeout: 45_000,
+        },
+        {
+          sessionID,
+          messageID: "e2e-message",
+          agent: "e2e-agent",
+          directory: h.tempDir,
+          worktree: h.tempDir,
+          abort: new AbortController().signal,
+          metadata: () => {},
+          ask: noopAsk,
+          callID: `call-${Date.now()}`,
+        } as ToolContext,
+      );
 
-    const beforeExit = [
-      { output: "unrelated read result" },
-      { output: "unrelated status result" },
-      { output: "third unrelated tool result" },
-    ];
-    for (const output of beforeExit) {
-      await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, output);
-    }
-    const beforeExitText = beforeExit.map((output) => output.output).join("\n");
-    expect(beforeExitText).toContain(`- task ${alreadyFinishedTaskId} (exit 0`);
-    expect(
-      beforeExitText.match(new RegExp(`- task ${alreadyFinishedTaskId} \\(`, "g")),
-    ).toHaveLength(1);
-    expect(beforeExitText).not.toContain(`- task ${taskId} (`);
-    const running = await bridge.send("bash_status", { session_id: sessionID, task_id: taskId });
-    expect(running.status).toBe("running");
-    const statusCompletions = Array.isArray(running.bg_completions) ? running.bg_completions : [];
-    expect(statusCompletions).toHaveLength(0);
+      await waitUntil(async () => {
+        const response = await bridge.send("bash_wait_detach", { session_id: sessionID });
+        return response.detached === true;
+      });
+      const detached = await waitResult;
+      const detachedResult = detached as { output?: string; metadata?: { taskId?: string } };
+      const taskId = detachedResult.metadata?.taskId;
+      if (!taskId)
+        throw new Error(`detached bash did not return a task id: ${detachedResult.output}`);
 
-    const killed = await bridge.send("bash_kill", { session_id: sessionID, task_id: taskId });
-    expect(killed.success).toBe(true);
-    const afterExit: Array<{ output: string }> = [];
-    await waitUntil(async () => {
-      const output = { output: `post-exit tool ${afterExit.length + 1}` };
-      afterExit.push(output);
-      await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, output);
-      return output.output.includes("[BACKGROUND BASH COMPLETED]");
-    });
-    for (const label of ["second post-exit tool", "third post-exit tool"]) {
-      const output = { output: label };
-      afterExit.push(output);
-      await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, output);
-    }
+      expect(detachedResult.output).not.toContain(`- task ${alreadyFinishedTaskId} (exit 0`);
+      expect(detachedResult.output).not.toContain(`- task ${taskId} (`);
+      const detachedRaw = [...rawBashResponses]
+        .reverse()
+        .find((result) => result.task_id === taskId);
+      if (!detachedRaw)
+        throw new Error(
+          `raw detach response missing for ${taskId}: ${JSON.stringify(rawBashResponses)}`,
+        );
+      const detachedSidecars = Array.isArray(detachedRaw.bg_completions)
+        ? detachedRaw.bg_completions
+        : [];
+      expect(detachedSidecars).not.toContainEqual(
+        expect.objectContaining({ task_id: alreadyFinishedTaskId }),
+      );
 
-    const footerCount = afterExit.reduce(
-      (count, output) =>
-        count + (output.output.match(/\[BACKGROUND BASH COMPLETED\]/g)?.length ?? 0),
-      0,
-    );
-    expect(footerCount).toBe(1);
-    expect(afterExit.map((output) => output.output).join("\n")).toContain(`- task ${taskId} (`);
-  }, SUBC_TEST_TIMEOUT_MS);
+      const beforeExit = [
+        { output: "unrelated read result" },
+        { output: "unrelated status result" },
+        { output: "third unrelated tool result" },
+      ];
+      for (const output of beforeExit) {
+        await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, output);
+      }
+      const beforeExitText = beforeExit.map((output) => output.output).join("\n");
+      expect(beforeExitText).toContain(`- task ${alreadyFinishedTaskId} (exit 0`);
+      expect(
+        beforeExitText.match(new RegExp(`- task ${alreadyFinishedTaskId} \\(`, "g")),
+      ).toHaveLength(1);
+      expect(beforeExitText).not.toContain(`- task ${taskId} (`);
+      const running = await bridge.send("bash_status", { session_id: sessionID, task_id: taskId });
+      expect(running.status).toBe("running");
+      const statusCompletions = Array.isArray(running.bg_completions) ? running.bg_completions : [];
+      expect(statusCompletions).toHaveLength(0);
 
-  test("auto-promotion response leaves an earlier completion queued for the next tool result", async () => {
-    const { h, ctx, bash, pool, rawBashResponses } = await subcPluginHarness();
-    const sessionID = "e2e-session";
-    const bridge = pool.getBridge(h.tempDir);
-    const alreadyFinishedTaskId = await spawnBackground(
-      h,
-      bash,
-      process.platform === "win32"
-        ? "Start-Sleep -Seconds 2; Write-Output older-promote"
-        : "sleep 2; printf older-promote",
-    );
-    expect(sessionBgStates.get(sessionID)?.pendingCompletions ?? []).toHaveLength(0);
-    await waitForQueuedCompletion(bridge, sessionID, alreadyFinishedTaskId);
+      const killed = await bridge.send("bash_kill", { session_id: sessionID, task_id: taskId });
+      expect(killed.success).toBe(true);
+      const afterExit: Array<{ output: string }> = [];
+      await waitUntil(async () => {
+        const output = { output: `post-exit tool ${afterExit.length + 1}` };
+        afterExit.push(output);
+        await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, output);
+        return output.output.includes("[BACKGROUND BASH COMPLETED]");
+      });
+      for (const label of ["second post-exit tool", "third post-exit tool"]) {
+        const output = { output: label };
+        afterExit.push(output);
+        await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, output);
+      }
 
-    const promoted = (await bash.execute(
-      {
-        command:
-          process.platform === "win32"
-            ? "Start-Sleep -Seconds 40; Write-Output finished"
-            : "sleep 40; printf finished",
-        description: "Run the command that will be promoted",
-        timeout: 45_000,
-      },
-      {
-        sessionID,
-        messageID: "e2e-promote-message",
-        agent: "e2e-agent",
-        directory: h.tempDir,
-        worktree: h.tempDir,
-        abort: new AbortController().signal,
-        metadata: () => {},
-        ask: noopAsk,
-        callID: `call-${Date.now()}`,
-      } as ToolContext,
-    )) as { output?: string; metadata?: { taskId?: string } };
-    const taskId = promoted.metadata?.taskId;
-    if (!taskId) throw new Error(`promoted bash did not return a task id: ${promoted.output}`);
+      const footerCount = afterExit.reduce(
+        (count, output) =>
+          count + (output.output.match(/\[BACKGROUND BASH COMPLETED\]/g)?.length ?? 0),
+        0,
+      );
+      expect(footerCount).toBe(1);
+      expect(afterExit.map((output) => output.output).join("\n")).toContain(`- task ${taskId} (`);
+    },
+    SUBC_TEST_TIMEOUT_MS,
+  );
 
-    expect(promoted.output).not.toContain(`- task ${alreadyFinishedTaskId} (exit 0`);
-    const promotedRaw = [...rawBashResponses].reverse().find((result) => result.task_id === taskId);
-    if (!promotedRaw) throw new Error(`raw promotion response missing for ${taskId}`);
-    const promotedSidecars = Array.isArray(promotedRaw.bg_completions)
-      ? promotedRaw.bg_completions
-      : [];
-    expect(promotedSidecars).not.toContainEqual(
-      expect.objectContaining({ task_id: alreadyFinishedTaskId }),
-    );
+  test(
+    "auto-promotion response leaves an earlier completion queued for the next tool result",
+    async () => {
+      const { h, ctx, bash, pool, rawBashResponses } = await subcPluginHarness();
+      const sessionID = "e2e-session";
+      const bridge = pool.getBridge(h.tempDir);
+      const alreadyFinishedTaskId = await spawnBackground(
+        h,
+        bash,
+        process.platform === "win32"
+          ? "Start-Sleep -Seconds 2; Write-Output older-promote"
+          : "sleep 2; printf older-promote",
+      );
+      expect(sessionBgStates.get(sessionID)?.pendingCompletions ?? []).toHaveLength(0);
+      await waitForQueuedCompletion(bridge, sessionID, alreadyFinishedTaskId);
 
-    const nextTool = { output: "tool result after promotion" };
-    await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, nextTool);
-    expect(nextTool.output).toContain(`- task ${alreadyFinishedTaskId} (exit 0`);
-    expect(nextTool.output).not.toContain(`- task ${taskId} (`);
+      const promoted = (await bash.execute(
+        {
+          command:
+            process.platform === "win32"
+              ? "Start-Sleep -Seconds 40; Write-Output finished"
+              : "sleep 40; printf finished",
+          description: "Run the command that will be promoted",
+          timeout: 45_000,
+        },
+        {
+          sessionID,
+          messageID: "e2e-promote-message",
+          agent: "e2e-agent",
+          directory: h.tempDir,
+          worktree: h.tempDir,
+          abort: new AbortController().signal,
+          metadata: () => {},
+          ask: noopAsk,
+          callID: `call-${Date.now()}`,
+        } as ToolContext,
+      )) as { output?: string; metadata?: { taskId?: string } };
+      const taskId = promoted.metadata?.taskId;
+      if (!taskId) throw new Error(`promoted bash did not return a task id: ${promoted.output}`);
 
-    const killed = await bridge.send("bash_kill", { session_id: sessionID, task_id: taskId });
-    expect(killed.success).toBe(true);
-    await waitUntil(async () => {
-      const output = { output: "post-kill tool result" };
-      await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, output);
-      return output.output.includes(`- task ${taskId} (`);
-    });
-  }, SUBC_TEST_TIMEOUT_MS);
+      expect(promoted.output).not.toContain(`- task ${alreadyFinishedTaskId} (exit 0`);
+      const promotedRaw = [...rawBashResponses]
+        .reverse()
+        .find((result) => result.task_id === taskId);
+      if (!promotedRaw) throw new Error(`raw promotion response missing for ${taskId}`);
+      const promotedSidecars = Array.isArray(promotedRaw.bg_completions)
+        ? promotedRaw.bg_completions
+        : [];
+      expect(promotedSidecars).not.toContainEqual(
+        expect.objectContaining({ task_id: alreadyFinishedTaskId }),
+      );
+
+      const nextTool = { output: "tool result after promotion" };
+      await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, nextTool);
+      expect(nextTool.output).toContain(`- task ${alreadyFinishedTaskId} (exit 0`);
+      expect(nextTool.output).not.toContain(`- task ${taskId} (`);
+
+      const killed = await bridge.send("bash_kill", { session_id: sessionID, task_id: taskId });
+      expect(killed.success).toBe(true);
+      await waitUntil(async () => {
+        const output = { output: "post-kill tool result" };
+        await appendInTurnBgCompletions({ ctx, directory: h.tempDir, sessionID }, output);
+        return output.output.includes(`- task ${taskId} (`);
+      });
+    },
+    SUBC_TEST_TIMEOUT_MS,
+  );
 
   test("turn-end wake sends promptAsync through OpenCode client", async () => {
     const { h, ctx, bash } = await pluginHarness();
