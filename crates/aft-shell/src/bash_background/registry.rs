@@ -17461,18 +17461,28 @@ mod tests {
         ));
     }
 
-    /// About five seconds of real work, the same in every Windows task shell
-    /// (PowerShell, `cmd` or Git Bash). Not `timeout /t 5`: when Git for
-    /// Windows' `usr\bin` comes before `System32` on PATH, a bare `timeout` is
-    /// GNU coreutils `timeout`, which rejects `/t` and exits 125 at once, so the
-    /// tests that kill this command passed only when the kill beat shell
-    /// startup. Not `cmd /c ...` either: under Git Bash, MSYS rewrites `/c`
-    /// into a drive path and drops the backslashes of an unquoted Windows path,
-    /// so `cmd` exits at once. Git for Windows ships no `ping`, so a bare
-    /// `ping` resolves to System32's in every shell, and its output simply goes
-    /// to the task's stdout file.
+    /// About five seconds of real work that prints nothing, the same in every
+    /// Windows task shell (PowerShell, `cmd` or Git Bash).
+    ///
+    /// It must stay silent. Tests append to the task's stdout file through
+    /// their own append handle, while the child writes through the task's
+    /// capture handle, which is not in append mode and whose file position
+    /// starts at 0. Anything the child prints overwrites the bytes a test
+    /// appended; `ping` output once cost a status page five of its lines.
+    /// `ping ... > NUL` is no fix: Git Bash creates a regular file named `NUL`
+    /// in the working directory, and Windows PowerShell refuses the device.
+    ///
+    /// Not `timeout /t 5`: when Git for Windows' `usr\bin` comes before
+    /// `System32` on PATH, a bare `timeout` is GNU coreutils `timeout`, which
+    /// rejects `/t` and exits 125 at once, so the tests that kill this command
+    /// passed only when the kill beat shell startup. Not `cmd /c ...` either:
+    /// under Git Bash, MSYS rewrites `/c` into a drive path and drops the
+    /// backslashes of an unquoted Windows path, so `cmd` exits at once.
+    /// Windows PowerShell is on PATH in every shell, and MSYS leaves its
+    /// dash options alone.
     #[cfg(windows)]
-    const LONG_RUNNING_COMMAND: &str = "ping -n 6 127.0.0.1";
+    const LONG_RUNNING_COMMAND: &str =
+        "powershell -NoProfile -NonInteractive -Command Start-Sleep -Seconds 5";
 
     #[test]
     fn bash_memory_estimate_is_zero_when_empty_and_nonzero_for_completion_cache() {
@@ -22659,6 +22669,14 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+        // Tests append to this command's stdout file and read their own bytes
+        // back; anything it printed would overwrite them.
+        let task = registry.task_for_session(&task_id, "session").unwrap();
+        assert_eq!(
+            std::fs::read(&task.paths.stdout).unwrap(),
+            b"",
+            "LONG_RUNNING_COMMAND must print nothing"
+        );
         registry
             .kill_with_status(&task_id, "session", BgTaskStatus::Killed)
             .unwrap();
@@ -28736,9 +28754,7 @@ mod tests {
             .unwrap()
             .write_all(b"READY")
             .unwrap();
-        // On Windows the long-running command prints to the same stdout file,
-        // so the watch can start past offset zero. Measure the tick from
-        // wherever the cursor stood before it.
+        // Measure the tick from wherever the cursor stood before it.
         let before = registry.watch_stream_cursors(&noisy).0;
         // A tick out of time reads one chunk per stream and leaves the rest
         // of the burst for later ticks.
@@ -29079,19 +29095,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path();
         let (registry, db, frames) = registry_with_db_and_frames(storage);
-        // On Windows the long-running command is `ping`, which prints to the
-        // task's stdout file through its own non-append handle whose position
-        // starts at 0. Every line it prints therefore overwrites the bytes this
-        // test appended at the start of the file. Send its output to a side
-        // file so this test is the only writer of the task's stdout.
-        #[cfg(windows)]
-        let command = format!("{LONG_RUNNING_COMMAND} > ping-output.txt");
-        #[cfg(unix)]
-        let command = LONG_RUNNING_COMMAND.to_string();
         let task_id = registry
             .spawn(
                 SpawnPlan::Unsandboxed,
-                &command,
+                LONG_RUNNING_COMMAND,
                 "session".to_string(),
                 storage.to_path_buf(),
                 HashMap::new(),
