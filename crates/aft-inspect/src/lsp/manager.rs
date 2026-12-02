@@ -6247,8 +6247,16 @@ impl LspManager {
             cache.reports.insert(file.clone(), stored.clone());
         }
         let mut stored = stored;
-        if version.is_some() {
+        if let Some(version) = version {
             self.versioned_publish_servers.insert(key.clone());
+            if self
+                .documents
+                .get(&key)
+                .and_then(|store| store.version(&file))
+                .is_some_and(|open| version < open)
+            {
+                return None;
+            }
         }
         if self.is_late_close_reply(&key, &file, version.is_some(), stored.is_empty()) {
             if key.kind == ServerKind::Rust
