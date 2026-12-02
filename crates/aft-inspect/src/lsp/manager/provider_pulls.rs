@@ -65,6 +65,23 @@ impl RegisteredPulls {
 }
 
 impl LspManager {
+    /// Validate successful pulls under the same manager lock that reads their
+    /// diagnostics. An exited or replaced producer may have lost the row.
+    pub fn revalidate_file_pulls(&self, file: &Path, results: &mut [PullFileResult]) {
+        let file = normalize_lookup_path(file);
+        for result in results {
+            let key = &result.server_key;
+            if matches!(result.outcome, PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged)
+                && (result.watched_epoch.is_none() || result.watched_epoch != self.watched_epoch(key)
+                    || !self.diagnostics.report_for_server_file(key, &file).is_some_and(|entry| {
+                        entry.from_document_pull && self.report_matches_current_content(key, &file, entry)
+                    }))
+            {
+                result.outcome = failed("document_changed_while_pulling");
+            }
+        }
+    }
+
     pub(super) fn begin_recovering_file_pulls(&mut self, file: &Path, keys: &[ServerKey], deadline: Option<Instant>) -> Result<Vec<DocumentPull>, LspError> {
         let file = canonicalize_for_lsp(file)?;
         let uri = uri_for_path(&file)?;

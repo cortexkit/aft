@@ -192,7 +192,7 @@ fn handle_file_mode(
     // Step 3: pull diagnostics from every server that supports it. Track
     // which servers we got a fresh result for. The manager lock is released
     // while servers work on the requests.
-    let pull_results = {
+    let mut pull_results = {
         let config = ctx.config();
         match crate::lsp::manager::pull_file_diagnostics_with_cargo_check_unlocked(
             || ctx.lsp(),
@@ -214,8 +214,6 @@ fn handle_file_mode(
         wait_deadline,
         &mut still_checking,
     );
-    update_status_with_pull(&mut server_status, &pull_results);
-
     // Step 4: for servers that didn't support pull, drain push events for
     // the requested wait_ms. Empty publishes are preserved as "checked
     // clean" so we can read them back.
@@ -253,6 +251,8 @@ fn handle_file_mode(
     let (proven_push_servers, diagnostics) = {
         let mut lsp = ctx.lsp();
         lsp.drain_events();
+        lsp.revalidate_file_pulls(&canonical, &mut pull_results);
+        update_status_with_pull(&mut server_status, &pull_results);
         rust_check_gate(&lsp, Some(&canonical), &rust_servers, &mut still_checking);
         let proven_push_servers: HashSet<ServerKey> = if let Some(deadline) = push_deadline {
             outcomes

@@ -660,6 +660,7 @@ where
         .map(|pull| {
             let server_key = pull.key.clone();
             let opened_for_pull = pull.opened_for_pull;
+            let watched_epoch = pull.watched_epoch;
             let outcome = lsp.finish_document_pull(pull);
             // Read the pulled report under the same lock that stored it: a
             // push drained in between would replace it. Until a check has
@@ -683,6 +684,7 @@ where
                 server_key,
                 outcome,
                 opened_for_pull,
+                watched_epoch,
             }
         })
         .collect())
@@ -839,6 +841,7 @@ pub struct PullFileResult {
     /// nobody edits do not stay open in the server for the rest of the
     /// session.
     opened_for_pull: Option<(ServerInstanceId, i32)>,
+    watched_epoch: Option<(ServerInstanceId, u64)>,
 }
 
 /// Result of `pull_workspace_diagnostics` for a single server.
@@ -4680,11 +4683,13 @@ impl LspManager {
             .map(|pull| {
                 let server_key = pull.key.clone();
                 let opened_for_pull = pull.opened_for_pull;
+                let watched_epoch = pull.watched_epoch;
                 let outcome = self.finish_document_pull(pull.wait());
                 PullFileResult {
                     server_key,
                     outcome,
                     opened_for_pull,
+                    watched_epoch,
                 }
             })
             .collect())
@@ -5074,6 +5079,8 @@ impl LspManager {
 
     fn detach_idle_client(&mut self, key: &ServerKey) -> LspClient {
         let client = self.clients.remove(key).expect("selected idle client");
+        client.fail_pending_requests();
+        self.wake_post_edit_waiters();
         self.forget_server_state(Some(key));
         self.pending_diagnostic_observations
             .retain(|observation| &observation.server_key != key);
