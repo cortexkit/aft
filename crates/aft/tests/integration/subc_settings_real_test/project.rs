@@ -58,6 +58,8 @@ async fn settings_registry_peer() {
         protocol_ver: PROTOCOL_VERSION,
         control_ops: Some(vec!["projects.enumerate".to_string()]),
         launch_nonce: None,
+        module_capabilities: None,
+        resume_token: None,
     };
     send(&mut stream, FrameType::Hello, 1, json!(hello)).await;
     let hello = subc_transport::read_frame(&mut stream)

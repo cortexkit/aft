@@ -1,4 +1,4 @@
-//! Tool-provider route selection and scoped project I/O through daemon 0.39.
+//! Tool-provider route selection and scoped project I/O through the embedded daemon.
 //!
 //! The daemon is embedded from the dev-only `subc-daemon` crate. It launches
 //! AFT and a test-only scope owner with isolated configuration and storage.

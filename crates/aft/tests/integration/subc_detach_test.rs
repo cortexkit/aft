@@ -1144,6 +1144,8 @@ async fn module_listener_refuses_bus_consumers_without_consuming_module_restarts
                     protocol_ver: PROTOCOL_VERSION,
                     control_ops: None,
                     launch_nonce: None,
+                    module_capabilities: None,
+                    resume_token: None,
                 })
                 .unwrap(),
             )
@@ -1487,6 +1489,7 @@ pub(super) async fn accept_module(listener: &ModuleListener) -> TcpStream {
                 subc_capabilities: Vec::new(),
                 storage: None,
                 machine_id: None,
+                resume_token: None,
             })
             .expect("hello ack body"),
         )

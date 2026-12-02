@@ -622,6 +622,7 @@ async fn serve_connection(
                         subc_capabilities: Vec::new(),
                         storage: None,
                         machine_id: None,
+                        resume_token: None,
                     })
                     .expect("hello ack body"),
                 )
