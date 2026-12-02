@@ -5424,24 +5424,21 @@ where
                                     .or_else(|| management_routes.get(&route).and_then(|identity| identity.stop_session.clone()));
                                 match session_stops.begin(body, key) {
                                      Ok(start) => {
-                                         let calls = if let Some(key) = start.session_key() {
-                                            let mut calls = remote_calls.stop_session(key);
-                                            match stop_session::stop_calls(key, &writer_tx, &dispatch_path_metrics,
-                                                &routes, &executor, &active_tool_calls, &pending_responses, &ledger_edge,
-                                                &mut database_waits, &run_scopes, &mut pending_bash_asks,
-                                                &mut live_roots, &mut route_bash_cancels, &shutdown).await {
-                                                Ok(local) => calls.extend(local),
-                                                Err(error) => break Err(error),
-                                            }
-                                            calls
-                                        } else { Vec::new() };
-                                         stop_session::spawn(&writer_tx, &dispatch_path_metrics, &decoded.frame, &executor, storage_dir, start, calls);
-                                    }
-                                    Err(refusal) => {
-                                        if let Err(error) = send_provider_error(&writer_tx, &dispatch_path_metrics, &decoded.frame, refusal).await {
-                                            break Err(error);
-                                        }
-                                    }
+                                         let mut batch = stop_session::StopBatch::new();
+                                         if let Some(key) = start.session_key() {
+                                             batch.items = remote_calls.stop_session(key);
+                                             if let Err(error) = stop_session::stop_calls(key, &mut batch, &dispatch_path_metrics,
+                                                 &routes, &executor, &active_tool_calls, &pending_responses, &ledger_edge,
+                                                 &mut database_waits, &run_scopes, &mut pending_bash_asks,
+                                                 &mut live_roots, &mut route_bash_cancels) {
+                                                 break Err(error);
+                                             }
+                                         }
+                                         stop_session::spawn(&writer_tx, &dispatch_path_metrics, &decoded.frame, &executor, storage_dir, start, batch);
+                                     }
+                                     Err(refusal) => {
+                                         stop_session::spawn_refusal(&writer_tx, &dispatch_path_metrics, &decoded.frame, refusal);
+                                     }
                                 }
                                 continue;
                             }

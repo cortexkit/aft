@@ -5026,20 +5026,14 @@ pub(super) async fn handle_bash_deferred_completion(
         return send_reliable_writer_frame(tx, metrics, frame, "permission hold").await;
     }
     if done.settles_hold {
-        metrics.held_bash_calls.remove(done.route, done.corr);
-        if let Some(meta) = live_roots.get_mut(&done.root) {
-            meta.active_bash_waits = meta.active_bash_waits.saturating_sub(1);
-            meta.note_activity();
-        }
-        let remove_route_cancel = if let Some(cancel) = route_bash_cancels.get_mut(&route_id) {
-            cancel.active_waits = cancel.active_waits.saturating_sub(1);
-            cancel.active_waits == 0
-        } else {
-            false
-        };
-        if remove_route_cancel {
-            route_bash_cancels.remove(&route_id);
-        }
+        super::stop_session::retire_bash_hold(
+            done.route,
+            done.corr,
+            &done.root,
+            live_roots,
+            route_bash_cancels,
+            metrics,
+        );
     }
 
     if let Some(frame) = held_frame {

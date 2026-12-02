@@ -229,6 +229,37 @@ impl FirstReceipt {
     }
 }
 
+pub(super) struct StopBatch {
+    pub(super) items: Vec<StopItem>,
+    terminals: Vec<Frame>,
+    cutoff: u64,
+    deadline: tokio::time::Instant,
+}
+
+impl StopBatch {
+    pub(super) fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            terminals: Vec::new(),
+            cutoff: u64::try_from(crate::db::call_ledger::now_ms()).unwrap_or_default(),
+            deadline: tokio::time::Instant::now() + STOP_BUDGET,
+        }
+    }
+}
+
+pub(super) fn spawn_refusal(
+    writer: &WriterSender,
+    metrics: &Arc<DispatchPathMetrics>,
+    frame: &Frame,
+    refusal: ErrorBody,
+) {
+    let (writer, metrics, frame) = (writer.clone(), metrics.clone(), frame.clone());
+    tokio::spawn(async move {
+        let _response = ResponseTaskGuard::new(&metrics);
+        let _ = send_provider_error(&writer, &metrics, &frame, refusal).await;
+    });
+}
+
 pub(super) fn spawn(
     writer: &WriterSender,
     metrics: &Arc<DispatchPathMetrics>,
@@ -236,15 +267,19 @@ pub(super) fn spawn(
     executor: &Arc<Executor>,
     storage_dir: &Path,
     start: Start,
-    calls: Vec<StopItem>,
+    batch: StopBatch,
 ) {
     let writer = writer.clone();
     let metrics = metrics.clone();
     let frame = frame.clone();
     let executor = executor.clone();
     let storage_dir = storage_dir.to_owned();
-    let cutoff = u64::try_from(crate::db::call_ledger::now_ms()).unwrap_or_default();
-    let deadline = tokio::time::Instant::now() + STOP_BUDGET;
+    let StopBatch {
+        items,
+        terminals,
+        cutoff,
+        deadline,
+    } = batch;
     tokio::spawn(async move {
         let _response = ResponseTaskGuard::new(&metrics);
         let body = match start {
@@ -255,7 +290,7 @@ pub(super) fn spawn(
                     receipt.id.0.clone(),
                     cutoff,
                     deadline,
-                    calls,
+                    items,
                 )
                 .await;
                 let body: ReceiptBody = serde_json::to_vec(&reply)
@@ -266,6 +301,20 @@ pub(super) fn spawn(
             }
             Start::Replay(replay) => replay.body().await,
         };
+        if !terminals.is_empty() {
+            let (writer, metrics) = (writer.clone(), metrics.clone());
+            tokio::spawn(async move {
+                let _response = ResponseTaskGuard::new(&metrics);
+                for frame in terminals {
+                    if send_reliable_writer_frame(&writer, &metrics, frame, "session-stopped call")
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
         let result = Frame::build_with_version(
             frame.header.ver,
             FrameType::Response,
@@ -452,9 +501,9 @@ fn bounded_reply(mut items: Vec<StopItem>) -> StopSessionReply {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn stop_calls(
+pub(super) fn stop_calls(
     key: &SessionKey,
-    writer: &WriterSender,
+    batch: &mut StopBatch,
     metrics: &DispatchPathMetrics,
     routes: &HashMap<RouteChannel, RouteIdentity>,
     executor: &Executor,
@@ -466,15 +515,14 @@ pub(super) async fn stop_calls(
     asks: &mut HashMap<ReverseCorrKey, PendingBashAsk>,
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
-    shutdown: &Arc<Notify>,
-) -> Result<Vec<StopItem>, SubcError> {
+) -> Result<(), SubcError> {
     let owned: HashSet<_> = routes
         .iter()
         .filter_map(|(route, identity)| {
             (key_for_route(identity).as_ref() == Some(key)).then_some(*route)
         })
         .collect();
-    let mut items = Vec::new();
+    let items = &mut batch.items;
     let mut seen = HashSet::new();
     for (route, corr, stopped) in metrics.held_bash_calls.stop_startups(key, executor) {
         seen.insert((route, corr));
@@ -499,13 +547,9 @@ pub(super) async fn stop_calls(
         .chain(run_scopes.stop_for_routes(&owned))
     {
         if seen.insert((route, corr)) {
-            send_reliable_writer_frame(
-                writer,
-                metrics,
-                queued_call::cancelled_frame(route, corr, request)?,
-                "session-stopped admission",
-            )
-            .await?;
+            batch
+                .terminals
+                .push(queued_call::cancelled_frame(route, corr, request)?);
             items.push(call_item(route, corr, outcomes::STOPPED, None));
         }
     }
@@ -517,29 +561,33 @@ pub(super) async fn stop_calls(
         let ask = asks.remove(&id).expect("selected pending ask");
         seen.insert((ask.route, ask.tool_corr));
         items.push(call_item(ask.route, ask.tool_corr, outcomes::STOPPED, None));
-        if ledger.mark_not_started(ask.route, ask.tool_corr, "cancelled") {
-            end_withdrawn_bash_ask(
-                writer,
-                ledger,
-                ask,
-                routes,
-                live_roots,
-                bash_cancels,
-                shutdown,
-                metrics,
-            )
-            .await?;
-        } else {
-            settle_pending_bash_ask_denied(
-                writer,
-                ask,
-                routes,
-                live_roots,
-                bash_cancels,
-                shutdown,
-                metrics,
-            )
-            .await?;
+        let recorded = ledger.mark_not_started(ask.route, ask.tool_corr, "cancelled");
+        retire_bash_hold(
+            ask.route,
+            ask.tool_corr,
+            &ask.root,
+            live_roots,
+            bash_cancels,
+            metrics,
+        );
+        if routes.contains_key(&ask.route) {
+            let terminal = if recorded {
+                ledger
+                    .withdrawn_frame(ask.route, ask.tool_corr, ask.tool_ver, ask.tool_flags)
+                    .transpose()
+                    .map_err(SubcError::FrameBuild)?
+            } else {
+                Some(queued_call::cancelled_frame(
+                    ask.route,
+                    ask.tool_corr,
+                    RequestFrameMeta {
+                        ver: ask.tool_ver,
+                        flags: ask.tool_flags,
+                        deadline: None,
+                    },
+                )?)
+            };
+            batch.terminals.extend(terminal);
         }
     }
     let active: Vec<_> = active_calls
@@ -565,13 +613,9 @@ pub(super) async fn stop_calls(
         }
         let (request, cancelled) = stop_active_executor_call(active_calls, executor, route, corr);
         if let Some(request) = request {
-            send_reliable_writer_frame(
-                writer,
-                metrics,
-                queued_call::cancelled_frame(route, corr, request)?,
-                "session-stopped tool call",
-            )
-            .await?;
+            batch
+                .terminals
+                .push(queued_call::cancelled_frame(route, corr, request)?);
         }
         let (outcome, reason) = match cancelled {
             JobCancelOutcome::QueuedRemoved => (outcomes::STOPPED, None),
@@ -606,7 +650,28 @@ pub(super) async fn stop_calls(
             Some(reason),
         ));
     }
-    Ok(items)
+    Ok(())
+}
+
+pub(super) fn retire_bash_hold(
+    route: RouteChannel,
+    corr: u64,
+    root: &ProjectRootId,
+    live_roots: &mut HashMap<ProjectRootId, RootMeta>,
+    route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
+    metrics: &DispatchPathMetrics,
+) {
+    metrics.held_bash_calls.remove(route, corr);
+    if let Some(meta) = live_roots.get_mut(root) {
+        meta.active_bash_waits = meta.active_bash_waits.saturating_sub(1);
+        meta.note_activity();
+    }
+    if route_bash_cancels.get_mut(&route).is_some_and(|cancel| {
+        cancel.active_waits = cancel.active_waits.saturating_sub(1);
+        cancel.active_waits == 0
+    }) {
+        route_bash_cancels.remove(&route);
+    }
 }
 
 fn stop_active_executor_call(
@@ -831,32 +896,31 @@ mod tests {
             200,
         )));
         let (ledger, _ledger_ready) = tool_provider::LedgerEdge::new();
-        let stop = tokio::time::timeout(
-            Duration::from_millis(100),
-            stop_calls(
-                &key,
-                &writer,
-                &metrics,
-                &HashMap::new(),
-                &executor,
-                &active,
-                &PendingSubcResponses::default(),
-                &ledger,
-                &mut persistence::DatabaseWaits::default(),
-                &runs,
-                &mut HashMap::new(),
-                &mut HashMap::new(),
-                &mut HashMap::new(),
-                &Arc::new(Notify::new()),
-            ),
+        let mut batch = StopBatch::new();
+        stop_calls(
+            &key,
+            &mut batch,
+            &metrics,
+            &HashMap::new(),
+            &executor,
+            &active,
+            &PendingSubcResponses::default(),
+            &ledger,
+            &mut persistence::DatabaseWaits::default(),
+            &runs,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
         )
-        .await;
+        .unwrap();
+        assert_eq!(writer.capacity(), 0, "nothing has drained the full writer");
+        assert_eq!(
+            batch.terminals.len(),
+            2,
+            "both cancellations won before delivery"
+        );
         release.send(()).unwrap();
         blocker.await.unwrap();
-        assert!(
-            stop.is_ok(),
-            "a full writer must not delay stopping the second call"
-        );
         for call in calls {
             assert_eq!(call.await.unwrap().data["code"], "request_cancelled");
         }
