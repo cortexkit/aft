@@ -1127,13 +1127,13 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
     let mut output_bytes = 0usize;
     let mut lines_read = 0u32;
     let mut truncated_by_size = false;
-    let mut truncated_line = false;
+    let mut clipped_lines = Vec::new();
     let mut read_output_tail = None;
     let width = end.to_string().len();
     for (offset, line) in lines[start..end].iter().enumerate() {
         let line_number = start + offset + 1;
-        let display = if line.len() > MAX_LINE_LENGTH {
-            truncated_line = true;
+        let clipped = line.len() > MAX_LINE_LENGTH;
+        let display = if clipped {
             let safe_end = line.floor_char_boundary(MAX_LINE_LENGTH);
             format!(
                 "{:>width$}: {}... (truncated)\n",
@@ -1149,17 +1149,26 @@ fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response
             truncated_by_size = true;
             read_output_tail = Some(output.len());
             output.push_str(&format!(
-                "... (output truncated at {}KB, use start_line/end_line to read sections)\n",
+                "... (output truncated at {}KB, use startLine/endLine to read sections)\n",
                 MAX_BYTES / 1024
             ));
             break;
+        }
+        if clipped {
+            clipped_lines.push(line_number);
         }
         output.push_str(&display);
         lines_read = lines_read.saturating_add(1);
     }
     let actual_end = start_line + lines_read - u32::from(lines_read > 0);
-    let truncated =
-        truncated_by_size || truncated_line || (!has_requested_range(req) && end < lines.len());
+    let missing_lines = truncated_by_size || (!has_requested_range(req) && end < lines.len());
+    append_clipped_line_notice(
+        &mut output,
+        &mut read_output_tail,
+        &clipped_lines,
+        (!missing_lines).then_some(lines_read),
+    );
+    let truncated = missing_lines || !clipped_lines.is_empty();
     Response::success(
         &req.id,
         serde_json::json!({
@@ -2324,7 +2333,7 @@ fn handle_text_or_binary_read(
             &req.id,
             "invalid_request",
             format!(
-                "read: file is too large to load at once ({} bytes > {} bytes). Use start_line/end_line to read sections.",
+                "read: file is too large to load at once ({} bytes > {} bytes). Use startLine/endLine to read sections.",
                 file_byte_size,
                 MAX_FILE_READ_BYTES
             ),
@@ -2437,7 +2446,7 @@ fn render_text_read(
     let mut output_bytes = 0usize;
     let mut lines_read = 0u32;
     let mut truncated_by_size = false;
-    let mut truncated_line_bytes = false;
+    let mut clipped_lines = Vec::new();
     let mut read_output_tail = None;
 
     let line_num_width = format!("{}", end_idx).len();
@@ -2450,7 +2459,6 @@ fn render_text_read(
     {
         let line_num = start_idx + i + 1; // 1-based
         let (display_text, truncated_line) = if line.len() > MAX_LINE_LENGTH {
-            truncated_line_bytes = true;
             // Find a safe UTF-8 boundary at or before MAX_LINE_LENGTH to avoid
             // panicking on multi-byte characters (e.g. emoji, CJK).
             let safe_end = line.floor_char_boundary(MAX_LINE_LENGTH);
@@ -2492,13 +2500,16 @@ fn render_text_read(
             if !skip_render {
                 read_output_tail = Some(output.len());
                 output.push_str(&format!(
-                    "... (output truncated at {}KB, use start_line/end_line to read sections)\n",
+                    "... (output truncated at {}KB, use startLine/endLine to read sections)\n",
                     MAX_BYTES / 1024
                 ));
             }
             break;
         }
 
+        if truncated_line {
+            clipped_lines.push(line_num);
+        }
         output.push_str(&display_line);
         #[cfg(test)]
         LEGACY_READ_RENDER_BYTES.with(|bytes| bytes.set(bytes.get() + display_line.len()));
@@ -2506,7 +2517,16 @@ fn render_text_read(
     }
 
     let actual_end = start_line + lines_read - if lines_read > 0 { 1 } else { 0 };
-    let truncated = (end_idx as u32) < total_lines || truncated_by_size || truncated_line_bytes;
+    let missing_lines = (end_idx as u32) < total_lines || truncated_by_size;
+    if !skip_render {
+        append_clipped_line_notice(
+            &mut output,
+            &mut read_output_tail,
+            &clipped_lines,
+            (!missing_lines).then_some(lines_read),
+        );
+    }
+    let truncated = missing_lines || !clipped_lines.is_empty();
 
     Response::success(
         &req.id,
@@ -2610,6 +2630,7 @@ fn handle_streaming_range_read(
     let mut scanned_bytes = 0usize;
     let mut retained_bytes = 0usize;
     let mut scan_gap = false;
+    let mut missing_lines = false;
     let scan_ceiling = MAX_FILE_READ_BYTES as usize;
     loop {
         let index = observed_lines as usize;
@@ -2632,6 +2653,7 @@ fn handle_streaming_range_read(
             scanned_bytes += consumed;
             if !finished {
                 scan_gap = true;
+                missing_lines = true;
                 break;
             }
             if consumed == 0 {
@@ -2643,6 +2665,7 @@ fn handle_streaming_range_read(
         let allowance = (MAX_LINE_LENGTH + 4).min(scan_ceiling.saturating_sub(scanned_bytes));
         if allowance == 0 || retained_bytes >= MAX_BYTES {
             scan_gap = true;
+            missing_lines = true;
             break;
         }
         let mut bytes = Vec::new();
@@ -2704,6 +2727,7 @@ fn handle_streaming_range_read(
                 };
             scanned_bytes += consumed;
             if !finished {
+                missing_lines = true;
                 break;
             }
         }
@@ -2732,10 +2756,10 @@ fn handle_streaming_range_read(
 
     if selected_lines.is_empty() {
         let mut data = serde_json::json!({
-            "content": if scan_gap { format!("shown 0 of at least {observed_lines} examined lines (scan budget before requested range; {scanned_bytes} bytes scanned) · narrow: earlier start_line or smaller file") } else { String::new() },
+            "content": if scan_gap { format!("shown 0 of at least {observed_lines} examined lines (scan budget before requested range; {scanned_bytes} bytes scanned) · narrow: earlier startLine or smaller file") } else { String::new() },
             "complete": !scan_gap,
             "scan_bytes_examined": scanned_bytes,
-            "scan_gap": scan_gap.then_some("line or response scan budget; narrow: earlier start_line, smaller range"),
+            "scan_gap": scan_gap.then_some("line or response scan budget; narrow: earlier startLine, smaller range"),
             "lines_read": 0,
             "start_line": start_line,
             "end_line": start_line,
@@ -2754,14 +2778,14 @@ fn handle_streaming_range_read(
     let mut output_bytes = 0usize;
     let mut lines_read = 0u32;
     let mut truncated_by_size = false;
-    let mut truncated_line = false;
+    let mut clipped_lines = Vec::new();
     let mut read_output_tail = None;
     let line_num_width = format!("{}", requested_start_idx + selected_lines.len()).len();
 
     for (i, line) in selected_lines.iter().enumerate() {
         let line_num = requested_start_idx + i + 1;
-        let display_line = if line.len() > MAX_LINE_LENGTH {
-            truncated_line = true;
+        let clipped = line.len() > MAX_LINE_LENGTH;
+        let display_line = if clipped {
             let safe_end = line.floor_char_boundary(MAX_LINE_LENGTH);
             format!(
                 "{:>width$}: {}... (truncated)\n",
@@ -2778,24 +2802,38 @@ fn handle_streaming_range_read(
             truncated_by_size = true;
             read_output_tail = Some(output.len());
             output.push_str(&format!(
-                "... (output truncated at {}KB, use start_line/end_line to read sections)\n",
+                "... (output truncated at {}KB, use startLine/endLine to read sections)\n",
                 MAX_BYTES / 1024
             ));
             break;
         }
 
+        if clipped {
+            clipped_lines.push(line_num);
+        }
         output.push_str(&display_line);
         lines_read += 1;
     }
 
     let actual_end = start_line + lines_read - if lines_read > 0 { 1 } else { 0 };
-    let truncated = truncated_by_size
-        || truncated_line
-        || scan_gap
-        || (!has_requested_range(req) && has_more_after_range);
+    let missing_lines =
+        missing_lines || truncated_by_size || (!has_requested_range(req) && has_more_after_range);
+    let truncated = missing_lines || !clipped_lines.is_empty() || scan_gap;
+    append_clipped_line_notice(
+        &mut output,
+        &mut read_output_tail,
+        &clipped_lines,
+        (!missing_lines).then_some(lines_read),
+    );
     if scan_gap {
         read_output_tail.get_or_insert(output.len());
-        output.push_str(&format!("\nshown {lines_read} of at least {observed_lines} examined lines (line or response scan budget) · narrow: start_line/end_line; {scanned_bytes} bytes scanned\n"));
+        if missing_lines || clipped_lines.is_empty() {
+            output.push_str(&format!("\nshown {lines_read} of at least {observed_lines} examined lines (line or response scan budget) · narrow: startLine/endLine; {scanned_bytes} bytes scanned\n"));
+        } else {
+            output.push_str(&format!(
+                "Examined at least {observed_lines} lines; {scanned_bytes} bytes scanned.\n"
+            ));
+        }
     }
 
     let mut data = serde_json::json!({
@@ -2817,6 +2855,34 @@ fn handle_streaming_range_read(
     }
 
     Response::success(&req.id, data)
+}
+
+fn append_clipped_line_notice(
+    output: &mut String,
+    tail: &mut Option<usize>,
+    clipped_lines: &[usize],
+    all_lines_shown: Option<u32>,
+) {
+    if clipped_lines.is_empty() {
+        return;
+    }
+    tail.get_or_insert(output.len());
+    output.push('\n');
+    if let Some(shown) = all_lines_shown {
+        output.push_str(&format!("All lines in range shown ({shown}); "));
+    }
+    let label = match (all_lines_shown, clipped_lines.len()) {
+        (None, 1) => "Line",
+        (None, _) => "Lines",
+        (Some(_), 1) => "line",
+        (Some(_), _) => "lines",
+    };
+    let numbers = clipped_lines
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    output.push_str(&format!("{label} {numbers} clipped at 2,000 bytes. Use grep in this file to find text beyond the clip.\n"));
 }
 
 /// Handle directory listing.
@@ -4111,6 +4177,30 @@ mod tests {
             assert_eq!(response.data["complete"], false, "{response:?}");
             assert_eq!(response.data["truncated"], true);
         }
+    }
+
+    #[test]
+    fn read_clipped_line_names_the_line_without_suggesting_a_range_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let content = format!("first\n{}\nlast\n", "é".repeat(MAX_LINE_LENGTH));
+        let path = write_fixture(temp.path(), "long-line.txt", content.as_bytes());
+        let response = read_response(temp.path(), &path, json!({"start_line": 1, "end_line": 3}));
+        assert_eq!(response.data["lines_read"], 3, "{response:?}");
+        assert_eq!(response.data["complete"], false, "{response:?}");
+        let text = render_read(&response, true);
+        assert!(text.contains("All lines in range shown"), "{text}");
+        assert!(text.contains("line 2 clipped at 2,000 bytes"), "{text}");
+        assert!(text.contains("grep"), "{text}");
+        assert!(!text.contains("narrow:"), "{text}");
+
+        let content = format!("{}\n", "x".repeat(MAX_LINE_LENGTH + 100)).repeat(30);
+        let path = write_fixture(temp.path(), "long-lines.txt", content.as_bytes());
+        let response = read_response(temp.path(), &path, json!({"start_line": 1, "end_line": 30}));
+        assert!(response.data["lines_read"].as_u64().unwrap() < 30);
+        let text = render_read(&response, true);
+        assert!(text.contains("narrow: startLine/endLine"), "{text}");
+        assert!(text.contains("Lines 1, 2, 3"), "{text}");
+        assert!(!text.contains("All lines in range shown"), "{text}");
     }
 
     #[test]
