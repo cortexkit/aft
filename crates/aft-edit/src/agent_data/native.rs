@@ -1,11 +1,12 @@
 //! Native logical-store adapter. The participant's host barrier must be held
 //! across these calls and across the corresponding ordinary mutation paths.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use super::participant::{ResolvedSession, SessionStores};
-use super::{DropCounts, ProjectRegistry, SessionSnapshot, SnapshotGroup};
+use super::{DropCounts, GroupKey, ProjectRegistry, SessionSnapshot, SnapshotGroup};
 use crate::backup::BackupStore;
 use crate::checkpoint::CheckpointStore;
 
@@ -140,6 +141,25 @@ impl SessionStores for NativeStores {
             drops,
         )?);
         Ok(SessionSnapshot { groups })
+    }
+
+    fn held_paths(
+        &self,
+        session: &ResolvedSession,
+    ) -> Result<BTreeMap<GroupKey, BTreeSet<PathBuf>>, String> {
+        let (mut backups, mut checkpoints) = self.stores(session);
+        let undo = backups.held_undo_paths(&session.session)?;
+        let named = checkpoints.held_checkpoint_paths(&session.session)?;
+        Ok(undo
+            .into_iter()
+            .map(|(id, paths)| (GroupKey::Undo(id), paths))
+            .chain(named.into_iter().map(|(name, paths)| {
+                // Checkpoints key files by the path they were given, so
+                // bring them to the form undo stacks are keyed by.
+                let paths = paths.iter().map(|path| BackupStore::path_key(path));
+                (GroupKey::Checkpoint(name), paths.collect())
+            }))
+            .collect())
     }
 
     fn publish(

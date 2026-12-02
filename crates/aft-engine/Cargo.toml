@@ -178,7 +178,7 @@ markup5ever_rcdom = "0.38"
 cortexkit-role-tool-provider = "=0.15.23"
 cortexkit-role-llm-runner = "=0.8.53"
 cortexkit-role-tool-display = "=0.1.15"
-cortexkit-role-agent-data = "=0.3.3"
+cortexkit-role-agent-data = "=0.4.2"
 cortexkit-role-agent-orchestrator = "=0.2.0"
 cortexkit-project-identity = "=0.1.6"
 cortexkit-agent-identity = "=0.1.1"
@@ -241,7 +241,7 @@ cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
 cortexkit-role-tool-provider-conformance = "=0.15.25"
 cortexkit-role-tool-provider = { version = "=0.15.23", features = ["test-vectors"] }
-cortexkit-role-agent-data = { version = "=0.3.3", features = ["test-vectors"] }
+cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.0"
 async-trait = "0.1"
 tokio = { version = "1", features = ["test-util"] }

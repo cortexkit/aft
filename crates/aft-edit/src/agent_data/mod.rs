@@ -9,7 +9,9 @@ pub(crate) mod snapshot;
 pub mod transport;
 
 pub use snapshot::ImportedGuard;
-pub use snapshot::{DropCounts, ExpectedState, FileRecord, SessionSnapshot, SnapshotGroup};
+pub use snapshot::{
+    DropCounts, ExpectedState, FileRecord, GroupKey, SessionSnapshot, SnapshotGroup,
+};
 
 use cortexkit_project_identity::{EnumerateReply, ResolveReply};
 use std::path::Path;
@@ -26,6 +28,8 @@ pub trait ProjectRegistry: Send + Sync + std::fmt::Debug {
 // verified. Enabling discovery before those checks would block agent moves.
 pub const CATALOG_ENABLED: bool = false;
 
+#[cfg(test)]
+mod archive_tests;
 #[cfg(test)]
 mod door_tests;
 #[cfg(test)]

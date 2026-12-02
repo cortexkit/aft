@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Agent-data participant on cortexkit-role-agent-data 0.4.2 (archive and restore). No search code or ranking input changes."
+}

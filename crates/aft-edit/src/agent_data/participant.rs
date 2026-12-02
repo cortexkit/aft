@@ -2,7 +2,7 @@
 //! until native identity lookup, the daemon session fence and crash-atomic
 //! lifecycle publication are implemented; missing dependencies refuse access.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::door::{read_verified_cut, SessionDoor, PAGE_LIMIT};
+use super::door::{read_verified_cut, SessionDoor, VerifiedStream, PAGE_LIMIT};
 use super::snapshot::{MOVE_LIMIT, SESSION_LIMIT};
-use super::{DropCounts, ProjectRegistry, SessionSnapshot, SnapshotGroup};
+use super::{DropCounts, GroupKey, ProjectRegistry, SessionSnapshot, SnapshotGroup};
+use crate::backup::BackupStore;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedSession {
@@ -69,11 +70,13 @@ pub trait SessionBarrier {
     fn busy(&self, session: &ResolvedSession) -> contract::busy::BusyEntry;
     fn freeze(&mut self, cut: &str, sessions: &[ResolvedSession]) -> Result<(), String>;
     fn abort(&mut self, cut: &str, sessions: &[ResolvedSession]) -> Result<(), String>;
+    /// `target` names where the data went: another computer's holder, or an
+    /// archive file that no computer holds.
     fn release(
         &mut self,
         cut: &str,
         sessions: &[ResolvedSession],
-        holder: &str,
+        target: &contract::release::ReleaseTarget,
     ) -> Result<bool, String>;
     fn activate(&mut self, cut: &str, sessions: &[ResolvedSession]) -> Result<(), String>;
 }
@@ -103,6 +106,14 @@ pub trait SessionStores: Send + Sync {
         session: &ResolvedSession,
         drops: &mut DropCounts,
     ) -> Result<SessionSnapshot, String>;
+    /// Every absolute path the session's stores hold, grouped by the undo
+    /// operation or checkpoint it belongs to, in the form
+    /// `BackupStore::path_key` gives. Unlike `snapshot`, nothing is left out
+    /// and nothing passes through the registry.
+    fn held_paths(
+        &self,
+        session: &ResolvedSession,
+    ) -> Result<BTreeMap<GroupKey, BTreeSet<PathBuf>>, String>;
     fn publish(
         &self,
         session: &ResolvedSession,
@@ -134,6 +145,11 @@ struct Journal {
     replies: BTreeMap<String, SavedReply>,
     streams: Vec<Stream>,
     drops: DropCounts,
+    /// Set on a restore whose import reopened this computer's own closed copy
+    /// of the archived cut, naming that cut. Activation then leaves the local
+    /// stores as they are, because they already hold exactly that copy.
+    #[serde(default)]
+    reopened: Option<String>,
 }
 impl Default for Journal {
     fn default() -> Self {
@@ -143,6 +159,7 @@ impl Default for Journal {
             replies: BTreeMap::new(),
             streams: Vec::new(),
             drops: DropCounts::default(),
+            reopened: None,
         }
     }
 }
@@ -203,7 +220,9 @@ impl Participant {
         if op == Op::Describe {
             return Ok(json!({"ref_kinds":["opencode-session","pi-session"],
                 "stores":[{"name":"undo","sync_class":"agent"},{"name":"checkpoints","sync_class":"agent"},
-                {"name":"processes, replay ledgers, indexes and permissions","sync_class":"machine_local"}],"external":false}));
+                {"name":"processes, replay ledgers, indexes and permissions","sync_class":"machine_local"}],"external":false,
+                "archive":true,
+                "formats":{"writes":{"opencode-session":STREAM_FORMAT,"pi-session":STREAM_FORMAT},"reads":[STREAM_FORMAT]}}));
         }
         crate::private_storage::create_dir_all(&self.directory).map_err(unavailable)?;
         let _lock = crate::fs_lock::acquire(&self.directory.join("participant.lock"))
@@ -360,7 +379,7 @@ impl Participant {
                         "reserved:aft",
                         prefix.len() as u64,
                         &digest,
-                        "aft-session/v1",
+                        STREAM_FORMAT,
                         true,
                     ));
                     streams.push(Stream {
@@ -436,6 +455,14 @@ impl Participant {
                 Ok(json!({"refs":states}))
             }
             Op::Import => {
+                // A restore names the cut the archive was sealed under. When
+                // this computer still holds its own closed copy of that cut,
+                // stage the copy. Otherwise read the restored streams through
+                // the door under this restore's own cutId, like any import.
+                let closed = match source_cut_id(request) {
+                    Some(source) => self.closed_copy(source, refs, &sessions)?,
+                    None => None,
+                };
                 let mut streams = Vec::new();
                 let mut items = Vec::new();
                 let mut total = 0u64;
@@ -445,13 +472,27 @@ impl Participant {
                         return Err(error(RefusalCode::LocalAdvanced, "local session changed"));
                     }
                     let session_ref = session.session_ref().map_err(unavailable)?;
-                    let verified = read_verified_cut(
-                        self.door.as_ref(),
-                        &session_ref,
-                        cut,
-                        SESSION_LIMIT.min(MOVE_LIMIT.saturating_sub(total)),
-                    )
-                    .map_err(import_error)?;
+                    let verified = match &closed {
+                        Some((source, copy)) => {
+                            let stream = copy
+                                .iter()
+                                .find(|stream| stream.session_ref == session_ref)
+                                .ok_or_else(|| unavailable("closed copy lost a session"))?;
+                            VerifiedStream {
+                                bytes: self.read_cut_file(source, stream)?,
+                                end: stream.end,
+                                floor: stream.floor,
+                                digest: stream.digest.clone(),
+                            }
+                        }
+                        None => read_verified_cut(
+                            self.door.as_ref(),
+                            &session_ref,
+                            cut,
+                            SESSION_LIMIT.min(MOVE_LIMIT.saturating_sub(total)),
+                        )
+                        .map_err(import_error)?,
+                    };
                     total = total
                         .checked_add(verified.end)
                         .ok_or_else(|| incompatible("move_limit"))?;
@@ -493,12 +534,22 @@ impl Participant {
                 }
                 journal.streams = streams;
                 journal.refs = Some(refs.clone());
+                journal.reopened = closed.map(|(source, _)| source);
                 let reply = serde_json::to_value(contract::import::ImportReply::new(items))
                     .map_err(unavailable)?;
                 self.finish(cut, request, journal, Step::Imported, reply)
             }
             Op::Activate => {
+                if let Some(source) = &journal.reopened {
+                    if source_cut_id(request) != Some(source.as_str()) {
+                        return Err(error(
+                            RefusalCode::InvalidRequest,
+                            "sourceCutId differs from the archived cut import reopened",
+                        ));
+                    }
+                }
                 let mut projections = Vec::new();
+                let mut publish = Vec::new();
                 let mut activation_drops = DropCounts::default();
                 for session in &sessions {
                     let session_ref = session.session_ref().map_err(unavailable)?;
@@ -521,6 +572,18 @@ impl Participant {
                     let snapshot = SessionSnapshot::decode(&bytes).map_err(|_| {
                         error(RefusalCode::DigestMismatch, "staging format changed")
                     })?;
+                    // A reopened copy is already live in the local stores: the
+                    // generation check above proves they hold exactly what the
+                    // archived cut captured, so publishing it again would only
+                    // duplicate history. The stores key that history by the
+                    // absolute paths it had when the cut was saved, though,
+                    // and the generation does not cover where the checkout is.
+                    // When the checkout moved since, the history is published
+                    // at the paths the projection resolves now, as any import's.
+                    publish.push(
+                        journal.reopened.is_none()
+                            || !self.stores_hold_in_place(session, &snapshot),
+                    );
                     projections.push(
                         snapshot
                             .project(self.registry.as_ref(), &mut activation_drops)
@@ -532,10 +595,16 @@ impl Participant {
                 // crash before this operation can be exposed. NativeStores
                 // writes the two stores separately; it is not transactional.
                 barrier.freeze(cut, &sessions).map_err(unavailable)?;
-                for (session, projection) in sessions.iter().zip(&projections) {
-                    self.stores
-                        .publish(session, projection)
-                        .map_err(unavailable)?;
+                // For a reopened copy still in place, activation just lifts
+                // the tombstone.
+                for ((session, projection), publish) in
+                    sessions.iter().zip(&projections).zip(publish)
+                {
+                    if publish {
+                        self.stores
+                            .publish(session, projection)
+                            .map_err(unavailable)?;
+                    }
                 }
                 for session in &sessions {
                     self.save_baseline(session)?;
@@ -560,7 +629,7 @@ impl Participant {
                     return Err(unavailable("invalid release request"));
                 };
                 let enforced = barrier
-                    .release(cut, &sessions, &release.holder)
+                    .release(cut, &sessions, &release.target)
                     .map_err(unavailable)?;
                 for session in &sessions {
                     self.save_baseline(session)?;
@@ -575,6 +644,84 @@ impl Participant {
             }
             _ => Err(unavailable("unexpected participant operation")),
         }
+    }
+
+    /// Finds the copy this computer kept when it released `source` to an
+    /// archive file: the cut's saved streams, hidden behind the release
+    /// tombstone. It counts only when `source` was released to an archive for
+    /// the same refs, its saved streams are intact, and every session's stores
+    /// still hold exactly what that cut captured. Anything else answers `None`,
+    /// and the restore imports the restored cut instead. Nothing here changes
+    /// the closed copy.
+    fn closed_copy(
+        &self,
+        source: &str,
+        refs: &Refs,
+        sessions: &[ResolvedSession],
+    ) -> Result<Option<(String, Vec<Stream>)>, ErrorBody> {
+        let Ok(closed) = self.load(source) else {
+            return Ok(None);
+        };
+        let archived = closed.step == Step::Released
+            && closed
+                .replies
+                .get(Op::Release.method())
+                .and_then(|saved| Request::decode(Op::Release.method(), &saved.params).ok())
+                .is_some_and(|saved| {
+                    matches!(
+                        saved,
+                        Request::Release(release)
+                            if matches!(release.target, contract::release::ReleaseTarget::Archive { .. })
+                    )
+                });
+        if !archived || !closed.refs.as_ref().is_some_and(|held| held.same_set(refs)) {
+            return Ok(None);
+        }
+        for session in sessions {
+            let session_ref = session.session_ref().map_err(unavailable)?;
+            let Some(stream) = closed
+                .streams
+                .iter()
+                .find(|stream| stream.session_ref == session_ref)
+            else {
+                return Ok(None);
+            };
+            if self.stores.generation(session).map_err(unavailable)? != stream.local_baseline
+                || self.read_cut_file(source, stream).is_err()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some((source.to_owned(), closed.streams)))
+    }
+
+    /// Whether the session's stores hold `staged` where the registry places
+    /// it now. The stores key history by absolute path; the staged snapshot
+    /// names portable paths. For each staged undo operation or checkpoint,
+    /// its portable paths must resolve through the current registry to
+    /// exactly the absolute paths the stores hold for it. After the checkout
+    /// moved, they resolve to the new place or not at all, so the history
+    /// held at the old paths would not follow the checkout. This compares
+    /// path mappings, not encoded snapshots: one read of the stores can list
+    /// a checkpoint's files in another order, and number them differently,
+    /// than the read that made `staged`. A failed read counts as moved:
+    /// publishing the staged history is then the safe answer.
+    fn stores_hold_in_place(&self, session: &ResolvedSession, staged: &SessionSnapshot) -> bool {
+        let (Ok(held), Ok(roots)) = (self.stores.held_paths(session), self.registry.enumerate())
+        else {
+            return false;
+        };
+        staged.groups.iter().all(|group| {
+            let resolved: Result<BTreeSet<PathBuf>, _> = group
+                .files()
+                .iter()
+                .map(|file| {
+                    super::registry::import_path(&file.path, &roots)
+                        .map(|path| BackupStore::path_key(&path))
+                })
+                .collect();
+            resolved.is_ok_and(|paths| held.get(&group.key()) == Some(&paths))
+        })
     }
 
     fn read_local_prefix(&self, session: &str, end: u64, op: Op) -> Result<Vec<u8>, ErrorBody> {
@@ -687,6 +834,22 @@ impl Participant {
             }
             Err(error) => Err(unavailable(error)),
         }
+    }
+}
+
+/// What AFT writes into a cut for every ref kind it holds: one framed stream of
+/// portable undo and checkpoint groups (`SessionSnapshot::encode`). Local store
+/// layouts never cross the wire, so only a change to this stream changes it.
+const STREAM_FORMAT: &str = "aft-session/v1";
+
+/// The archived cut a restore names; only `import`, `activate` and `abort`
+/// decode one.
+fn source_cut_id(request: &Request) -> Option<&str> {
+    match request {
+        Request::Import(cut) | Request::Activate(cut) | Request::Abort(cut) => {
+            cut.source_cut_id.as_ref().map(|cut| cut.as_str())
+        }
+        _ => None,
     }
 }
 
