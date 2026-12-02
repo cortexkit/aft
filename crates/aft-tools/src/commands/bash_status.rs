@@ -510,23 +510,8 @@ fn read_status_artifact_page(
             .bash_background()
             .read_artifact_page(task_id, session, artifact, offset);
     };
-    let read = || -> std::io::Result<_> {
-        let (mut file, len) =
-            crate::bash_background::persistence::sample_task_artifact(paths, artifact)?;
-        let start = offset.min(len);
-        let requested = len
-            .saturating_sub(start)
-            .min(crate::bash_background::registry::ARTIFACT_PAGE_BYTES as u64);
-        let bytes = file.read_range(start, requested)?;
-        let next_offset = start + bytes.len() as u64;
-        let has_more = bytes.len() as u64 == requested && !bytes.is_empty() && next_offset < len;
-        Ok(crate::bash_background::registry::ArtifactPage {
-            bytes,
-            next_offset,
-            has_more,
-        })
-    };
-    read().map_err(|error| format!("artifact_refused: {error}"))
+    crate::bash_background::capture_cut::read_page_with(paths, artifact, offset, || {})
+        .map_err(|error| format!("artifact_refused: {error}"))
 }
 
 #[cfg(test)]

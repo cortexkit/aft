@@ -1680,13 +1680,7 @@ impl Drop for DeferredDbWrites<'_> {
     }
 }
 
-pub const ARTIFACT_PAGE_BYTES: usize = 64 * 1024;
-
-pub struct ArtifactPage {
-    pub bytes: Vec<u8>,
-    pub next_offset: u64,
-    pub has_more: bool,
-}
+pub use super::capture_cut::{ArtifactPage, ARTIFACT_PAGE_BYTES};
 
 fn completion_matches_session(completion: &BgCompletion, session_id: Option<&str>) -> bool {
     session_id
@@ -2099,32 +2093,19 @@ impl BgTaskRegistry {
         let task = self
             .task_for_session(task_id, session_id)
             .ok_or_else(|| "task_not_found".to_string())?;
-        let (mut file, len) = super::persistence::sample_task_artifact(&task.paths, artifact)
-            .map_err(|error| format!("artifact_refused: {error}"))?;
-        #[cfg(test)]
-        ARTIFACT_RANGE_AFTER_STAT.with(|hook| {
-            if let Some(run) = hook.borrow_mut().take() {
-                run(&task.paths);
+        super::capture_cut::read_page_with(&task.paths, artifact, offset, || {
+            #[cfg(test)]
+            ARTIFACT_RANGE_AFTER_STAT.with(|hook| {
+                if let Some(run) = hook.borrow_mut().take() {
+                    run(&task.paths);
+                }
+            });
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(delay) = ARTIFACT_PAGE_DELAY.with(std::cell::Cell::get) {
+                std::thread::sleep(delay);
             }
-        });
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(delay) = ARTIFACT_PAGE_DELAY.with(std::cell::Cell::get) {
-            std::thread::sleep(delay);
-        }
-        let start = offset.min(len);
-        let requested = len.saturating_sub(start).min(ARTIFACT_PAGE_BYTES as u64);
-        let bytes = file
-            .read_range(start, requested)
-            .map_err(|error| format!("artifact_refused: {error}"))?;
-        let next_offset = start + bytes.len() as u64;
-        // A short/empty read reached the handle's current EOF, even if its
-        // length shrank after the sample. Do not spin on a stale sampled end.
-        let has_more = bytes.len() as u64 == requested && !bytes.is_empty() && next_offset < len;
-        Ok(ArtifactPage {
-            bytes,
-            next_offset,
-            has_more,
         })
+        .map_err(|error| format!("artifact_refused: {error}"))
     }
 
     pub fn read_artifact(
@@ -8704,18 +8685,7 @@ impl BgTaskRegistry {
     ) -> std::io::Result<ArtifactPage> {
         let dir = paths.dir.clone();
         crate::bounded_io::run(&dir, Some(deadline), move |_| {
-            let (mut file, len) = super::persistence::sample_task_artifact(&paths, artifact)?;
-            let start = offset.min(len);
-            let requested = len.saturating_sub(start).min(ARTIFACT_PAGE_BYTES as u64);
-            let bytes = file.read_range(start, requested)?;
-            let next_offset = start + bytes.len() as u64;
-            let has_more =
-                bytes.len() as u64 == requested && !bytes.is_empty() && next_offset < len;
-            Ok(ArtifactPage {
-                bytes,
-                next_offset,
-                has_more,
-            })
+            super::capture_cut::read_page_with(&paths, artifact, offset, || {})
         })
     }
 

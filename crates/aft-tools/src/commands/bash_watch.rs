@@ -149,6 +149,10 @@ struct Waited {
     matched: Option<(String, u64, Option<&'static str>)>,
     /// The task exited without a match, but the regex window dropped bytes.
     scan_incomplete: bool,
+    /// The terminal cap removed output from the front of a capture before
+    /// the watch had read it. Reported through `scan_incomplete` in the JSON
+    /// reply only: the window sentence in the text is about regexes.
+    output_skipped: bool,
 }
 
 fn wait_limit_outcome(
@@ -188,6 +192,43 @@ struct StreamScan {
     /// The search starts after them, so the trimmed start never looks like
     /// the start of the output to `^`, `\b` or `\B`.
     search_from: usize,
+    /// Bytes the terminal cap had removed from the front of the capture when
+    /// `base` and `next` were set; they are offsets into that file. `None`
+    /// until the first page is read.
+    removed_prefix: Option<u64>,
+    /// The cap removed bytes this scan had not read yet.
+    skipped: bool,
+}
+
+impl StreamScan {
+    /// Move the scan's offsets from a capture with `known` bytes cut from its
+    /// front to the same capture with `now` bytes cut. Bytes the scan already
+    /// holds stay in its window unless the cut removed them; if the cut also
+    /// removed bytes it had not read, it starts over at the start of the file
+    /// and records that output was skipped.
+    fn rebase_after_cut(&mut self, known: u64, now: u64) {
+        self.removed_prefix = Some(now);
+        let next = self.next.saturating_add(known);
+        if next < now {
+            self.skipped = true;
+            self.buffer.clear();
+            self.search_from = 0;
+            self.deferred = false;
+            self.base = 0;
+            self.next = 0;
+            return;
+        }
+        let base = self.base.saturating_add(known);
+        // Held bytes from before the new start of the file can no longer be
+        // given an offset in it.
+        let gone = usize::try_from(now.saturating_sub(base))
+            .unwrap_or(usize::MAX)
+            .min(self.buffer.len());
+        self.buffer.drain(..gone);
+        self.search_from = self.search_from.saturating_sub(gone);
+        self.base = (base + gone as u64) - now;
+        self.next = next - now;
+    }
 }
 
 fn parse_params(req: &RawRequest) -> Result<BashWatchParams, String> {
@@ -694,6 +735,7 @@ impl WatchJob {
             limit_ms: deadline.saturating_duration_since(started).as_millis() as u64,
             matched,
             scan_incomplete: false,
+            output_skipped: false,
         };
         loop {
             let held = self
@@ -767,6 +809,7 @@ impl WatchJob {
                     None,
                 );
                 result.scan_incomplete = terminal && window_dropped;
+                result.output_skipped = stdout.skipped || stderr.skipped;
                 return Some(result);
             }
             let kill_remaining = if self.worker {
@@ -782,6 +825,7 @@ impl WatchJob {
             {
                 let mut result = waited(reason, None);
                 result.scan_incomplete = reason == WaitReason::Exited && window_dropped;
+                result.output_skipped = stdout.skipped || stderr.skipped;
                 return Some(result);
             }
             if stdout.has_more || stderr.has_more {
@@ -898,6 +942,15 @@ impl WatchJob {
                 }
             };
             scan.has_more = page.has_more;
+            // The terminal cap can cut the front off a capture between two
+            // pages, which shifts every offset in it. Move this scan's offsets
+            // to the file as it is now, and read again from there.
+            let known = *scan.removed_prefix.get_or_insert(page.removed_prefix);
+            if page.removed_prefix != known {
+                scan.rebase_after_cut(known, page.removed_prefix);
+                scan.has_more = true;
+                continue;
+            }
             let bytes = page.bytes;
             let next = page.next_offset;
             if bytes.is_empty() {
@@ -963,7 +1016,7 @@ impl WatchJob {
             "elapsed_ms": waited.elapsed_ms,
             "limit_ms": waited.limit_ms,
         });
-        if waited.scan_incomplete {
+        if waited.scan_incomplete || waited.output_skipped {
             data["waited"]["scan_incomplete"] = json!(true);
         }
         if let Some((text, offset, stream)) = &waited.matched {
@@ -1474,6 +1527,128 @@ mod tests {
         });
         std::fs::write(&layout.paths.stdout, output).unwrap();
         (dir, job)
+    }
+
+    /// Cut the front off the fixture's stdout the way the terminal cap does,
+    /// keeping its last `retain` bytes.
+    fn cut_fixture_stdout(dir: &tempfile::TempDir, retain: u64) -> u64 {
+        let ctx = context(dir.path(), dir.path());
+        with_authenticated_principal(principal(dir.path()), || {
+            let storage = crate::bash_background::task_storage_dir(&ctx);
+            let session = crate::bash_background::persistence::session_tasks_dir(&storage, SESSION);
+            let layout =
+                crate::bash_background::persistence::resolve_task_layout(&session, TASK).unwrap();
+            crate::bash_background::persistence::replace_artifact_with_tail(
+                &layout.paths,
+                TaskArtifact::Stdout,
+                retain,
+            )
+            .unwrap()
+        })
+    }
+
+    /// Scan `job`'s output page by page until it matches or runs out.
+    fn scan_to_end(
+        job: &WatchJob,
+        stdout: &mut StreamScan,
+        stderr: &mut StreamScan,
+    ) -> Option<(String, u64, Option<&'static str>)> {
+        let snapshot = job
+            .registry
+            .observed_status(&job.task_id, &job.session, 0)
+            .unwrap();
+        for _ in 0..16 {
+            let found = job.scan(job.pattern.as_ref().unwrap(), &snapshot, stdout, stderr);
+            if found.is_some() || !(stdout.has_more || stderr.has_more) {
+                return found;
+            }
+        }
+        panic!("the scan never finished");
+    }
+
+    #[test]
+    fn approved_watch_follows_a_capture_whose_front_is_cut_mid_scan() {
+        // The match sits in output the watch has not read yet when the cap
+        // removes the front of the file; the removed part is all output the
+        // watch already read.
+        let mut output = vec![b'x'; 4 * PAGE];
+        output[3 * PAGE..3 * PAGE + 11].copy_from_slice(b"FINAL-MATCH");
+        let (dir, mut job) = terminal_watch_with_stdout(&output);
+        job.pattern = Some(literal_pattern("FINAL-MATCH"));
+        let snapshot = job
+            .registry
+            .observed_status(&job.task_id, &job.session, 0)
+            .unwrap();
+        let mut stdout = StreamScan::default();
+        let mut stderr = StreamScan::default();
+        for _ in 0..2 {
+            let found = job.scan(
+                job.pattern.as_ref().unwrap(),
+                &snapshot,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert!(found.is_none(), "{found:?}");
+        }
+        assert_eq!(stdout.next, 2 * PAGE as u64);
+
+        let removed = cut_fixture_stdout(&dir, (PAGE + PAGE + PAGE / 2) as u64);
+        assert_eq!(removed, (PAGE + PAGE / 2) as u64);
+        let found = scan_to_end(&job, &mut stdout, &mut stderr);
+        assert_eq!(
+            found,
+            Some((
+                "FINAL-MATCH".into(),
+                (3 * PAGE) as u64 - removed,
+                Some("stdout")
+            )),
+            "the watch must keep reading where it was, at its offset in the cut file"
+        );
+        assert!(!stdout.skipped);
+    }
+
+    #[test]
+    fn approved_watch_reports_output_the_cap_removed_before_it_was_read() {
+        let mut output = vec![b'x'; 4 * PAGE];
+        // Read by nobody: the cap removes it while the watch is on page 2.
+        output[2 * PAGE + 100..2 * PAGE + 111].copy_from_slice(b"FINAL-MATCH");
+        let (dir, mut job) = terminal_watch_with_stdout(&output);
+        job.pattern = Some(literal_pattern("FINAL-MATCH"));
+        let snapshot = job
+            .registry
+            .observed_status(&job.task_id, &job.session, 0)
+            .unwrap();
+        let mut stdout = StreamScan::default();
+        let mut stderr = StreamScan::default();
+        for _ in 0..2 {
+            assert!(job
+                .scan(
+                    job.pattern.as_ref().unwrap(),
+                    &snapshot,
+                    &mut stdout,
+                    &mut stderr,
+                )
+                .is_none());
+        }
+        cut_fixture_stdout(&dir, PAGE as u64);
+        assert_eq!(scan_to_end(&job, &mut stdout, &mut stderr), None);
+        assert!(stdout.skipped, "the skipped output must be recorded");
+
+        let waited = Waited {
+            reason: WaitReason::Exited,
+            elapsed_ms: 0,
+            limit_ms: 1_000,
+            matched: None,
+            scan_incomplete: false,
+            output_skipped: true,
+        };
+        let response = job.reply("cut", snapshot.clone(), &waited);
+        assert_eq!(response.data["waited"]["scan_incomplete"], json!(true));
+        let text = job.render(&snapshot, &waited);
+        assert!(
+            !text.contains(REGEX_WINDOW_SCAN_INCOMPLETE),
+            "the regex window sentence does not describe a cut: {text}"
+        );
     }
 
     fn regex_pattern(source: &str) -> WaitPattern {
