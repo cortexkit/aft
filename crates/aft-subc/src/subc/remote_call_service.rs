@@ -723,20 +723,21 @@ impl Edge {
             }),
         );
         let mut response = std::pin::pin!(await_executor_response(rx, "remote-file".into()));
-        tokio::select! {
+        let removed = tokio::select! {
             biased;
             _ = call.request_cancel.token.cancelled() => {
                 // Remove queued work now; if it started, wait for the worker
                 // before settling the ledger it may still be using.
-                self.executor.cancel_job(&root, &job);
+                let outcome = self.executor.cancel_job(&root, &job);
                 response.await;
+                outcome == crate::executor::JobCancelOutcome::QueuedRemoved
             }
-            _ = &mut response => {}
-        }
-        let result = if call.request_cancel.token.is_cancelled() {
-            Err(cancelled())
-        } else {
-            result_rx.await.unwrap_or_else(|_| Err(not_working()))
+            _ = &mut response => false,
+        };
+        let result = match result_rx.await {
+            Ok(result) => result,
+            Err(_) if removed => Err(cancelled()),
+            Err(_) => Err(not_working()),
         };
         let reply = self.tool_reply(&call, result);
         self.finish(&call.frame, call.record, Some(key), reply, decision, None)

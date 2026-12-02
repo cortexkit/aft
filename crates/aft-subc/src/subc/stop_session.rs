@@ -615,7 +615,23 @@ fn stop_active_executor_call(
     route: RouteChannel,
     corr: u64,
 ) -> (Option<RequestFrameMeta>, JobCancelOutcome) {
-    cancel_active_executor_call(active, executor, route, corr, "session stop")
+    let mut calls = active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(call) = calls.get(&(route, corr)).filter(|call| !call.answering) else {
+        return (None, JobCancelOutcome::NotFound);
+    };
+    let outcome = executor.cancel_job(&call.root_id, &call.cancellation);
+    // A running job (including an already committed mutation) still owns its
+    // result. Only removing a queued job gives the stop request its reply.
+    let request =
+        (outcome == JobCancelOutcome::QueuedRemoved && call.tool != "delete").then(|| {
+            calls
+                .remove(&(route, corr))
+                .expect("the active call is locked")
+                .request
+        });
+    (request, outcome)
 }
 
 /// Stops tracking a call and cancels its executor job. A returned frame means
