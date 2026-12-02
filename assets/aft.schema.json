@@ -93,7 +93,7 @@
       "type": "boolean"
     },
     "formatter_timeout_secs": {
-      "description": "Stop a formatter that runs longer than this many seconds and keep the file unformatted.",
+      "description": "Stop a formatter that runs longer than this many seconds and report formatting as skipped.",
       "type": "integer",
       "format": "uint32",
       "minimum": 1,
@@ -1010,7 +1010,7 @@
             "type": "boolean"
           },
           "formatter_timeout_secs": {
-            "description": "Stop a formatter that runs longer than this many seconds and keep the file unformatted.",
+            "description": "Stop a formatter that runs longer than this many seconds and report formatting as skipped.",
             "type": "integer",
             "format": "uint32",
             "minimum": 1,

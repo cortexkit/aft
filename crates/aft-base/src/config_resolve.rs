@@ -137,7 +137,7 @@ pub struct RawAftConfig {
     #[serde(deserialize_with = "deserialize_opt_timeout_secs")]
     #[schemars(range(min = 1, max = 600))]
     #[schemars(
-        description = "Stop a formatter that runs longer than this many seconds and keep the file unformatted."
+        description = "Stop a formatter that runs longer than this many seconds and report formatting as skipped."
     )]
     pub formatter_timeout_secs: Option<u32>,
     #[serde(deserialize_with = "deserialize_opt_timeout_secs")]
