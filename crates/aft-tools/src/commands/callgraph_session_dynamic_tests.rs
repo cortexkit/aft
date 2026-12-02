@@ -346,3 +346,33 @@ fn session_callgraph_checks_destination_policy_before_existence_for_every_spelli
         );
     }
 }
+
+/// A hard-link alias of a denied file that is deleted before the watcher
+/// records the deletion still has its old graph facts in the view. Until the
+/// refresh drops them, the member stays hidden and the answer is marked
+/// incomplete.
+#[cfg(unix)]
+#[test]
+fn session_callgraph_hides_a_deleted_alias_until_the_refresh() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let secret = outside(&f, "secrets").join("secret.rs");
+    std::fs::write(
+        &secret,
+        "pub fn hidden_alias() -> u32 { crate::public::callee(1) }\n",
+    )
+    .unwrap();
+    let alias = f.main.join("src/alias.rs");
+    std::fs::hard_link(&secret, &alias).unwrap();
+    let ctx = f.context();
+    deny(&ctx, &secret);
+    let before = settled(|| callers(&ctx, &public));
+    assert!(!names(&before, "hidden_alias"), "{before:?}");
+
+    std::fs::remove_file(&alias).unwrap();
+    let after = callers(&ctx, &public);
+    assert!(after.success, "{after:?}");
+    assert!(!names(&after, "hidden_alias"), "{after:?}");
+    assert!(!names(&after, "alias.rs"), "{after:?}");
+    assert_eq!(after.data["complete"], false, "{after:?}");
+}

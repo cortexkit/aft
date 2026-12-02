@@ -66,12 +66,14 @@ struct Tally {
 /// Checks a read of `path` (absolute, or relative to the session's root) the
 /// way a read of its contents would be checked: by the search read policy,
 /// then by opening it, which refuses a second name of a protected file.
+/// `graph_member` says the call graph holds facts parsed from the file.
 /// Returns only a verdict; refusals and I/O errors can name the file.
 pub(super) fn live_decision(
     ctx: &AppContext,
     req_id: &str,
     session: &str,
     path: &Path,
+    graph_member: bool,
 ) -> Decision {
     use crate::context::WorkerSearchTool;
     let checked = crate::bounded_io::with_private_read_diagnostics(|| {
@@ -113,7 +115,9 @@ pub(super) fn live_decision(
             settled: true,
         },
         // Nothing to read: no file any more, or not a regular file. The
-        // policy allowed the name.
+        // policy allowed the name, but the graph may still hold facts parsed
+        // from whatever the name opened before, until the change is applied:
+        // hide those and leave the answer incomplete.
         Ok(Err(error))
             if matches!(
                 error.kind(),
@@ -121,8 +125,8 @@ pub(super) fn live_decision(
             ) =>
         {
             Decision {
-                admitted: true,
-                settled: true,
+                admitted: !graph_member,
+                settled: !graph_member,
             }
         }
         _ => Decision {
@@ -152,6 +156,7 @@ impl ResultPolicy<'_> {
             &self.req.id,
             self.req.session(),
             &self.root.join(path),
+            self.view.callgraph_has_file(path),
         );
         self.live.borrow_mut().insert(path.to_owned(), decision);
         decision
