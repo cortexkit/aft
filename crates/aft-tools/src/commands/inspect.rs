@@ -538,6 +538,7 @@ fn verify_final_root_stats(
 
 mod entry;
 mod lsp_start;
+mod reply;
 pub use entry::handle_inspect;
 use lsp_start::start_applicable_servers_concurrently;
 
@@ -3428,6 +3429,16 @@ fn build_inspect_payload_with_offset(
                 top_k,
                 offset,
             );
+            reply::attach_diagnostics_page(
+                payload,
+                &mut category_summary,
+                &mut details,
+                sections.includes(*category),
+                top_k,
+                offset,
+            );
+            summary.insert(category.as_str().to_string(), category_summary);
+            continue;
         }
         summary.insert(category.as_str().to_string(), category_summary);
         if dead_code_unavailable {
@@ -3501,25 +3512,6 @@ fn build_inspect_payload_with_offset(
                         offset,
                     );
                 }
-            }
-        } else if *category == InspectCategory::Diagnostics {
-            // Diagnostics detail is actionable even without an explicit section.
-            // `top_k` limits rows only; summaries are always computed in full.
-            let detail = details_for(*category, payload, top_k, offset);
-            let diag_total = payload
-                .get("items")
-                .and_then(Value::as_array)
-                .map_or(0, |a| a.len());
-            let diag_shown = detail.as_array().map_or(0, |a| a.len());
-            if diag_total > 0 {
-                details.insert(category.as_str().to_string(), detail);
-                crate::list_surfaces::inspect::attach_inspect_page_envelope(
-                    &mut details,
-                    category.as_str(),
-                    diag_shown,
-                    diag_total,
-                    offset,
-                );
             }
         }
     }
@@ -3707,7 +3699,7 @@ fn render_inspect_text(
         "unused_exports",
     );
     render_todos(&mut lines, summary, details);
-    render_diagnostics_category(&mut lines, summary, details);
+    reply::render_diagnostics_category(&mut lines, summary, details);
 
     lines.join("\n")
 }
@@ -4677,109 +4669,6 @@ fn render_todos(
     }
     if let Some(trailer) = crate::list_surfaces::inspect::trailer_from_details(details, "todos") {
         lines.push(trailer);
-    }
-}
-
-fn render_diagnostics_category(
-    lines: &mut Vec<String>,
-    summary: &Map<String, Value>,
-    details: &Map<String, Value>,
-) {
-    // Unknown totals belong only in the status header. Counts from producers
-    // that answered remain useful and must not imply an all-clear total.
-    if let Some(producers) = summary
-        .get("diagnostics")
-        .filter(|section| section["complete"] == false)
-        .and_then(|section| section["by_producer"].as_object())
-    {
-        for (producer, counts) in producers {
-            if let (Some(e), Some(w), Some(i), Some(h)) = (
-                counts["errors"].as_u64(),
-                counts["warnings"].as_u64(),
-                counts["info"].as_u64(),
-                counts["hints"].as_u64(),
-            ) {
-                lines.push(format!(
-                    "diagnostics: {e} errors, {w} warnings, {i} info, {h} hints from {producer}"
-                ));
-            }
-        }
-    } else if !summary
-        .get("diagnostics")
-        .is_some_and(|section| section["complete"] == false)
-    {
-        if let Some(line) = crate::subc_format::format_diagnostics_summary_with(
-            Some(&Value::Object(summary.clone())),
-            true,
-        ) {
-            lines.push(line);
-        }
-    }
-    let trailer = crate::list_surfaces::inspect::trailer_from_details(details, "diagnostics");
-    if trailer.is_none()
-        && details
-            .get("diagnostics")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty)
-    {
-        return;
-    }
-
-    if !lines.is_empty() {
-        lines.push(String::new());
-    }
-
-    let provisional = summary.get("diagnostics").is_some_and(|section| {
-        section.get("status").and_then(Value::as_str) == Some("pending")
-            || section.get("status").and_then(Value::as_str) == Some("incomplete")
-            || section.get("provisional_counts").is_some()
-    });
-    lines.push(if provisional {
-        "diagnostics details (provisional — analyzer not ready; counts excluded from E/W):"
-            .to_string()
-    } else {
-        "diagnostics details:".to_string()
-    });
-
-    if let Some(items) = details.get("diagnostics").and_then(Value::as_array) {
-        for item in items {
-            if let Some(d) = item.as_object() {
-                let severity = d
-                    .get("severity")
-                    .and_then(Value::as_str)
-                    .unwrap_or("information");
-                let message = d
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("(no message)");
-                let source = d.get("source").and_then(Value::as_str);
-                let suffix = source.map(|s| format!(" [{s}]")).unwrap_or_default();
-                lines.push(format!(
-                    "- {} {} {}{}",
-                    format_diagnostic_location(d),
-                    severity,
-                    message,
-                    suffix
-                ));
-            }
-        }
-    }
-    if let Some(trailer) = trailer {
-        lines.push(trailer);
-    }
-}
-
-fn format_diagnostic_location(d: &Map<String, Value>) -> String {
-    let file = d
-        .get("file")
-        .and_then(Value::as_str)
-        .unwrap_or("(unknown file)");
-    let line = d.get("line").and_then(Value::as_u64);
-    let column = d.get("column").and_then(Value::as_u64);
-    match (line, column) {
-        (None, _) => file.to_string(),
-        (Some(line), None) => format!("{file}:{line}"),
-        (Some(line), Some(col)) => format!("{file}:{line}:{col}"),
     }
 }
 
@@ -6272,6 +6161,69 @@ mod fresh_payload_tests {
     use super::*;
     use crate::config::Config;
     use crate::parser::SymbolCache;
+
+    #[test]
+    fn inspect_reply_macro_hints_do_not_take_diagnostic_slots() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config::default(),
+        );
+        let mut payloads = fresh_payloads_for_all_categories();
+        payloads.insert(
+            InspectCategory::Diagnostics,
+            serde_json::json!({"errors": 1, "warnings": 0, "info": 0, "hints": 2, "items": [
+                {"file": "src/main.rs", "line": 1, "column": 1, "severity": "hint",
+                 "message": "proc-macro expansion is disabled", "source": "rust-analyzer", "complete": true},
+                {"file": "src/main.rs", "line": 1, "column": 1, "severity": "hint",
+                 "message": "async_trait: proc-macro expansion is disabled", "source": "rust-analyzer", "complete": true},
+                {"file": "src/main.rs", "line": 2, "column": 1, "severity": "hint",
+                 "message": "tokio::test: proc-macro expansion is disabled (analyzer warming)", "source": "rust-analyzer", "complete": false},
+                {"file": "src/main.rs", "line": 3, "column": 1, "severity": "error",
+                 "message": "missing field", "source": "rust-analyzer", "complete": true},
+                {"file": "src/main.rs", "line": 4, "column": 1, "severity": "hint",
+                 "message": "proc-macro expansion is disabled", "source": "other", "complete": true}
+            ]}),
+        );
+        for sections in [Sections::summary_only(), Sections::all()] {
+            let first = build_inspect_payload(&snapshot(), &payloads, &sections, 1, &ctx, None);
+            let text = first["text"].as_str().unwrap();
+            assert!(
+                text.contains("proc-macro expansion is disabled at 2 locations"),
+                "{text}"
+            );
+            assert!(text.contains("1 from a warming analyzer"), "{text}");
+            assert_eq!(text.matches("proc-macro expansion is disabled").count(), 1);
+            assert!(
+                text.contains("src/main.rs:3:1 error missing field"),
+                "{text}"
+            );
+            assert!(text.contains("shown 1 of 2 items (cap)"), "{text}");
+            assert_eq!(
+                first["details"]["diagnostics_list_envelope"]["next_offset"],
+                1
+            );
+            assert_eq!(first["summary"]["diagnostics"]["hints"], 2);
+            assert_eq!(
+                first["summary"]["diagnostics"]["proc_macro_disabled"],
+                serde_json::json!({"locations": 2, "warming_locations": 1})
+            );
+            let second = build_inspect_payload_with_offset(
+                &snapshot(),
+                &payloads,
+                &sections,
+                1,
+                1,
+                &ctx,
+                None,
+                None,
+            );
+            assert_eq!(second["details"]["diagnostics"][0]["source"], "other");
+            assert_eq!(
+                second["details"]["diagnostics_list_envelope"]["next_offset"],
+                Value::Null
+            );
+        }
+    }
 
     #[test]
     fn worker_cargo_policy_keeps_other_same_root_gaps_retryable() {
