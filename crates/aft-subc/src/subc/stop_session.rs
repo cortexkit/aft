@@ -771,6 +771,97 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stop_session_writer_backpressure_cannot_delay_other_cancels() {
+        let (_dir, root) = test_support::test_root("stop-writer-backpressure");
+        let executor = Executor::with_config(crate::executor::ExecutorConfig {
+            pool_size: 2,
+            actor_cap: 1,
+            ..Default::default()
+        });
+        executor.register_actor(root.clone(), test_support::test_ctx());
+        let (entered, started) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let blocker = executor.submit_async(
+            root.clone(),
+            Lane::Mutating,
+            "blocker".into(),
+            Box::new(move |_| {
+                let _ = entered.send(());
+                let _ = held.recv();
+                Response::success("blocker", json!({}))
+            }),
+        );
+        started.await.unwrap();
+        let route = super::super::route_key(8, 1);
+        let key = SessionKey::new("direct", "runner", "session");
+        let active = Arc::default();
+        let calls: Vec<_> = (1..=2)
+            .map(|corr| {
+                submit_active_tool_call(
+                    &executor,
+                    &active,
+                    route,
+                    corr,
+                    Some(key.clone()),
+                    root.clone(),
+                    Lane::Mutating,
+                    format!("queued-{corr}"),
+                    RouteDetachPolicy::RetainForReplay,
+                    "write",
+                    test_support::test_request_meta(),
+                    Box::new(|_| Response::success("unexpected", json!({}))),
+                )
+            })
+            .collect();
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        let (writer, _replies) = mpsc::channel(1);
+        assert!(writer
+            .try_send(WriterFrame::plain(
+                queued_call::cancelled_frame(route, 99, test_support::test_request_meta()).unwrap()
+            ))
+            .is_ok());
+        let runs = run_scope::RunScopes::new(Arc::new(readiness::DaemonControl::new(
+            writer.clone(),
+            metrics.clone(),
+            PROTOCOL_VERSION,
+            vec![],
+            vec![],
+            Default::default(),
+            200,
+        )));
+        let (ledger, _ledger_ready) = tool_provider::LedgerEdge::new();
+        let stop = tokio::time::timeout(
+            Duration::from_millis(100),
+            stop_calls(
+                &key,
+                &writer,
+                &metrics,
+                &HashMap::new(),
+                &executor,
+                &active,
+                &PendingSubcResponses::default(),
+                &ledger,
+                &mut persistence::DatabaseWaits::default(),
+                &runs,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &Arc::new(Notify::new()),
+            ),
+        )
+        .await;
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        assert!(
+            stop.is_ok(),
+            "a full writer must not delay stopping the second call"
+        );
+        for call in calls {
+            assert_eq!(call.await.unwrap().data["code"], "request_cancelled");
+        }
+    }
+
     #[test]
     fn stop_session_receipts_expire_from_first_request_without_evicting_early() {
         let requests = Requests::default();
