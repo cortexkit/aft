@@ -487,6 +487,16 @@ export async function createHarness(
   };
 }
 
+/**
+ * Start the process-wide subc rig before the tests that use it, so a slow
+ * daemon start is paid in a hook with its own time limit instead of inside the
+ * first subc test's timeout. Later `createHarness(..., { transport: "subc" })`
+ * calls reuse the same rig.
+ */
+export async function startSharedSubcRig(preparedBinary: PreparedBinary): Promise<void> {
+  await sharedSubcRigFor(preparedBinary);
+}
+
 async function sharedSubcRigFor(preparedBinary: PreparedBinary): Promise<SubcRig> {
   if (!preparedBinary.binaryPath) {
     throw new Error(preparedBinary.skipReason ?? "aft binary unavailable");

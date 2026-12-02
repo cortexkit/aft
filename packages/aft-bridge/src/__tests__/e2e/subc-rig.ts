@@ -8,6 +8,7 @@ import { type CatalogEntry, SubcClient } from "@cortexkit/subc-client";
 import { stagedE2eBinary } from "../../../../../tests/helpers/e2e-binary.js";
 import { isolatedAftEnvironment } from "../../test-child-environment.js";
 import { cachedExecutable, cachedExecutableBytes } from "../test-utils/cached-executable.js";
+import { assertSeededPinReused, seedLinuxExecutablePin } from "../test-utils/linux-pin-seed.js";
 
 const AFT_BINARY_NAME = process.platform === "win32" ? "aft.exe" : "aft";
 const SUBC_BINARY_NAME = process.platform === "win32" ? "subc-core.exe" : "subc-core";
@@ -230,8 +231,13 @@ export async function startSubcRig(prepared: PreparedSubcLane): Promise<SubcRig>
     );
     // The content-addressed path stays under the sweep root so orphaned daemons
     // remain identifiable without making a fresh executable copy for each rig.
+    // Seed AFT's Linux executable pin so module startup does not copy the whole
+    // binary into this fresh storage root (seconds to tens of seconds on ext4).
+    const seededPin = await seedLinuxExecutablePin(prepared.aftBinaryPath, storageDir);
     daemon = await spawnReadyDaemon(testDaemonPath, daemonDirs);
+    if (seededPin) await assertSeededPinReused(seededPin);
   } catch (err) {
+    await stopDaemon(daemon);
     await safeRemoveDir(tempDir);
     throw err;
   }

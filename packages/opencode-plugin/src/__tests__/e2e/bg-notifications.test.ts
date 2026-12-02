@@ -23,6 +23,7 @@ import {
   harnessPool,
   type PreparedBinary,
   prepareBinary,
+  startSharedSubcRig,
 } from "./helpers.js";
 
 const initialBinary = await prepareBinary();
@@ -34,7 +35,10 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
 
   beforeAll(async () => {
     preparedBinary = await prepareBinary();
-  });
+    // Two tests below run on the shared subc rig. Starting it here keeps a slow
+    // daemon start (two 20 s attempts at worst) out of those tests' 30 s limits.
+    await startSharedSubcRig(preparedBinary);
+  }, 120_000);
 
   afterEach(async () => {
     __resetBgNotificationStateForTests();
@@ -322,7 +326,7 @@ maybeDescribe("e2e bg notifications (OpenCode adapter + bridge + Rust)", () => {
       });
       return promptCalls.length > 0 || hasScheduledBgWake();
     });
-    await waitUntil(() => promptCalls.length > 0, 5_000);
+    await waitUntil(() => promptCalls.length > 0);
 
     expect(promptCalls).toHaveLength(1);
     const text = (promptCalls[0] as { body: { parts: Array<{ text: string }> } }).body.parts[0]
@@ -382,9 +386,13 @@ async function waitForQueuedCompletion(
   });
 }
 
+// Every caller waits for something to become true (a queued completion, a
+// detach, a prompt). A slow hosted runner can take several seconds just to
+// start the background shell, so the limit is generous; it still ends as soon
+// as the condition holds, and stays well inside CI's 30 s per-test timeout.
 async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
-  timeoutMs = 4_000,
+  timeoutMs = 15_000,
 ): Promise<void> {
   const started = Date.now();
   while (!(await predicate())) {
