@@ -867,21 +867,34 @@ fn execute_mv(
         }
     };
 
-    // Recheck the source and any existing destination before writing.
+    // Recheck the source and destination while holding the file locks.
     let written = if fault_is(ctx, ExecuteFault::BaselineDrift { step: step_index })
         || !baseline_matches(&mv.source_canonical, &mv.source_baseline_bytes)
-        || mv
-            .dest_baseline_bytes
-            .as_ref()
-            .is_some_and(|expected| !baseline_matches(&mv.dest_canonical, expected))
-    {
+        || mv.dest_baseline_bytes.as_ref().map_or_else(
+            || {
+                !fs::symlink_metadata(&mv.dest_canonical)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            },
+            |expected| !baseline_matches(&mv.dest_canonical, expected),
+        ) {
         Err(FileClassification::FailedBaselineDrift)
     } else if fault_is(ctx, ExecuteFault::Write { step: step_index }) {
         Err(FileClassification::FailedWrite)
     } else {
         // Destination durability precedes source unlink.
-        durable_write(&mv.dest_canonical, &mv.final_bytes).map_err(|error| {
-            if error.to_string().contains("durability") {
+        let written = if mv.dest_existed {
+            durable_write(&mv.dest_canonical, &mv.final_bytes)
+        } else {
+            ensure_parent_dirs(&mv.dest_canonical)
+                .and_then(|_| {
+                    crate::edit::atomic_create_source(&mv.dest_canonical, &mv.final_bytes)
+                })
+                .map(|outcome| outcome.warnings)
+        };
+        written.map_err(|error| {
+            if !mv.dest_existed && error.kind() == io::ErrorKind::AlreadyExists {
+                FileClassification::FailedBaselineDrift
+            } else if error.to_string().contains("durability") {
                 FileClassification::FailedDurability
             } else {
                 FileClassification::FailedWrite
@@ -1823,6 +1836,33 @@ mod tests {
             }),
         }];
         plan_transaction(&sections, &RegisterStore::new(), true).unwrap()
+    }
+
+    #[test]
+    fn mv_refuses_destination_created_after_planning() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("src.txt");
+        let dest = temp.path().join("dest.txt");
+        write_file(&source, b"source\n");
+        let plan = plan_mv_to_absent_destination(&source, &dest);
+        write_file(&dest, b"independent work\n");
+        let mut backups = backup_store(&temp.path().join("backups"));
+
+        let result = execute_transaction(
+            plan,
+            &mut ctx(
+                &mut backups,
+                &mut SnapshotStore::new(),
+                &mut RegisterStore::new(),
+                true,
+                None,
+            ),
+        );
+        assert_eq!(result.stop_reason, Some("hashline_baseline_drift"));
+        assert!(result.op_id.is_none());
+        assert!(backups.history(SESSION, &dest).is_empty());
+        assert_eq!(fs::read(&source).unwrap(), b"source\n");
+        assert_eq!(fs::read(&dest).unwrap(), b"independent work\n");
     }
 
     #[test]

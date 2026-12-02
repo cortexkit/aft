@@ -58,9 +58,11 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Publish a staged entry at an unoccupied destination on the same filesystem.
 /// A warning means publication succeeded, but the hard-link fallback could
 /// not unlink its source. Never turn that into a pre-publication failure.
-fn publish_no_replace(from: &Path, to: &Path) -> io::Result<Option<io::Error>> {
+#[doc(hidden)]
+pub fn publish_no_replace(from: &Path, to: &Path) -> io::Result<Option<io::Error>> {
     #[cfg(any(test, feature = "test-support"))]
     {
         use crate::walk_boundary::simulated_volumes::device_of;

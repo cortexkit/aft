@@ -120,6 +120,22 @@ pub fn atomic_write_source(path: &Path, bytes: &[u8]) -> std::io::Result<SourceW
     atomic_write_source_with_mode(path, bytes, None)
 }
 
+pub(crate) fn atomic_create_source(
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<SourceWriteOutcome> {
+    atomic_write_source_to(
+        path,
+        bytes,
+        None,
+        SourceWriteTarget::CreateNew,
+        |file, bytes| {
+            use std::io::Write;
+            file.write_all(bytes)
+        },
+    )
+}
+
 /// [`atomic_write_source`] without its slow-write log line, so the
 /// `edit_latency_probe` example can read the write's split from
 /// [`crate::backup::latency::take`] afterwards. Not for production callers.
@@ -137,6 +153,27 @@ fn atomic_write_source_with(
     path: &Path,
     bytes: &[u8],
     restore_mode: Option<u32>,
+    writer: impl FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<SourceWriteOutcome> {
+    atomic_write_source_to(
+        path,
+        bytes,
+        restore_mode,
+        SourceWriteTarget::ReplaceOrCreate,
+        writer,
+    )
+}
+
+enum SourceWriteTarget {
+    ReplaceOrCreate,
+    CreateNew,
+}
+
+fn atomic_write_source_to(
+    path: &Path,
+    bytes: &[u8],
+    restore_mode: Option<u32>,
+    target: SourceWriteTarget,
     mut writer: impl FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<SourceWriteOutcome> {
     use crate::durability::{sync_immediately, EventKind};
@@ -144,16 +181,23 @@ fn atomic_write_source_with(
     use std::io;
     // Follow an existing symlink just as an in-place write would, rather than
     // replacing the link itself with a regular file.
+    let create_only = matches!(target, SourceWriteTarget::CreateNew);
     let destination = match fs::symlink_metadata(path) {
+        Ok(_) if create_only => return Err(io::ErrorKind::AlreadyExists.into()),
         Ok(metadata) if metadata.file_type().is_symlink() => fs::canonicalize(path)?,
         Ok(_) => path.to_path_buf(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
         Err(error) => return Err(error),
     };
-    let original = match fs::metadata(&destination) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
+    let original = if create_only {
+        // Never open a competing create as an existing file for an in-place write.
+        None
+    } else {
+        match fs::metadata(&destination) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        }
     };
     let mut warnings = Vec::new();
     if let Some(metadata) = original.as_ref() {
@@ -261,7 +305,9 @@ fn atomic_write_source_with(
         .map_err(|error| io::Error::new(error.kind(), format!("durability: {error}")))?;
     drop(write_sync);
     cleanup.file.take();
-    remote_links::check_path(&destination)?;
+    if !create_only {
+        remote_links::check_path(&destination)?;
+    }
     #[cfg(windows)]
     if let Some(metadata) = original.as_ref() {
         if source_replacement::replace_keeping_identity(&destination, &temporary)? {
@@ -283,7 +329,13 @@ fn atomic_write_source_with(
     }
     {
         let _rename = crate::backup::latency::time(crate::backup::latency::Part::WriteRename);
-        crate::fs_lock::rename_over(&temporary, &destination)?;
+        if create_only {
+            // The temporary guard retries removal if hard-link publication
+            // succeeded without removing the temporary name.
+            let _ = aft_base::cross_volume::publish_no_replace(&temporary, &destination)?;
+        } else {
+            crate::fs_lock::rename_over(&temporary, &destination)?;
+        }
     }
     // The replacement has already committed; a directory sync failure cannot
     // be reported as a failed edit without implying the original still exists.
@@ -3728,6 +3780,27 @@ mod audit11_regressions {
         });
         assert!(result.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_source_create_preserves_destination_that_appears_during_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        let error = atomic_write_source_to(
+            &path,
+            b"new",
+            None,
+            SourceWriteTarget::CreateNew,
+            |file, bytes| {
+                use std::io::Write;
+                file.write_all(bytes)?;
+                std::fs::write(&path, b"independent work")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"independent work");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
