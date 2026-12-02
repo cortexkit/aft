@@ -60,6 +60,8 @@ async fn start_daemon(conn_dir: &Path) -> Daemon {
     }
 }
 
+static SPAWNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The AFT binary in subc mode, launched the way the daemon launches it, so it
 /// may address session runners.
 fn spawn_aft(dirs: &Dirs) -> ModuleProcess {
@@ -77,7 +79,13 @@ fn spawn_aft(dirs: &Dirs) -> ModuleProcess {
         .env_remove("AFT_DATA_HOME")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(
+            std::fs::File::create(dirs.data.path().join(format!(
+                "aft-{}.stderr",
+                SPAWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            )))
+            .unwrap(),
+        );
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -248,11 +256,44 @@ fn held_release_after_aft_restarts_is_the_live_handoff_reply() {
         assert!(alive(pid), "release must not stop the command");
 
         std::fs::write(&release, "").unwrap();
-        let (session, notice) =
-            tokio::time::timeout(Duration::from_secs(20), daemon.notices.recv())
-                .await
-                .expect("completion notice timed out")
-                .expect("runner notice channel closed");
+        let Ok(Some((session, notice))) =
+            tokio::time::timeout(Duration::from_secs(20), daemon.notices.recv()).await
+        else {
+            request(
+                &mut stream,
+                2,
+                302,
+                json!({"name":"bash_status", "preset":"head", "arguments":{"taskId":task}}),
+            )
+            .await;
+            let status = inbox
+                .reply(&mut stream, 2, 302, Duration::from_secs(10), "bash_status")
+                .await;
+            let mut logs = String::new();
+            for entry in std::fs::read_dir(dirs.data.path()).unwrap().flatten() {
+                if entry.path().extension().is_some_and(|ext| ext == "stderr") {
+                    let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                    let lines: Vec<_> = text
+                        .lines()
+                        .filter(|line| {
+                            line.contains(&task)
+                                || line.contains("notice")
+                                || line.contains("runner")
+                                || line.contains("completion")
+                        })
+                        .collect();
+                    logs.push_str(&format!(
+                        "--- {}\n{}\n",
+                        entry.path().display(),
+                        lines[lines.len().saturating_sub(60)..].join("\n")
+                    ));
+                }
+            }
+            panic!(
+                "completion notice timed out; status: {}\n{logs}",
+                String::from_utf8_lossy(&status.body)
+            );
+        };
         assert_eq!(session, NOTICE_SESSION);
         assert!(notice.to_string().contains(&task), "{notice}");
         if let Ok(Some((_, repeated))) =
@@ -283,6 +324,7 @@ fn held_release_of_a_drain_hold_is_refused_after_aft_restarts() {
         let scope: subc_protocol::scope::ScopeStamp = serde_json::from_value(json!({
             "owner": {"kind": "reserved", "module_id": "prefrontal"},
             "ref": "held-release-ephemeral-scope", "scope_epoch": 1, "kind": "ephemeral",
+            "attributes": {"agent_id": "agent-drain", "run_id": "run-drain"},
             "owner_authorized": true
         }))
         .unwrap();
