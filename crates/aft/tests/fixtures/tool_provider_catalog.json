@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "656b48266a666b3f6ff5678e313dbf65a0a02eff738629b660b79adb69794a15",
-      "catalog_digest": "656b48266a666b3f6ff5678e313dbf65a0a02eff738629b660b79adb69794a15",
+      "generation": "7b2a59f280185b7ec0d7666d7a662332d34b369c2e0c72569b027ad7f9c9c2e4",
+      "catalog_digest": "7b2a59f280185b7ec0d7666d7a662332d34b369c2e0c72569b027ad7f9c9c2e4",
       "tools": [
         {
           "remote": true,
@@ -37,7 +37,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -50,7 +50,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -64,7 +64,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -1240,8 +1240,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "6ce1a83941dc82045d7ae0f4479f7298ae55938632006e16f1260a2665bb34d3",
-      "catalog_digest": "6ce1a83941dc82045d7ae0f4479f7298ae55938632006e16f1260a2665bb34d3",
+      "generation": "286db9b63e3eab5c80c6a66ac2b3280f5e56632ba7dbcfbdca6f2f0859aca5d7",
+      "catalog_digest": "286db9b63e3eab5c80c6a66ac2b3280f5e56632ba7dbcfbdca6f2f0859aca5d7",
       "tools": [
         {
           "remote": true,
@@ -1261,7 +1261,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -1274,7 +1274,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -1288,7 +1288,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -3607,8 +3607,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c70154e708ce0a921ea2ee8c852797cba56a414d62a87c0b877feb512597cd2c",
-      "catalog_digest": "c70154e708ce0a921ea2ee8c852797cba56a414d62a87c0b877feb512597cd2c",
+      "generation": "88a7a84609d244027060da2c81902b675459dfed292cf4cc17b886b8fc8bd33d",
+      "catalog_digest": "88a7a84609d244027060da2c81902b675459dfed292cf4cc17b886b8fc8bd33d",
       "tools": [
         {
           "remote": true,
@@ -3628,7 +3628,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -3641,7 +3641,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -3655,7 +3655,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -4784,8 +4784,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a558f4ef4c887804ebd89655966541cc597ecbc960fb274b14ac43f9694ffa9b",
-      "catalog_digest": "a558f4ef4c887804ebd89655966541cc597ecbc960fb274b14ac43f9694ffa9b",
+      "generation": "295e9364156ef1f753957c72ef14c143ad4640de6621cd9e411e3f318bbb0f5e",
+      "catalog_digest": "295e9364156ef1f753957c72ef14c143ad4640de6621cd9e411e3f318bbb0f5e",
       "tools": [
         {
           "remote": true,
@@ -4805,7 +4805,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -4818,7 +4818,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -4832,7 +4832,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -5959,8 +5959,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "cc909e2c4f74f840e698d3f32dc064f83fa463ffb45a0957241ecb730b1db583",
-      "catalog_digest": "cc909e2c4f74f840e698d3f32dc064f83fa463ffb45a0957241ecb730b1db583",
+      "generation": "f974bff9035a19315cb3f07063ab1812eff8aec5ef2ad219fc169dbc49f56c2e",
+      "catalog_digest": "f974bff9035a19315cb3f07063ab1812eff8aec5ef2ad219fc169dbc49f56c2e",
       "tools": [
         {
           "remote": true,
@@ -5980,7 +5980,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -5993,7 +5993,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -6007,7 +6007,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -7076,8 +7076,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e7ab016bd252f784a11ddd4520478cb3fc88b9b13b8780ce6d4e5da2e490f18b",
-      "catalog_digest": "e7ab016bd252f784a11ddd4520478cb3fc88b9b13b8780ce6d4e5da2e490f18b",
+      "generation": "e87bbca4d8f532108fa72410ab82eb1804760d8822c8220faf019a09b7c87625",
+      "catalog_digest": "e87bbca4d8f532108fa72410ab82eb1804760d8822c8220faf019a09b7c87625",
       "tools": [
         {
           "remote": true,
@@ -7097,7 +7097,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -7110,7 +7110,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -7124,7 +7124,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -8190,8 +8190,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2a7615e4a5ac0ed3d32fd692ee01c1ec5ffa434b80f7f4d581a41e3df24c0cd7",
-      "catalog_digest": "2a7615e4a5ac0ed3d32fd692ee01c1ec5ffa434b80f7f4d581a41e3df24c0cd7",
+      "generation": "fdd40c08409a14390d8e04e817c0c7851acb34fe81a4ce4b98dfb74fc7bc6131",
+      "catalog_digest": "fdd40c08409a14390d8e04e817c0c7851acb34fe81a4ce4b98dfb74fc7bc6131",
       "tools": [
         {
           "remote": true,
@@ -8211,7 +8211,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -8224,7 +8224,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -8238,7 +8238,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -9299,8 +9299,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2f786c4f0bc4630f2e72aca354fe038da282f111def9208b3679c1e741dedd29",
-      "catalog_digest": "2f786c4f0bc4630f2e72aca354fe038da282f111def9208b3679c1e741dedd29",
+      "generation": "d0b5dc635144bc6d70c1842a0a295ced361db4b21c8944c89ffe77d1ee8da81e",
+      "catalog_digest": "d0b5dc635144bc6d70c1842a0a295ced361db4b21c8944c89ffe77d1ee8da81e",
       "tools": [
         {
           "remote": true,
@@ -9320,7 +9320,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -9333,7 +9333,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -9347,7 +9347,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -10402,8 +10402,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f2f0e67f381201b8574980f328c4997d4c76f1ff81fa7c8496ff30de5f6543aa",
-      "catalog_digest": "f2f0e67f381201b8574980f328c4997d4c76f1ff81fa7c8496ff30de5f6543aa",
+      "generation": "a8e9d1bf2f229a8faf4894e41c57d831b6e0f9c0be4bef574b4cba5dc3446895",
+      "catalog_digest": "a8e9d1bf2f229a8faf4894e41c57d831b6e0f9c0be4bef574b4cba5dc3446895",
       "tools": [
         {
           "remote": true,
@@ -10423,7 +10423,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -10436,7 +10436,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -10450,7 +10450,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -10511,7 +10511,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -10525,7 +10525,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -11701,8 +11701,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "23e9a4ccb970ef9deb6fd66118b4e727808f6e5af4ca1774e67a3a8df2b9539d",
-      "catalog_digest": "23e9a4ccb970ef9deb6fd66118b4e727808f6e5af4ca1774e67a3a8df2b9539d",
+      "generation": "c5ae8f81152e6d26653b635b1b20713d39bbc487ac0ea1576f957a4e88e810b7",
+      "catalog_digest": "c5ae8f81152e6d26653b635b1b20713d39bbc487ac0ea1576f957a4e88e810b7",
       "tools": [
         {
           "remote": true,
@@ -11722,7 +11722,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -11735,7 +11735,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -11749,7 +11749,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -11810,7 +11810,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -11824,7 +11824,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -13002,8 +13002,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e516ce68747a14c2ca471fdf5fceba3a6d705417d19fbbc932818b933e6f53ed",
-      "catalog_digest": "e516ce68747a14c2ca471fdf5fceba3a6d705417d19fbbc932818b933e6f53ed",
+      "generation": "54f6413cda3ff7f69127074c8910efc1e95c1ee228db182063a52423c1bfc3fa",
+      "catalog_digest": "54f6413cda3ff7f69127074c8910efc1e95c1ee228db182063a52423c1bfc3fa",
       "tools": [
         {
           "name": "powershell",
@@ -13027,7 +13027,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -13041,7 +13041,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -14218,8 +14218,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "0367016099bb215a43c0d1c1b440968a3b67a971807277e49923472736dcd12d",
-      "catalog_digest": "0367016099bb215a43c0d1c1b440968a3b67a971807277e49923472736dcd12d",
+      "generation": "a59992794c5b22f9d13757d66b49c16a4877b6ff618463fe4de1e0c724cd95f3",
+      "catalog_digest": "a59992794c5b22f9d13757d66b49c16a4877b6ff618463fe4de1e0c724cd95f3",
       "tools": [
         {
           "remote": true,
@@ -14239,7 +14239,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -14252,7 +14252,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -14266,7 +14266,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -14327,7 +14327,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -14341,7 +14341,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -15470,8 +15470,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "73592556f5558a60c66466c07a6f912fe417801f0969264955382ed793b92d35",
-      "catalog_digest": "73592556f5558a60c66466c07a6f912fe417801f0969264955382ed793b92d35",
+      "generation": "7919ee589e6cae4ea538dbfae5fa0ab8a8f14d2394e96a0c4c3cf8c64a8b0ba0",
+      "catalog_digest": "7919ee589e6cae4ea538dbfae5fa0ab8a8f14d2394e96a0c4c3cf8c64a8b0ba0",
       "tools": [
         {
           "remote": true,
@@ -15491,7 +15491,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -15504,7 +15504,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -15518,7 +15518,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -15579,7 +15579,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -15593,7 +15593,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -16720,8 +16720,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fa98f420b8c9d070503c88e990f99acd97b38175a990904a4fbb7a09b308e990",
-      "catalog_digest": "fa98f420b8c9d070503c88e990f99acd97b38175a990904a4fbb7a09b308e990",
+      "generation": "f762257a0d79228c197a56b03f061b3f9b70ba05284dc8ef1ade2c73e8c0a6d4",
+      "catalog_digest": "f762257a0d79228c197a56b03f061b3f9b70ba05284dc8ef1ade2c73e8c0a6d4",
       "tools": [
         {
           "remote": true,
@@ -16741,7 +16741,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -16754,7 +16754,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -16768,7 +16768,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -16829,7 +16829,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -16843,7 +16843,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -17912,8 +17912,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "dcf552cc0b1c561f19def23aa1cb870974f28168f8758337ef55992c2be5ed46",
-      "catalog_digest": "dcf552cc0b1c561f19def23aa1cb870974f28168f8758337ef55992c2be5ed46",
+      "generation": "ca3144c9ef16090b03c8fe00054f208dcede5af82247958f5294a2f240b49fad",
+      "catalog_digest": "ca3144c9ef16090b03c8fe00054f208dcede5af82247958f5294a2f240b49fad",
       "tools": [
         {
           "remote": true,
@@ -17933,7 +17933,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. If you are about to run grep, rg, sed, awk, find, or cat through bash to locate or read code: STOP — use the grep tool, read, outline, or zoom instead. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -17946,7 +17946,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -17960,7 +17960,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -18021,7 +18021,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -18035,7 +18035,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -19101,8 +19101,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "109635b06bdb46ab899db279a0d47c47682e178400ea63c87c2fd940640c7160",
-      "catalog_digest": "109635b06bdb46ab899db279a0d47c47682e178400ea63c87c2fd940640c7160",
+      "generation": "ee2f6843b965c88afa7e000f3b2adc057c4e4882678d9b9edafe9bb733f13342",
+      "catalog_digest": "ee2f6843b965c88afa7e000f3b2adc057c4e4882678d9b9edafe9bb733f13342",
       "tools": [
         {
           "remote": true,
@@ -19122,7 +19122,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -19135,7 +19135,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -19149,7 +19149,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -19210,7 +19210,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -19224,7 +19224,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -20285,8 +20285,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "1b6eb7ecb31094e269bdd7606ae0faac3609f5e4b0abd2c9f9c46314287b745c",
-      "catalog_digest": "1b6eb7ecb31094e269bdd7606ae0faac3609f5e4b0abd2c9f9c46314287b745c",
+      "generation": "12834d8a76633c4258242ad52e713711b0295dbf14be8e31391d1b42e4ccb736",
+      "catalog_digest": "12834d8a76633c4258242ad52e713711b0295dbf14be8e31391d1b42e4ccb736",
       "tools": [
         {
           "remote": true,
@@ -20306,7 +20306,7 @@
             "shell.exec/v1",
             "call.yield/v1"
           ],
-          "description": "Execute shell commands. Output is compressed by default; pass compressed: false for raw output. Piped commands run verbatim and show the pipeline's output; for AFT's test/build summary, run the runner without | head, | tail, or | grep. Pipeline-failure notes cover single top-level pipelines only; multi-statement commands (`a; b | c; d`) are not instrumented, so masked failures inside them still need explicit exit-code checks. Commands run in the foreground and return inline; wait: true blocks until a long command finishes instead of auto-promoting (it blocks up to bash.worker_wait_max_ms, 30 minutes by default, then reports the command is still running; watch again to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use it when you need the result before doing anything else; keep it off otherwise so auto-promote can remind you while you work. Use background: true yourself ONLY when you have other work to do while it runs, and any work that doesn't need this command's result counts; the task keeps running after the call returns, a completion reminder arrives when it exits, and bash_status reports its state and output. Use bash({wait:true}) instead when the result is needed before anything else. Do not change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call if the child keeps stdout/stderr; redirect both or use background:true. pty: true runs interactive programs (REPLs, TUIs), implies background, and is driven with bash_status({ outputMode: \"screen\" }) plus bash_write. Finished output expires after the task is 24 hours old and its completion has been delivered; under project-root restrictions, only the starting session can read output outside the project—copy cited lines into your report. `timeout` starts after spawn and kills the Unix process group (exit 124; Windows uses taskkill /T /F); processes that leave the group survive.\n\nDO NOT use bash for code search or code exploration. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. timeout kills the command and its child processes (exit 124).\n\nDon't use bash to search or read code: use grep (every matching line), read, outline. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
           "reply": {
             "max_ms": 2040000
           },
@@ -20319,7 +20319,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -20333,7 +20333,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
@@ -20394,7 +20394,7 @@
                 "type": "string"
               },
               "timeout": {
-                "description": "Hard kill cap in milliseconds (positive integer). In the default foreground mode when wait is false, a command that exceeds the configured wait window is promoted to background and gets a completion reminder when it exits; wait:true disables promotion and remains inline until completion, timeout, or bash.worker_wait_max_ms. A background task with no timeout is killed after 30 minutes; pass a longer timeout for long jobs.",
+                "description": "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 9007199254740991
@@ -20408,7 +20408,7 @@
                 "type": "string"
               },
               "wait": {
-                "description": "When true, run in the foreground without auto-promoting and wait until the command finishes or reaches its timeout (at most bash.worker_wait_max_ms, 30 minutes by default; the command then keeps running in the background and the reply says how to keep waiting); Any new message detaches this wait. Set `bash.detach_on_user_message: false` to keep it blocking; even then, a message containing the literal `&detach` forces detachment, and the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Use only when you know the result is required before doing anything else.",
+                "description": "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
                 "type": "boolean"
               },
               "sandbox": {
