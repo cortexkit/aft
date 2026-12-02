@@ -16380,6 +16380,91 @@ mod split_request_tests {
             .collect()
     }
 
+    #[test]
+    fn split_header_definitions_take_first_page_slots_before_paging() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        let query = "scheduler drains the work queue";
+        for i in 0..12 {
+            std::fs::write(root.join(format!("builder{i:02}.md")), query).expect("query fixture");
+        }
+        for file in ["loader.rs", "secondary.rs"] {
+            std::fs::write(root.join(file), "pub fn load_config() {}\n").expect("definition");
+        }
+        let ctx = context(&root);
+        let query_order = file_names(&search(
+            &ctx,
+            serde_json::json!({"query": query, "topK": 20}),
+        ));
+        assert_eq!(query_order.len(), 12, "{query_order:?}");
+
+        let page1 = search(
+            &ctx,
+            serde_json::json!({"query": query, "pattern": "load_config"}),
+        );
+        let text = page1["text"].as_str().expect("text");
+        let header = text.lines().next().expect("pattern header");
+        assert!(header.contains("loader.rs:1, secondary.rs:1"), "{text}");
+        let mut expected = query_order;
+        expected.splice(3..3, ["loader.rs".to_string(), "secondary.rs".to_string()]);
+        assert_eq!(file_names(&page1), expected[..10], "{text}");
+
+        let page2 = search(
+            &ctx,
+            serde_json::json!({"query": query, "pattern": "load_config", "offset": 10}),
+        );
+        assert_eq!(file_names(&page2), expected[10..], "{page2}");
+    }
+
+    #[test]
+    fn split_header_keeps_regex_count_and_definition_without_query_overlap() {
+        let (_dir, root) = project();
+        let ctx = context(&root);
+        let response = search(
+            &ctx,
+            serde_json::json!({ "query": "scheduler drains the work queue", "pattern": "load_config" }),
+        );
+        let text = response["text"].as_str().expect("text");
+        let site = Path::new("src").join("loader.rs");
+        assert_eq!(
+            text.lines().next().expect("pattern header"),
+            format!(
+                "[pattern `load_config`: 3 files matched the regex; defined in {}:1]",
+                site.display()
+            ),
+        );
+    }
+
+    #[test]
+    fn qualified_content_precedes_part_declarations_and_keeps_fallback() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        for (file, source) in [
+            ("bare.rs", "pub fn step() {}\npub fn perform_action() {}"),
+            ("painted.rs", "fn draw() { let _ = MotionIntent::STEP; }"),
+            ("window.rs", "fn nearby() { let _ = (MotionIntent, STEP); }"),
+            ("dotted.rs", "fn act() { canvas.perform_action(); }"),
+        ] {
+            std::fs::write(root.join(file), source).expect("source fixture");
+        }
+        let ctx = context(&root);
+        for (query, expected) in [
+            (
+                "MotionIntent::STEP",
+                &["painted.rs", "bare.rs", "window.rs"][..],
+            ),
+            ("canvas.perform_action", &["dotted.rs", "bare.rs"][..]),
+        ] {
+            let first = search(&ctx, serde_json::json!({"query": query, "topK": 1}));
+            assert_eq!(file_names(&first), expected[..1], "{query}: {first}");
+            let rest = search(
+                &ctx,
+                serde_json::json!({"query": query, "topK": 2, "offset": 1}),
+            );
+            assert_eq!(file_names(&rest), expected[1..], "{query}: {rest}");
+        }
+    }
+
     /// A project where `load` is defined once, used in a few source files and
     /// described in prose files that never name it.
     fn project() -> (tempfile::TempDir, PathBuf) {
