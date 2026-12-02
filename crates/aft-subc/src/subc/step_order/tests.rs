@@ -462,6 +462,199 @@ async fn a_follower_reuses_a_recent_finished_index_then_it_expires() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn raw_harness_binds_do_not_share_step_positions() {
+    let order = StepOrder::default();
+    let owner = |harness: &str| {
+        let mut owner = identity("runner");
+        Arc::get_mut(&mut owner.0).unwrap().harness = harness.into();
+        owner
+    };
+    let left = owner("opencode2");
+    let right = owner("claude-code");
+    assert_eq!(left.task_identity(), right.task_identity());
+    for (corr, owner, name) in [(1, &left, "edit"), (2, &right, "read")] {
+        assert!(matches!(
+            admit(
+                &order,
+                owner,
+                corr,
+                name,
+                json!({}),
+                CallStep::new("msg", 0, vec![], vec![])
+            ),
+            Admission::Ready(_)
+        ));
+    }
+    assert!(
+        matches!(
+            admit(
+                &order,
+                &right,
+                3,
+                "read",
+                json!({}),
+                CallStep::new("msg", 1, vec![0], vec![])
+            ),
+            Admission::Ready(_)
+        ),
+        "a writer on another raw bind cannot block this read"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pty_releases_followers_at_shell_start() {
+    let order = StepOrder::default();
+    let owner = identity("runner");
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            1,
+            "bash",
+            json!({"pty":true}),
+            CallStep::new("msg", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    assert!(matches!(
+        admit(
+            &order,
+            &owner,
+            2,
+            "read",
+            json!({}),
+            CallStep::new("msg", 1, vec![0], vec![])
+        ),
+        Admission::Wait
+    ));
+    assert!(poll_ready(&order).is_pending());
+    order.shell_started(route_key(1, 1), 1);
+    assert_eq!(poll_ready(&order), Poll::Ready(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_order_overflow_runs_without_tracking_at_session_and_global_caps() {
+    let owner = identity("busy");
+    let order = StepOrder::default();
+    for corr in 0..=16 {
+        let outcome = admit(
+            &order,
+            &owner,
+            corr,
+            "read",
+            json!({}),
+            CallStep::new(format!("msg:{corr}"), 1, vec![0], vec![]),
+        );
+        assert_eq!(
+            matches!(outcome, Admission::Wait),
+            corr < 16,
+            "waiter {corr}"
+        );
+    }
+    let order = StepOrder::default();
+    for corr in 0..=64 {
+        assert!(matches!(
+            admit(
+                &order,
+                &owner,
+                corr,
+                "edit",
+                json!({}),
+                CallStep::new(format!("msg:{corr}"), 0, vec![], vec![])
+            ),
+            Admission::Ready(_)
+        ));
+    }
+    assert_eq!(order.registry.lock().unwrap().steps.len(), 64);
+    let order = StepOrder::default();
+    for corr in 0..=512 {
+        let owner = identity(&format!("session:{}", corr / 64));
+        assert!(matches!(
+            admit(
+                &order,
+                &owner,
+                corr,
+                "edit",
+                json!({}),
+                CallStep::new(format!("msg:{corr}"), 0, vec![], vec![])
+            ),
+            Admission::Ready(_)
+        ));
+    }
+    assert_eq!(order.registry.lock().unwrap().steps.len(), 512);
+}
+
+#[tokio::test(start_paused = true)]
+async fn step_order_bounds_waiter_body_bytes() {
+    let order = StepOrder::default();
+    let owner = identity("busy");
+    let args = json!({"content":"x".repeat(1 << 20)});
+    for corr in 0..=7 {
+        let outcome = admit(
+            &order,
+            &owner,
+            corr,
+            "write",
+            args.clone(),
+            CallStep::new(format!("msg:{corr}"), 1, vec![0], vec![]),
+        );
+        assert_eq!(
+            matches!(outcome, Admission::Wait),
+            corr < 7,
+            "one MiB plus envelope per waiter"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_session_cannot_evict_another_sessions_tombstone() {
+    let order = StepOrder::default();
+    let quiet = identity("quiet");
+    let busy = identity("busy");
+    assert!(matches!(
+        admit(
+            &order,
+            &quiet,
+            0,
+            "read",
+            json!({}),
+            CallStep::new("msg", 0, vec![], vec![])
+        ),
+        Admission::Ready(_)
+    ));
+    order.finish(route_key(1, 1), 0);
+    for corr in 1..=513 {
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(matches!(
+            admit(
+                &order,
+                &busy,
+                corr,
+                "read",
+                json!({}),
+                CallStep::new(format!("msg:{corr}"), 0, vec![], vec![])
+            ),
+            Admission::Ready(_)
+        ));
+        order.finish(route_key(1, 1), corr);
+    }
+    assert!(
+        matches!(
+            admit(
+                &order,
+                &quiet,
+                514,
+                "read",
+                json!({}),
+                CallStep::new("msg", 1, vec![0], vec![])
+            ),
+            Admission::Ready(_)
+        ),
+        "the quiet session still knows its earlier call finished"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn recent_steps_evict_oldest_entries_even_in_one_busy_session() {
     let order = StepOrder::default();
     let owner = identity("runner");
