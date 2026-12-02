@@ -2014,6 +2014,9 @@ impl CompletedRustCheck {
     }
 
     pub(crate) fn running_reason(&self) -> Option<String> {
+        if self.certification_pending() {
+            return Some(certifier::pending_reason().to_string());
+        }
         let elapsed = self.started?.elapsed().as_secs();
         let last = self.saved.as_ref()?;
         Some(format!("rust-analyzer: cargo check running for {elapsed} s; the last full check here took {}; retry", duration(last.duration_seconds)))

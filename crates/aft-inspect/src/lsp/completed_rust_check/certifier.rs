@@ -17,6 +17,14 @@ pub(crate) const CERTIFY_BUDGET: Duration = Duration::from_secs(30);
 /// the manager lock and apply the result without waiting for another event.
 pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
 
+/// Why a server's Rust diagnostics are not current while its ended check is
+/// being certified. Cargo has finished; its inputs are still being verified.
+/// Until wording for that state is approved, this is the generic
+/// still-running reason, which the scoped sweep reports as still checking.
+pub(crate) fn pending_reason() -> &'static str {
+    crate::inspect::diagnostics_category::RUST_CHECK_RUNNING_REASON
+}
+
 /// The fingerprint a check's certification compares against: taken at BEGIN,
 /// either already (`Ready`) or by the worker for the BEGIN with that
 /// generation (`Worker`).
