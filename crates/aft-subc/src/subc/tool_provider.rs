@@ -12266,7 +12266,7 @@ mod ledger_terminal_tests {
         let (edge, mut ready) = LedgerEdge::new_with_yield_admission_wait(Duration::from_secs(30));
         let (writer, mut receiver) = tokio::sync::mpsc::channel(10);
         let metrics = std::sync::Arc::new(DispatchPathMetrics::new());
-        let signal = metrics.watch_yields.register(route, 7);
+        let signal = metrics.watch_yields.register(route, 7, None);
         crate::tools_test_support::install_watch_wait_fixture(
             &signal,
             crate::subc::call_yield::WatchWait::new(

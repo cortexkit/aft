@@ -524,6 +524,14 @@ pub(super) fn stop_calls(
         .collect();
     let items = &mut batch.items;
     let mut seen = HashSet::new();
+    for request in metrics.watch_yields.stop_session(key) {
+        if let Some((route, corr)) = request {
+            seen.insert((route, corr));
+            items.push(call_item(route, corr, outcomes::STOPPED, None));
+        } else {
+            items.push(StopItem::new("call", "Tool call", outcomes::STOPPED));
+        }
+    }
     for (route, corr, stopped) in metrics.held_bash_calls.stop_startups(key, executor) {
         seen.insert((route, corr));
         items.push(if stopped {

@@ -6192,7 +6192,7 @@ where
                 if let Some(keys) = completion.unacked_bg_keys {
                     bg_unacked_keys_by_root.insert(root_id.clone(), keys);
                     if let Some(ctx) = executor.actor_context(&root_id) {
-                        tokio::task::spawn_blocking(move || call_yield::recover_watches(ctx));
+                         call_yield::schedule_recovery(ctx, dispatch_path_metrics.clone());
                     }
                 }
                 if let Some(ctx) = executor.actor_context(&root_id) {
@@ -10487,7 +10487,13 @@ async fn handle_tool_call_with_capabilities(
     // A keyed watch retains its signal through a runner restart. Only heads
     // use the separate person-message handoff.
     let watch_yield = (bare_name == "bash_watch" && ledger_key.is_some() && identity.call_yield)
-        .then(|| metrics.watch_yields.register(route_id, frame.header.corr));
+        .then(|| {
+            metrics.watch_yields.register(
+                route_id,
+                frame.header.corr,
+                stop_session::key_for_route(&identity),
+            )
+        });
     // Decided before the arguments move into the job: slow-call logging needs
     // to know whether a person is waiting on this call.
     let caller = if manifest::is_native_plumbing_call(&bare_name, &arguments) {

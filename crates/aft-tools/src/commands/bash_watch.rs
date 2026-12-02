@@ -481,9 +481,10 @@ pub fn handle_deferred_yieldable(
     let thread_id = id.clone();
     let ask_route = crate::access_policy::capture_ask_route();
     let grant_scope = crate::access_policy::current_scope();
-    let restart_wait = yield_signal
-        .as_ref()
-        .map(|_| restart::WatchWait::new(Arc::clone(&ctx), req.clone(), budget, limit_ms));
+    let restart_wait = yield_signal.as_ref().map(|_| {
+        restart::WatchWait::new(Arc::clone(&ctx), req.clone(), budget, limit_ms)
+            .with_observation_only(observation_only)
+    });
     if let Err(error) = crate::bash_background::worker_thread::spawn(
         crate::bash_background::worker_thread::Worker::Watch,
         move || {
