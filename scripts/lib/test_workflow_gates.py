@@ -184,43 +184,31 @@ class ReleaseNarliWindowTests(unittest.TestCase):
                 else:
                     self.assertFalse(call.exists())
 
-    def test_all_narli_jobs_are_gated_and_artifact_consumers_skip(self) -> None:
+    def test_hosted_windows_jobs_ignore_narli_window_but_gate_artifact_consumers(self) -> None:
         narli = {name for name, job in self.jobs.items() if job.get("runs-on") == ["self-hosted", "narli"]}
-        self.assertEqual(narli, {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"})
-        for name in narli:
+        self.assertFalse(narli)
+        for name in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64"):
             job = self.jobs[name]
-            needs = job["needs"] if isinstance(job["needs"], list) else [job["needs"]]
-            self.assertIn("narli-window", needs, name)
-            self.assertEqual(job["if"], "needs.narli-window.outputs.allowed == 'true'", name)
-        self.assertIn("build-win32-x64", self.jobs["e2e-win32-x64"]["needs"])
+            if name.startswith("build-"):
+                self.assertNotIn("needs", job, name)
+            self.assertNotIn("if", job, name)
+        self.assertEqual(self.jobs["e2e-win32-x64"]["needs"], "build-win32-x64")
         rehearsal = self.jobs["rehearse-publish"]
         self.assertTrue({"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"} <= set(rehearsal["needs"]))
         self.assertNotIn("always()", rehearsal["if"])
         for name in ("build-js-packages", "build-darwin-arm64", "build-darwin-x64", "build-linux-arm64", "build-linux-x64"):
             self.assertNotIn("narli-window", self.jobs[name].get("needs", []), name)
 
-    def test_all_narli_jobs_acquire_after_checkout_and_release_after_cleanup(self) -> None:
-        narli = {name: job for name, job in self.jobs.items() if job.get("runs-on") == ["self-hosted", "narli"]}
-        self.assertTrue(narli)
-        for name, job in narli.items():
+    def test_hosted_windows_jobs_do_not_acquire_or_release_machine_holds(self) -> None:
+        for name in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64"):
             with self.subTest(job=name):
+                job = self.jobs[name]
                 steps = job["steps"]
-                self.assertEqual(steps[0], {"uses": "actions/checkout@v5"})
-                self.assertEqual(steps[1], {
-                    "name": "Acquire MOTOR hold on narli",
-                    "shell": "pwsh",
-                    "run": "./scripts/ci/narli-hold.ps1 -Phase acquire",
-                })
-                self.assertEqual(steps[-1], {
-                    "name": "Release MOTOR hold on narli",
-                    "if": "always()",
-                    "shell": "pwsh",
-                    "run": "./scripts/ci/narli-hold.ps1 -Phase release",
-                })
-                # A whole job must outlast the grant wait without outliving its lease.
-                timeout = int(job["timeout-minutes"])
-                self.assertGreater(timeout, 60)
-                self.assertLess(timeout, 180)
+                if name.startswith("build-"):
+                    self.assertEqual(steps[0], {"uses": "actions/checkout@v5", "with": {"persist-credentials": "false"}})
+                else:
+                    self.assertEqual(steps[0], {"uses": "actions/checkout@v5"})
+                self.assertFalse(any("narli-hold.ps1" in step.get("run", "") for step in steps))
 
 
 class ReleaseDebugArtifactWorkflowTests(unittest.TestCase):
@@ -1290,17 +1278,17 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
                     self.assertNotIn("narli", str(job.get("runs-on", "")))
                     self.assertNotIn("narli", str(job.get("strategy", {})))
 
-    def test_windows_release_builds_and_shipped_e2e_stay_on_narli(self) -> None:
+    def test_windows_release_builds_and_shipped_e2e_run_hosted(self) -> None:
         release = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/release.yml"))
-        for job_id, name in (
-            ("build-win32-arm64", "Build Windows ARM64"),
-            ("build-win32-x64", "Build Windows x64"),
-            ("e2e-win32-x64", "Shipped E2E (Windows x64)"),
+        for job_id, name, runner in (
+            ("build-win32-arm64", "Build Windows ARM64", "windows-11-arm"),
+            ("build-win32-x64", "Build Windows x64", "windows-2025"),
+            ("e2e-win32-x64", "Shipped E2E (Windows x64)", "windows-2025"),
         ):
             with self.subTest(job=job_id):
                 job = release["jobs"][job_id]
                 self.assertEqual(job["name"], name)
-                self.assertEqual(job["runs-on"], ["self-hosted", "narli"])
+                self.assertEqual(job["runs-on"], runner)
 
     def test_hosted_windows_git_path_precedes_every_command(self) -> None:
         action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/native-ci-state/action.yml"))
@@ -2879,7 +2867,7 @@ while [[ "$1" != --output ]]; do shift; done
                         self.assertEqual(step["if"], "runner.environment == 'github-hosted'", name)
                     if re.search(r"\bpython(?:3)?\s", step.get("run", "")):
                         self.assertLess(setup, i, name)
-        self.assertEqual(checked, 5)
+        self.assertEqual(checked, 2)
         action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/native-ci-state/action.yml"))
         steps = action["runs"]["steps"]
         self.assertEqual(steps[0]["name"], "Validate system Python on the native runner")
