@@ -1334,7 +1334,7 @@ pub fn attach_callgraph_pending_gaps(
 
 /// [`attach_callgraph_pending_gaps`] for a request's answer: a pending file
 /// the request may not read is neither named nor counted in a small group.
-/// A large group is reported by its size alone, as before.
+/// A large group is reported by its kind alone.
 pub fn attach_request_callgraph_pending_gaps(
     response: &mut Response,
     pending: Option<&crate::context::CallgraphUnappliedChanges>,
@@ -1381,7 +1381,10 @@ fn attach_admitted_callgraph_pending_gaps(
         ),
     ] {
         if paths.len() > NAMED_PENDING_FILE_LIMIT {
-            added.push(serde_json::json!({"kind": kind, "files": paths.len(), "reason": reason}));
+            // No size: the group may hold files the request may not read,
+            // and its size, watched across answers, would show how many of
+            // those changed and when.
+            added.push(serde_json::json!({"kind": kind, "reason": reason}));
         } else {
             added.extend(
                 paths
@@ -1540,7 +1543,7 @@ mod callgraph_pending_tests {
     }
 
     #[test]
-    fn many_pending_files_are_counted_in_one_gap() {
+    fn many_pending_files_are_reported_in_one_gap_without_a_count() {
         let paths = (0..=NAMED_PENDING_FILE_LIMIT)
             .map(|index| format!("src/file{index}.rs"))
             .collect::<Vec<_>>();
@@ -1549,16 +1552,32 @@ mod callgraph_pending_tests {
         attach_callgraph_pending_gaps(&mut response, Some(&pending(&paths, &[], false)));
         assert_eq!(
             response.data["gaps"],
-            serde_json::json!([{
-                "kind": "view_pending",
-                "files": NAMED_PENDING_FILE_LIMIT + 1,
-                "reason": VIEW_PENDING_REASON,
-            }])
+            serde_json::json!([{"kind": "view_pending", "reason": VIEW_PENDING_REASON}])
         );
-        assert!(rendered(&response).contains(&format!(
-            "pending for {} files:",
-            NAMED_PENDING_FILE_LIMIT + 1
-        )));
+        assert!(rendered(&response).contains("pending for this checkout:"));
+    }
+
+    #[test]
+    fn a_request_reports_a_large_pending_group_without_its_size() {
+        // Some of these may be files the request may not read; the group's
+        // size, watched across answers, would show how many of those changed
+        // and when.
+        let paths = (0..=NAMED_PENDING_FILE_LIMIT)
+            .map(|index| format!("src/file{index}.rs"))
+            .collect::<Vec<_>>();
+        let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut response = Response::success("cg", serde_json::json!({}));
+        attach_admitted_callgraph_pending_gaps(
+            &mut response,
+            Some(&pending(&[], &paths, false)),
+            &|path| path != "src/file0.rs",
+        );
+        assert_eq!(response.data["complete"], false);
+        assert_eq!(
+            response.data["gaps"],
+            serde_json::json!([{"kind": "callgraph_pending", "reason": STORE_PENDING_REASON}])
+        );
+        assert!(rendered(&response).contains("pending for this checkout:"));
     }
 
     #[test]
