@@ -1988,6 +1988,7 @@ fn server_id(key: &ServerKey) -> String {
 mod payload_count_tests {
     use std::path::PathBuf;
     use std::sync::{Arc, RwLock};
+    use std::time::Instant;
 
     use super::{
         inspect_request_timeout, missing_dependency_hint, CollectedDiagnostic, CoverageCause,
