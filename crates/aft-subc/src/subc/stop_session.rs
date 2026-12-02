@@ -104,7 +104,7 @@ pub(super) fn spawn(
     });
 }
 
-async fn stop_shells(
+pub(super) async fn stop_shells(
     executor: Arc<Executor>,
     storage_dir: PathBuf,
     key: SessionKey,
@@ -436,4 +436,28 @@ pub(super) fn spawn_bash_kill_scope(
             log::warn!("bash.kill_scope: could not queue the reply: {error}");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_session_reply_counts_all_omitted_items_and_preserves_failures() {
+        let mut items: Vec<_> = (0..70)
+            .map(|id| {
+                StopItem::new("shell", "Shell command", outcomes::STOPPED).with_id(id.to_string())
+            })
+            .collect();
+        items.push(
+            StopItem::new("remote_build", "Remote build", outcomes::COULD_NOT_STOP)
+                .with_id("unconfirmed")
+                .with_reason("The build server has not confirmed that the job stopped."),
+        );
+        let reply = bounded_reply(items);
+        reply.validate().unwrap();
+        assert_eq!(reply.items.len(), 64);
+        assert_eq!(reply.more, Some(7));
+        assert_eq!(reply.items[0].id.as_deref(), Some("unconfirmed"));
+    }
 }

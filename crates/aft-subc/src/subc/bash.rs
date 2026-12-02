@@ -8927,6 +8927,88 @@ mod grant_path_tests {
         assert!(log.iter().any(|(_, body)| body["method"] == "exec.attach"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_session_remote_runon_is_unconfirmed_until_the_runner_settles() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::{id, Script};
+        use cortexkit_role_tool_provider::stop_session::{outcomes, SessionKey};
+
+        let (daemon, _dir, root, executor, ctx) =
+            capture_fixture(Script::AcceptedCancelStalls).await;
+        let owner = crate::bash_background::TaskIdentity {
+            principal: Some("direct".into()),
+            harness: "runner".into(),
+            session: "deadline-session".into(),
+        };
+        let mut replies = deadline_test_call(
+            &executor,
+            &root,
+            |request, ctx| {
+                let _owner = crate::bash_background::task_identity_scope(Some(
+                    crate::bash_background::TaskIdentity {
+                        principal: Some("direct".into()),
+                        harness: "runner".into(),
+                        session: "deadline-session".into(),
+                    },
+                ));
+                remote_runon_stub(request, ctx)
+            },
+            json!({"command":"uname -s", "description":"Remote fixture task", "runon":"linux", "background":true}),
+        );
+        let reply = tokio::time::timeout(Duration::from_secs(8), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let task_id = reply.response_for_test().data["task_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while ctx
+                .bash_background()
+                .runon_inputs_captured(&task_id, "deadline-session")
+                != Some(true)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("runner acceptance");
+        let stop = || {
+            crate::subc::stop_session::stop_shells(
+                executor.clone(),
+                ctx.storage_dir(),
+                SessionKey::new(
+                    owner.principal.as_deref().unwrap(),
+                    &owner.harness,
+                    &owner.session,
+                ),
+                crate::bash_background::persistence::unix_millis(),
+                tokio::time::Instant::now() + Duration::from_secs(3),
+                Vec::new(),
+            )
+        };
+        let report = stop().await;
+        assert_eq!(report.items.len(), 1, "{report:?}");
+        assert_eq!(report.items[0].id.as_deref(), Some(task_id.as_str()));
+        assert_eq!(report.items[0].kind, "remote_build");
+        assert_eq!(report.items[0].outcome, outcomes::COULD_NOT_STOP);
+        daemon.wait_for_requests("exec.cancel", 1).await;
+        assert!(daemon.log().lock().unwrap().iter().any(|(_, body)| {
+            body["method"] == "exec.cancel" && body["params"]["job_id"] == id().to_string()
+        }));
+        daemon.wait_for_requests("exec.attach", 1).await;
+        daemon.completion_gate().notify_one();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !ctx.bash_background().is_task_terminal(&task_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("runner terminal");
+        assert_eq!(stop().await.items[0].outcome, outcomes::ALREADY_FINISHED);
+    }
+
     /// A codemode agent run's shell call as AFT admits it: the run route,
     /// bound under the run's `ephemeral` scope, acts for the head route bound
     /// under the run's parent scope, in the head's session `deadline-session`.

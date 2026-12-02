@@ -110,6 +110,7 @@
             "tool.call",
             "tool.withdraw",
             "tool.yield",
+            "tool.stop_session",
             "late_results",
             "late_results.ack"
           ],
@@ -124,7 +125,8 @@
         "tool-views/v1",
         "system-text-facts/v1",
         "session-notices/v1",
-        "call-yield/v1"
+        "call-yield/v1",
+        "stop-session/v1"
       ]
     },
     "presets": {
@@ -187,7 +189,12 @@
             "call_yield_accepted_final_deadline_urgent_notice",
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
-            "call_yield_non_carrier_unknown_call_urgent_notice"
+            "call_yield_non_carrier_unknown_call_urgent_notice",
+            "stop_session_body_address_refused",
+            "stop_session_other_principal_isolated",
+            "stop_session_other_session_isolated",
+            "stop_session_label_bounded",
+            "stop_session_items_bounded"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -211,12 +218,7 @@
             "reply_custody_pure_route_close"
           ],
           "inapplicable_cases": [
-            "system_text_default_served",
-            "stop_session_body_address_refused",
-            "stop_session_other_principal_isolated",
-            "stop_session_other_session_isolated",
-            "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "system_text_default_served"
           ],
           "capabilities": [
             "disable_tool",
@@ -287,7 +289,12 @@
             "call_yield_accepted_final_deadline_urgent_notice",
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
-            "call_yield_non_carrier_unknown_call_urgent_notice"
+            "call_yield_non_carrier_unknown_call_urgent_notice",
+            "stop_session_body_address_refused",
+            "stop_session_other_principal_isolated",
+            "stop_session_other_session_isolated",
+            "stop_session_label_bounded",
+            "stop_session_items_bounded"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -315,12 +322,7 @@
             "reply_custody_pure_route_close"
           ],
           "inapplicable_cases": [
-            "system_text_default_served",
-            "stop_session_body_address_refused",
-            "stop_session_other_principal_isolated",
-            "stop_session_other_session_isolated",
-            "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "system_text_default_served"
           ],
           "capabilities": [
             "disable_tool",
@@ -388,7 +390,12 @@
             "crash_after_authorized_not_started",
             "catalog_modes_valid",
             "call_mode_matches_catalog",
-            "session_notices_describe"
+            "session_notices_describe",
+            "stop_session_body_address_refused",
+            "stop_session_other_principal_isolated",
+            "stop_session_other_session_isolated",
+            "stop_session_label_bounded",
+            "stop_session_items_bounded"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -420,12 +427,7 @@
             "call_yield_accepted_final_deadline_urgent_notice",
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
-            "call_yield_non_carrier_unknown_call_urgent_notice",
-            "stop_session_body_address_refused",
-            "stop_session_other_principal_isolated",
-            "stop_session_other_session_isolated",
-            "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "call_yield_non_carrier_unknown_call_urgent_notice"
           ],
           "capabilities": [
             "disable_tool",
@@ -488,7 +490,12 @@
             "late_results_incarnation_change_refused",
             "catalog_modes_valid",
             "call_mode_matches_catalog",
-            "session_notices_describe"
+            "session_notices_describe",
+            "stop_session_body_address_refused",
+            "stop_session_other_principal_isolated",
+            "stop_session_other_session_isolated",
+            "stop_session_label_bounded",
+            "stop_session_items_bounded"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -524,12 +531,7 @@
             "call_yield_accepted_final_deadline_urgent_notice",
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
-            "call_yield_non_carrier_unknown_call_urgent_notice",
-            "stop_session_body_address_refused",
-            "stop_session_other_principal_isolated",
-            "stop_session_other_session_isolated",
-            "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "call_yield_non_carrier_unknown_call_urgent_notice"
           ],
           "capabilities": [
             "disable_tool",
@@ -581,7 +583,12 @@
             "schema_pin_current_accepted",
             "schema_pin_malformed_refused",
             "catalog_modes_valid",
-            "session_notices_describe"
+            "session_notices_describe",
+            "stop_session_body_address_refused",
+            "stop_session_other_principal_isolated",
+            "stop_session_other_session_isolated",
+            "stop_session_label_bounded",
+            "stop_session_items_bounded"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -629,12 +636,7 @@
             "call_yield_accepted_final_deadline_urgent_notice",
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
-            "call_yield_non_carrier_unknown_call_urgent_notice",
-            "stop_session_body_address_refused",
-            "stop_session_other_principal_isolated",
-            "stop_session_other_session_isolated",
-            "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "call_yield_non_carrier_unknown_call_urgent_notice"
           ],
           "capabilities": [
             "disable_tool",
@@ -679,7 +681,12 @@
             "schema_pin_current_accepted",
             "schema_pin_malformed_refused",
             "catalog_modes_valid",
-            "session_notices_describe"
+            "session_notices_describe",
+            "stop_session_body_address_refused",
+            "stop_session_other_principal_isolated",
+            "stop_session_other_session_isolated",
+            "stop_session_label_bounded",
+            "stop_session_items_bounded"
           ],
           "skipped_cases": [
             "user_commands_reply",
@@ -727,12 +734,7 @@
             "call_yield_accepted_final_deadline_urgent_notice",
             "call_yield_untagged_not_yieldable_urgent_notice",
             "call_yield_repeat_unknown_call_urgent_notice",
-            "call_yield_non_carrier_unknown_call_urgent_notice",
-            "stop_session_body_address_refused",
-            "stop_session_other_principal_isolated",
-            "stop_session_other_session_isolated",
-            "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "call_yield_non_carrier_unknown_call_urgent_notice"
           ],
           "capabilities": [
             "disable_tool",
