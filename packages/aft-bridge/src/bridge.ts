@@ -2556,7 +2556,7 @@ export class BinaryBridge implements AftProjectTransport {
 
     // Auto-restart with exponential backoff
     const delay = 100 * 2 ** this._restartCount; // 100ms, 200ms, 400ms
-    // Demand may try again once this delay elapses, even when automatic
+    // A later request may try again once this delay elapses, even when automatic
     // restarts are disabled or have exhausted their attempts.
     this.crashCooldown = {
       until: this.waitClock.now() + delay,
