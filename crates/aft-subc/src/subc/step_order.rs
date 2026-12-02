@@ -868,6 +868,8 @@ impl StepOrder {
         key: &LedgerKey,
         replays: Vec<Withdrawal>,
     ) {
+        // Custody holds the charge through reliable enqueue. A queued replay
+        // keeps it until dequeue, not until the ledger's eventual terminal reply.
         let mut registry = self.registry.lock().unwrap();
         registry.withdrawing.remove(&(root.clone(), key.clone()));
         if !replays.is_empty() {
