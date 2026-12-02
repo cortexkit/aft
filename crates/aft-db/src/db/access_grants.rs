@@ -486,6 +486,7 @@ fn end_scope_rows(tx: &rusqlite::Transaction<'_>, key: &ScopeKey) -> rusqlite::R
         ON CONFLICT(owner,scope_ref,epoch) DO UPDATE SET ended=1, config='{}'",
         params![key.owner, key.scope_ref, key.epoch.to_string()],
     )?;
+    crate::db::access_scope_ends::record(tx, key, super::access_grant_rows::now_ms())?;
     let mut deleted_grants = 0;
     for table in [
         "access_grants",

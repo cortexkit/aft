@@ -1391,6 +1391,12 @@ pub(crate) fn run_write_chores(db: &std::sync::Mutex<crate::db::TrackedConnectio
         }),
     );
     report(
+        "scope tombstone",
+        crate::db::maintenance_write(db, budget, |conn| {
+            crate::db::access_scope_ends::sweep(conn, now_ms).map(|_| ())
+        }),
+    );
+    report(
         "GitHub read cache",
         crate::db::maintenance_write(db, budget, |conn| {
             crate::db::github_read_cache::sweep(conn, now_ms).map(|_| ())

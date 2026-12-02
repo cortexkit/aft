@@ -16,6 +16,7 @@ use std::time::Duration;
 pub mod access_asks;
 pub mod access_grant_rows;
 pub mod access_grants;
+pub mod access_scope_ends;
 pub mod backups;
 pub mod bash_tasks;
 pub mod bash_watches;
@@ -715,6 +716,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
         call_ledger::ensure_first_reply_held(&conn)?;
         display_records::install(&conn)?;
         codemode_owners::install(&conn)?;
+        access_scope_ends::install(&conn)?;
         clear_stored_compression_commands(&mut conn)?;
         access_grants::migrate_prefrontal_owner(&mut conn)?;
         conn.busy_timeout(Duration::from_secs(5))?;
@@ -751,6 +753,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
             call_ledger::ensure_first_reply_held(&conn)?;
             display_records::install(&conn)?;
             codemode_owners::install(&conn)?;
+            access_scope_ends::install(&conn)?;
             clear_stored_compression_commands(&mut conn)?;
             access_grants::migrate_prefrontal_owner(&mut conn)?;
             Ok::<(), OpenError>(())
