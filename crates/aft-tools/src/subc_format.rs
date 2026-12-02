@@ -1499,6 +1499,8 @@ fn format_bash_status(
 // consumers show the model the same text.
 fn format_bash_kill(data: &Value) -> String {
     let task_id = bash_task_id(data);
+    let status = data.get("status").and_then(Value::as_str);
+    let remote_cancel = data.get("remote_cancel").and_then(Value::as_str);
     let mut outcome = if data.get("kill_signaled").and_then(Value::as_bool) == Some(true) {
         let reached = data
             .get("kill_reached")
@@ -1506,16 +1508,23 @@ fn format_bash_kill(data: &Value) -> String {
             .unwrap_or(0);
         format!("Task {task_id}: kill_signaled · reached {reached} live descendants")
     } else {
-        let status = data
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("killed");
-        if let Some(cancel) = data.get("remote_cancel").and_then(Value::as_str) {
+        let status = status.unwrap_or("killed");
+        if let Some(cancel) = remote_cancel {
             format!("Task {task_id}: {status} · {cancel}")
         } else {
             format!("Task {task_id}: {status}")
         }
     };
+    if status == Some("fate_unknown")
+        && !matches!(
+            remote_cancel,
+            Some("runner confirmed cancellation" | "runner reports job already ended")
+        )
+    {
+        outcome.push_str(
+            "\nTermination not confirmed. Check bash_status before starting a replacement.",
+        );
+    }
     for key in ["kill_state_warning", "bot_write_revocation_warning"] {
         if let Some(warning) = data.get(key).and_then(Value::as_str) {
             outcome.push('\n');
@@ -5947,11 +5956,18 @@ mod bash_companion_format_tests {
     }
 
     #[test]
+    fn bash_kill_bare_unknown_outcome_explains_safe_next_step() {
+        assert_eq!(
+            format_bash_kill(&json!({"task_id": "bash-4230508d41777fb1", "status": "fate_unknown"})),
+            "Task bash-4230508d41777fb1: fate_unknown\nTermination not confirmed. Check bash_status before starting a replacement."
+        );
+    }
+
+    #[test]
     fn bash_kill_unknown_outcome_reports_runner_answer() {
         for cancel in [
             "runner confirmed cancellation",
             "runner reports job already ended",
-            "remote cancellation unconfirmed; outcome is still unknown: runner unavailable",
         ] {
             assert_eq!(
                 format_bash_kill(&json!({
@@ -5960,6 +5976,14 @@ mod bash_companion_format_tests {
                 format!("Task bash-unknown: fate_unknown · {cancel}")
             );
         }
+        assert_eq!(
+            format_bash_kill(&json!({
+                "task_id": "bash-unknown", "status": "fate_unknown",
+                "remote_cancel": "remote cancellation unconfirmed; outcome is still unknown: runner unavailable",
+                "kill_state_warning": "kill state warning",
+            })),
+            "Task bash-unknown: fate_unknown · remote cancellation unconfirmed; outcome is still unknown: runner unavailable\nTermination not confirmed. Check bash_status before starting a replacement.\nkill state warning"
+        );
     }
 
     #[test]
