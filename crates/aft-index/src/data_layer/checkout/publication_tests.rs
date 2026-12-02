@@ -10,12 +10,14 @@ thread_local! {
     static HOLDER_PROBES: Cell<usize> = const { Cell::new(0) };
     static TIMINGS: RefCell<Option<Vec<(&'static str, f64, f64)>>> = const { RefCell::new(None) };
     static DELTA_COMMIT_GATE: Cell<Option<DeltaCommitGate>> = const { Cell::new(None) };
-    static ADOPTION_VIEW: Cell<Option<mpsc::Sender<(CheckoutStatus, Option<CheckoutView>)>>> = const { Cell::new(None) };
+    static ADOPTION_VIEW: Cell<Option<mpsc::Sender<CheckoutView>>> = const { Cell::new(None) };
 }
 
 pub(super) fn observe_adoption_view(checkout: &Checkout) {
     if let Some(sender) = ADOPTION_VIEW.take() {
-        sender.send(checkout.status_view()).unwrap();
+        sender
+            .send(checkout.view().expect("adoption installed a publication"))
+            .unwrap();
     }
 }
 
@@ -197,18 +199,23 @@ fn index_store_regression_sibling_overlay_precedes_ready_view() {
     let (sender, receiver) = mpsc::channel();
     ADOPTION_VIEW.set(Some(sender));
     assert_eq!(target.build().unwrap().started_from_sibling, Some(1));
-    let (status, view) = receiver
+    let view = receiver
         .try_recv()
-        .expect("sibling adoption reached overlay preparation");
+        .expect("sibling adoption released its live write lock");
     let current = target.view().unwrap();
     assert_eq!(current.status().callgraph, PlaneStatus::Ready);
-    assert!(
-        !matches!(status.callgraph, PlaneStatus::Ready),
-        "a reader pinned a ready sibling graph while the overlay was being prepared: {:?}",
-        view.and_then(|view| view
-            .current_state()
+    assert_eq!(
+        view.current_state()
             .get(run_path.as_bytes())
-            .map(|r| r.content))
+            .unwrap()
+            .content,
+        aft_store::ids::ContentKey::of(target_run.as_bytes()),
+        "a reader pinned the sibling's run.ts when adoption unlocked"
+    );
+    assert_ne!(
+        view.status().callgraph,
+        PlaneStatus::Ready,
+        "the pinned graph still needs to resolve the changed run.ts"
     );
 }
 

@@ -74,8 +74,6 @@ impl Checkout {
         )
         .map_err(|error| DataError::Scan(error.to_string()))?;
         let changed = changed_members(&published.state, &scanned.state);
-        #[cfg(test)]
-        publication_tests::observe_adoption_view(self);
         let scan = PreparedScan::new(
             &published.state,
             scanned.state,
@@ -134,6 +132,8 @@ impl Checkout {
             self.touch_memory();
             replaced_state
         };
+        #[cfg(test)]
+        publication_tests::observe_adoption_view(self);
         self.notify_readiness_change();
         Ok(replaced_state)
     }
