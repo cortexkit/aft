@@ -491,9 +491,11 @@ jobs:
         with:
           node-version: "24"
       - name: Install search parity dependency
-        # Retry package downloads: an Ubuntu mirror outage once failed both
-        # plugin e2e jobs here before any AFT code ran.
-        run: sudo apt-get update && sudo apt-get install -y -o Acquire::Retries=5 ripgrep
+        # Retry package downloads and the index update: Ubuntu mirror outages
+        # and mid-sync mirrors have failed these jobs before any AFT code ran.
+        run: |
+          for attempt in 1 2 3 4; do sudo apt-get update -o Acquire::Retries=5 && break; [ "$attempt" = 4 ] && exit 1; sleep 30; done
+          sudo apt-get install -y -o Acquire::Retries=5 ripgrep
       - name: Install workspace deps
         run: bun install --frozen-lockfile
       - name: Build aft-bridge dist
