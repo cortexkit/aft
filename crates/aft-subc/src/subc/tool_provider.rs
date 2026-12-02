@@ -2013,6 +2013,17 @@ struct LedgerWait {
     cancel: super::PersistentCancelSignal,
     terminal_claim: std::sync::Arc<std::sync::atomic::AtomicBool>,
     undispatched: Option<admission_close::Undispatched>,
+    stop_report: Option<tokio::sync::oneshot::Sender<LedgerStopOutcome>>,
+}
+
+pub(super) enum LedgerStopOutcome {
+    Stopped,
+    Settled,
+}
+
+pub(super) struct LedgerStop {
+    pub request: (super::RouteChannel, u64),
+    pub confirmation: Option<tokio::sync::oneshot::Receiver<LedgerStopOutcome>>,
 }
 
 struct LedgerCall {
@@ -2817,6 +2828,7 @@ impl LedgerEdge {
                 cancel: cancel.clone(),
                 terminal_claim: terminal_claim.clone(),
                 undispatched: None,
+                stop_report: None,
             },
         );
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -2909,6 +2921,9 @@ impl LedgerEdge {
                         if let Some(wait) = wait {
                             super::rich_ui::display::register(&response_key, &identity, &call);
                             wait.undispatched = undispatched.take();
+                            if let Some(report) = wait.stop_report.take() {
+                                let _ = report.send(LedgerStopOutcome::Stopped);
+                            }
                             edge.calls.lock().unwrap().insert(
                                 (route, decoded.frame.header.corr),
                                 LedgerCall {
@@ -2966,7 +2981,8 @@ impl LedgerEdge {
                         if terminal_claim.load(Ordering::SeqCst) {
                             break;
                         }
-                        if cancel.is_cancelled() {
+                        let cancelled_before_read = cancel.is_cancelled();
+                        if cancelled_before_read && !edge.stop_owns_wait(&decoded.frame) {
                             if terminal_claim.swap(true, Ordering::SeqCst) {
                                 break;
                             }
@@ -3005,7 +3021,7 @@ impl LedgerEdge {
                         );
                         tokio::select! {
                             _ = await_executor_response(rx, "ledger-attach".into()) => {},
-                            _ = cancel.cancelled() => continue,
+                            _ = cancel.cancelled(), if !cancelled_before_read => continue,
                         }
                         if let Ok(Some(row)) = row_rx.await {
                             if row.state == State::Settled {
@@ -3034,6 +3050,28 @@ impl LedgerEdge {
                                     )
                                     .await;
                                 }
+                                break;
+                            }
+                            if edge.stop_owns_wait(&decoded.frame) {
+                                // An attachment may have settled before stop set
+                                // its token. Only cancel it after a row read that
+                                // followed that token, unless this read found a result.
+                                if !cancelled_before_read {
+                                    continue;
+                                }
+                                if terminal_claim.swap(true, Ordering::SeqCst) {
+                                    break;
+                                }
+                                edge.report_wait_stop(&decoded.frame, LedgerStopOutcome::Stopped);
+                                edge.finish_waiting(&decoded.frame);
+                                let frame = Self::cancelled_frame(&decoded.frame).unwrap();
+                                let _ = send_reliable_writer_frame(
+                                    &writer,
+                                    &metrics,
+                                    frame,
+                                    "session-stopped ledger attachment",
+                                )
+                                .await;
                                 break;
                             }
                         } else {
@@ -3656,16 +3694,58 @@ impl LedgerEdge {
     pub(super) fn stop_waiting_for_owner(
         &self,
         owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
-    ) -> Vec<(super::RouteChannel, u64)> {
+    ) -> Vec<LedgerStop> {
         self.waiting
             .lock()
             .unwrap()
-            .iter()
-            .filter_map(|(&key, wait)| {
-                (wait.admission.stop_owner.as_ref() == Some(owner) && wait.cancel.cancel_once())
-                    .then_some(key)
+            .iter_mut()
+            .filter_map(|(&request, wait)| {
+                if wait.admission.stop_owner.as_ref() != Some(owner)
+                    || wait
+                        .terminal_claim
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    || !wait.cancel.cancel_once()
+                {
+                    return None;
+                }
+                let confirmation = if wait.undispatched.is_some() {
+                    None
+                } else {
+                    let (report, confirmation) = tokio::sync::oneshot::channel();
+                    wait.stop_report = Some(report);
+                    Some(confirmation)
+                };
+                Some(LedgerStop {
+                    request,
+                    confirmation,
+                })
             })
             .collect()
+    }
+
+    fn stop_owns_wait(&self, frame: &subc_protocol::Frame) -> bool {
+        let route = super::route_key(frame.header.channel, frame.header.epoch);
+        self.waiting
+            .lock()
+            .unwrap()
+            .get(&(route, frame.header.corr))
+            .is_some_and(|wait| wait.stop_report.is_some())
+    }
+
+    fn report_wait_stop(&self, frame: &subc_protocol::Frame, outcome: LedgerStopOutcome) -> bool {
+        let route = super::route_key(frame.header.channel, frame.header.epoch);
+        let report = self
+            .waiting
+            .lock()
+            .unwrap()
+            .get_mut(&(route, frame.header.corr))
+            .and_then(|wait| wait.stop_report.take());
+        if let Some(report) = report {
+            let _ = report.send(outcome);
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn close(&self) {
@@ -3754,7 +3834,8 @@ impl LedgerEdge {
         key: &crate::db::call_ledger::Key,
         recorded: Option<&crate::db::call_ledger::RecordedFrame>,
     ) -> Result<subc_protocol::Frame, super::SubcError> {
-        if self.finish_waiting(request) {
+        let stopped = self.report_wait_stop(request, LedgerStopOutcome::Settled);
+        if self.finish_waiting(request) && !stopped {
             return Self::cancelled_frame(request);
         }
         if let Some(recorded) = recorded {
@@ -12591,6 +12672,7 @@ mod ledger_terminal_tests {
                 cancel: cancel.clone(),
                 terminal_claim: terminal_claim.clone(),
                 undispatched: None,
+                stop_report: None,
             },
         );
         let census = crate::subc::drain::held_request_census(
@@ -12636,6 +12718,7 @@ mod ledger_terminal_tests {
                 cancel: PersistentCancelSignal::new(),
                 terminal_claim: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 undispatched: None,
+                stop_report: None,
             },
         );
         let frame = edge

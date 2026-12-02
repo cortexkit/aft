@@ -249,7 +249,13 @@ pub(super) struct StopBatch {
     terminals: Vec<Frame>,
     cutoff: u64,
     deadline: tokio::time::Instant,
+    witnesses: StopWitnesses,
+}
+
+#[derive(Default)]
+struct StopWitnesses {
     watches: Vec<call_yield::WatchStop>,
+    ledger: Vec<tool_provider::LedgerStop>,
 }
 
 impl StopBatch {
@@ -259,7 +265,7 @@ impl StopBatch {
             terminals: Vec::new(),
             cutoff: u64::try_from(crate::db::call_ledger::now_ms()).unwrap_or_default(),
             deadline: tokio::time::Instant::now() + STOP_BUDGET,
-            watches: Vec::new(),
+            witnesses: StopWitnesses::default(),
         }
     }
 }
@@ -299,7 +305,7 @@ pub(super) fn spawn(
         terminals,
         cutoff,
         deadline,
-        watches,
+        witnesses,
     } = batch;
     tokio::spawn(async move {
         let _response = ResponseTaskGuard::new(&metrics);
@@ -312,7 +318,7 @@ pub(super) fn spawn(
                     cutoff,
                     deadline,
                     items,
-                    watches,
+                    witnesses,
                     || {},
                 )
                 .await;
@@ -370,7 +376,7 @@ pub(super) async fn stop_shells(
         cutoff,
         deadline,
         items,
-        Vec::new(),
+        StopWitnesses::default(),
         || {},
     )
     .await
@@ -384,15 +390,38 @@ async fn stop_shells_before_saved(
     cutoff: u64,
     deadline: tokio::time::Instant,
     mut items: Vec<StopItem>,
-    watches: Vec<call_yield::WatchStop>,
+    witnesses: StopWitnesses,
     before_saved: impl FnOnce() + Send + 'static,
 ) -> StopSessionReply {
     enum Progress {
         Task(StopItem),
         DiscoveryComplete,
         WatchEnded,
+        LedgerFinished(usize, tool_provider::LedgerStopOutcome),
     }
     let (progress, mut receive) = mpsc::unbounded_channel();
+    let StopWitnesses { watches, ledger } = witnesses;
+    let mut ledger_items = Vec::new();
+    for stop in ledger {
+        let (route, corr) = stop.request;
+        let Some(confirmation) = stop.confirmation else {
+            items.push(call_item(route, corr, outcomes::STOPPED, None));
+            continue;
+        };
+        let index = ledger_items.len();
+        ledger_items.push(Some(call_item(
+            route,
+            corr,
+            outcomes::COULD_NOT_STOP,
+            Some("The tool call has not confirmed that it stopped."),
+        )));
+        let progress = progress.clone();
+        tokio::spawn(async move {
+            if let Ok(Ok(outcome)) = tokio::time::timeout_at(deadline, confirmation).await {
+                let _ = progress.send(Progress::LedgerFinished(index, outcome));
+            }
+        });
+    }
     for watch in &watches {
         let signal = watch.signal.clone();
         let progress = progress.clone();
@@ -487,6 +516,15 @@ async fn stop_shells_before_saved(
             }
             Ok(Some(Progress::DiscoveryComplete)) => discovered = true,
             Ok(Some(Progress::WatchEnded)) => {}
+            Ok(Some(Progress::LedgerFinished(index, outcome))) => match outcome {
+                tool_provider::LedgerStopOutcome::Stopped => {
+                    if let Some(item) = &mut ledger_items[index] {
+                        item.outcome = outcomes::STOPPED.into();
+                        item.reason = None;
+                    }
+                }
+                tool_provider::LedgerStopOutcome::Settled => ledger_items[index] = None,
+            },
             Ok(None) => break,
             // Only the reply stops waiting. The detached worker must finish
             // discovery and schedule every saved kill even after this deadline.
@@ -500,6 +538,7 @@ async fn stop_shells_before_saved(
         );
     }
     items.extend(shells.into_values());
+    items.extend(ledger_items.into_iter().flatten());
     items.extend(watches.into_iter().map(|watch| {
         let (outcome, reason) = if watch.signal.is_finished() {
             (outcomes::STOPPED, None)
@@ -633,7 +672,7 @@ pub(super) fn stop_calls(
                     .push(queued_call::cancelled_frame(route, corr, request)?);
             }
         }
-        batch.watches.push(watch);
+        batch.witnesses.watches.push(watch);
     }
     for (route, corr, stopped) in metrics.held_bash_calls.stop_startups(key, executor) {
         seen.insert((route, corr));
@@ -650,9 +689,9 @@ pub(super) fn stop_calls(
             ),
         });
     }
-    for (route, corr) in ledger.stop_waiting_for_owner(key) {
-        seen.insert((route, corr));
-        items.push(call_item(route, corr, outcomes::STOPPED, None));
+    for stop in ledger.stop_waiting_for_owner(key) {
+        seen.insert(stop.request);
+        batch.witnesses.ledger.push(stop);
     }
     for (route, corr, request) in database_waits
         .stop_for_owner(key)
@@ -986,7 +1025,10 @@ mod tests {
                 0,
                 tokio::time::Instant::now() + Duration::from_millis(100),
                 Vec::new(),
-                stop,
+                StopWitnesses {
+                    watches: stop,
+                    ..Default::default()
+                },
                 || {},
             )
             .await;
@@ -1059,7 +1101,7 @@ mod tests {
             crate::bash_background::persistence::unix_millis(),
             tokio::time::Instant::now() + Duration::from_millis(100),
             Vec::new(),
-            Vec::new(),
+            StopWitnesses::default(),
             move || {
                 let _ = entered.send(());
                 let _ = held.recv_timeout(Duration::from_secs(10));
