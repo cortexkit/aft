@@ -5614,10 +5614,7 @@ where
                                 Ok(frame) => frame,
                                 Err(error) => break Err(error),
                             };
-                            if let Err(error) = send_reliable_writer_frame(&writer_tx, &dispatch_path_metrics,
-                                cancelled, "cancelled ledger admission").await {
-                                break Err(error);
-                            }
+                            wire::spawn_reliable_writer_frame(&writer_tx, &dispatch_path_metrics, cancelled, "cancelled ledger admission");
                             continue;
                         }
                         let result = if management_routes.contains_key(&route)
