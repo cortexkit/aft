@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { chmod, copyFile, link, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
+import { chmod, copyFile, link, lstat, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -33,8 +33,6 @@ export interface SeededPin {
   inode: bigint;
 }
 
-const SEED_ROOT = join(tmpdir(), "aft-subc-pin-seeds");
-
 /**
  * Seed `storageDir` with a pin for `aftBinaryPath`. Returns null when seeding
  * is not possible (not Linux, or a copy or link failed, for example across
@@ -44,13 +42,24 @@ const SEED_ROOT = join(tmpdir(), "aft-subc-pin-seeds");
 export async function seedLinuxExecutablePin(
   aftBinaryPath: string,
   storageDir: string,
-  seedRoot = SEED_ROOT,
+  seedRoot?: string,
 ): Promise<SeededPin | null> {
   if (process.platform !== "linux") return null;
+  const uid = process.getuid?.();
+  if (uid === undefined) return null;
+  const root = seedRoot ?? join(tmpdir(), `aft-subc-pin-seeds-${uid}`);
   try {
+    await mkdir(root, { mode: 0o700 }).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== "EEXIST") throw err;
+    });
+    // The predictable path in the temporary directory might already belong to someone else.
+    const rootInfo = await lstat(root);
+    if (!rootInfo.isDirectory() || rootInfo.uid !== uid || (rootInfo.mode & 0o022) !== 0) {
+      return null;
+    }
     const source = await stat(aftBinaryPath, { bigint: true });
     const key = imageKeyDirectoryName(source);
-    const seed = await ensureSeed(aftBinaryPath, seedRoot, key, source.size);
+    const seed = await ensureSeed(aftBinaryPath, root, key, source.size);
     const imageDir = join(storageDir, "run", "aft-images", key);
     await mkdir(imageDir, { recursive: true, mode: 0o700 });
     const destination = join(imageDir, "aft");
@@ -138,10 +147,12 @@ async function ensureSeed(
  * falls back to AFT's own copy.
  */
 async function pruneOtherSeeds(seedRoot: string, key: string): Promise<void> {
-  const entries = await readdir(seedRoot).catch(() => [] as string[]);
+  const entries = await readdir(seedRoot, { withFileTypes: true });
   await Promise.all(
     entries
-      .filter((entry) => entry !== key)
-      .map((entry) => rm(join(seedRoot, entry), { recursive: true, force: true })),
+      .filter((entry) => entry.name !== key)
+      .map((entry) =>
+        rm(join(seedRoot, entry.name), { recursive: entry.isDirectory(), force: true }),
+      ),
   );
 }

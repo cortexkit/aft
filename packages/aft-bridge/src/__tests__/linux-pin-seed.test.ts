@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { assertSeededPinReused, seedLinuxExecutablePin } from "./test-utils/linux-pin-seed.js";
 
 const dirs: string[] = [];
@@ -15,7 +15,7 @@ async function fixture() {
   dirs.push(dir);
   const binary = join(dir, "aft-binary");
   await writeFile(binary, "not really an executable\n", { mode: 0o755 });
-  return { binary, storage: join(dir, "storage"), seedRoot: join(dir, "seeds") };
+  return { dir, binary, storage: join(dir, "storage"), seedRoot: join(dir, "seeds") };
 }
 
 test.skipIf(process.platform !== "linux")(
@@ -33,6 +33,7 @@ test.skipIf(process.platform !== "linux")(
     expect(pin.size).toBe(source.size);
     expect(pin.mode & 0o7777n).toBe(0o500n);
     expect(pin.ino).toBe(seeded.inode);
+    expect((await stat(seedRoot)).mode & 0o777).toBe(0o700);
   },
 );
 
@@ -44,6 +45,41 @@ test.skipIf(process.platform !== "linux")(
     const second = await seedLinuxExecutablePin(binary, `${storage}-2`, seedRoot);
     expect(first?.inode).toBeDefined();
     expect(second?.inode).toBe(first?.inode as bigint);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "a symlinked seed root is refused without changing its target",
+  async () => {
+    const { dir, binary, storage, seedRoot } = await fixture();
+    const outside = join(dir, "outside");
+    await mkdir(outside, { mode: 0o700 });
+    const sentinel = join(outside, "keep");
+    await writeFile(sentinel, "keep me");
+    await symlink(outside, seedRoot);
+
+    expect(await seedLinuxExecutablePin(binary, storage, seedRoot)).toBeNull();
+    expect(await readdir(outside)).toEqual(["keep"]);
+    expect(await readFile(sentinel, "utf8")).toBe("keep me");
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "pruning removes a stale seed symlink without changing its target",
+  async () => {
+    const { dir, binary, storage, seedRoot } = await fixture();
+    const outside = join(dir, "outside");
+    await mkdir(outside);
+    const sentinel = join(outside, "keep");
+    await writeFile(sentinel, "keep me");
+    await mkdir(seedRoot, { mode: 0o700 });
+    await symlink(outside, join(seedRoot, "old-key"));
+
+    const seeded = await seedLinuxExecutablePin(binary, storage, seedRoot);
+    if (!seeded) throw new Error("seeding returned null on Linux");
+    expect(await readdir(seedRoot)).toEqual([basename(seeded.imageDir)]);
+    expect(await readdir(outside)).toEqual(["keep"]);
+    expect(await readFile(sentinel, "utf8")).toBe("keep me");
   },
 );
 
