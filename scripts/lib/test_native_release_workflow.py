@@ -241,12 +241,12 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('ck_aft_smoke_onnx "$TMP" stage-card', stage_card)
         self.assertIn('ck_aft_smoke_grammar "$TMP" stage-card', stage_card)
 
-    def test_self_hosted_release_builds_prepare_node_and_system_python_before_invoking_them(self):
+    def test_mac_and_windows_release_jobs_prepare_node_and_python_before_invoking_them(self):
         jobs = self.workflow("release.yml")["jobs"]
-        native = {name: job for name, job in jobs.items() if "self-hosted" in job.get("runs-on", [])}
-        self.assertEqual(set(native), {"build-darwin-arm64", "build-darwin-x64",
-                                       "build-win32-arm64", "build-win32-x64", "e2e-win32-x64"})
-        for name, job in native.items():
+        self_hosted = {name: job for name, job in jobs.items() if "self-hosted" in job.get("runs-on", [])}
+        self.assertEqual(set(self_hosted), {"build-darwin-arm64", "build-darwin-x64"})
+        windows = {name: jobs[name] for name in ("build-win32-arm64", "build-win32-x64", "e2e-win32-x64")}
+        for name, job in (self_hosted | windows).items():
             with self.subTest(job=name):
                 steps = release_steps(job)
                 for action, tool, version in (("actions/setup-node@v5", "node", "24"),
@@ -261,42 +261,61 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     key = "node-version" if tool == "node" else "python-version"
                     self.assertEqual(steps[setup]["with"][key], version)
                     if tool == "python3":
-                        self.assertEqual(steps[setup]["if"], "runner.environment == 'github-hosted'")
+                        if name in windows:
+                            self.assertNotIn("if", steps[setup])
+                        else:
+                            self.assertEqual(steps[setup]["if"], "runner.environment == 'github-hosted'")
                 native = next(i for i, step in enumerate(steps) if step.get("uses") == "./.github/actions/native-ci-state")
                 first_use = next(i for i, step in enumerate(steps) if re.search(r"\bnode\s", step.get("run", "")))
                 self.assertLess(native, first_use)
                 if name.startswith("build-darwin-"):
                     self.assertEqual(steps[native]["with"]["phase"], "python")
 
-    def test_windows_release_jobs_reuse_narli_without_mutating_rust_or_the_artifact_contract(self):
+    def test_windows_release_jobs_set_up_hosted_tools_and_preserve_the_artifact_contract(self):
         jobs = self.workflow("release.yml")["jobs"]
-        for job_id, target, name in (("build-win32-arm64", "aarch64-pc-windows-msvc", "Build Windows ARM64"),
-                                      ("build-win32-x64", "x86_64-pc-windows-msvc", "Build Windows x64"),
-                                      ("e2e-win32-x64", "x86_64-pc-windows-msvc", "Shipped E2E (Windows x64)")):
+        for job_id, target, name, runner in (
+            ("build-win32-arm64", "aarch64-pc-windows-msvc", "Build Windows ARM64", "windows-11-arm"),
+            ("build-win32-x64", "x86_64-pc-windows-msvc", "Build Windows x64", "windows-2025"),
+            ("e2e-win32-x64", "x86_64-pc-windows-msvc", "Shipped E2E (Windows x64)", "windows-2025"),
+        ):
             with self.subTest(job=job_id):
                 job = jobs[job_id]
                 self.assertEqual(job["name"], name)
-                self.assertEqual(job["runs-on"], ["self-hosted", "narli"])
+                self.assertEqual(job["runs-on"], runner)
                 steps = job["steps"]
-                self.assertEqual(steps[1]["run"], "./scripts/ci/narli-hold.ps1 -Phase acquire")
-                self.assertEqual(steps[2]["uses"], "actions/setup-python@v6")
-                self.assertEqual(steps[3]["uses"], "./.github/actions/native-ci-state")
-                self.assertEqual(steps[3]["with"]["rust-target"], target)
+                self.assertEqual(steps[1]["uses"], "actions/setup-python@v6")
+                self.assertEqual(steps[2]["uses"], "./.github/actions/native-ci-state")
+                self.assertEqual(steps[2]["with"]["rust-target"], target)
+                self.assertIn("./.github/actions/windows-ci-defender", [step.get("uses") for step in steps])
+                rust = next(step for step in steps if step.get("uses") == "dtolnay/rust-toolchain@stable")
+                self.assertEqual(rust["with"]["targets"], target)
+                if job_id == "build-win32-arm64":
+                    self.assertEqual(rust["with"]["toolchain"], "stable-aarch64-pc-windows-msvc")
+                if job_id == "e2e-win32-x64":
+                    version = "${{ needs.build-win32-x64.outputs.rust_version }}"
+                    self.assertEqual(steps[2]["with"]["rust-version"], version)
+                    self.assertEqual(rust["with"]["toolchain"], version)
                 for step in steps:
                     action = step.get("uses", "")
                     if action.startswith(("dtolnay/rust-toolchain@", "mozilla-actions/sccache-action@", "Swatinem/rust-cache@")):
-                        self.assertEqual(step["if"], "runner.environment == 'github-hosted'")
+                        self.assertNotIn("if", step)
                     if action == "oven-sh/setup-bun@v2":
                         self.assertEqual(step["with"]["no-cache"], "true")
                     if step.get("run", "").startswith("cargo build"):
-                        self.assertEqual(step["env"]["CARGO_TARGET_DIR"], "${{ env.AFT_CI_TARGET_DIR }}")
+                        self.assertEqual(step["env"]["CARGO_TARGET_DIR"],
+                                         "${{ env.AFT_CI_TARGET_DIR || format('{0}/target', github.workspace) }}")
                 self.assertNotIn("RUSTC_WRAPPER", job.get("env", {}))
                 self.assertNotIn("SCCACHE_GHA_ENABLED", job.get("env", {}))
-                self.assertEqual(steps[-2], {"uses": "./.github/actions/native-ci-state", "if": "always()",
-                                             "with": {"phase": "cleanup"}})
-                self.assertEqual(steps[-1]["run"], "./scripts/ci/narli-hold.ps1 -Phase release")
-                self.assertEqual(steps[-1]["if"], "always()")
+                self.assertEqual(steps[-1], {"uses": "./.github/actions/native-ci-state", "if": "always()",
+                                            "with": {"phase": "cleanup"}})
                 if job_id.startswith("build-"):
+                    pagefile = next(i for i, step in enumerate(steps)
+                                    if step.get("name") == "Raise Windows commit limit for fat LTO")
+                    first_cargo = next(i for i, step in enumerate(steps)
+                                       if re.search(r"\bcargo (?:build|rustc)\b", step.get("run", "")))
+                    self.assertEqual(steps[pagefile]["shell"], "pwsh")
+                    self.assertNotIn("if", steps[pagefile])
+                    self.assertLess(pagefile, first_cargo)
                     build = next(i for i, step in enumerate(steps) if step.get("name") == "Build")
                     self.assertIn(f"--legacy-msvc-profile-dir {target}/release", steps[build]["run"])
                     self.assertIn(f"cargo rustc --release --bin aft --target {target}", steps[build]["run"])
@@ -312,17 +331,17 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     self.assertLess(build, stage)
                     self.assertLess(stage, upload)
         arm = commands(jobs["build-win32-arm64"])
+        self.assertIn("Hostarm64/arm64/cl.exe", arm)
         self.assertIn("Hostx64/arm64/cl.exe", arm)
         self.assertIn("lib/arm64/vcruntime.lib", arm)
         e2e = jobs["e2e-win32-x64"]
-        self.assertEqual(e2e["steps"][3]["with"]["rust-version"], "${{ needs.build-win32-x64.outputs.rust_version }}")
         run = next(step for step in e2e["steps"] if step.get("name") == "Run shipped E2E suite")
         self.assertIn("Remove-Item Env:CARGO_TARGET_DIR, Env:CARGO_BUILD_TARGET_DIR", run["run"])
 
-    def test_windows_arm64_release_validates_managed_clang_and_actual_coff_target_before_building(self):
+    def test_windows_arm64_release_validates_clang_and_actual_coff_target_before_building(self):
         steps = self.workflow("release.yml")["jobs"]["build-win32-arm64"]["steps"]
         probe = next(i for i, step in enumerate(steps)
-                     if step.get("name") == "Verify administrator-installed LLVM ARM64 support")
+                     if step.get("name") == "Verify LLVM ARM64 support")
         build = next(i for i, step in enumerate(steps) if step.get("name") == "Build")
         self.assertLess(probe, build)
         self.assertNotIn("if", steps[probe])
@@ -330,7 +349,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(steps[probe]["shell"], "pwsh")
         run = steps[probe]["run"]
         self.assertIn("Get-Command clang -CommandType Application", run)
-        self.assertIn('throw "clang is missing from the runner service PATH', run)
+        self.assertIn('throw "clang is missing from the runner PATH', run)
         self.assertIn("& $clang.Source --version", run)
         self.assertIn("--target=aarch64-pc-windows-msvc -c $source -o $object", run)
         self.assertIn("$LASTEXITCODE -ne 0", run)
@@ -413,12 +432,8 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertNotIn("select-native-release-artifact", commands(build))
                 self.assertIn("pack-binary", commands(build))
                 e2e = jobs[f"e2e-{platform}"]
-                if platform == "win32-x64":
-                    self.assertEqual(set(e2e["needs"]), {"narli-window", f"build-{platform}"})
-                    self.assertEqual(e2e.get("if"), "needs.narli-window.outputs.allowed == 'true'")
-                else:
-                    self.assertEqual(e2e["needs"], f"build-{platform}")
-                    self.assertNotIn("if", e2e)
+                self.assertEqual(e2e["needs"], f"build-{platform}")
+                self.assertNotIn("if", e2e)
                 self.assertNotIn("continue-on-error", e2e)
                 self.assertNotIn("cargo build", commands(e2e))
                 self.assertIn(harness, commands(e2e))
@@ -609,14 +624,11 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         required = {name for name in self.jobs if name.startswith(("build-", "e2e-"))}
         self.assertEqual(set(self.rehearsal["needs"]), required)
         self.assertNotIn("gate", self.rehearsal["needs"])
-        narli_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
-        self.assertTrue(narli_jobs <= required)
+        windows_jobs = {"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"}
+        self.assertTrue(windows_jobs <= required)
         for name in required:
             with self.subTest(job=name):
-                if name in narli_jobs:
-                    self.assertEqual(self.jobs[name].get("if"), "needs.narli-window.outputs.allowed == 'true'")
-                else:
-                    self.assertNotIn("if", self.jobs[name])
+                self.assertNotIn("if", self.jobs[name])
                 self.assertNotIn("continue-on-error", self.jobs[name])
         self.assertEqual(self.rehearsal["permissions"], {"contents": "read", "actions": "read"})
         self.assertNotIn("secrets.", json.dumps(self.rehearsal))
@@ -647,17 +659,13 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         peaks = {
             "darwin-arm64": 16.4, "darwin-x64": 18.3,
             "linux-arm64": 27.2, "linux-x64": 25.4,
-            "win32-arm64": 100.5, "win32-x64": 48.7,
+            # Hosted rehearsal timings; x64 ran out of commit space after 74 minutes.
+            "win32-arm64": 55.2, "win32-x64": 74.0,
         }
         for platform, minutes in peaks.items():
             with self.subTest(platform=platform):
                 job = self.jobs[f"build-{platform}"]
-                minimum = 2 * minutes
-                if job["runs-on"] == ["self-hosted", "narli"]:
-                    # Waiting for other teams' builds eats into our job's budget.
-                    # The 3-hour machine hold caps the worst-case ARM64 headroom.
-                    minimum = min(minimum + 60, 179)
-                self.assertGreaterEqual(int(job["timeout-minutes"]), minimum)
+                self.assertGreaterEqual(int(job["timeout-minutes"]), 2 * minutes)
 
     def test_scheduled_internal_transfers_have_short_retention(self):
         uploads = []

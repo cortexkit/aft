@@ -207,11 +207,11 @@ const PLUGIN_VERSION: string = (() => {
   }
 })();
 
-const ANNOUNCEMENT_VERSION = "0.68.0";
+const ANNOUNCEMENT_VERSION = "0.69.0";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "Background commands stop once their output passes 1 GiB, and a kill always sends its signal, even on a full disk.",
-  "Index status says when indexing is paused because the disk is full or waiting for the ONNX Runtime download.",
-  "Idle file watchers no longer wake 20 times a second, and renamed files reuse their stored index data.",
+  "Nix files get outline, search and inspect support, and can be formatted with nixfmt on edit.",
+  "GitHub command checking for agent shells is now off by default; set github.shim to true to keep it.",
+  "Indexes no longer keep a free-disk reserve: if the disk fills, index writes pause and AFT retries on its own.",
 ];
 
 /**
