@@ -6,6 +6,8 @@ use crate::bash_background::TaskIdentityAuth;
 #[path = "bash_keepalive_tests.rs"]
 mod keepalive_wait_tests;
 mod program_approval;
+#[cfg(test)]
+pub(super) use program_approval::{DenialHandoffGate, TEST_DENIAL_HANDOFF};
 
 use super::*;
 

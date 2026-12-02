@@ -203,6 +203,144 @@ fn dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     }
 }
 
+async fn stop_ledger_fixture(
+    root: &ProjectRootId,
+    ctx: &Arc<AppContext>,
+    recorded_result: bool,
+) -> (Daemon, Arc<tool_provider::AdmissionHandoffGate>) {
+    let handoff = Arc::new(tool_provider::AdmissionHandoffGate {
+        recorded_result,
+        ..Default::default()
+    });
+    let mut daemon = Daemon::start_inner(
+        root.as_path(),
+        ctx,
+        json!({}),
+        |request, ctx| {
+            if request.command == "read" {
+                Response::success(request.id, json!({"content":"retained result"}))
+            } else {
+                dispatch(request, ctx)
+            }
+        },
+        false,
+        Some(EdgeGates {
+            writer: Arc::default(),
+            handoff: handoff.clone(),
+            hooks: stall_watchdog::FrameLoopTestHooks {
+                before_turn_work: None,
+                metrics: Arc::new(DispatchPathMetrics::new()),
+                config: None,
+                before_speech_open: None,
+                before_frame: Arc::new(|| {}),
+                writer_setup: None,
+            },
+        }),
+    )
+    .await;
+    daemon
+        .bind_session(root.as_path(), 1, true, "ledger-owner")
+        .await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+        .await;
+    (daemon, handoff)
+}
+
+fn stop_request(id: &str) -> Value {
+    json!({"name":"tool.stop_session", "arguments":{"request_id":id}})
+}
+
+#[tokio::test]
+async fn stop_session_distinct_ids_do_not_both_claim_one_ledger_wait() {
+    let (_dir, root) = test_support::test_root("stop-ledger-once");
+    let ctx = test_support::test_ctx();
+    let (mut daemon, handoff) = stop_ledger_fixture(&root, &ctx, false).await;
+    daemon
+        .send(
+            FrameType::Request,
+            1,
+            10,
+            json!({"name":"read", "arguments":{"path":"README.md"}, "call_key":"one-wait"}),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), handoff.entered.notified())
+        .await
+        .unwrap();
+    daemon
+        .send(FrameType::Request, 1, 11, stop_request("first"))
+        .await;
+    let first = serde_json::from_slice::<Value>(&daemon.reply(1, 11).await.body).unwrap();
+    daemon
+        .send(FrameType::Request, 1, 12, stop_request("second"))
+        .await;
+    let second = serde_json::from_slice::<Value>(&daemon.reply(1, 12).await.body).unwrap();
+    handoff.release.notify_one();
+    assert_eq!(first["items"][0]["outcome"], "stopped", "{first}");
+    assert_eq!(
+        second["items"],
+        json!([]),
+        "a different request must not claim that wait again"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&daemon.reply(1, 10).await.body).unwrap()["code"],
+        "cancelled"
+    );
+    daemon.finish().await;
+}
+
+#[tokio::test]
+async fn stop_session_preserves_a_recorded_result_already_waiting_for_delivery() {
+    let (_dir, root) = test_support::test_root("stop-settled-attachment");
+    let ctx = test_support::test_ctx();
+    let (mut daemon, handoff) = stop_ledger_fixture(&root, &ctx, true).await;
+    let read = json!({"name":"read", "arguments":{"path":"README.md"}, "call_key":"recorded"});
+    daemon.send(FrameType::Request, 1, 10, read.clone()).await;
+    let original = daemon.reply(1, 10).await;
+    assert_eq!(original.header.ty, FrameType::Response);
+    daemon.send(FrameType::Request, 1, 11, read).await;
+    tokio::time::timeout(Duration::from_secs(5), handoff.entered.notified())
+        .await
+        .unwrap();
+    daemon
+        .send(FrameType::Request, 1, 12, stop_request("at-replay"))
+        .await;
+    daemon.send(FrameType::Ping, 0, 99, Value::Null).await;
+    let mut stopped = None;
+    loop {
+        let frame = daemon.recv().await;
+        if (frame.header.channel, frame.header.corr) == (1, 12) {
+            stopped = Some(frame);
+        } else if frame.header.ty == FrameType::Pong && frame.header.corr == 99 {
+            break;
+        }
+    }
+    handoff.release.notify_one();
+    let mut replay = None;
+    while stopped.is_none() || replay.is_none() {
+        let frame = daemon.recv().await;
+        match (frame.header.channel, frame.header.corr) {
+            (1, 12) => stopped = Some(frame),
+            (1, 11) => replay = Some(frame),
+            _ => {}
+        }
+    }
+    let replay = replay.unwrap();
+    assert_eq!(
+        (replay.header.ty, replay.body),
+        (original.header.ty, original.body)
+    );
+    let receipt: Value = serde_json::from_slice(&stopped.unwrap().body).unwrap();
+    assert!(
+        !receipt["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["outcome"] == "stopped"),
+        "{receipt}"
+    );
+    daemon.finish().await;
+}
+
 #[tokio::test]
 async fn stop_session_ledger_ready_cancel_does_not_block_another_route() {
     let (_dir, root) = test_support::test_root("stop-ledger-ready-full-writer");

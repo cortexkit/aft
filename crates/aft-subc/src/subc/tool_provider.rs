@@ -1966,6 +1966,7 @@ pub(super) struct LedgerEdge {
 pub(super) struct AdmissionHandoffGate {
     pub(super) entered: tokio::sync::Notify,
     pub(super) release: tokio::sync::Notify,
+    pub(super) recorded_result: bool,
 }
 
 #[cfg(test)]
@@ -2948,7 +2949,11 @@ impl LedgerEdge {
                     // frame loop's single-threaded runtime.
                     admission_gate().await;
                     #[cfg(test)]
-                    if let Some(gate) = &edge.handoff_gate {
+                    if let Some(gate) = edge
+                        .handoff_gate
+                        .as_ref()
+                        .filter(|gate| !gate.recorded_result)
+                    {
                         gate.entered.notify_one();
                         gate.release.notified().await;
                     }
@@ -3056,6 +3061,15 @@ impl LedgerEdge {
                     }
                 }
                 Ok((Admission::Repeat(row), _)) => {
+                    #[cfg(test)]
+                    if let Some(gate) = edge
+                        .handoff_gate
+                        .as_ref()
+                        .filter(|gate| gate.recorded_result)
+                    {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
                     if terminal_claim.swap(true, Ordering::SeqCst) {
                         return;
                     }

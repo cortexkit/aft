@@ -722,6 +722,78 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn stop_session_reports_a_recorded_watch_not_yet_registered_by_recovery() {
+        use crate::db::call_ledger as ledger;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let storage = dir.path().join("storage");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = recovery_context(&root, &storage);
+        let owner = SessionKey::new("direct", "runner", "saved-watch-owner");
+        for (harness, carrier) in [("runner", "own-watch"), ("broca", "other-watch")] {
+            let principal = crate::sandbox_spawn::AuthenticatedPrincipal::RouteBind {
+                trust: crate::sandbox_spawn::PrincipalTrust::FirstParty,
+                route_channel: 8,
+                route_epoch: 1,
+                project_root: root.clone(),
+                harness: harness.into(),
+                session_id: owner.session.clone(),
+                principal_id: Some(owner.principal.clone()),
+            };
+            let request = serde_json::from_value(serde_json::json!({"id":"watch", "command":"bash_watch", "session_id":owner.session, "task_id":"bash-fixture", "timeout_ms":10000})).unwrap();
+            let wait = crate::sandbox_spawn::with_authenticated_principal(principal, || {
+                WatchWait::new(
+                    ctx.clone(),
+                    request,
+                    crate::blocking_wait::ReplyBudget::with_deadline(
+                        Instant::now(),
+                        Instant::now() + Duration::from_secs(10),
+                    ),
+                    10000,
+                )
+            });
+            let held = serde_json::json!({"content":[{"type":"text","text":""}],"held":{"reason":"running","yielded":true},"_aft_restart_watch":wait.checkpoint(),"_aft_watch_incarnation":"previous-provider"});
+            let key = ledger::Key {
+                carrier: carrier.into(),
+                call_key: "saved-watch".into(),
+            };
+            let scope = ledger::ScopeIdentity {
+                owner: "direct".into(),
+                scope_ref: "saved-watch".into(),
+                scope_epoch: 1,
+            };
+            let db = ctx.db().unwrap();
+            let conn = db.lock().unwrap();
+            ledger::admit(
+                &conn,
+                &key,
+                "digest",
+                Some(&scope),
+                ledger::State::DispatchStarted,
+            )
+            .unwrap();
+            ledger::hold_watch(&conn, &key, &serde_json::to_vec(&held).unwrap()).unwrap();
+        }
+        let reply = crate::subc::stop_session::stop_shells(
+            Arc::new(crate::context::Executor::new()),
+            storage,
+            owner,
+            crate::bash_background::persistence::unix_millis(),
+            tokio::time::Instant::now() + Duration::from_millis(250),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(reply.items.len(), 1, "{reply:?}");
+        assert_eq!(reply.items[0].kind, "call");
+        assert_eq!(reply.items[0].outcome, "could_not_stop");
+        assert_eq!(
+            reply.items[0].reason.as_deref(),
+            Some("The tool call has not confirmed that it stopped.")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn stop_session_fences_a_watch_before_recovery_registers_it() {
         stop_recovered_watch(true).await;
     }

@@ -1,6 +1,20 @@
 use super::*;
 use crate::subc::{access_grants, consent, secret_consent, stop_session};
 
+#[cfg(test)]
+#[derive(Default)]
+pub(in crate::subc) struct DenialHandoffGate {
+    pub(in crate::subc) ready: Notify,
+    pub(in crate::subc) release: Notify,
+    pub(in crate::subc) done: Notify,
+    pub(in crate::subc) terminal: StdMutex<Option<bool>>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::subc) static TEST_DENIAL_HANDOFF: Arc<DenialHandoffGate>;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn submit(
     identity: RouteIdentity,
@@ -34,6 +48,8 @@ pub(super) fn submit(
     remote_source: crate::subc::remote_policy::RemoteSource,
     reply_budget: crate::blocking_wait::ReplyBudget,
 ) {
+    #[cfg(test)]
+    let handoff = TEST_DENIAL_HANDOFF.try_with(Clone::clone).ok();
     let executor = executor.clone();
     let completion_tx = completion_tx.clone();
     let poll_touch_tx = poll_touch_tx.clone();
@@ -278,6 +294,16 @@ pub(super) fn submit(
             .is_some_and(|result| note_fatal_panic_response(&result.response));
         if result.is_none() && handed_off.load(Ordering::SeqCst) {
             return;
+        }
+        #[cfg(test)]
+        if let Some(gate) = &handoff {
+            gate.ready.notify_one();
+            gate.release.notified().await;
+        }
+        #[cfg(test)]
+        if let Some(gate) = &handoff {
+            *gate.terminal.lock().unwrap() = Some(result.is_some());
+            gate.done.notify_one();
         }
         send_bash_deferred_completion(
             &completion_tx,
