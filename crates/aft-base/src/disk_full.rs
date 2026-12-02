@@ -6,7 +6,7 @@ mod free_space;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use free_space::support::{free_bytes_for_test, FreeBytesForTest};
-pub use free_space::{volume_space, VolumeSpace};
+pub use free_space::{is_low_disk_space, volume_space, VolumeSpace};
 
 /// Whether the error or one of its causes reports full storage.
 pub fn is_disk_full(mut error: &(dyn Error + 'static)) -> bool {

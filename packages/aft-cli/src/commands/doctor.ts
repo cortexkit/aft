@@ -1,10 +1,8 @@
 import {
   chmodSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -29,12 +27,14 @@ import {
 import { getAllAdapters } from "../adapters/index.js";
 import { OpenCodeAdapter } from "../adapters/opencode.js";
 import type { HarnessAdapter } from "../adapters/types.js";
+import { diskSpaceLines } from "../doctor/disk-space.js";
 import {
   type FeatureStatusFinding,
   type GitState,
   renderFeatureStatus,
 } from "../doctor/features.js";
 import { diagnoseOpenCodeLoad } from "../doctor/opencode.js";
+import { recentLogLines } from "../doctor/recent-logs.js";
 import { type AftResponse, sendAftRequest } from "../lib/aft-bridge.js";
 import { getBinaryCacheInfo } from "../lib/binary-cache.js";
 import { type BinaryDownloader, cachedBinaryFor, obtainAftBinary } from "../lib/binary-install.js";
@@ -67,6 +67,7 @@ import {
   tailLogFile,
 } from "../lib/diagnostics.js";
 import { CLI_VERSION_CACHED_LABEL, describeCliBinary } from "../lib/doctor-labels.js";
+import { engineLogFiles } from "../lib/engine-log-files.js";
 import {
   explicitHarness,
   loadFeaturePlan,
@@ -152,7 +153,7 @@ export interface DoctorOptions {
   applyOnnxFix?: typeof runOnnxFix;
   /** `doctor --reconfigure`: rerun the feature wizard. */
   reconfigure?: boolean;
-  /** Native binary runner for the feature plan and config migration (tests stub it). */
+  /** Native binary runner for doctor diagnostics and config migration (tests stub it). */
   runNative?: NativeRunner;
   /** Overrides for the reconfigure wizard's prompts. */
   features?: FeatureSetupDeps;
@@ -376,6 +377,10 @@ export async function runDoctor(options: DoctorOptions): Promise<number> {
     );
   }
 
+  log.step("Free disk space");
+  const disks = diskSpaceLines(report.harnesses, options.runNative ?? runNative);
+  for (const { text, low } of disks) log[low ? "warn" : "info"](`  ${text}`);
+
   const hadProblems =
     hasDoctorProblems(report) || Boolean(opencodeDoctor?.problems.length) || featuresFailed;
   for (const h of report.harnesses) {
@@ -486,6 +491,16 @@ export async function runDoctor(options: DoctorOptions): Promise<number> {
     );
   }
 
+  log.step("Recent AFT log warnings and errors");
+  for (const line of recentLogLines(
+    report.harnesses.map((h) => h.logFile.path),
+    {
+      projectRoots: diagnosticProjectRoots(adapters, report),
+    },
+  )) {
+    log.info(`  ${line}`);
+  }
+
   // Compatibility: `doctor --force` only clears the plugin package cache.
   // Plain `doctor` must remain strictly read-only: plugin registration is only
   // mutated by `aft setup` or the explicit `aft doctor --fix` flow.
@@ -506,7 +521,13 @@ export async function runDoctor(options: DoctorOptions): Promise<number> {
   // A machine fact such as git being off on a Mac without developer tools is
   // the normal state of a fresh machine, not a fault, so it does not fail the
   // run; the outro still points at it so the summary never contradicts it.
-  outro(features.notes > 0 ? "No problems found; see the notes above." : "Everything looks good.");
+  outro(
+    disks.some(({ low }) => low)
+      ? "Done — see the notes above."
+      : features.notes > 0
+        ? "No problems found; see the notes above."
+        : "Everything looks good.",
+  );
   return 0;
 }
 
@@ -2136,32 +2157,21 @@ export function collectIssueLog(
 
 /** Collect engine history separately because plugin logs no longer duplicate it. */
 export function collectIssueEngineLog(path: string, selectedSession: RecentSession | null) {
-  const directory = dirname(path);
-  const files: { path: string; modified: number }[] = [];
-  try {
-    for (const name of readdirSync(directory)) {
-      if (!/^aft-\d+\.log(?:\.1)?$/.test(name)) continue;
-      try {
-        const candidate = join(directory, name);
-        const stat = lstatSync(candidate);
-        if (stat.isFile()) files.push({ path: candidate, modified: stat.mtimeMs });
-      } catch {
-        // Rotation or cleanup can remove a file during discovery.
-      }
-    }
-  } catch {
-    // Storage and its log directory are created lazily.
-  }
-  files.sort((a, b) => b.modified - a.modified || a.path.localeCompare(b.path));
-  const result = readLogHistory(
-    files.map((file) => file.path),
-    selectedSession,
-  );
+  const result = readLogHistory(engineLogFiles(dirname(path)), selectedSession);
   return {
     logText: result.lines.join("\n"),
     errors: result.errors.join("\n"),
     notice: result.boundHit ? "[scan limit reached; older engine lines may be missing]" : "",
   };
+}
+
+function diagnosticProjectRoots(adapters: HarnessAdapter[], report: DiagnosticReport): string[] {
+  return [
+    ...adapters.flatMap((adapter) =>
+      projectRootsFromValue(readJsoncFile(adapter.detectConfigPaths().aftConfig).value),
+    ),
+    ...projectRootsFromValue(report),
+  ];
 }
 
 /**
@@ -2198,11 +2208,8 @@ async function runIssueFlow(argv: string[]): Promise<number> {
 
   const sanitizeContext = {
     projectRoots: [
-      ...adapters.flatMap((adapter) =>
-        projectRootsFromValue(readJsoncFile(adapter.detectConfigPaths().aftConfig).value),
-      ),
+      ...diagnosticProjectRoots(adapters, report),
       ...adapters.flatMap((adapter) => projectRootsFromValue(listRecentSessions(adapter))),
-      ...projectRootsFromValue(report),
     ],
   };
 

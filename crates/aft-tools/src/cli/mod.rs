@@ -1,5 +1,6 @@
 pub mod backups;
 pub mod clean_old;
+pub mod doctor_disk_space;
 pub mod fix_config;
 pub mod grammar_smoke;
 pub mod help;

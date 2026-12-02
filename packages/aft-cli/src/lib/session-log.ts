@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { isErrorLogLine } from "./issue-body.js";
 import type { RecentSession } from "./sessions.js";
 
@@ -31,8 +31,6 @@ export function readLogHistory(
 ): SessionLogResult {
   const lines: string[] = [];
   const errors: string[] = [];
-  let remaining = maxBytes;
-  let boundHit = false;
   const bareId = session?.id.replace(/^ses_/, "");
   const selectedTags = [`[ses_${bareId}]`, `[${bareId}]`];
   const tagPattern = /\[ses_[^\]\s]+\]|\[[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\]/;
@@ -62,42 +60,76 @@ export function readLogHistory(
     if (errors.length < 20 && isErrorLogLine(line)) errors.push(line);
   };
 
+  const { boundHit } = scanLogLines(
+    files,
+    (line) => {
+      accept(line);
+      return lines.length >= 200 && errors.length >= 20;
+    },
+    maxBytes,
+  );
+  return { lines: lines.reverse(), errors: errors.reverse(), boundHit };
+}
+
+/** Visit complete lines backwards within each file, until the visitor or byte budget stops the scan. */
+export function scanLogLines(
+  files: string[],
+  visit: (line: string) => boolean,
+  maxBytes = MAX_SCAN_BYTES,
+): { boundHit: boolean; filesRead: number; readFailed: boolean } {
+  let remaining = maxBytes;
+  let filesRead = 0;
+  let readFailed = false;
   for (const file of files) {
-    if (remaining <= 0 || (lines.length >= 200 && errors.length >= 20)) break;
     let fd: number | undefined;
     try {
       fd = openSync(file, "r");
-      let position = statSync(file).size;
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) {
+        readFailed = true;
+        continue;
+      }
+      filesRead++;
+      let position = stat.size;
       let suffix = Buffer.alloc(0);
       // A complete final line is valid even without a trailing newline.
-      while (position > 0 && remaining > 0 && (lines.length < 200 || errors.length < 20)) {
+      while (position > 0 && remaining > 0) {
         const length = Math.min(CHUNK_BYTES, position, remaining);
         position -= length;
         remaining -= length;
         const chunk = Buffer.allocUnsafe(length);
-        const count = readSync(fd, chunk, 0, length, position);
-        const bytes = Buffer.concat([chunk.subarray(0, count), suffix]);
+        if (readSync(fd, chunk, 0, length, position) !== length) {
+          readFailed = true;
+          suffix = Buffer.alloc(0);
+          break;
+        }
+        const bytes = Buffer.concat([chunk, suffix]);
         let end = bytes.length;
         for (let i = bytes.length - 1; i >= 0; i -= 1) {
           if (bytes[i] !== 10) continue;
-          accept(
-            bytes
-              .subarray(i + 1, end)
-              .toString("utf8")
-              .replace(/\r$/, ""),
-          );
+          const line = logLine(bytes.subarray(i + 1, end));
+          if (line && visit(line)) return { boundHit: false, filesRead, readFailed };
           end = i;
-          if (lines.length >= 200 && errors.length >= 20) break;
         }
         suffix = bytes.subarray(0, end);
       }
-      if (position === 0) accept(suffix.toString("utf8").replace(/\r$/, ""));
-      else if (remaining === 0) boundHit = true; // The incomplete oldest line is discarded.
-    } catch {
+      if (position === 0) {
+        const first = logLine(suffix);
+        if (first && visit(first)) return { boundHit: false, filesRead, readFailed };
+      } else if (remaining === 0) {
+        // The incomplete oldest line is discarded.
+        return { boundHit: true, filesRead, readFailed };
+      }
+    } catch (error) {
       // A missing or unreadable generation should not prevent reading the other one.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") readFailed = true;
     } finally {
       if (fd !== undefined) closeSync(fd);
     }
   }
-  return { lines: lines.reverse(), errors: errors.reverse(), boundHit };
+  return { boundHit: false, filesRead, readFailed };
+}
+
+function logLine(bytes: Buffer): string {
+  return bytes.toString("utf8").replace(/\r$/, "");
 }
