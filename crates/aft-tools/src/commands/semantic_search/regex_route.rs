@@ -29,6 +29,13 @@ use crate::search_index::{
 
 use super::data_file::DataFileClassifier;
 
+pub(super) fn walk_hit_limit(result: &GrepResult) -> bool {
+    result.truncated
+        || result.engine_capped
+        || result.walk_truncated
+        || result.scan_deadline_reached
+}
+
 /// Most candidate files one query reads. Past this the ranking covers the
 /// files examined so far, and the response says so.
 pub(crate) const MAX_EXAMINED_FILES: usize = 20_000;
@@ -733,6 +740,7 @@ mod tests {
         GrepFileCollection {
             candidate_files: files.len(),
             files_examined: files.len(),
+            files_verified: files.len(),
             files,
             examination_capped: capped,
             fully_degraded: false,
