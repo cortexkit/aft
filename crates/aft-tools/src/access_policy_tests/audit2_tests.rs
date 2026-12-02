@@ -905,6 +905,7 @@ fn concurrent_change_keeps_a_partial_batch_delete_overlap() {
             project_root: s.f.root.clone(),
             session_id: Some("audit-session".into()),
             request_id: format!("overlap-{name}"),
+            disabled_tools: Some(std::sync::Arc::default()),
             ..Default::default()
         };
         let format = crate::subc_format::FormatContext::from_tool_call(name, &args, &s.f.root);
@@ -913,7 +914,7 @@ fn concurrent_change_keeps_a_partial_batch_delete_overlap() {
         );
         result
     };
-    let observed = std::thread::scope(|scope| {
+    let (observed, deletion) = std::thread::scope(|scope| {
         let (read_tx, read_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let run = &run;
@@ -936,16 +937,16 @@ fn concurrent_change_keeps_a_partial_batch_delete_overlap() {
             json!({"files":[first, s.sub.join("victim.txt")]}),
             &|req, ctx| crate::commands::delete_file::handle_delete_file(&req, ctx),
         );
-        assert_eq!(deletion.response.data["code"], "permission_required");
-        assert_eq!(
-            deletion.response.data["deleted"].as_array().unwrap().len(),
-            1
-        );
-        assert!(!first.exists());
-        assert!(s.outside_victim.exists());
         release_tx.send(()).unwrap();
-        reader.join().unwrap()
+        (reader.join().unwrap(), deletion)
     });
+    assert_eq!(deletion.response.data["code"], "permission_required");
+    assert_eq!(
+        deletion.response.data["deleted"].as_array().unwrap().len(),
+        1
+    );
+    assert!(!first.exists());
+    assert!(s.outside_victim.exists());
     assert_eq!(observed.response.data["concurrent_change"], true);
     assert!(observed.text.starts_with("Another call was still changing this file while it was read. Read it again to see the change.\n"));
 }
