@@ -87,7 +87,9 @@ pub fn foreign_writer_process() {
         .expect("writer admitted");
         (None, Some(lease))
     };
-    println!("inspect-writer-ready");
+    // Single-threaded libtest prints the test name without a trailing newline.
+    // Start the ready marker on its own line so the parent can match it exactly.
+    println!("\ninspect-writer-ready");
     std::io::stdout().flush().unwrap();
     let _ = std::io::stdin().read(&mut [0]);
     let lease = cache
