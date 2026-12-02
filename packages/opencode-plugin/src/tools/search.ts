@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ToolDefinition, ToolResult } from "@opencode-ai/plugin";
+import { type ToolDefinition, type ToolResult, tool } from "@opencode-ai/plugin";
 import { z } from "zod";
 import type { PluginContext } from "../types.js";
 import {
@@ -156,7 +156,12 @@ export function searchTools(ctx: PluginContext): Record<string, ToolDefinition> 
     args: {
       pattern: arg(z.string().describe("Regular expression pattern to search for")),
       include: arg(
-        z.string().optional().describe("File pattern to include (e.g. '*.ts', '*.{ts,tsx}')"),
+        tool.schema
+          .string()
+          .optional()
+          .describe(
+            "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
+          ),
       ),
       path: arg(
         z
@@ -232,7 +237,7 @@ export function searchTools(ctx: PluginContext): Record<string, ToolDefinition> 
 
   const globTool: ToolDefinition = {
     description:
-      "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+      "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
     args: {
       pattern: arg(
         z.string().describe("Glob pattern to match (e.g. '**/*.ts', 'src/**/*.test.*')"),
