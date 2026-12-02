@@ -4218,10 +4218,16 @@ fn scoped_blocking_inspect_names_an_unfinished_cargo_check() {
         "response: {response:#}"
     );
     let text = response["text"].as_str().expect("rendered text");
+    // A slow runner can also run out of time verifying file freshness, which
+    // adds its own named gap after the cargo check one. Either way the reply
+    // must lead with the unfinished check and stay PARTIAL.
     assert!(
-        text.starts_with("PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running (1 file); retry aft_inspect."),
+        text.starts_with(
+            "PARTIAL — diagnostics unknown: rust-analyzer @ .: cargo check still running (1 file);"
+        ),
         "{text}"
     );
+    assert!(text.contains("retry aft_inspect."), "{text}");
 }
 
 /// A TypeScript server started for an earlier request keeps its runtime note
