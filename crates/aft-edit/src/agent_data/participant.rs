@@ -540,6 +540,7 @@ impl Participant {
                     }
                 }
                 let mut projections = Vec::new();
+                let mut publish = Vec::new();
                 let mut activation_drops = DropCounts::default();
                 for session in &sessions {
                     let session_ref = session.session_ref().map_err(unavailable)?;
@@ -562,6 +563,18 @@ impl Participant {
                     let snapshot = SessionSnapshot::decode(&bytes).map_err(|_| {
                         error(RefusalCode::DigestMismatch, "staging format changed")
                     })?;
+                    // A reopened copy is already live in the local stores: the
+                    // generation check above proves they hold exactly what the
+                    // archived cut captured, so publishing it again would only
+                    // duplicate history. The stores key that history by the
+                    // absolute paths it had when the cut was saved, though,
+                    // and the generation does not cover where the checkout is.
+                    // When the checkout moved since, the history is published
+                    // at the paths the projection resolves now, as any import's.
+                    publish.push(
+                        journal.reopened.is_none()
+                            || !self.stores_hold_in_place(session, &snapshot),
+                    );
                     projections.push(
                         snapshot
                             .project(self.registry.as_ref(), &mut activation_drops)
@@ -573,12 +586,12 @@ impl Participant {
                 // crash before this operation can be exposed. NativeStores
                 // writes the two stores separately; it is not transactional.
                 barrier.freeze(cut, &sessions).map_err(unavailable)?;
-                // A reopened copy is already live in the local stores: the
-                // generation checks above prove they hold exactly what the
-                // archived cut captured, so publishing it again would only
-                // duplicate history. Activation then just lifts the tombstone.
-                if journal.reopened.is_none() {
-                    for (session, projection) in sessions.iter().zip(&projections) {
+                // For a reopened copy still in place, activation just lifts
+                // the tombstone.
+                for ((session, projection), publish) in
+                    sessions.iter().zip(&projections).zip(publish)
+                {
+                    if publish {
                         self.stores
                             .publish(session, projection)
                             .map_err(unavailable)?;
@@ -671,6 +684,20 @@ impl Participant {
             }
         }
         Ok(Some((source.to_owned(), closed.streams)))
+    }
+
+    /// Whether the session's stores, read again through the registry as it is
+    /// now, give exactly `staged`. The stores hold absolute paths; read back,
+    /// each one maps to the portable path the snapshot names only while it
+    /// still lies at that place in a registered checkout. After the checkout
+    /// moved, the old paths map elsewhere or not at all, so the history they
+    /// hold would not follow the checkout. A failed read counts as moved:
+    /// publishing the staged history is then the safe answer.
+    fn stores_hold_in_place(&self, session: &ResolvedSession, staged: &SessionSnapshot) -> bool {
+        let Ok(local) = self.stores.snapshot(session, &mut DropCounts::default()) else {
+            return false;
+        };
+        matches!((local.encode(), staged.encode()), (Ok(local), Ok(staged)) if local == staged)
     }
 
     fn read_local_prefix(&self, session: &str, end: u64, op: Op) -> Result<Vec<u8>, ErrorBody> {

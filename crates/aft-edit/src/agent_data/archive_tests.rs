@@ -121,6 +121,20 @@ impl Computer {
         } else {
             std::fs::write(&file, "baseline").unwrap();
         }
+        Self::open(root, storage, door)
+    }
+
+    /// This computer after its checkout moved to `{name}-repo`. The history
+    /// storage, closed copies included, stays where it was, and the registry
+    /// now lists the checkout at its new place under the same root key.
+    fn moved(self, temp: &Path, name: &str, door: &MemoryDoor) -> Self {
+        let root = temp.join(format!("{name}-repo"));
+        std::fs::rename(&self.identity.project_root, &root).unwrap();
+        Self::open(root.canonicalize().unwrap(), self.storage, door)
+    }
+
+    fn open(root: PathBuf, storage: PathBuf, door: &MemoryDoor) -> Self {
+        let file = root.join("file.txt");
         let registry = Arc::new(Registry {
             roots: vec![root.clone()],
         });
@@ -325,6 +339,31 @@ fn restore_with_source_cut_reopens_the_closed_copy() {
     );
     // Reopening publishes nothing: the history is exactly what was archived.
     assert_eq!(source.generation(), before);
+    assert_eq!(source.undo_latest(), b"old bytes");
+}
+
+#[test]
+fn restore_after_the_checkout_moved_publishes_history_at_the_new_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let door = MemoryDoor::aft();
+    let source = Computer::new(temp.path(), "source", &door, true);
+    let prepared = archive(&source, &door);
+    let source = source.moved(temp.path(), "relocated", &door);
+    let before = source.generation();
+
+    // Moving the checkout leaves the history storage as it was, so the closed
+    // copy still counts: the restore cut is never sealed in the door, and
+    // import succeeds only by reopening the copy.
+    let imported = source
+        .call("agent_data.import", &restore(RESTORE_CUT, ARCHIVE_CUT))
+        .unwrap();
+    assert_item_matches_cut(&imported, &prepared);
+    source
+        .call("agent_data.activate", &restore(RESTORE_CUT, ARCHIVE_CUT))
+        .unwrap();
+    // The stores held the history under the old checkout's paths, so
+    // activation published it again at the new ones, and undo works there.
+    assert_ne!(source.generation(), before);
     assert_eq!(source.undo_latest(), b"old bytes");
 }
 
