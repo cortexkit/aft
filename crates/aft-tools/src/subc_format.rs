@@ -600,12 +600,17 @@ fn format_apply_patch(data: &Value) -> String {
                     .get("file")
                     .and_then(Value::as_str)
                     .map(|p| p.replace('\\', "/"));
+                // Both sides get forward slashes: on Windows the patch
+                // metadata keeps backslashes, so a raw comparison never
+                // matches and the row would show the full path.
                 let relative = path.as_deref().and_then(|path| {
                     files.iter().find_map(|file| {
                         (file
                             .get("movePath")
                             .or_else(|| file.get("filePath"))
                             .and_then(Value::as_str)
+                            .map(|candidate| candidate.replace('\\', "/"))
+                            .as_deref()
                             == Some(path))
                         .then(|| file.get("relativePath").and_then(Value::as_str))
                         .flatten()
@@ -1786,6 +1791,29 @@ mod edit_diagnostics_tests {
             concat!(
                 "Updated first.ts\nUpdated second.ts\n\ndiagnostics details:",
                 "\n- first.ts:2:5 error bad type [typescript]\n- second.ts:2:1 error unknown name"
+            )
+        );
+    }
+
+    #[test]
+    fn patch_multiple_files_matches_windows_paths_to_relative_names() {
+        let result = serde_json::json!({
+            "output": "Updated first.ts\nUpdated second.ts",
+            "metadata": {"lsp_file_count": 2, "files": [
+                {"filePath": "C:\\project\\first.ts", "relativePath": "first.ts"},
+                {"filePath": "C:\\project\\src\\second.ts", "relativePath": "src/second.ts"}
+            ]},
+            "lsp_diagnostics": [
+                {"file": "C:\\project\\first.ts", "line": 2, "column": 5, "severity": "error", "message": "bad type"},
+                {"file": "C:/project/src/second.ts", "line": 2, "column": 1, "severity": "error", "message": "unknown name"}
+            ],
+            "lsp_complete": true
+        });
+        assert_eq!(
+            super::format_apply_patch(&result),
+            concat!(
+                "Updated first.ts\nUpdated second.ts\n\ndiagnostics details:",
+                "\n- first.ts:2:5 error bad type\n- src/second.ts:2:1 error unknown name"
             )
         );
     }
