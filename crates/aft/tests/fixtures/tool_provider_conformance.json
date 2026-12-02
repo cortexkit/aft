@@ -2,9 +2,9 @@
   "registry_artifacts": [
     {
       "name": "cortexkit-role-tool-provider",
-      "version": "0.15.23",
+      "version": "0.15.26",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "d564e479013e1b309b9a6387ab60b6dbea45f35d187405d6fc327397dc6e8f12",
+      "checksum": "1e2f593311f20249ce535a96a56b7f6d3446be211b1846d6e891992af01d37c8",
       "dependency_kind": "normal"
     },
     {
@@ -16,9 +16,9 @@
     },
     {
       "name": "cortexkit-role-tool-provider-conformance",
-      "version": "0.15.25",
+      "version": "0.15.30",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "b2fef8e47f35354f4be8163c1fa29760ab973587254e9ac0ed79536c70d8f7c4",
+      "checksum": "96b2e5d96200a8c42bf7d8dd19981c8b9a7bc17e9ff48d28a4d80d276e2a6104",
       "dependency_kind": "dev"
     },
     {
@@ -157,6 +157,7 @@
             "catalog_disabled_tool_absent",
             "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
+            "call_step_accepted",
             "terminal_frame_on_refusal",
             "terminal_frame_on_cancel",
             "call_key_malformed_refused",
@@ -216,7 +217,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",
@@ -261,6 +270,7 @@
             "catalog_disabled_tool_absent",
             "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
+            "call_step_accepted",
             "terminal_frame_on_refusal",
             "terminal_frame_on_cancel",
             "call_key_malformed_refused",
@@ -320,7 +330,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",
@@ -366,6 +384,7 @@
             "catalog_disabled_tool_absent",
             "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
+            "call_step_accepted",
             "terminal_frame_on_refusal",
             "terminal_frame_on_cancel",
             "call_key_malformed_refused",
@@ -425,7 +444,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",
@@ -470,6 +497,7 @@
             "catalog_disabled_tool_absent",
             "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
+            "call_step_accepted",
             "terminal_frame_on_refusal",
             "terminal_frame_on_cancel",
             "call_key_malformed_refused",
@@ -529,7 +557,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",
@@ -575,6 +611,7 @@
             "catalog_disabled_tool_absent",
             "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
+            "call_step_accepted",
             "terminal_frame_on_refusal",
             "call_key_malformed_refused",
             "call_key_well_formed_accepted",
@@ -634,7 +671,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",
@@ -673,6 +718,7 @@
             "catalog_disabled_tool_absent",
             "call_disabled_tool_refused_by_name",
             "terminal_frame_on_success",
+            "call_step_accepted",
             "terminal_frame_on_refusal",
             "call_key_malformed_refused",
             "call_key_well_formed_accepted",
@@ -732,7 +778,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",
