@@ -1442,6 +1442,10 @@ fn apply_watcher_slice(ctx: &AppContext, state: &mut WatcherDrainSliceState, sta
                             state.lsp_diagnostics_lock_contended = true;
                             return false;
                         };
+                        if state.observed_removals.remove(path) {
+                            status_changed |= lsp.retire_removed_document(path);
+                            return true;
+                        }
                         if !path.exists() {
                             status_changed |= lsp.clear_diagnostics_for_file(path);
                             return true;
@@ -1687,13 +1691,14 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
             match rx.try_recv() {
                 Ok(
                     event @ (WatcherDispatchEvent::Paths(_)
-                    | WatcherDispatchEvent::ContentOnlyPaths(_)),
+                    | WatcherDispatchEvent::ContentOnlyPaths(_)
+                    | WatcherDispatchEvent::PathsWithRemovals { .. }),
                 ) => {
-                    let content_only = matches!(event, WatcherDispatchEvent::ContentOnlyPaths(_));
-                    let (WatcherDispatchEvent::Paths(paths)
-                    | WatcherDispatchEvent::ContentOnlyPaths(paths)) = event
-                    else {
-                        unreachable!()
+                    let (paths, removed, content_only) = match event {
+                        WatcherDispatchEvent::Paths(paths) => (paths, Default::default(), false),
+                        WatcherDispatchEvent::ContentOnlyPaths(paths) => (paths, Default::default(), true),
+                        WatcherDispatchEvent::PathsWithRemovals { paths, removed } => (paths, removed, false),
+                        _ => unreachable!(),
                     };
                     dispatch_events_received += 1;
                     // Before the ignore filter: lockfiles and installed
@@ -1703,7 +1708,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     ctx.data_note_paths(&paths);
                     delay_watcher_receive_for_test();
                     if !state.rescan_required {
-                        let mut accepted = false;
+                        let observed_removals = &mut state.observed_removals;
                         state.pending_paths.extend(
                             paths
                                 .into_iter()
@@ -1713,7 +1718,11 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                                         path,
                                     )
                                 })
-                                .inspect(|_| accepted = true),
+                                .inspect(|path| {
+                                    if removed.contains(path) {
+                                        observed_removals.insert(path.clone());
+                                    }
+                                }),
                         );
                     }
                 }
@@ -1734,6 +1743,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     state.rescan_ignore_checked = false;
                     state.rescan_reason = reason;
                     state.pending_paths.clear();
+                    state.observed_removals.clear();
                     state.phase = WatcherDrainPhase::Collect;
                     state.semantic_refresh_paths.clear();
                     state.scheduler_changed_path_count = 0;
@@ -2455,6 +2465,31 @@ pub(crate) mod tests {
         root: &Path,
     ) -> (AppContext, crossbeam_channel::Sender<WatcherDispatchEvent>) {
         super::watcher_fixture::watcher_context_with(root, AppContext::new)
+    }
+
+    #[test]
+    fn watcher_removal_retires_a_file_recreated_before_the_apply_phase() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = root.join("main.py");
+        std::fs::write(&file, "n = 1\n").unwrap();
+        let (ctx, tx) = watcher_context(&root);
+        ctx.mark_subc_bound();
+        ctx.lsp().override_binary(ServerKind::Python, crate::fake_lsp_test_helper::fake_server_binary());
+        let config = ctx.config();
+        let opened = crate::lsp::manager::ensure_file_open_unlocked(|| ctx.lsp(), &file, &config).unwrap();
+        assert_eq!(opened.newly_opened.len(), 1);
+
+        std::fs::remove_file(&file).unwrap();
+        tx.send(WatcherDispatchEvent::PathsWithRemovals {
+            paths: vec![file.clone()],
+            removed: [file.clone()].into_iter().collect(),
+        }).unwrap();
+        std::fs::write(&file, "n = 1\n").unwrap();
+        while drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP).has_more {}
+
+        let reopened = crate::lsp::manager::ensure_file_open_unlocked(|| ctx.lsp(), &file, &config).unwrap();
+        assert_eq!(reopened.newly_opened, opened.newly_opened);
     }
 
     #[test]

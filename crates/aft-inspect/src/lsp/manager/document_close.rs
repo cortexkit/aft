@@ -10,8 +10,16 @@ enum DocumentClose {
 impl LspManager {
     /// Clear cached diagnostics and retire the LSP document if the file was removed.
     pub fn clear_diagnostics_for_file(&mut self, file: &Path) -> bool {
+        self.clear_diagnostics_for_path(file, !file.exists())
+    }
+
+    /// Retire the old document even if the watcher finds a replacement at this path.
+    pub fn retire_removed_document(&mut self, file: &Path) -> bool {
+        self.clear_diagnostics_for_path(file, true)
+    }
+
+    fn clear_diagnostics_for_path(&mut self, file: &Path, deleted: bool) -> bool {
         let mut candidates = diagnostic_path_candidates(file);
-        let deleted = !file.exists();
         if deleted {
             let resolved = resolve_for_lsp_uri(file);
             if !candidates.contains(&resolved) {
@@ -22,21 +30,77 @@ impl LspManager {
         for path in candidates {
             removed |= self.diagnostics.clear_for_file(&path);
             if deleted {
-                let keys: Vec<_> = self
-                    .documents
-                    .iter()
-                    .filter_map(|(key, store)| store.is_open(&path).then(|| key.clone()))
-                    .collect();
-                if !keys.is_empty() {
-                    if let Err(err) =
-                        self.close_documents_at_path(&path, &keys, DocumentClose::Deleted)
-                    {
-                        slog_warn!("could not close deleted document {}: {err}", path.display());
+                self.retire_open_or_replaying_path(&path);
+            }
+        }
+        removed
+    }
+
+    fn retire_open_or_replaying_path(&mut self, path: &Path) {
+        let mut deferred = HashSet::new();
+        for (key, reservation) in &mut self.starting {
+            if reservation.notification_versions.contains_key(path) {
+                reservation.pending_notifications.remove(path);
+                if reservation.replay_pid.is_some() {
+                    // Any already queued didOpen must precede our didClose.
+                    reservation.removed_during_replay.insert(path.to_path_buf());
+                    deferred.insert(key.clone());
+                }
+            }
+        }
+        let owners = self.documents.iter().filter_map(|(key, store)| {
+            (store.is_open(path) && !deferred.contains(key)).then(|| key.clone())
+        }).collect::<Vec<_>>();
+        self.close_removed_path(path, &owners);
+    }
+
+    fn close_removed_path(&mut self, path: &Path, owners: &[ServerKey]) {
+        if !owners.is_empty() {
+            if let Err(err) = self.close_documents_at_path(path, owners, DocumentClose::Deleted) {
+                slog_warn!("could not close deleted document {}: {err}", path.display());
+            }
+        }
+    }
+
+    pub(super) fn finish_notification_replay(&mut self, key: &ServerKey, result: StartupReplayResult) {
+        if self.clients.get(key).is_none_or(|client| client.child_pid() != result.pid) {
+            self.fail_notification_replay(key, "server not found".into());
+            return;
+        }
+        self.install_replayed_documents(key, result.documents);
+        if !self.clients.contains_key(key) {
+            self.fail_notification_replay(key, "server not found".into());
+        } else if let Some(error) = result.error {
+            self.fail_notification_replay(key, error.to_string());
+        } else if self.starting.get(key).is_some_and(|r| !r.pending_notifications.is_empty()) {
+            self.start_notification_replay(key);
+        } else {
+            self.complete_startup_outcome(key, None);
+        }
+    }
+
+    fn fail_notification_replay(&mut self, key: &ServerKey, reason: String) {
+        self.complete_startup_outcome(key, Some(ServerAttemptResult::SpawnFailed {
+            binary: self.server_binaries.get(key).cloned().unwrap_or_default(), reason,
+        }));
+    }
+
+    fn install_replayed_documents(&mut self, key: &ServerKey, documents: Vec<StartupReplayDocument>) {
+        let retired = self.starting.get_mut(key).map(|reservation| std::mem::take(&mut reservation.removed_during_replay)).unwrap_or_default();
+        for document in documents {
+            self.documents.entry(key.clone()).or_default()
+                .sync_at_version(document.path.clone(), document.version, &document.disk);
+            if !retired.contains(&document.path) {
+                if let Ok(uri) = uri_for_path(&document.path) {
+                    if let Some(client) = self.clients.get_mut(key) {
+                        client.record_startup_sync(&uri, document.opened, document.saved);
                     }
                 }
             }
         }
-        removed
+        for path in retired {
+            self.close_removed_path(&path, std::slice::from_ref(key));
+        }
     }
 
     /// Close a document only in the specified servers.
@@ -102,6 +166,9 @@ impl LspManager {
             }
 
             if let Some(store) = self.documents.get_mut(key) {
+                if mode == DocumentClose::Deleted {
+                    store.note_removed_uri(canonical_path);
+                }
                 store.close(canonical_path);
             }
             if mode != DocumentClose::KeepDiagnostics {

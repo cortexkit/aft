@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
@@ -80,6 +80,9 @@ impl DocumentEntry {
 #[derive(Debug)]
 pub struct DocumentStore {
     entries: HashMap<PathBuf, DocumentEntry>,
+    // Keep retired URIs until this server instance exits. Only documents it
+    // opened (including startup replay) can add tombstones.
+    removed_uris: HashSet<PathBuf>,
     entry_bytes: u64,
     /// Higher than every version of a closed document. A scalar floor avoids
     /// retaining one path forever for every file an inspect briefly opened.
@@ -90,6 +93,7 @@ impl Default for DocumentStore {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            removed_uris: HashSet::new(),
             entry_bytes: 0,
             reopen_version_floor: FIRST_VERSION,
         }
@@ -104,6 +108,7 @@ impl DocumentStore {
     pub fn estimated_memory(&self) -> crate::memory::MemoryEstimate {
         crate::memory::MemoryEstimate::estimated(self.entry_bytes)
             .count("documents", self.entries.len())
+            .count("removed_uris", self.removed_uris.len())
     }
 
     #[cfg(test)]
@@ -114,7 +119,8 @@ impl DocumentStore {
                 .saturating_add(std::mem::size_of::<DocumentEntry>() as u64)
                 .saturating_add(crate::memory::path_bytes(path))
         });
-        crate::memory::MemoryEstimate::estimated(bytes).count("documents", self.entries.len())
+        let bytes = self.removed_uris.iter().fold(bytes, |bytes, file| bytes.saturating_add(Self::tombstone_bytes(file)));
+        crate::memory::MemoryEstimate::estimated(bytes).count("documents", self.entries.len()).count("removed_uris", self.removed_uris.len())
     }
 
     /// Check if a document is already opened (tracked).
@@ -241,6 +247,20 @@ impl DocumentStore {
     /// Get the full document entry, or None if not open.
     pub fn entry(&self, path: &Path) -> Option<&DocumentEntry> {
         self.entries.get(path)
+    }
+
+    pub(super) fn note_removed_uri(&mut self, path: &Path) {
+        if self.removed_uris.insert(path.to_path_buf()) {
+            self.entry_bytes = self.entry_bytes.saturating_add(Self::tombstone_bytes(path));
+        }
+    }
+
+    pub(super) fn needs_explicit_diagnostic_proof(&self, path: &Path) -> bool {
+        self.removed_uris.contains(path)
+    }
+
+    fn tombstone_bytes(path: &Path) -> u64 {
+        (std::mem::size_of::<PathBuf>() as u64).saturating_add(crate::memory::path_bytes(path))
     }
 
     /// Close a document and remove from tracking. Returns the last known

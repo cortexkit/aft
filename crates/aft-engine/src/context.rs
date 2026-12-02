@@ -32,6 +32,8 @@ pub(crate) use aft_base::test_support::memory_walk::memory_walk_now_for_test;
 pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_test;
 
 mod watcher_changes;
+mod watcher_drain_phase;
+pub(crate) use watcher_drain_phase::{WatcherDrainApplyPhase, WatcherDrainPhase};
 #[doc(hidden)]
 pub use watcher_changes::{BashChanges, WatcherCountersHandle};
 
@@ -1028,30 +1030,6 @@ impl Default for ConfigurePhaseTiming {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum WatcherDrainApplyPhase {
-    #[default]
-    PendingTier2,
-    PendingIndexes,
-    SymbolCache,
-    SearchIndex,
-    SemanticIndex,
-    LspDiagnostics,
-    Complete,
-}
-
-#[derive(Debug, Default)]
-pub(crate) enum WatcherDrainPhase {
-    #[default]
-    Collect,
-    Apply {
-        stage: WatcherDrainApplyPhase,
-        paths: VecDeque<PathBuf>,
-        remaining: usize,
-        oversized_inline_batch: bool,
-    },
-}
-
 #[derive(Debug)]
 enum DeletedRootCleanup {
     Pending(u64),
@@ -1091,6 +1069,7 @@ pub(crate) struct WatcherDrainSliceState {
     /// an earlier phase used up the slice budget.
     pub(crate) lsp_diagnostics_lock_contended: bool,
     pub(crate) pending_paths: VecDeque<PathBuf>,
+    pub(crate) observed_removals: HashSet<PathBuf>,
     pub(crate) ignore_changed: bool,
     pub(crate) ignore_refresh_due: Option<Instant>,
     pub(crate) ignore_changed_paths: Vec<PathBuf>,
@@ -1324,6 +1303,7 @@ impl WatcherDrainSliceState {
             phase: WatcherDrainPhase::Collect,
             lsp_diagnostics_lock_contended: false,
             pending_paths: VecDeque::new(),
+            observed_removals: HashSet::new(),
             ignore_changed: false,
             ignore_refresh_due: None,
             ignore_changed_paths: Vec::new(),
@@ -1341,6 +1321,7 @@ impl WatcherDrainSliceState {
 
     pub(crate) fn retire_ignored_paths(&mut self, keep: &impl Fn(&PathBuf) -> bool) -> usize {
         let mut dropped = 0;
+        self.observed_removals.retain(keep);
         let before = self.pending_paths.len();
         self.pending_paths.retain(keep);
         dropped += before - self.pending_paths.len();

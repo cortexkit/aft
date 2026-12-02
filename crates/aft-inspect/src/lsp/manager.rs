@@ -2095,6 +2095,7 @@ impl LspManager {
                         signal: Arc::new(StartSignal::default()),
                         notification_versions: HashMap::new(),
                         pending_notifications: HashSet::new(),
+                        removed_during_replay: HashSet::new(),
                         replay_pid: None,
                     },
                 );
@@ -2380,51 +2381,6 @@ impl LspManager {
                 error: Some(error.into()),
             });
             signal.finish();
-        }
-    }
-
-    fn finish_notification_replay(&mut self, key: &ServerKey, result: StartupReplayResult) {
-        if !self
-            .clients
-            .get(key)
-            .is_some_and(|client| client.child_pid() == result.pid)
-        {
-            self.complete_startup_outcome(
-                key,
-                Some(ServerAttemptResult::SpawnFailed {
-                    binary: self.server_binaries.get(key).cloned().unwrap_or_default(),
-                    reason: "server not found".into(),
-                }),
-            );
-            return;
-        }
-        for document in result.documents {
-            self.documents
-                .entry(key.clone())
-                .or_default()
-                .sync_at_version(document.path.clone(), document.version, &document.disk);
-            if let Ok(uri) = uri_for_path(&document.path) {
-                if let Some(client) = self.clients.get_mut(key) {
-                    client.record_startup_sync(&uri, document.opened, document.saved);
-                }
-            }
-        }
-        if let Some(error) = result.error {
-            self.complete_startup_outcome(
-                key,
-                Some(ServerAttemptResult::SpawnFailed {
-                    binary: self.server_binaries.get(key).cloned().unwrap_or_default(),
-                    reason: error.to_string(),
-                }),
-            );
-        } else if self
-            .starting
-            .get(key)
-            .is_some_and(|r| !r.pending_notifications.is_empty())
-        {
-            self.start_notification_replay(key);
-        } else {
-            self.complete_startup_outcome(key, None);
         }
     }
 
@@ -8147,6 +8103,7 @@ struct StartReservation {
     /// Paths only: replay reads current disk text rather than retaining edits.
     /// New distinct paths are rejected at the cap, never silently evicted.
     pending_notifications: HashSet<PathBuf>,
+    removed_during_replay: HashSet<PathBuf>,
     /// The installed client instance whose writer is replaying these paths.
     replay_pid: Option<u32>,
 }
@@ -10407,6 +10364,7 @@ mod unlocked_start_tests {
                 source_file: None,
                 notification_versions: Default::default(),
                 pending_notifications: Default::default(),
+                removed_during_replay: Default::default(),
                 replay_pid: None,
                 instance: super::ServerInstanceId::next(),
                 deferred_events: Vec::new(),

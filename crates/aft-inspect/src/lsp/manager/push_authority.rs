@@ -43,8 +43,10 @@ impl LspManager {
         {
             return None;
         }
-        let document = self.documents.get(key)?.entry(file)?;
-        if document.has_versioned_diagnostics
+        let store = self.documents.get(key)?;
+        let document = store.entry(file)?;
+        if store.needs_explicit_diagnostic_proof(file)
+            || document.has_versioned_diagnostics
             || receive_order? <= document.sync_order?
             || document.content_hash.is_none()
             || document.content_hash != file_content_hash(file)

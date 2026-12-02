@@ -1444,9 +1444,10 @@ fn diagnostic_authority_rename_retires_old_document_in_every_server() {
 fn late_versionless_close_cannot_certify_recreated_document() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture();
     std::fs::remove_file(&file).unwrap();
-    manager.clear_diagnostics_for_file(&file);
     let text = "const n = 2;\n";
     std::fs::write(&file, text).unwrap();
+    manager.retire_removed_document(&file);
+    assert!(!manager.documents[&key].is_open(&file));
     manager.open_document_for_servers(&file, std::slice::from_ref(&key)).unwrap();
     let entry = manager.documents[&key].entry(&file).unwrap();
     let version = entry.version;
