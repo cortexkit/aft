@@ -23,7 +23,7 @@ pub(super) struct RouteIdentity(
     Option<aft_engine::context::MeaningOpenerGuard>,
 );
 
-impl RouteIdentity {
+impl RouteIdentityData {
     pub(super) fn task_identity(&self) -> crate::bash_background::TaskIdentity {
         if let Some(identity) = self
             .run_owner
@@ -46,7 +46,9 @@ impl RouteIdentity {
             session: self.session.clone(),
         }
     }
+}
 
+impl RouteIdentity {
     pub(super) fn reply_policy(&self) -> wire::ToolResponsePolicy {
         self.into()
     }

@@ -649,6 +649,7 @@ pub fn task_identity_scope(identity: Option<TaskIdentity>) -> TaskIdentityScope 
 pub trait TaskIdentityAuth: Sized {
     fn current() -> Option<Self>;
     fn from_principal(principal: &crate::sandbox_spawn::AuthenticatedPrincipal) -> Option<Self>;
+    fn matches_owner(&self, owner: &Self) -> bool;
     fn allows_current(owner: Option<&Self>) -> bool;
 }
 
@@ -679,6 +680,10 @@ impl TaskIdentityAuth for TaskIdentity {
         }
     }
 
+    fn matches_owner(&self, owner: &Self) -> bool {
+        self == owner
+    }
+
     fn allows_current(owner: Option<&Self>) -> bool {
         // Records from before ownership was persisted keep session-only access for
         // tasks in flight across the upgrade. Standalone's single client and
@@ -686,7 +691,7 @@ impl TaskIdentityAuth for TaskIdentity {
         owner.is_none_or(|owner| {
             Self::current()
                 .as_ref()
-                .is_none_or(|caller| caller == owner)
+                .is_none_or(|caller| caller.matches_owner(owner))
         })
     }
 }

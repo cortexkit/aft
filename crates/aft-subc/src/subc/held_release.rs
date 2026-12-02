@@ -113,7 +113,7 @@ fn begin(
             );
             let (frame, source) = call_yield::recorded_held_result(&result, include_structured)?;
             let _task_identity =
-                crate::bash_background::task_identity_scope(metadata.launching_identity);
+                crate::bash_background::task_identity_scope(Some(identity.task_identity()));
             let released = registry.release_held_bash(
                 &identity.session,
                 &key,
