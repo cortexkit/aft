@@ -2124,6 +2124,38 @@ mod payload_count_tests {
     }
 
     #[test]
+    fn saved_compiler_snapshot_does_not_replace_native_rust_rows_or_cover_missing_native_reports() {
+        let (_temp, snapshot, file, [rust, _]) = saved_rust_fixture();
+        let ctx = super::super::test_support::DiagnosticsFixture::default();
+        let check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
+        assert!(check.covers(&file));
+        let mut diagnostic = collection().diagnostics.remove(0).diagnostic;
+        diagnostic.file = file.clone();
+        diagnostic.message = "live native Rust diagnostic".into();
+        {
+            let mut lsp = ctx.lsp();
+            let store = lsp.diagnostics_store_mut_for_test();
+            store.publish(rust.clone(), file.clone(), vec![diagnostic]);
+            store.certify_content(&rust, &file, crate::lsp::document::file_content_hash(&file));
+        }
+        let mut collected = super::collect_warm_working_set(&ctx, &snapshot, &[], None, None, None);
+        assert_eq!(collected.diagnostics.len(), 1);
+        collected.scope_coverage_gaps.push(ScopedCoverageGap {
+            file: file.clone(),
+            reason: super::CURRENT_CONTENT_UNVERIFIED_REASON,
+            cause: CoverageCause {
+                producer: Some(super::server_id(&rust)),
+                root: Some(rust.root.clone()),
+                reason: super::CURRENT_CONTENT_UNVERIFIED_REASON.into(),
+            },
+        });
+        collected.apply_saved_check(&rust, check, Some(&[file]));
+        let payload = collected.into_payload(&snapshot);
+        assert_eq!(payload["items"][0]["message"], "live native Rust diagnostic", "{payload:#}");
+        assert_eq!(payload["gaps"][0]["cause"]["producer"], "rust", "{payload:#}");
+    }
+
+    #[test]
     fn diagnostic_authority_saved_rust_check_does_not_cover_an_unanswered_custom_producer() {
         let (_temp, snapshot, file, [rust, custom]) = saved_rust_fixture();
         let ctx = super::super::test_support::DiagnosticsFixture::default();
