@@ -532,7 +532,7 @@ pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>, watches: &Wa
 
 pub(super) fn schedule_recovery(
     ctx: Arc<crate::context::AppContext>,
-    metrics: Arc<DispatchPathMetrics>,
+    metrics: Arc<super::DispatchPathMetrics>,
 ) {
     tokio::task::spawn_blocking(move || recover_watches(ctx, &metrics.watch_yields));
 }
@@ -937,13 +937,13 @@ mod tests {
     fn a_watch_is_asked_once_and_only_while_it_waits() {
         let yields = WatchYields::default();
         let route = super::super::route_key(1, 1);
-        let signal = yields.register(route, 7);
+        let signal = yields.register(route, 7, None);
         assert!(!yields.request(route, 8), "no watch answers corr 8");
         assert!(yields.request(route, 7));
         assert!(crate::tools_test_support::watch_yield_requested(&signal));
         assert!(!yields.request(route, 7), "a watch is asked only once");
         drop(signal);
-        let _other = yields.register(route, 9);
+        let _other = yields.register(route, 9, None);
         assert!(!yields.request(route, 7), "an ended watch is not waiting");
     }
 
