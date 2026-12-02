@@ -2081,8 +2081,9 @@ pub fn cache_meta_path_for_url(storage_dir: &Path, url: &str) -> PathBuf {
 /// A checked HTML redirect target recorded before conversion removed the tag.
 /// The metadata travels with both cached and private downloaded documents.
 pub fn html_refresh_target(path: &Path) -> Option<String> {
-    // Keep this sidecar read bounded without vouching for direct I/O on the
-    // sibling document. The document is still read through its usual checks.
+    // Read the sidecar through the isolated bounded helper. A read that marks
+    // the folder as safe for direct reads would let the document read that
+    // follows skip its own protection against a stalled filesystem.
     let contents = crate::bounded_io::run(&path.with_extension("meta.json"), None, |meta| {
         fs::read(meta)
     })
