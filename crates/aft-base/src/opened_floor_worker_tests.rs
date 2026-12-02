@@ -279,7 +279,7 @@ fn two_walks_fit_within_one_io_budget() {
 
 #[test]
 fn floor_wait_timeout_does_not_poison_the_bounded_io_request() {
-    use crate::bounded_io::{self, Budget, IsolatedPool};
+    use crate::bounded_io::{self, regression_tests::stall_opened_floor, Budget, IsolatedPool};
 
     let temp = tempfile::tempdir().unwrap();
     let (path, metadata) = multi_link(temp.path());
@@ -288,20 +288,73 @@ fn floor_wait_timeout_does_not_poison_the_bounded_io_request() {
     with_worker(|h| {
         h.worker.register([temp.path().join("protected")], []);
         h.started();
+        let floor = stall_opened_floor(&path);
         let worker = Arc::clone(&h.worker);
-        let budget = Budget::after(Duration::from_secs(60))
-            .with_path_access_budget(&path, Duration::from_secs(1));
-        let _request = bounded_io::enter(Some(budget));
-        let error = IsolatedPool::new(1)
-            .run(&path, None, move |path| {
-                worker.check(&path, &metadata, None)
-            })
-            .unwrap_err();
+        let (error, remaining_read) = thread::scope(|scope| {
+            let (done, outcome) = mpsc::channel();
+            let path = &path;
+            scope.spawn(move || {
+                let budget = Budget::after(Duration::from_secs(60))
+                    .with_path_access_budget(path, Duration::from_secs(1));
+                let _request = bounded_io::enter(Some(budget));
+                let result = IsolatedPool::new(1)
+                    .run(path, None, move |path| worker.check(&path, &metadata, None));
+                let _ = done.send((result, bounded_io::read(&plain, None)));
+            });
+            let entered = floor.reached.recv_timeout(WATCHDOG);
+            let outcome = outcome.recv_timeout(WATCHDOG);
+            // The helper cannot return the floor's own error until released.
+            // The owner must report the floor phase when its deadline expires.
+            drop(floor);
+            entered.expect("helper did not enter the floor check");
+            let (result, remaining_read) = outcome.expect("owner did not time out");
+            (result.unwrap_err(), remaining_read)
+        });
         assert_eq!(error.to_string(), refusal(&path, None).to_string());
         assert_eq!(protected_alias(&error).unwrap().protected(), None);
-        assert_eq!(bounded_io::read(&plain, None).unwrap(), b"still working");
+        assert_eq!(remaining_read.unwrap(), b"still working");
         h.finish(WALK_ENTRY_LIMIT);
     });
+}
+
+#[test]
+fn timeout_after_floor_check_is_reported_as_blocked_os_access() {
+    use crate::bounded_io::{self, Budget, IsolatedPool};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (path, _) = multi_link(temp.path());
+    let (entered, reached) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    let (done, outcome) = mpsc::channel();
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            let budget = Budget::after(Duration::from_secs(60))
+                .with_path_access_budget(&path, Duration::from_secs(1));
+            let _request = bounded_io::enter(Some(budget));
+            let result = IsolatedPool::new(1).run(&path, None, move |path| {
+                let mut file = File::open(&path)?;
+                IndexWorker::default().check(&path, &file.metadata()?, None)?;
+                let _ = entered.send(());
+                let _ = held.recv();
+                io::copy(&mut file, &mut io::sink())
+            });
+            let _ = done.send(result);
+        });
+        let reached = reached.recv_timeout(WATCHDOG);
+        let result = outcome.recv_timeout(WATCHDOG);
+        let _ = release.send(());
+        reached.expect("helper did not start reading after the floor check");
+        result.expect("owner did not time out")
+    });
+    let error = result.unwrap_err();
+    assert_eq!(bounded_io::timeout_code(&error), "read_blocked");
+    assert!(protected_alias(&error).is_none());
+    let message = error.to_string();
+    assert!(message.contains("OS access did not finish"), "{message}");
+    assert_eq!(
+        message.contains("Privacy & Security"),
+        cfg!(target_os = "macos")
+    );
 }
 
 #[test]
