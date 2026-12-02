@@ -2,17 +2,24 @@ use serde_json::json;
 
 use super::Shipped;
 
+/// The tool catalog the apps draw templates against. Every served view names it.
 pub(in crate::subc) const CATALOG_DIGEST: &str =
+    "sha256:be97546e213cd7984b2d94765a2dbafcf33438dfa01e49d33c882f06db467654";
+
+/// The catalog the earlier revisions named. The apps no longer draw it, but the
+/// revisions built on it stay in each view's history unchanged, so every
+/// revision number keeps the exact template it was published with.
+pub(in crate::subc) const PREVIOUS_CATALOG_DIGEST: &str =
     "sha256:f144092fdccf4813f84f84f034356532bc6770e7ae63dce3bf0fc2f7600f20d3";
 
-pub(in crate::subc) fn redeclare(template: &mut serde_json::Value) {
-    template["catalog"]["digest"] = json!(CATALOG_DIGEST);
+pub(in crate::subc) fn redeclare(template: &mut serde_json::Value, digest: &str) {
+    template["catalog"]["digest"] = json!(digest);
 }
 
 pub(super) fn append(entry: &mut Shipped) {
     let mut manifest = entry.history.last().expect("shipped view").clone();
     for slot in ["row", "page"] {
-        redeclare(&mut manifest.template[slot]);
+        redeclare(&mut manifest.template[slot], PREVIOUS_CATALOG_DIGEST);
     }
     manifest.template_revision += 1;
     entry.history.push(manifest);
@@ -21,8 +28,8 @@ pub(super) fn append(entry: &mut Shipped) {
 pub(super) fn append_file_page(entry: &mut Shipped) {
     let page = match entry.tool.name.as_str() {
         "edit" => include_str!("edit.page.ui"),
-        "write" => include_str!("write.page.ui"),
-        "apply_patch" => include_str!("patch.page.ui"),
+        "write" => include_str!("write-rev7.page.ui"),
+        "apply_patch" => include_str!("patch-rev7.page.ui"),
         _ => return,
     };
     let mut manifest = entry.history.last().expect("shipped file view").clone();
@@ -52,6 +59,28 @@ pub(super) fn append_bash_neutral_stop(entry: &mut Shipped) {
         include_str!("bash.page.ui")
     };
     manifest.template["page"]["source"] = json!(page);
+    manifest.template_revision += 1;
+    entry.history.push(manifest);
+}
+
+/// Adds the revision that moves a view onto the current catalog. Write and
+/// patch pages take their current sources in the same revision, since they use
+/// parts only this catalog has: a write page shows the written file with
+/// `FileContent`, and a page about two or more files names each file in its
+/// `Diff`.
+pub(super) fn move_to_current_catalog(entry: &mut Shipped) {
+    let mut manifest = entry.history.last().expect("served view").clone();
+    for slot in ["row", "page"] {
+        redeclare(&mut manifest.template[slot], CATALOG_DIGEST);
+    }
+    let page = match entry.tool.name.as_str() {
+        "write" => Some(include_str!("write.page.ui")),
+        "apply_patch" => Some(include_str!("patch.page.ui")),
+        _ => None,
+    };
+    if let Some(page) = page {
+        manifest.template["page"]["source"] = json!(page);
+    }
     manifest.template_revision += 1;
     entry.history.push(manifest);
 }
