@@ -1892,7 +1892,6 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 mod checkout_suggestion;
-use checkout_suggestion::checkout_counterpart;
 #[doc(hidden)]
 pub mod path_approval;
 use path_approval::ReadAsk;
@@ -10046,29 +10045,6 @@ impl AppContext {
             "worker_root_search",
             format!("use your checkout instead: {}", checkout.display()),
         ))
-    }
-
-    fn checkout_path_suggestion(
-        &self,
-        original: &Path,
-        operation: crate::access_policy::AccessOperation,
-    ) -> Option<PathBuf> {
-        if !original.has_root() || !self.current_call_is_worker() {
-            return None;
-        }
-        let checkout = self.checkout_root_for_message()?;
-        let indexed = (operation == crate::access_policy::AccessOperation::Read)
-            .then(|| self.data_checkout.lock().clone())
-            .flatten();
-        if crate::bounded_io::current().is_some() {
-            crate::bounded_io::run(original, None, move |path| {
-                Ok(checkout_counterpart(&path, &checkout, indexed.as_deref()))
-            })
-            .ok()
-            .flatten()
-        } else {
-            checkout_counterpart(original, &checkout, indexed.as_deref())
-        }
     }
 
     /// Authorize the repository location of a historical read without resolving

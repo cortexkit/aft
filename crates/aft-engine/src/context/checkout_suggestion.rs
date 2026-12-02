@@ -55,6 +55,43 @@ pub(super) fn checkout_counterpart(
     (candidate.starts_with(&checkout) && candidate.is_file()).then_some(candidate)
 }
 
+impl super::AppContext {
+    /// For a worker's missing absolute path, the checkout file it most
+    /// likely meant: the same path under the checkout, or a unique indexed
+    /// suffix match. `None` unless the request may read that file.
+    pub(super) fn checkout_path_suggestion(
+        &self,
+        req_id: &str,
+        original: &Path,
+        operation: crate::access_policy::AccessOperation,
+    ) -> Option<PathBuf> {
+        if !original.has_root() || !self.current_call_is_worker() {
+            return None;
+        }
+        let checkout = self.checkout_root_for_message()?;
+        let indexed = (operation == crate::access_policy::AccessOperation::Read)
+            .then(|| self.data_checkout.lock().clone())
+            .flatten();
+        let suggestion = if crate::bounded_io::current().is_some() {
+            crate::bounded_io::run(original, None, move |path| {
+                Ok(checkout_counterpart(&path, &checkout, indexed.as_deref()))
+            })
+            .ok()
+            .flatten()
+        } else {
+            checkout_counterpart(original, &checkout, indexed.as_deref())
+        }?;
+        // Naming a file the policy refuses would tell whether it exists.
+        let policy = self.shared_access_policy(req_id).ok()?;
+        let identity = aft_base::policy_path::policy_path(&suggestion);
+        matches!(
+            policy.decide_resolved(operation, &identity, false),
+            crate::access_policy::AccessDecision::Allow
+        )
+        .then_some(suggestion)
+    }
+}
+
 fn unique_indexed_checkout_suffix(
     original: &Path,
     paths: &[aft_store::checkout::PathRecord],

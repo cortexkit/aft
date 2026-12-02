@@ -66,5 +66,48 @@ async fn consent_worker_read_suggests_unique_longest_indexed_suffix_without_aski
     assert!(f.asks().is_empty());
 }
 
+/// A correction names a checkout file only when the request may read it:
+/// naming a file in a denied folder would tell whether it exists. A missing
+/// spelling gets the same answer whether or not its counterpart exists.
+#[tokio::test]
+async fn consent_worker_read_does_not_suggest_a_denied_checkout_file() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = suffix_fixture();
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    worker_suffix_file(&f, "guarded-vault/present.rs");
+    build_suffix_inventory(&f);
+    let vault = f.worker.project_root.join("guarded-vault");
+    f.ctx
+        .update_config(|config| config.sandbox.read_deny.push(vault.clone()));
+    let requested = |name: &str| -> PathBuf {
+        f.dir
+            .path()
+            .join("guarded-vault")
+            .join(name)
+            .components()
+            .collect()
+    };
+    let (present, absent) = (requested("present.rs"), requested("absent.rs"));
+    assert!(!present.exists() && !absent.exists());
+
+    let present_reply = f.read(&f.worker, &present, 7).await;
+    let absent_reply = f.read(&f.worker, &absent, 8).await;
+
+    assert_ne!(
+        code(&present_reply),
+        "path_not_found_did_you_mean",
+        "{present_reply}"
+    );
+    assert!(
+        !text(&present_reply).contains("did you mean"),
+        "{present_reply}"
+    );
+    assert_eq!(
+        code(&present_reply),
+        code(&absent_reply),
+        "{present_reply} / {absent_reply}"
+    );
+}
+
 #[cfg(test)]
 use aft_engine::test_bridge::display_data::IndexHost as _;
