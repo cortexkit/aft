@@ -402,3 +402,40 @@ async fn attached_repeat_whose_row_is_gone_or_reused_answers_not_retained() {
         assert!(call.replies.try_recv().is_err(), "one terminal per request");
     }
 }
+
+#[tokio::test]
+async fn attached_repeat_wakes_on_settlement_instead_of_polling() {
+    let mut call = admitted_call("attach-wakes").await;
+    call.attach(8);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let settled_at = Instant::now();
+    call.with_conn(|conn| {
+        let now = ledger::now_ms();
+        ledger::settle(conn, &call.key, &recorded("ORIGINAL"), "ok", None, now).unwrap();
+    });
+    let reply = next_frame(&mut call.replies).await;
+    let waited = settled_at.elapsed();
+    assert_eq!((reply.header.corr, reply.header.ty), (8, FrameType::Response));
+    assert!(String::from_utf8_lossy(&reply.body).contains("ORIGINAL"));
+    assert!(
+        waited < Duration::from_millis(150),
+        "a settlement must wake the attached repeat (waited {waited:?})"
+    );
+}
+
+#[tokio::test]
+async fn attached_repeats_per_key_are_capped_with_a_retryable_refusal() {
+    let mut call = admitted_call("attach-cap").await;
+    for corr in 8..8 + 16 {
+        call.attach(corr);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(call.replies.try_recv().is_err(), "16 repeats may wait together");
+    call.attach(100);
+    let reply = next_frame(&mut call.replies).await;
+    assert_eq!((reply.header.corr, reply.header.ty), (100, FrameType::Error));
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["code"], "database_unavailable", "{body}");
+    assert_eq!(body["detail"]["retryable"], true, "{body}");
+    assert!(call.replies.try_recv().is_err());
+}

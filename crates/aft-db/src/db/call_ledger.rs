@@ -7,8 +7,15 @@
 pub static SETTLED: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 
+/// Wakes every waiter registered when a settlement commits, so waiting on it
+/// never consumes the single wakeup [`SETTLED`] keeps for late-result
+/// delivery. Nothing is stored for later waiters: register before reading the row.
+pub static SETTLED_WATCH: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
 fn settled() {
     SETTLED.notify_one();
+    SETTLED_WATCH.notify_waiters();
 }
 
 pub(crate) type HeldResultProjector =

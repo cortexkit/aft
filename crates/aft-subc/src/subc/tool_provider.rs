@@ -1959,6 +1959,7 @@ pub(super) struct LedgerEdge {
     >,
     // How long a yield waits for its call's admission before it is answered.
     yield_admission_wait: Duration,
+    attachers: attach::Attachers,
 }
 
 #[cfg(test)]
@@ -2538,6 +2539,7 @@ impl LedgerEdge {
                 authorizing: Default::default(),
                 ready,
                 yield_admission_wait,
+                attachers: Default::default(),
             }),
             receiver,
         )
@@ -3002,6 +3004,19 @@ impl LedgerEdge {
                     // shell recovered after restart. An ack can retire that
                     // execution and free its key, even for identical arguments.
                     let event_id = row.event_id;
+                    let Some(_attached) = edge.attachers.join(&root, &response_key) else {
+                        if !terminal_claim.swap(true, Ordering::SeqCst) {
+                            edge.finish_waiting(&decoded.frame);
+                            let error = ErrorBody::new(
+                                "database_unavailable",
+                                "call ledger attachment is unavailable",
+                            );
+                            let error = error.with_detail(json!({"retryable":true}));
+                            let _ = send_provider_error(&writer, &metrics, &decoded.frame, error)
+                                .await;
+                        }
+                        return;
+                    };
                     loop {
                         if terminal_claim.load(Ordering::SeqCst) {
                             break;
@@ -3021,6 +3036,11 @@ impl LedgerEdge {
                             .await;
                             break;
                         }
+                        // Register before the read, so a settlement that
+                        // commits after it still wakes this repeat.
+                        let settled = ledger::SETTLED_WATCH.notified();
+                        tokio::pin!(settled);
+                        settled.as_mut().enable();
                         let key = response_key.clone();
                         let event_id = event_id.clone();
                         let (row_tx, row_rx) = oneshot::channel();
@@ -3043,7 +3063,8 @@ impl LedgerEdge {
                         let (frame, source) = match read {
                             attach::AttachRead::Running => {
                                 tokio::select! {
-                                    _ = tokio::time::sleep(Duration::from_millis(250)) => {},
+                                    _ = settled => {},
+                                    _ = tokio::time::sleep(attach::ATTACH_RECHECK) => {},
                                     _ = cancel.cancelled() => {},
                                 }
                                 continue;
