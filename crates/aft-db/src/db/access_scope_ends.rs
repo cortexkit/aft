@@ -28,6 +28,17 @@ const SCAN: i64 = 2_000;
 /// `idx_access_scope_ends_at`, as `ended_at_ms:rowid` of the last row
 /// examined. Absent means the next pass starts from the oldest end.
 const PRUNE_CURSOR_KEY: &str = "aft.access_scope_ends.prune_cursor";
+/// Tombstones one maintenance pass examines for a missing end time. Every
+/// confirmed end records its time, so in steady state no tombstone lacks
+/// one, and a search for one would read every tombstone on every pass to
+/// prove that. Only tombstones written by a build without this table lack a
+/// time, so a slow cycle over them in bounded windows is enough.
+const STAMP_SCAN: i64 = 2_000;
+/// `host_state` key holding the stamping scan's position in
+/// `idx_access_scopes_tombstones`, as the JSON array `[owner, scope_ref,
+/// epoch]` of the last tombstone examined. Absent means the next pass starts
+/// from the first tombstone.
+const STAMP_CURSOR_KEY: &str = "aft.access_scope_ends.stamp_cursor";
 
 pub(super) fn install(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -66,9 +77,9 @@ pub(crate) fn record(conn: &Connection, key: &ScopeKey, now_ms: i64) -> rusqlite
 /// nearly every tombstone (most scope references only ever have one epoch).
 /// Without the row, a late bind of that epoch would register it as a new
 /// live scope: `register_scope` declines to revive an epoch only while its
-/// ended row is still there. Pruning those tombstones after a longer window would need the
-/// daemon to guarantee that it never attests a bind for an epoch it ended
-/// that long ago, and it makes no such guarantee today.
+/// ended row is still there. Pruning those tombstones after a longer window
+/// would need the daemon to guarantee that it never attests a bind for an
+/// epoch it ended that long ago, and it makes no such guarantee today.
 const PRUNABLE: &str = "s.ended!=0
     AND EXISTS (SELECT 1 FROM access_scopes AS n WHERE n.owner=s.owner AND n.scope_ref=s.scope_ref
         AND (length(n.epoch)>length(s.epoch) OR (length(n.epoch)=length(s.epoch) AND n.epoch>s.epoch)))
@@ -76,36 +87,123 @@ const PRUNABLE: &str = "s.ended!=0
         AND o.ended=0
         AND (length(o.epoch)<length(s.epoch) OR (length(o.epoch)=length(s.epoch) AND o.epoch<s.epoch)))";
 
-/// One bounded maintenance pass: give up to [`BATCH`] tombstones without an
-/// end time the current time as first seen, then examine up to [`SCAN`]
-/// expired end times from where the previous pass stopped and delete up to
-/// [`BATCH`] of their tombstones that may go, with their end-time rows.
-/// Returns how many tombstones were deleted. Stamping reads first and takes
-/// the write lock only when there is work; pruning takes it only to delete
-/// or to move its saved position.
+/// One bounded maintenance pass: examine up to [`STAMP_SCAN`] tombstones
+/// from where the previous pass stopped and give up to [`BATCH`] of those
+/// without an end time the current time as first seen, then examine up to
+/// [`SCAN`] expired end times from where the previous pass stopped and
+/// delete up to [`BATCH`] of their tombstones that may go, with their
+/// end-time rows. Returns how many tombstones were deleted. Each step takes
+/// the write lock only to write rows or to move its saved position.
 pub fn sweep(conn: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
-    let unstamped: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM access_scopes AS s WHERE s.ended!=0 AND NOT EXISTS (
-             SELECT 1 FROM access_scope_ends AS e
-             WHERE e.owner=s.owner AND e.scope_ref=s.scope_ref AND e.epoch=s.epoch))",
-        [],
-        |row| row.get(0),
-    )?;
-    if unstamped {
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO access_scope_ends(owner,scope_ref,epoch,ended_at_ms)
-             SELECT s.owner,s.scope_ref,s.epoch,?1 FROM access_scopes AS s
-             WHERE s.ended!=0 AND NOT EXISTS (
+    stamp(conn, now_ms)?;
+    Ok(prune(conn, now_ms)?.pruned)
+}
+
+/// One tombstone's key, as stored: owner, scope reference, epoch text.
+type TombstoneKey = (String, String, String);
+
+/// What one stamping step did. Only the tests read it.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct Stamped {
+    /// Tombstones given an end time.
+    stamped: usize,
+    /// Tombstones read to find them, at most [`STAMP_SCAN`].
+    examined: usize,
+}
+
+/// Examine the next [`STAMP_SCAN`] tombstones after the saved cursor, in
+/// `idx_access_scopes_tombstones` order, give up to [`BATCH`] of those
+/// without an end time the current time, and save where to continue. Past
+/// the last tombstone, the next pass starts again from the first.
+fn stamp(conn: &Connection, now_ms: i64) -> rusqlite::Result<Stamped> {
+    let start = stamp_cursor(conn)?;
+    // The partial index holds only tombstones and covers this query, so the
+    // window reads neither live scopes nor any stored configuration.
+    let window_sql = |range: &str, limit: &str| {
+        format!(
+            "SELECT s.owner, s.scope_ref, s.epoch, NOT EXISTS (
                  SELECT 1 FROM access_scope_ends AS e
                  WHERE e.owner=s.owner AND e.scope_ref=s.scope_ref AND e.epoch=s.epoch)
-             LIMIT ?2",
-            params![now_ms, BATCH],
-        )?;
-        tx.commit()?;
+             FROM access_scopes AS s INDEXED BY idx_access_scopes_tombstones
+             WHERE s.ended!=0 {range}
+             ORDER BY s.owner, s.scope_ref, s.epoch LIMIT {limit}"
+        )
+    };
+    let row = |row: &rusqlite::Row<'_>| {
+        Ok((
+            (
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ),
+            row.get::<_, bool>(3)?,
+        ))
+    };
+    let window = match &start {
+        Some((owner, scope_ref, epoch)) => conn
+            .prepare(&window_sql(
+                "AND (s.owner, s.scope_ref, s.epoch) > (?1, ?2, ?3)",
+                "?4",
+            ))?
+            .query_map(params![owner, scope_ref, epoch, STAMP_SCAN], row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        None => conn
+            .prepare(&window_sql("", "?1"))?
+            .query_map(params![STAMP_SCAN], row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    };
+    let examined = window.len();
+    let mut due = Vec::new();
+    let mut next = (examined as i64 == STAMP_SCAN)
+        .then(|| window.last().map(|(key, _)| key.clone()))
+        .flatten();
+    for (key, unstamped) in &window {
+        if *unstamped {
+            due.push(key);
+            if due.len() as i64 == BATCH {
+                // Continue right after the last tombstone this pass handles.
+                next = Some(key.clone());
+                break;
+            }
+        }
+    }
+    if due.is_empty() && next == start {
+        return Ok(Stamped {
+            stamped: 0,
+            examined,
+        });
     }
 
-    Ok(prune(conn, now_ms)?.pruned)
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let mut stamped = 0;
+    for (owner, scope_ref, epoch) in due {
+        stamped += tx.execute(
+            "INSERT OR IGNORE INTO access_scope_ends(owner,scope_ref,epoch,ended_at_ms)
+             SELECT owner,scope_ref,epoch,?4 FROM access_scopes
+             WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended!=0",
+            params![owner, scope_ref, epoch, now_ms],
+        )?;
+    }
+    match &next {
+        Some(key) => {
+            let value = serde_json::to_string(key)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            super::state::set_host_state(&tx, STAMP_CURSOR_KEY, &value, now_ms)?;
+        }
+        None => {
+            tx.execute("DELETE FROM host_state WHERE key=?1", [STAMP_CURSOR_KEY])?;
+        }
+    }
+    tx.commit()?;
+    Ok(Stamped { stamped, examined })
+}
+
+/// The saved stamping scan position, or `None` to start from the first
+/// tombstone. An unreadable value also starts over, which is always safe.
+fn stamp_cursor(conn: &Connection) -> rusqlite::Result<Option<TombstoneKey>> {
+    Ok(super::state::get_host_state(conn, STAMP_CURSOR_KEY)?
+        .and_then(|value| serde_json::from_str(&value).ok()))
 }
 
 /// What one prune step did.
@@ -440,18 +538,77 @@ mod tests {
     }
 
     #[test]
-    fn tombstone_lookups_search_instead_of_reading_scope_configurations() {
+    fn tombstone_stamping_examines_a_bounded_window_and_wraps_around() {
+        use crate::db::bash_tasks::query_plan_tests::{explain, record};
         let dir = tempfile::tempdir().unwrap();
-        let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
-        let plan = crate::db::bash_tasks::query_plan_tests::explain(
-            &conn,
-            "SELECT s.owner,s.scope_ref,s.epoch FROM access_scopes AS s WHERE s.ended!=0 AND NOT EXISTS (
-                 SELECT 1 FROM access_scope_ends AS e
-                 WHERE e.owner=s.owner AND e.scope_ref=s.scope_ref AND e.epoch=s.epoch)",
+        let mut conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+        // Tombstones that already have an end time, each beside a live
+        // scope of the same reference, and one tombstone without a time
+        // after all of them, as a build without the end-time table leaves it.
+        let rows = 2 * STAMP_SCAN + 500;
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{rows})
+             INSERT INTO access_scopes(owner,scope_ref,epoch,config,ended)
+             SELECT 'owner',printf('t%05d',i),e.epoch,'{{}}',e.ended
+             FROM n, (SELECT '1' AS epoch, 1 AS ended UNION ALL SELECT '2', 0) AS e;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<{rows})
+             INSERT INTO access_scope_ends(owner,scope_ref,epoch,ended_at_ms)
+             SELECT 'owner',printf('t%05d',i),'1',5 FROM n WHERE i<{rows};"
+        ))
+        .unwrap();
+        let full = Stamped {
+            stamped: 0,
+            examined: STAMP_SCAN as usize,
+        };
+        let now = 1_000;
+
+        assert_eq!(stamp(&conn, now).unwrap(), full);
+        assert_eq!(
+            stamp_cursor(&conn)
+                .unwrap()
+                .map(|(_, scope_ref, _)| scope_ref),
+            Some(format!("t{STAMP_SCAN:05}"))
         );
+        // Continuing is a range on the covering tombstone index: no live
+        // scope, no stored configuration and no sort.
+        let (second, statements) = record(&mut conn, |conn| stamp(conn, now).unwrap());
+        assert_eq!(second, full);
+        let window = statements
+            .iter()
+            .find(|s| {
+                s.template
+                    .contains("INDEXED BY idx_access_scopes_tombstones")
+            })
+            .expect("the stamping window ran");
+        let plan = explain(&conn, &window.sql);
         assert!(
-            plan.contains("USING COVERING INDEX idx_access_scopes_tombstones"),
+            plan.contains(
+                "SEARCH s USING COVERING INDEX idx_access_scopes_tombstones ((owner,scope_ref,epoch)>(?,?,?))"
+            ) && !plan.contains("TEMP B-TREE"),
             "{plan}"
         );
+
+        // The third pass reaches the last tombstone and stamps it.
+        assert_eq!(
+            stamp(&conn, now).unwrap(),
+            Stamped {
+                stamped: 1,
+                examined: 500
+            }
+        );
+        let at: i64 = conn
+            .query_row(
+                "SELECT ended_at_ms FROM access_scope_ends WHERE scope_ref=?1",
+                [format!("t{rows:05}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(at, now);
+        assert_eq!(
+            stamp_cursor(&conn).unwrap(),
+            None,
+            "past the last tombstone the scan starts over"
+        );
+        assert_eq!(stamp(&conn, now).unwrap(), full);
     }
 }

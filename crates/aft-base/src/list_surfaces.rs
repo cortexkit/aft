@@ -670,8 +670,8 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "db/access_scope_ends.rs",
-        enclosing_item: "sweep, prune",
-        location_or_primitive: "BATCH (256), SCAN (2000), SQL LIMIT",
+        enclosing_item: "sweep, stamp, prune",
+        location_or_primitive: "BATCH (256), SCAN (2000), STAMP_SCAN (2000), SQL LIMIT",
         reason: "Bounds how many scope-end tombstones one maintenance pass stamps, examines or prunes; later passes continue with the rest from a saved position, and no tool returns this list.",
     },
     ExclusionEntry {
