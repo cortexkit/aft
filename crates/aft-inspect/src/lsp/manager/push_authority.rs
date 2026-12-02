@@ -43,8 +43,8 @@ impl LspManager {
             return None;
         }
         let versionless = published.version.is_none();
-        // The lifetime fence concerns what the server sent, even if a
-        // diagnostic such as inactive code does not become a stored row.
+        // Distinguish an empty close reply from a publication containing
+        // diagnostics AFT filters out, such as inactive code.
         let nonempty = !published.diagnostics.is_empty();
         let rows = from_lsp_diagnostics(file.to_path_buf(), published.diagnostics, &key.kind);
         self.record_compiler_push(key, file, &rows, order);
