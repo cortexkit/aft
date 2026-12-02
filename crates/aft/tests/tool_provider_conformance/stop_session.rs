@@ -277,15 +277,13 @@ async fn stop_session_idempotency_leaves_new_work_running_on_another_route() {
     let process = subject.spawn(dir.path()).await.unwrap();
     let first = task_route(&process, "same-session", RUNNER).await.unwrap();
     let first_task = run_background(&first, "First shell", false).await.unwrap();
-    assert_eq!(
-        stop(&first, "same-id").await["items"][0]["outcome"],
-        "stopped"
-    );
+    let first_receipt = stop(&first, "same-id").await;
+    assert_eq!(first_receipt["items"][0]["outcome"], "stopped");
     assert_eq!(status(&first, &first_task).await.unwrap(), "killed");
 
     let next = task_route(&process, "same-session", RUNNER).await.unwrap();
     let new_task = run_background(&next, "New shell", false).await.unwrap();
-    assert_eq!(stop(&next, "same-id").await["items"], json!([]));
+    assert_eq!(stop(&next, "same-id").await, first_receipt);
     assert_eq!(status(&next, &new_task).await.unwrap(), "running");
     stop(&first, "fresh-id").await;
     assert_eq!(status(&next, &new_task).await.unwrap(), "killed");
