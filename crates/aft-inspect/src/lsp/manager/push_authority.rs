@@ -3,6 +3,24 @@ use super::*;
 const VERSIONLESS_PUSH_SETTLE: Duration = Duration::from_millis(300);
 
 impl LspManager {
+    pub(super) fn merge_push_with_native_pull(
+        &self,
+        key: &ServerKey,
+        file: &Path,
+        pushed: Vec<StoredDiagnostic>,
+    ) -> (Vec<StoredDiagnostic>, bool) {
+        // A rust-analyzer push in pull mode carries only compiler results.
+        // Keep the native diagnostics obtained by a pull for the same text.
+        match self
+            .diagnostics
+            .latest_pull_for_rust
+            .get(&(key.clone(), file.to_path_buf()))
+        {
+            Some(pulled) => (union_of_diagnostics(pulled.clone(), pushed), true),
+            None => (pushed, false),
+        }
+    }
+
     pub(super) fn record_and_reject_push(
         &mut self,
         key: &ServerKey,

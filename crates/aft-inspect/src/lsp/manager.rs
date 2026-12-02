@@ -6109,7 +6109,6 @@ impl LspManager {
         let from_receive_order = version.is_none();
         let proven_version =
             version.or_else(|| self.version_for_unversioned_push(&key, &file, receive_order));
-        let mut stored = stored;
         if let Some(version) = version {
             self.versioned_publish_servers.insert(key.clone());
             if let Some((open, versioned_lifetime)) = self
@@ -6188,16 +6187,7 @@ impl LspManager {
             self.queue_publish_document_pull(&key, &file);
             return None;
         }
-        if let Some(pulled) = self
-            .diagnostics
-            .latest_pull_for_rust
-            .get(&(key.clone(), file.clone()))
-        {
-            // A rust-analyzer push in pull mode carries only `cargo check`
-            // results; store it together with the pulled diagnostics recorded
-            // for the file so storing it does not discard them.
-            stored = union_of_diagnostics(pulled.clone(), stored);
-        }
+        let (stored, merged_native_pull) = self.merge_push_with_native_pull(&key, &file, stored);
         // Store with the real ServerKey and the published document version
         // so observation sources can accept only reports that prove which
         // in-memory document state they describe. The earlier
@@ -6219,6 +6209,9 @@ impl LspManager {
         );
         self.note_accepted_push_receipt(&key, &file, receive_order);
         self.certify_report_content(&key, &file, proven_version);
+        if merged_native_pull && version.is_some() {
+            self.diagnostics.mark_document_pull(&key, &file);
+        }
         if from_receive_order && proven_version.is_some() {
             self.begin_versionless_push_settle(&key, &file);
         }

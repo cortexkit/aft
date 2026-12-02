@@ -81,8 +81,14 @@ impl LspManager {
                     .diagnostics
                     .report_for_server_file(key, &file)
                     .is_some_and(|entry| {
-                        entry.from_document_pull
-                            && self.report_matches_current_content(key, &file, entry)
+                        self.report_matches_current_content(key, &file, entry)
+                            && (entry.from_document_pull
+                                || (!entry.from_receive_order
+                                    && self
+                                        .documents
+                                        .get(key)
+                                        .and_then(|store| store.version(&file))
+                                        .is_some_and(|open| entry.version == Some(open))))
                     }))
             {
                 result.outcome = failed("document_changed_while_pulling");
