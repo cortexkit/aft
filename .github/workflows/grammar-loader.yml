@@ -126,13 +126,45 @@ jobs:
           sudo apt-get install -y --no-install-recommends lld
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
-      # GitHub's Intel macOS runner has 4 cores and 14 GB. Four parallel rustc
-      # processes building these test binaries can exhaust its memory, and the
-      # runner then drops off mid-build ("lost communication with the server").
-      # Two jobs keep the peak under the limit at the cost of build time.
-      - name: Limit parallel compiles on Intel macOS
+      # GitHub's Intel macOS runner has 4 cores and 14 GB. This leg drops off
+      # mid-compile ("lost communication with the server") in about 3% of runs,
+      # with two compile jobs or four. The Apple Silicon leg has half the memory
+      # and did not drop off in the same runs, so memory may not be the cause.
+      # Two jobs and no debug info keep rustc and the linker small, and dropping
+      # the line tables also makes the builds faster. No test here reads debug
+      # info: panic messages carry file and line without it.
+      - name: Limit parallel compiles and debug info on Intel macOS
         if: matrix.os == 'macos-26-intel'
-        run: echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+        run: |
+          {
+            echo "CARGO_BUILD_JOBS=2"
+            echo "CARGO_PROFILE_TEST_DEBUG=0"
+            echo "CARGO_PROFILE_DEV_DEBUG=0"
+          } >> "$GITHUB_ENV"
+
+      # A lost runner leaves no log, so a passing run is the only place to see how
+      # close this leg gets to the limits. This samples swap use, free memory, free
+      # disk and the largest processes every 15 seconds for the whole job; the
+      # last step prints the samples and their extremes.
+      - name: Sample memory, swap and disk on Intel macOS
+        if: matrix.os == 'macos-26-intel'
+        run: |
+          samples="$RUNNER_TEMP/resource-samples.log"
+          sampler="$RUNNER_TEMP/resource-sampler.sh"
+          echo "RESOURCE_SAMPLES=$samples" >> "$GITHUB_ENV"
+          cat > "$sampler" <<'SH'
+          while :; do
+            swap="$(sysctl -n vm.swapusage | awk '{print $6}')"
+            free="$(memory_pressure -Q | awk -F': ' '/free percentage/ {print $2}')"
+            disk="$(df -g "$GITHUB_WORKSPACE" | awk 'NR == 2 {print $4}')"
+            top="$(ps -axmo rss=,comm= | head -3 | awk '{n = split($2, p, "/"); printf "%s=%dMB ", p[n], $1 / 1024}')"
+            echo "$(date -u +%H:%M:%S) swap_used=$swap mem_free=$free disk_free_gb=$disk top: $top"
+            sleep 15
+          done
+          SH
+          nohup bash "$sampler" > "$samples" 2>&1 &
+          sleep 1
+          cat "$samples"
 
       - name: Loader state and compile tests
         run: |
@@ -148,7 +180,10 @@ jobs:
           cargo test "${args[@]}"
       - name: Process restart and concurrent publication
         run: |
-          args=(--locked --features wasm-grammars,test-hooks -p agent-file-tools --test integration -- grammar_loader)
+          # The same package list as the step above gives the same feature
+          # resolution, so the workspace crates built there are reused instead of
+          # rebuilt. Only agent-file-tools has an integration test target.
+          args=(--locked --features wasm-grammars,test-hooks -p agent-file-tools -p aft-engine -p aft-base -p aft-db -p aft-edit -p aft-index -p aft-tools --test integration -- grammar_loader)
           listing="$(cargo test "${args[@]}" --list)"
           [[ "$listing" == *"grammar_loader_two_processes_publish_without_storage_retry: test"* ]] || { echo 'missing grammar-loader concurrent publication test' >&2; exit 1; }
           cargo test "${args[@]}"
@@ -212,6 +247,21 @@ jobs:
           dependencies = Path('grammar-dependencies.txt').read_text()
           assert set(re.findall(r'^wasmtime v(\S+)', dependencies, re.M)) == {'36.0.20'}
           print('Wasmtime 36.0.20 only; cache and component-model features absent')
+          PY
+      - name: Print memory, swap and disk samples
+        if: always() && matrix.os == 'macos-26-intel'
+        run: |
+          [[ -s "${RESOURCE_SAMPLES:-}" ]] || { echo 'No resource samples were recorded'; exit 0; }
+          cat "$RESOURCE_SAMPLES"
+          python3 - "$RESOURCE_SAMPLES" <<'PY'
+          import re, sys
+          swap, free, disk = [], [], []
+          for line in open(sys.argv[1]):
+              if m := re.search(r'swap_used=([\d.]+)M', line): swap.append(float(m[1]))
+              if m := re.search(r'mem_free=(\d+)%', line): free.append(int(m[1]))
+              if m := re.search(r'disk_free_gb=(\d+)', line): disk.append(int(m[1]))
+          print(f'{len(swap)} samples: peak swap used {max(swap, default=0):.0f} MB, '
+                f'lowest free memory {min(free, default=-1)}%, lowest free disk {min(disk, default=-1)} GB')
           PY
 
   windows-arm64:
