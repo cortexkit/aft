@@ -3284,7 +3284,10 @@ impl LspClient {
     pub(super) fn fail_pending_requests(&self) {
         // Dropping the senders wakes blocked callers even if the child has
         // stopped reading and the shutdown handshake cannot finish yet.
-        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 }
 

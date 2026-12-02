@@ -119,8 +119,12 @@ impl DocumentStore {
                 .saturating_add(std::mem::size_of::<DocumentEntry>() as u64)
                 .saturating_add(crate::memory::path_bytes(path))
         });
-        let bytes = self.removed_uris.iter().fold(bytes, |bytes, file| bytes.saturating_add(Self::tombstone_bytes(file)));
-        crate::memory::MemoryEstimate::estimated(bytes).count("documents", self.entries.len()).count("removed_uris", self.removed_uris.len())
+        let bytes = self.removed_uris.iter().fold(bytes, |bytes, file| {
+            bytes.saturating_add(Self::tombstone_bytes(file))
+        });
+        crate::memory::MemoryEstimate::estimated(bytes)
+            .count("documents", self.entries.len())
+            .count("removed_uris", self.removed_uris.len())
     }
 
     /// Check if a document is already opened (tracked).
@@ -234,7 +238,11 @@ impl DocumentStore {
     }
 
     pub(crate) fn diagnostic_receipt_is_older(&self, path: &Path, order: Option<u64>) -> bool {
-        order.zip(self.entry(path).and_then(|entry| entry.last_diagnostic_receive_order))
+        order
+            .zip(
+                self.entry(path)
+                    .and_then(|entry| entry.last_diagnostic_receive_order),
+            )
             .is_some_and(|(received, accepted)| received <= accepted)
     }
 

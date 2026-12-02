@@ -83,27 +83,30 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
         let mut lsp = ctx.lsp();
         lsp.drain_events();
         lsp.revalidate_file_pulls(&canonical, &mut pull_results);
-        lsp.get_diagnostics_for_file(&canonical).into_iter().cloned().collect::<Vec<_>>()
+        lsp.get_diagnostics_for_file(&canonical)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
     };
     let pull_results_json = pull_results
-            .iter()
-            .map(|result| {
-                if !matches!(
-                    &result.outcome,
-                    PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
-                ) {
-                    diagnostics_gaps.push(serde_json::json!({
-                        "server_id": result.server_key.kind.id_str(),
-                        "reason": pull_status(&result.outcome),
-                    }));
-                }
-                serde_json::json!({
+        .iter()
+        .map(|result| {
+            if !matches!(
+                &result.outcome,
+                PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
+            ) {
+                diagnostics_gaps.push(serde_json::json!({
                     "server_id": result.server_key.kind.id_str(),
-                    "workspace_root": result.server_key.root.display().to_string(),
-                    "status": pull_status(&result.outcome),
-                })
+                    "reason": pull_status(&result.outcome),
+                }));
+            }
+            serde_json::json!({
+                "server_id": result.server_key.kind.id_str(),
+                "workspace_root": result.server_key.root.display().to_string(),
+                "status": pull_status(&result.outcome),
             })
-            .collect::<Vec<_>>();
+        })
+        .collect::<Vec<_>>();
     // Documents opened only to answer this query are closed again; their
     // diagnostics stay stored.
     ctx.lsp()

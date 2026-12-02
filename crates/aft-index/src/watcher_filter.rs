@@ -202,7 +202,10 @@ pub enum WatcherDispatchEvent {
     /// Every path had only explicit data modifications, never topology events.
     ContentOnlyPaths(Vec<PathBuf>),
     /// A removal or rename-from was observed, even if the path exists again.
-    PathsWithRemovals { paths: Vec<PathBuf>, removed: BTreeSet<PathBuf> },
+    PathsWithRemovals {
+        paths: Vec<PathBuf>,
+        removed: BTreeSet<PathBuf>,
+    },
     /// Ordered control; preceding changes must enter the driver before its ack.
     CookieObserved(PathBuf),
     RescanRequired(RescanReason),
@@ -3168,7 +3171,12 @@ impl WatcherFilterThread {
         self.push_raw_paths_with_removals(paths, content_only, 0)
     }
 
-    fn push_raw_paths_with_removals(&mut self, paths: Vec<PathBuf>, content_only: bool, removed: usize) -> bool {
+    fn push_raw_paths_with_removals(
+        &mut self,
+        paths: Vec<PathBuf>,
+        content_only: bool,
+        removed: usize,
+    ) -> bool {
         for (index, path) in paths.into_iter().enumerate() {
             // Drop high-churn ignored dirs (target/, node_modules/, agent infra)
             // on the RAW path before canonicalizing. `canonicalize_watcher_path`
@@ -3357,7 +3365,11 @@ impl WatcherFilterThread {
         }
         let paths = filtered.changed.into_iter().collect::<Vec<_>>();
         let content_only = paths.iter().all(|path| content_only_paths.contains(path));
-        let removed = paths.iter().filter(|path| removed_paths.contains(*path)).cloned().collect::<BTreeSet<_>>();
+        let removed = paths
+            .iter()
+            .filter(|path| removed_paths.contains(*path))
+            .cloned()
+            .collect::<BTreeSet<_>>();
         let path_count = paths.len();
         let event = if !removed.is_empty() {
             WatcherDispatchEvent::PathsWithRemovals { paths, removed }
@@ -3489,8 +3501,12 @@ impl WatcherFilterThread {
         match event {
             event if rescan_held && is_path_batch(&event) => {}
             WatcherDispatchEvent::Paths(paths) => self.hold_paths(paths, false, BTreeSet::new()),
-            WatcherDispatchEvent::ContentOnlyPaths(paths) => self.hold_paths(paths, true, BTreeSet::new()),
-            WatcherDispatchEvent::PathsWithRemovals { paths, removed } => self.hold_paths(paths, false, removed),
+            WatcherDispatchEvent::ContentOnlyPaths(paths) => {
+                self.hold_paths(paths, true, BTreeSet::new())
+            }
+            WatcherDispatchEvent::PathsWithRemovals { paths, removed } => {
+                self.hold_paths(paths, false, removed)
+            }
             WatcherDispatchEvent::RescanRequired(reason) => {
                 // Losing the paths before a held cookie also loses its proof.
                 self.backlog.retain(|held| {
@@ -3523,12 +3539,15 @@ impl WatcherFilterThread {
 
     fn hold_paths(&mut self, paths: Vec<PathBuf>, content_only: bool, removed: BTreeSet<PathBuf>) {
         let (paths, content_only, removed) = if self.backlog.back().is_some_and(is_path_batch) {
-            let (mut held, held_content_only, mut held_removed) = match self.backlog.pop_back().unwrap() {
-                WatcherDispatchEvent::Paths(paths) => (paths, false, BTreeSet::new()),
-                WatcherDispatchEvent::ContentOnlyPaths(paths) => (paths, true, BTreeSet::new()),
-                WatcherDispatchEvent::PathsWithRemovals { paths, removed } => (paths, false, removed),
-                _ => unreachable!(),
-            };
+            let (mut held, held_content_only, mut held_removed) =
+                match self.backlog.pop_back().unwrap() {
+                    WatcherDispatchEvent::Paths(paths) => (paths, false, BTreeSet::new()),
+                    WatcherDispatchEvent::ContentOnlyPaths(paths) => (paths, true, BTreeSet::new()),
+                    WatcherDispatchEvent::PathsWithRemovals { paths, removed } => {
+                        (paths, false, removed)
+                    }
+                    _ => unreachable!(),
+                };
             merge_paths(&mut held, paths);
             held_removed.extend(removed);
             (held, content_only && held_content_only, held_removed)
@@ -3579,12 +3598,17 @@ impl Drop for WatcherFilterThread {
 fn is_path_batch(event: &WatcherDispatchEvent) -> bool {
     matches!(
         event,
-        WatcherDispatchEvent::Paths(_) | WatcherDispatchEvent::ContentOnlyPaths(_) | WatcherDispatchEvent::PathsWithRemovals { .. }
+        WatcherDispatchEvent::Paths(_)
+            | WatcherDispatchEvent::ContentOnlyPaths(_)
+            | WatcherDispatchEvent::PathsWithRemovals { .. }
     )
 }
 
 fn observed_removal_count(kind: &notify::EventKind, count: usize) -> usize {
-    use notify::{event::{ModifyKind, RenameMode}, EventKind};
+    use notify::{
+        event::{ModifyKind, RenameMode},
+        EventKind,
+    };
     match kind {
         EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => count,
         EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => 1,

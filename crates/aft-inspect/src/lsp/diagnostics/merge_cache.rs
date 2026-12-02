@@ -38,7 +38,10 @@ impl DiagnosticMergeCache {
         Some(old)
     }
 
-    pub(in crate::lsp) fn retain(&mut self, mut keep: impl FnMut(&FileKey, &[StoredDiagnostic]) -> bool) {
+    pub(in crate::lsp) fn retain(
+        &mut self,
+        mut keep: impl FnMut(&FileKey, &[StoredDiagnostic]) -> bool,
+    ) {
         self.entries.retain(|key, value| {
             let keep = keep(key, value);
             if !keep {
@@ -49,7 +52,14 @@ impl DiagnosticMergeCache {
     }
 
     pub(in crate::lsp) fn bytes(&self) -> u64 {
-        usize_to_u64(self.entries.len().saturating_mul(size_of::<(FileKey, Vec<StoredDiagnostic>)>()))
-            .saturating_add(usize_to_u64(self.diagnostics.saturating_mul(size_of::<StoredDiagnostic>())))
+        usize_to_u64(
+            self.entries
+                .len()
+                .saturating_mul(size_of::<(FileKey, Vec<StoredDiagnostic>)>()),
+        )
+        .saturating_add(usize_to_u64(
+            self.diagnostics
+                .saturating_mul(size_of::<StoredDiagnostic>()),
+        ))
     }
 }

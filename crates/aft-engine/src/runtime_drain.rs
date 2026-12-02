@@ -1696,8 +1696,12 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                 ) => {
                     let (paths, removed, content_only) = match event {
                         WatcherDispatchEvent::Paths(paths) => (paths, Default::default(), false),
-                        WatcherDispatchEvent::ContentOnlyPaths(paths) => (paths, Default::default(), true),
-                        WatcherDispatchEvent::PathsWithRemovals { paths, removed } => (paths, removed, false),
+                        WatcherDispatchEvent::ContentOnlyPaths(paths) => {
+                            (paths, Default::default(), true)
+                        }
+                        WatcherDispatchEvent::PathsWithRemovals { paths, removed } => {
+                            (paths, removed, false)
+                        }
                         _ => unreachable!(),
                     };
                     dispatch_events_received += 1;
@@ -2475,20 +2479,26 @@ pub(crate) mod tests {
         std::fs::write(&file, "n = 1\n").unwrap();
         let (ctx, tx) = watcher_context(&root);
         ctx.mark_subc_bound();
-        ctx.lsp().override_binary(ServerKind::Python, crate::fake_lsp_test_helper::fake_server_binary());
+        ctx.lsp().override_binary(
+            ServerKind::Python,
+            crate::fake_lsp_test_helper::fake_server_binary(),
+        );
         let config = ctx.config();
-        let opened = crate::lsp::manager::ensure_file_open_unlocked(|| ctx.lsp(), &file, &config).unwrap();
+        let opened =
+            crate::lsp::manager::ensure_file_open_unlocked(|| ctx.lsp(), &file, &config).unwrap();
         assert_eq!(opened.newly_opened.len(), 1);
 
         std::fs::remove_file(&file).unwrap();
         tx.send(WatcherDispatchEvent::PathsWithRemovals {
             paths: vec![file.clone()],
             removed: [file.clone()].into_iter().collect(),
-        }).unwrap();
+        })
+        .unwrap();
         std::fs::write(&file, "n = 1\n").unwrap();
         while drain_watcher_events_bounded(&ctx, WATCHER_PATH_DRAIN_BATCH_CAP).has_more {}
 
-        let reopened = crate::lsp::manager::ensure_file_open_unlocked(|| ctx.lsp(), &file, &config).unwrap();
+        let reopened =
+            crate::lsp::manager::ensure_file_open_unlocked(|| ctx.lsp(), &file, &config).unwrap();
         assert_eq!(reopened.newly_opened, opened.newly_opened);
     }
 

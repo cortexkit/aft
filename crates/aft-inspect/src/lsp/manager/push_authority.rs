@@ -3,11 +3,18 @@ use super::*;
 const VERSIONLESS_PUSH_SETTLE: Duration = Duration::from_millis(300);
 
 impl LspManager {
-    pub(super) fn has_current_push_or_pull_certificate(&self, key: &ServerKey, file: &Path) -> bool {
-        self.diagnostics.report_for_server_file(key, file).is_some_and(|entry| {
-            !entry.provisional && (entry.from_document_pull || !entry.from_receive_order)
-                && self.report_matches_current_content(key, file, entry)
-        })
+    pub(super) fn has_current_push_or_pull_certificate(
+        &self,
+        key: &ServerKey,
+        file: &Path,
+    ) -> bool {
+        self.diagnostics
+            .report_for_server_file(key, file)
+            .is_some_and(|entry| {
+                !entry.provisional
+                    && (entry.from_document_pull || !entry.from_receive_order)
+                    && self.report_matches_current_content(key, file, entry)
+            })
     }
 
     pub(super) fn confirmed_document_hash(

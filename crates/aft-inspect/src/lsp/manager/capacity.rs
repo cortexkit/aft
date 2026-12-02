@@ -44,7 +44,11 @@ impl LspManager {
         let local_full = self.server_count() + self.retiring_capacity_slots.len() >= max_servers;
         let shared_full = capacity.slots.len() >= process_limit;
         if local_full || shared_full {
-            let limit = if local_full { max_servers } else { process_limit };
+            let limit = if local_full {
+                max_servers
+            } else {
+                process_limit
+            };
             // Both limit paths must see an earlier admission's retirement
             // before starting another shutdown, even across project roots.
             if capacity.slots.iter().any(|slot| {

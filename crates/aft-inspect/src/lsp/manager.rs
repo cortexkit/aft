@@ -28,7 +28,8 @@ use crate::lsp::diagnostics::{
     from_lsp_diagnostics, DiagnosticEntry, DiagnosticsStore, StoredDiagnostic,
 };
 use crate::lsp::document::{
-    file_content_hash, read_file_content, DiskSnapshot, DocumentStore, SynchronizedText, FIRST_VERSION,
+    file_content_hash, read_file_content, DiskSnapshot, DocumentStore, SynchronizedText,
+    FIRST_VERSION,
 };
 use crate::lsp::position::{uri_for_path, uri_to_path};
 use crate::lsp::pull_params::{
@@ -581,8 +582,14 @@ where
 }
 
 /// File inspection recovers lost pushes without merging Cargo-check results.
-pub fn pull_file_diagnostics_recovering_unlocked<G>(lock: impl Fn() -> G, file_path: &Path, config: &Config, timeout: Option<Duration>) -> Result<Vec<PullFileResult>, LspError>
-where G: std::ops::DerefMut<Target = LspManager>,
+pub fn pull_file_diagnostics_recovering_unlocked<G>(
+    lock: impl Fn() -> G,
+    file_path: &Path,
+    config: &Config,
+    timeout: Option<Duration>,
+) -> Result<Vec<PullFileResult>, LspError>
+where
+    G: std::ops::DerefMut<Target = LspManager>,
 {
     pull_file_diagnostics_unlocked_inner(lock, file_path, config, timeout, false, true)
 }
@@ -3699,7 +3706,9 @@ impl LspManager {
         pulled: Vec<StoredDiagnostic>,
     ) {
         let lookup_path = normalize_lookup_path(file_path);
-        let pushed = self.diagnostics.latest_push_for_pull_servers
+        let pushed = self
+            .diagnostics
+            .latest_push_for_pull_servers
             .get(&(server_key.clone(), lookup_path.clone()))
             .cloned()
             .unwrap_or_default();
@@ -3713,7 +3722,8 @@ impl LspManager {
             })
             .unwrap_or((None, None, None));
         let merged = union_of_diagnostics(pulled.clone(), pushed);
-        self.diagnostics.latest_pull_for_rust
+        self.diagnostics
+            .latest_pull_for_rust
             .insert((server_key.clone(), lookup_path.clone()), pulled);
         let provisional = self
             .clients
@@ -5106,9 +5116,11 @@ impl LspManager {
         self.pending_watched_changes
             .retain(|server, _| keep(server));
         self.watched_lifecycle.retain(|server, _| keep(server));
-        self.diagnostics.latest_push_for_pull_servers
+        self.diagnostics
+            .latest_push_for_pull_servers
             .retain(|(server, _), _| keep(server));
-        self.diagnostics.latest_pull_for_rust
+        self.diagnostics
+            .latest_pull_for_rust
             .retain(|(server, _), _| keep(server));
         self.unproven_rust_compiler_reports
             .retain(|(server, _), _| keep(server));
@@ -5378,9 +5390,11 @@ impl LspManager {
         self.diagnostics.mark_stale_for_server_file(key, file);
         // A later pull must not lend its content proof to cached rows from
         // before the change when Rust's pushed and pulled results are merged.
-        self.diagnostics.latest_pull_for_rust
+        self.diagnostics
+            .latest_pull_for_rust
             .remove(&(key.clone(), file.to_path_buf()));
-        self.diagnostics.latest_push_for_pull_servers
+        self.diagnostics
+            .latest_push_for_pull_servers
             .remove(&(key.clone(), file.to_path_buf()));
     }
 
@@ -5407,13 +5421,15 @@ impl LspManager {
                 });
         let pushed = keep_push
             .then(|| {
-                self.diagnostics.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .remove(&(key.clone(), file.to_path_buf()))
             })
             .flatten();
         self.invalidate_diagnostic_content(key, file);
         if let Some(pushed) = pushed {
-            self.diagnostics.latest_push_for_pull_servers
+            self.diagnostics
+                .latest_push_for_pull_servers
                 .insert((key.clone(), file.to_path_buf()), pushed);
         }
     }
@@ -6076,7 +6092,11 @@ impl LspManager {
         );
         let stored = from_lsp_diagnostics(file.clone(), publish_params.diagnostics, &server);
         let key = ServerKey { kind: server, root };
-        if self.documents.get(&key).is_some_and(|store| store.diagnostic_receipt_is_older(&file, receive_order)) {
+        if self
+            .documents
+            .get(&key)
+            .is_some_and(|store| store.diagnostic_receipt_is_older(&file, receive_order))
+        {
             return None;
         }
         if self
@@ -6122,7 +6142,8 @@ impl LspManager {
             if key.kind == ServerKind::Rust
                 && self.rust_check_state(&key) != RustCheckState::Current
             {
-                self.diagnostics.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .remove(&(key.clone(), file.clone()));
             }
             slog_info!(
@@ -6137,7 +6158,8 @@ impl LspManager {
             if key.kind == ServerKind::Rust
                 && self.rust_check_state(&key) != RustCheckState::Current
             {
-                self.diagnostics.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .remove(&(key.clone(), file.clone()));
             }
             slog_info!(
@@ -6155,10 +6177,12 @@ impl LspManager {
             // Unversioned pushes cannot borrow a later pull's content proof.
             let confirmed = self.confirmed_document_hash(&key, &file, version).is_some();
             if stored.is_empty() || !confirmed {
-                self.diagnostics.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .remove(&(key.clone(), file.clone()));
             } else {
-                self.diagnostics.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .insert((key.clone(), file.clone()), stored.clone());
             }
             // The newest push decides: compiler rows it dropped above leave the
@@ -6175,7 +6199,11 @@ impl LspManager {
         if from_receive_order && self.has_current_push_or_pull_certificate(&key, &file) {
             return None;
         }
-        if let Some(pulled) = self.diagnostics.latest_pull_for_rust.get(&(key.clone(), file.clone())) {
+        if let Some(pulled) = self
+            .diagnostics
+            .latest_pull_for_rust
+            .get(&(key.clone(), file.clone()))
+        {
             // A rust-analyzer push in pull mode carries only `cargo check`
             // results; store it together with the pulled diagnostics recorded
             // for the file so storing it does not discard them.
@@ -6360,7 +6388,8 @@ impl LspManager {
                 .retain(|(_, file), _| file != canonical_path);
         }
         if !self.diagnostics.latest_pull_for_rust.is_empty() {
-            self.diagnostics.latest_pull_for_rust
+            self.diagnostics
+                .latest_pull_for_rust
                 .retain(|(_, file), _| file != canonical_path);
         }
     }
@@ -6487,9 +6516,11 @@ impl LspManager {
                 // Reports from the old load cannot certify files under the
                 // new manifests; the reloaded server republishes them.
                 self.diagnostics.clear_server_instance(key);
-                self.diagnostics.latest_pull_for_rust
+                self.diagnostics
+                    .latest_pull_for_rust
                     .retain(|(server, _), _| server != key);
-                self.diagnostics.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .retain(|(server, _), _| server != key);
                 self.unproven_rust_compiler_reports
                     .retain(|(server, _), _| server != key);
@@ -11932,9 +11963,13 @@ mod current_content_diagnostics_tests {
             code: None,
             source: None,
         }];
-        manager.diagnostics.latest_push_for_pull_servers
+        manager
+            .diagnostics
+            .latest_push_for_pull_servers
             .insert((key.clone(), file.clone()), old.clone());
-        manager.diagnostics.latest_pull_for_rust
+        manager
+            .diagnostics
+            .latest_pull_for_rust
             .insert((key.clone(), file.clone()), old);
         std::fs::write(&file, "fixed!\n").unwrap();
         manager

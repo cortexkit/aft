@@ -48,9 +48,13 @@ impl LspManager {
                 }
             }
         }
-        let owners = self.documents.iter().filter_map(|(key, store)| {
-            (store.is_open(path) && !deferred.contains(key)).then(|| key.clone())
-        }).collect::<Vec<_>>();
+        let owners = self
+            .documents
+            .iter()
+            .filter_map(|(key, store)| {
+                (store.is_open(path) && !deferred.contains(key)).then(|| key.clone())
+            })
+            .collect::<Vec<_>>();
         self.close_removed_path(path, &owners);
     }
 
@@ -62,8 +66,16 @@ impl LspManager {
         }
     }
 
-    pub(super) fn finish_notification_replay(&mut self, key: &ServerKey, result: StartupReplayResult) {
-        if self.clients.get(key).is_none_or(|client| client.child_pid() != result.pid) {
+    pub(super) fn finish_notification_replay(
+        &mut self,
+        key: &ServerKey,
+        result: StartupReplayResult,
+    ) {
+        if self
+            .clients
+            .get(key)
+            .is_none_or(|client| client.child_pid() != result.pid)
+        {
             self.fail_notification_replay(key, "server not found".into());
             return;
         }
@@ -72,7 +84,11 @@ impl LspManager {
             self.fail_notification_replay(key, "server not found".into());
         } else if let Some(error) = result.error {
             self.fail_notification_replay(key, error.to_string());
-        } else if self.starting.get(key).is_some_and(|r| !r.pending_notifications.is_empty()) {
+        } else if self
+            .starting
+            .get(key)
+            .is_some_and(|r| !r.pending_notifications.is_empty())
+        {
             self.start_notification_replay(key);
         } else {
             self.complete_startup_outcome(key, None);
@@ -80,15 +96,29 @@ impl LspManager {
     }
 
     fn fail_notification_replay(&mut self, key: &ServerKey, reason: String) {
-        self.complete_startup_outcome(key, Some(ServerAttemptResult::SpawnFailed {
-            binary: self.server_binaries.get(key).cloned().unwrap_or_default(), reason,
-        }));
+        self.complete_startup_outcome(
+            key,
+            Some(ServerAttemptResult::SpawnFailed {
+                binary: self.server_binaries.get(key).cloned().unwrap_or_default(),
+                reason,
+            }),
+        );
     }
 
-    fn install_replayed_documents(&mut self, key: &ServerKey, documents: Vec<StartupReplayDocument>) {
-        let retired = self.starting.get_mut(key).map(|reservation| std::mem::take(&mut reservation.removed_during_replay)).unwrap_or_default();
+    fn install_replayed_documents(
+        &mut self,
+        key: &ServerKey,
+        documents: Vec<StartupReplayDocument>,
+    ) {
+        let retired = self
+            .starting
+            .get_mut(key)
+            .map(|reservation| std::mem::take(&mut reservation.removed_during_replay))
+            .unwrap_or_default();
         for document in documents {
-            self.documents.entry(key.clone()).or_default()
+            self.documents
+                .entry(key.clone())
+                .or_default()
                 .sync_at_version(document.path.clone(), document.version, &document.disk);
             if !retired.contains(&document.path) {
                 if let Ok(uri) = uri_for_path(&document.path) {

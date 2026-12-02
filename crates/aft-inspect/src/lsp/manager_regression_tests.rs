@@ -714,9 +714,13 @@ fn seed_instance_state(manager: &mut LspManager, key: &ServerKey, file: &Path) {
     manager
         .diagnostics
         .publish(key.clone(), file.to_path_buf(), Vec::new());
-    manager.diagnostics.latest_push_for_pull_servers
+    manager
+        .diagnostics
+        .latest_push_for_pull_servers
         .insert((key.clone(), file.to_path_buf()), Vec::new());
-    manager.diagnostics.latest_pull_for_rust
+    manager
+        .diagnostics
+        .latest_pull_for_rust
         .insert((key.clone(), file.to_path_buf()), Vec::new());
     manager.inspect_closed_documents.insert(
         (key.clone(), file.to_path_buf()),
@@ -1096,7 +1100,12 @@ fn scoped_publish_preserves_certified_history_for_a_stale_replacement() {
     let version = manager.documents[&key].version(&file).unwrap();
     queue_scoped_publish(&manager, &key, &file, Some(version), serde_json::json!([]));
     manager.drain_events();
-    manager.documents.get_mut(&key).unwrap().bump_version(&file).unwrap();
+    manager
+        .documents
+        .get_mut(&key)
+        .unwrap()
+        .bump_version(&file)
+        .unwrap();
     queue_scoped_publish(&manager, &key, &file, None, serde_json::json!([]));
     manager.drain_events();
 
@@ -1159,9 +1168,14 @@ fn diagnostics_lru_drops_both_merge_inputs_on_insert_and_shrink() {
                 .diagnostics
                 .publish_full(key.clone(), file.clone(), vec![], None, None);
             let pair = (key.clone(), file.clone());
-            manager.diagnostics.latest_push_for_pull_servers
+            manager
+                .diagnostics
+                .latest_push_for_pull_servers
                 .insert(pair.clone(), vec![]);
-            manager.diagnostics.latest_pull_for_rust.insert(pair, vec![]);
+            manager
+                .diagnostics
+                .latest_pull_for_rust
+                .insert(pair, vec![]);
         }
         manager
             .diagnostics
@@ -1304,7 +1318,14 @@ fn versionless_push_stays_provisional_after_a_versioned_report_for_this_document
 
     let text = std::fs::read_to_string(&file).unwrap();
     let edited = DiskSnapshot::for_content(&file, &text, Instant::now()).with_sync_order(Some(10));
-    assert_eq!(manager.documents.get_mut(&key).unwrap().bump_version_with(&file, &edited), Some(3));
+    assert_eq!(
+        manager
+            .documents
+            .get_mut(&key)
+            .unwrap()
+            .bump_version_with(&file, &edited),
+        Some(3)
+    );
 
     ordered_versionless_publish(&manager, &key, &file, 11, new_closed_diagnostics());
     manager.drain_events();
@@ -1448,14 +1469,26 @@ fn late_versionless_close_cannot_certify_recreated_document() {
     std::fs::write(&file, text).unwrap();
     manager.retire_removed_document(&file);
     assert!(!manager.documents[&key].is_open(&file));
-    manager.open_document_for_servers(&file, std::slice::from_ref(&key)).unwrap();
+    manager
+        .open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
     let entry = manager.documents[&key].entry(&file).unwrap();
     let version = entry.version;
     let order = entry.sync_order.unwrap() + 1;
     let pre = manager.snapshot_pre_edit_state(&file);
     ordered_versionless_publish(&manager, &key, &file, order, json!([]));
-    let after_close = manager.wait_for_post_edit_diagnostics(&file, &Config::default(), &[(key.clone(), version)], &pre, Duration::from_millis(450));
-    assert_eq!(after_close.pending_servers, [key.clone()], "the close cannot prove that the replacement was analyzed");
+    let after_close = manager.wait_for_post_edit_diagnostics(
+        &file,
+        &Config::default(),
+        &[(key.clone(), version)],
+        &pre,
+        Duration::from_millis(450),
+    );
+    assert_eq!(
+        after_close.pending_servers,
+        [key.clone()],
+        "the close cannot prove that the replacement was analyzed"
+    );
     queue_scoped_publish(&manager, &key, &file, Some(version), json!([]));
     manager.drain_events();
     assert!(manager.has_authoritative_report_for_file(&file));
@@ -1838,26 +1871,46 @@ fn failed_overflow_resync_does_not_prevent_a_healthy_file_pull() {
     std::fs::write(&file, "export const value = 1;").unwrap();
     std::fs::write(root.join("tsconfig.json"), "{}").unwrap();
     std::fs::write(root.join("biome.json"), "{}").unwrap();
-    let config = Config { project_root: Some(root.clone()), ..Config::default() };
-    let push = ServerKey { kind: ServerKind::TypeScript(None), root: root.clone() };
-    let pull = ServerKey { kind: ServerKind::Biome, root };
+    let config = Config {
+        project_root: Some(root.clone()),
+        ..Config::default()
+    };
+    let push = ServerKey {
+        kind: ServerKind::TypeScript(None),
+        root: root.clone(),
+    };
+    let pull = ServerKey {
+        kind: ServerKind::Biome,
+        root,
+    };
     let manager = parking_lot::Mutex::new(LspManager::new());
     {
         let mut manager = manager.lock();
         let push_client = lifecycle_fake_client(&manager, &push);
-        let pull_client = lifecycle_fake_client_with_env(&manager, &pull, [("AFT_FAKE_LSP_PULL", "1")]);
+        let pull_client =
+            lifecycle_fake_client_with_env(&manager, &pull, [("AFT_FAKE_LSP_PULL", "1")]);
         manager.clients.insert(push.clone(), push_client);
         manager.clients.insert(pull.clone(), pull_client);
-        manager.open_document_for_servers(&file, &[push.clone(), pull.clone()]).unwrap();
+        manager
+            .open_document_for_servers(&file, &[push.clone(), pull.clone()])
+            .unwrap();
         assert!(!manager.server_supports_pull_for_file(&push, &file));
         assert!(manager.server_supports_pull_for_file(&pull, &file));
-        manager.documents.get_mut(&push).unwrap().mark_for_analysis_resync(|_| true);
+        manager
+            .documents
+            .get_mut(&push)
+            .unwrap()
+            .mark_for_analysis_resync(|_| true);
         reject_fixture_writes(manager.clients.get_mut(&push).unwrap(), &file);
     }
-    let results = pull_file_diagnostics_with_cargo_check_unlocked(|| manager.lock(), &file, &config, None).unwrap();
+    let results =
+        pull_file_diagnostics_with_cargo_check_unlocked(|| manager.lock(), &file, &config, None)
+            .unwrap();
     assert_eq!(results.len(), 2);
-    assert!(results.iter().any(|result| result.server_key == push && matches!(result.outcome, PullFileOutcome::RequestFailed { .. })));
-    assert!(results.iter().any(|result| result.server_key == pull && matches!(result.outcome, PullFileOutcome::Full { .. })));
+    assert!(results.iter().any(|result| result.server_key == push
+        && matches!(result.outcome, PullFileOutcome::RequestFailed { .. })));
+    assert!(results.iter().any(|result| result.server_key == pull
+        && matches!(result.outcome, PullFileOutcome::Full { .. })));
 }
 
 #[test]
@@ -2226,17 +2279,28 @@ fn rejected_delete_close_immediately_fails_an_unrelated_pending_pull() {
     for file in [&removed, &live] {
         std::fs::write(file, "export const value = 1;").unwrap();
     }
-    let key = ServerKey { kind: ServerKind::Biome, root };
+    let key = ServerKey {
+        kind: ServerKind::Biome,
+        root,
+    };
     let mut manager = LspManager::new();
-    let client = lifecycle_fake_client_with_env(&manager, &key, [
-        ("AFT_FAKE_LSP_PULL", "1"),
-        ("AFT_FAKE_LSP_PULL_DELAY_MS", "60000"),
-    ]);
+    let client = lifecycle_fake_client_with_env(
+        &manager,
+        &key,
+        [
+            ("AFT_FAKE_LSP_PULL", "1"),
+            ("AFT_FAKE_LSP_PULL_DELAY_MS", "60000"),
+        ],
+    );
     manager.clients.insert(key.clone(), client);
     for file in [&removed, &live] {
-        manager.open_document_for_servers(file, std::slice::from_ref(&key)).unwrap();
+        manager
+            .open_document_for_servers(file, std::slice::from_ref(&key))
+            .unwrap();
     }
-    let pull = manager.begin_document_pull(&key, &live, Instant::now() + Duration::from_secs(3)).unwrap();
+    let pull = manager
+        .begin_document_pull(&key, &live, Instant::now() + Duration::from_secs(3))
+        .unwrap();
     let DocumentPullState::InFlight { request, .. } = pull.state else {
         panic!("the fake client should have a pending pull");
     };
@@ -2245,7 +2309,13 @@ fn rejected_delete_close_immediately_fails_an_unrelated_pending_pull() {
     std::fs::remove_file(&removed).unwrap();
     manager.clear_diagnostics_for_file(&removed);
     assert!(!manager.clients.contains_key(&key));
-    assert!(matches!(request.wait(Duration::ZERO), Err(LspError::ServerNotReady(_))), "a retired client must disconnect its request channels even before process shutdown");
+    assert!(
+        matches!(
+            request.wait(Duration::ZERO),
+            Err(LspError::ServerNotReady(_))
+        ),
+        "a retired client must disconnect its request channels even before process shutdown"
+    );
 }
 
 #[test]
@@ -2355,9 +2425,15 @@ fn per_file_pulls_close_temporary_documents_at_each_open_version() {
     for (name, initial_version) in [("lib.rs", 1), ("other.rs", 2)] {
         let file = root.join("src").join(name);
         std::fs::write(&file, "pub fn f() {}\n").unwrap();
-        let results =
-            pull_file_diagnostics_unlocked_inner(|| manager.lock(), &file, &config, None, false, false)
-                .unwrap();
+        let results = pull_file_diagnostics_unlocked_inner(
+            || manager.lock(),
+            &file,
+            &config,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
         let mut manager = manager.lock();
         assert_eq!(results.len(), 1);
         assert!(matches!(results[0].outcome, PullFileOutcome::Full { .. }));

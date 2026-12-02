@@ -53,7 +53,9 @@ impl LspManager {
             ))
             .saturating_add(items::<(PathBuf, PendingWatchedChange)>(watched_changes));
 
-        let push_pull_bytes = self.diagnostics.latest_push_for_pull_servers
+        let push_pull_bytes = self
+            .diagnostics
+            .latest_push_for_pull_servers
             .bytes()
             .saturating_add(self.diagnostics.latest_pull_for_rust.bytes())
             .saturating_add(items::<(FileKey, Option<[u8; 32]>)>(
@@ -95,8 +97,14 @@ impl LspManager {
             .count_u64("pending_event_bytes", pending_event_bytes)
             .count("event_channel_items", channel_items)
             .count_u64("event_channel_bytes", channel_bytes)
-            .count("latest_push_files", self.diagnostics.latest_push_for_pull_servers.len())
-            .count("latest_pull_files", self.diagnostics.latest_pull_for_rust.len())
+            .count(
+                "latest_push_files",
+                self.diagnostics.latest_push_for_pull_servers.len(),
+            )
+            .count(
+                "latest_pull_files",
+                self.diagnostics.latest_pull_for_rust.len(),
+            )
             .count(
                 "unproven_compiler_report_files",
                 self.unproven_rust_compiler_reports.len(),
@@ -154,9 +162,13 @@ mod tests {
                 .publish(key.clone(), file.clone(), vec![diagnostic.clone()]);
         }
         let file_key = (rust.clone(), file.clone());
-        manager.diagnostics.latest_push_for_pull_servers
+        manager
+            .diagnostics
+            .latest_push_for_pull_servers
             .insert(file_key.clone(), vec![diagnostic.clone()]);
-        manager.diagnostics.latest_pull_for_rust
+        manager
+            .diagnostics
+            .latest_pull_for_rust
             .insert(file_key.clone(), vec![diagnostic.clone(); 2]);
         manager
             .unproven_rust_compiler_reports
@@ -248,13 +260,22 @@ mod tests {
         );
 
         manager.event_rx.try_recv().unwrap();
-        manager.diagnostics.latest_push_for_pull_servers.remove(&file_key);
-        manager.diagnostics.latest_pull_for_rust.insert(file_key, Vec::new());
+        manager
+            .diagnostics
+            .latest_push_for_pull_servers
+            .remove(&file_key);
+        manager
+            .diagnostics
+            .latest_pull_for_rust
+            .insert(file_key, Vec::new());
         assert_eq!(
             manager.diagnostics.latest_pull_for_rust.bytes(),
             items::<(FileKey, Vec<StoredDiagnostic>)>(1)
         );
-        manager.diagnostics.latest_pull_for_rust.retain(|_, _| false);
+        manager
+            .diagnostics
+            .latest_pull_for_rust
+            .retain(|_, _| false);
         let drained = manager.estimated_memory();
         assert_eq!(drained.counts["event_channel_items"], 0);
         assert_eq!(drained.counts["event_channel_bytes"], 0);

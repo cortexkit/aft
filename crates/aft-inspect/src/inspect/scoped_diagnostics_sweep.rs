@@ -201,7 +201,13 @@ pub(crate) fn sweep_scoped_files(
     let mut tsconfig_membership = TsconfigMembershipCache::new();
     let rust_ready = {
         let lsp = manager.lock();
-        producers.iter().filter(|key| key.kind == ServerKind::Rust && lsp.has_client(key) && !lsp.server_is_warming(key)).copied().collect::<HashSet<_>>()
+        producers
+            .iter()
+            .filter(|key| {
+                key.kind == ServerKind::Rust && lsp.has_client(key) && !lsp.server_is_warming(key)
+            })
+            .copied()
+            .collect::<HashSet<_>>()
     };
     let mut eligible = candidates.iter().filter_map(|file| {
         let keys = producer_keys_for_file(file, config, project_root)
@@ -219,9 +225,14 @@ pub(crate) fn sweep_scoped_files(
         .by_ref()
         .take(SCOPED_SWEEP_FILE_CAP)
         .collect::<Vec<_>>();
-    let rust_needing_compiler = selected.iter().flat_map(|(file, keys)| {
-        keys.iter().filter(|key| key.kind == ServerKind::Rust && !covered_by_saved_check(key, file))
-    }).cloned().collect::<HashSet<_>>();
+    let rust_needing_compiler = selected
+        .iter()
+        .flat_map(|(file, keys)| {
+            keys.iter()
+                .filter(|key| key.kind == ServerKind::Rust && !covered_by_saved_check(key, file))
+        })
+        .cloned()
+        .collect::<HashSet<_>>();
     let mut involved: HashSet<ServerKey> = selected
         .iter()
         .flat_map(|(_, keys)| keys.iter().cloned())
@@ -308,18 +319,28 @@ pub(crate) fn sweep_scoped_files(
         // the current text first, so the decisions below are about the
         // file as it is. If that fails the server analyzes old text, so the
         // file is reported unknown rather than certified from it.
-        let keys = keys.iter().filter(|key| {
-            if lsp.resync_drifted_document(file, std::slice::from_ref(*key)).is_ok() {
-                true
-            } else {
-                sweep.unanswered.insert(
-                    file.clone(),
-                    ((*key).clone(), DRIFT_RESYNC_FAILED_REASON.to_string()),
-                );
-                sweep.requested_reports.insert((file.clone(), (*key).clone()), Err(DRIFT_RESYNC_FAILED_REASON.into()));
-                false
-            }
-        }).cloned().collect::<Vec<_>>();
+        let keys = keys
+            .iter()
+            .filter(|key| {
+                if lsp
+                    .resync_drifted_document(file, std::slice::from_ref(*key))
+                    .is_ok()
+                {
+                    true
+                } else {
+                    sweep.unanswered.insert(
+                        file.clone(),
+                        ((*key).clone(), DRIFT_RESYNC_FAILED_REASON.to_string()),
+                    );
+                    sweep.requested_reports.insert(
+                        (file.clone(), (*key).clone()),
+                        Err(DRIFT_RESYNC_FAILED_REASON.into()),
+                    );
+                    false
+                }
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         let before = keys
             .iter()
             .map(|key| {
@@ -397,7 +418,8 @@ pub(crate) fn sweep_scoped_files(
             // check published them), so the pulled report would lack them.
             // Ask for a new check once every document is open, whose results
             // then carry document versions, and pull after it.
-            let needs_compiler = key.kind == ServerKind::Rust && !covered_by_saved_check(&key, file);
+            let needs_compiler =
+                key.kind == ServerKind::Rust && !covered_by_saved_check(&key, file);
             if needs_compiler && lsp.rust_compiler_report_unproven(&key, file) {
                 recheck.entry(key.clone()).or_insert_with(|| file.clone());
                 retry_pulls.push((
@@ -412,8 +434,7 @@ pub(crate) fn sweep_scoped_files(
             // change can succeed with the old native analysis, not only
             // be cancelled. Request it after the current compiler check
             // settles, when the analyzer has processed the change/save.
-            if needs_compiler && lsp.rust_check_state(&key) != RustCheckState::Current
-            {
+            if needs_compiler && lsp.rust_check_state(&key) != RustCheckState::Current {
                 retry_pulls.push((
                     file.clone(),
                     key,
@@ -713,7 +734,9 @@ pub(crate) fn sweep_scoped_files(
                 // Compiler errors that still cannot be matched to the file's
                 // content would be missing from the union, which would then
                 // read as compiler-clean. Leave the file unknown instead.
-                if !covered_by_saved_check(&key, &file) && lsp.rust_compiler_report_unproven(&key, &file) {
+                if !covered_by_saved_check(&key, &file)
+                    && lsp.rust_compiler_report_unproven(&key, &file)
+                {
                     sweep
                         .unanswered
                         .insert(file, (key, NO_PUBLISH_REASON.to_string()));

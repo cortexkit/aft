@@ -248,13 +248,17 @@ impl LspManager {
                 // delayed compiler push arrives. Its old or absent version is
                 // not document authority, but the completed check's verified
                 // inputs prove which bytes its compiler diagnostics describe.
-                self.diagnostics.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .insert((key.clone(), file.clone()), compiler.clone());
                 // The completed check's verified inputs match these rows to
                 // the file's content.
                 self.unproven_rust_compiler_reports
                     .remove(&(key.clone(), file.clone()));
-                let pulled = self.diagnostics.latest_pull_for_rust.get(&(key.clone(), file.clone()));
+                let pulled = self
+                    .diagnostics
+                    .latest_pull_for_rust
+                    .get(&(key.clone(), file.clone()));
                 let merged =
                     union_of_diagnostics(pulled.cloned().unwrap_or_default(), compiler.clone());
                 let version = document.map(|document| document.version);
@@ -504,9 +508,11 @@ impl LspManager {
         self.diagnostics.clear_for_server(key);
         self.pending_diagnostic_observations
             .retain(|snapshot| &snapshot.server_key != key);
-        self.diagnostics.latest_push_for_pull_servers
+        self.diagnostics
+            .latest_push_for_pull_servers
             .retain(|(server, _), _| server != key);
-        self.diagnostics.latest_pull_for_rust
+        self.diagnostics
+            .latest_pull_for_rust
             .retain(|(server, _), _| server != key);
         self.unproven_rust_compiler_reports
             .retain(|(server, _), _| server != key);

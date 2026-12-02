@@ -353,8 +353,13 @@ pub fn run_diagnostics_category(
                 let lsp = manager.lock();
                 warm_files
                     .iter()
-                    .filter(|file| !lsp.has_diagnostic_report_for_file(file)
-                        || saved.keys().any(|key| lsp.server_supports_pull_for_file(key, file) && !lsp.has_current_native_rust_report(key, file)))
+                    .filter(|file| {
+                        !lsp.has_diagnostic_report_for_file(file)
+                            || saved.keys().any(|key| {
+                                lsp.server_supports_pull_for_file(key, file)
+                                    && !lsp.has_current_native_rust_report(key, file)
+                            })
+                    })
                     .cloned()
                     .collect::<Vec<_>>()
             };
@@ -543,9 +548,16 @@ pub fn run_diagnostics_category(
         }
         let lsp = manager.lock();
         if scoped.is_none() && (!lsp.has_client(&key) || lsp.server_is_warming(&key)) {
-            collection.servers_pending.insert((server_id(&key), key.root.clone()));
+            collection
+                .servers_pending
+                .insert((server_id(&key), key.root.clone()));
         }
-        collection.apply_saved_check(&key, check, scoped.as_ref().map(|(files, _)| &*files.files), |row| lsp.is_compiler_only_merge_input(&key, row));
+        collection.apply_saved_check(
+            &key,
+            check,
+            scoped.as_ref().map(|(files, _)| &*files.files),
+            |row| lsp.is_compiler_only_merge_input(&key, row),
+        );
     }
 
     for (key, reason) in explicit_check_reasons {
@@ -1125,7 +1137,9 @@ impl DiagnosticsCollection {
             }
         }
         self.diagnostics.retain(|row| {
-            row.producer.as_ref() != Some(key) || !check.covers(&row.diagnostic.file) || !is_compiler_only(&row.diagnostic)
+            row.producer.as_ref() != Some(key)
+                || !check.covers(&row.diagnostic.file)
+                || !is_compiler_only(&row.diagnostic)
         });
         if let Some(files) = scoped_files {
             for file in files.iter().filter(|file| check.covers(file)) {
@@ -1215,7 +1229,8 @@ impl DiagnosticsCollection {
             .retain(|row| scope_contains_canonical_file(scope, &row.diagnostic.file));
         self.producer_reports
             .retain(|(_, file, _)| scope_contains_canonical_file(scope, file));
-        self.saved_compiler_reports.retain(|(_, file, _)| scope_contains_canonical_file(scope, file));
+        self.saved_compiler_reports
+            .retain(|(_, file, _)| scope_contains_canonical_file(scope, file));
         self.diagnostics.retain(|diagnostic| {
             (!diagnostic.provisional || !self.indexing_gaps.is_empty())
                 && scope_contains_canonical_file(scope, &diagnostic.diagnostic.file)
@@ -1414,11 +1429,12 @@ impl DiagnosticsCollection {
                         UNANSWERED_DIAGNOSTICS_REQUEST,
                         CoverageCause::for_producer(&key, reason.clone()),
                     ),
-                    None if !failed_pull && if covered.contains(&key) {
-                        manager.lock().has_current_native_rust_report(&key, file)
-                    } else {
-                        authoritative.contains(&(&key, file))
-                    } =>
+                    None if !failed_pull
+                        && if covered.contains(&key) {
+                            manager.lock().has_current_native_rust_report(&key, file)
+                        } else {
+                            authoritative.contains(&(&key, file))
+                        } =>
                     {
                         return None
                     }
@@ -1582,9 +1598,16 @@ impl DiagnosticsCollection {
             .append(&mut self.uncertified_compiler_reports);
         for (key, file, rows) in self.saved_compiler_reports.drain(..) {
             self.diagnostics.extend(rows.iter().cloned());
-            if let Some((_, _, current)) = self.producer_reports.iter_mut().find(|(server, path, _)| server == &key && path == &file) {
+            if let Some((_, _, current)) = self
+                .producer_reports
+                .iter_mut()
+                .find(|(server, path, _)| server == &key && path == &file)
+            {
                 for row in rows {
-                    if !current.iter().any(|existing| existing.diagnostic == row.diagnostic) {
+                    if !current
+                        .iter()
+                        .any(|existing| existing.diagnostic == row.diagnostic)
+                    {
                         current.push(row);
                     }
                 }
@@ -2103,7 +2126,9 @@ mod payload_count_tests {
         }
         let check = crate::lsp::completed_rust_check::SavedCheck::fixture(&rust.root);
         assert!(check.covers(&file));
-        collected.apply_saved_check(&rust, check, None, |row| row.message == "replaced compiler error");
+        collected.apply_saved_check(&rust, check, None, |row| {
+            row.message == "replaced compiler error"
+        });
 
         let payload = collected.into_payload(&snapshot);
         let messages: Vec<_> = payload["items"]
@@ -2157,8 +2182,14 @@ mod payload_count_tests {
         });
         collected.apply_saved_check(&rust, check, Some(&[file]), |_| false);
         let payload = collected.into_payload(&snapshot);
-        assert_eq!(payload["items"][0]["message"], "live native Rust diagnostic", "{payload:#}");
-        assert_eq!(payload["gaps"][0]["cause"]["producer"], "rust", "{payload:#}");
+        assert_eq!(
+            payload["items"][0]["message"], "live native Rust diagnostic",
+            "{payload:#}"
+        );
+        assert_eq!(
+            payload["gaps"][0]["cause"]["producer"], "rust",
+            "{payload:#}"
+        );
     }
 
     #[test]
@@ -2177,7 +2208,14 @@ mod payload_count_tests {
         collected.record_scope_coverage_gaps(&ctx, &snapshot, &files, None);
         let payload = collected.into_payload(&snapshot);
         assert_eq!(payload["complete"], false, "{payload:#}");
-        assert!(payload["gaps"].as_array().unwrap().iter().any(|gap| gap["cause"]["producer"] == "custom-lint"), "{payload:#}");
+        assert!(
+            payload["gaps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|gap| gap["cause"]["producer"] == "custom-lint"),
+            "{payload:#}"
+        );
     }
 
     #[test]

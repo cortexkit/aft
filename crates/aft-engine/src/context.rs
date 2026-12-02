@@ -33,9 +33,9 @@ pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_t
 
 mod watcher_changes;
 mod watcher_drain_phase;
-pub(crate) use watcher_drain_phase::{WatcherDrainApplyPhase, WatcherDrainPhase};
 #[doc(hidden)]
 pub use watcher_changes::{BashChanges, WatcherCountersHandle};
+pub(crate) use watcher_drain_phase::{WatcherDrainApplyPhase, WatcherDrainPhase};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{self, BufWriter};
