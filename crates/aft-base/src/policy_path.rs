@@ -232,6 +232,21 @@ pub fn try_policy_path(path: &Path) -> io::Result<PathBuf> {
     resolve_through_links(&absolute_policy_path(path))
 }
 
+/// If the final entry differs from its resolved target, return its location
+/// without following the final link. Resolve parent links before comparing
+/// the entry to protected paths; an alias of a protected folder is still protected.
+#[doc(hidden)]
+pub fn try_link_location(path: &Path, target: &Path) -> io::Result<Option<PathBuf>> {
+    if path == target {
+        return Ok(None);
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(None);
+    };
+    let location = try_policy_path(parent)?.join(name);
+    Ok((location != target).then_some(location))
+}
+
 fn absolute_policy_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()

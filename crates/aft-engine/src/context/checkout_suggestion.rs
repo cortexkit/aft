@@ -8,7 +8,7 @@ pub(super) fn checkout_counterpart(
     original: &Path,
     checkout: &Path,
     indexed: Option<&crate::data_layer::runtime::DataCheckout>,
-    may_suggest: impl Fn(&Path) -> bool,
+    may_suggest: impl Fn(&Path, &Path) -> bool,
 ) -> Option<PathBuf> {
     let relative = relative_components_under_root(original)?;
     if relative.as_os_str().is_empty() {
@@ -30,8 +30,9 @@ pub(super) fn checkout_counterpart(
     }
 
     if let Ok(canonical_candidate) = std::fs::canonicalize(&candidate) {
-        return (canonical_candidate.starts_with(&checkout) && may_suggest(&canonical_candidate))
-            .then_some(canonical_candidate);
+        return (canonical_candidate.starts_with(&checkout)
+            && may_suggest(&candidate, &canonical_candidate))
+        .then_some(canonical_candidate);
     }
 
     // Suffix recovery must not turn a traversal or an escaping symlink into
@@ -51,9 +52,12 @@ pub(super) fn checkout_counterpart(
     }
     let view = indexed.view()?;
     unique_indexed_checkout_suffix(original, view.current_state().paths(), |relative| {
-        let candidate = std::fs::canonicalize(checkout.join(relative)).ok()?;
-        (candidate.starts_with(&checkout) && candidate.is_file() && may_suggest(&candidate))
-            .then_some(candidate)
+        let spelled = checkout.join(relative);
+        let candidate = std::fs::canonicalize(&spelled).ok()?;
+        (candidate.starts_with(&checkout)
+            && candidate.is_file()
+            && may_suggest(&spelled, &candidate))
+        .then_some(candidate)
     })
 }
 
@@ -78,12 +82,25 @@ impl super::AppContext {
             .flatten();
         let policy = self.shared_access_policy(req_id).ok()?;
         let suggest = move |original: &Path| {
-            checkout_counterpart(original, &checkout, indexed.as_deref(), |candidate| {
-                // Naming a file the policy refuses, or letting it change
-                // whether a match is unique, would tell whether it exists.
-                policy.decide_resolved(operation, &normalize_path(candidate), false)
-                    == AccessDecision::Allow
-            })
+            checkout_counterpart(
+                original,
+                &checkout,
+                indexed.as_deref(),
+                |spelled, candidate| {
+                    // Naming a file the policy refuses, or letting it change
+                    // whether a match is unique, would tell whether it exists.
+                    let identity = normalize_path(candidate);
+                    policy.decide_resolved(operation, &identity, false) == AccessDecision::Allow
+                        && (operation != AccessOperation::Read
+                            || crate::policy_path::try_link_location(spelled, &identity).is_ok_and(
+                                |location| {
+                                    location.is_none_or(|location| {
+                                        !policy.read_link_location_is_blocked(&location)
+                                    })
+                                },
+                            ))
+                },
+            )
         };
         if crate::bounded_io::current().is_some() {
             crate::bounded_io::run(original, None, move |path| Ok(suggest(&path)))
@@ -172,7 +189,7 @@ mod tests {
         assert_eq!(indexed.root(), ordinary);
         let missing = dir.path().join("project/src/lib.rs");
         assert_eq!(
-            super::checkout_counterpart(&missing, &verbatim, Some(&indexed), |_| true),
+            super::checkout_counterpart(&missing, &verbatim, Some(&indexed), |_, _| true),
             Some(std::fs::canonicalize(&file).unwrap())
         );
         assert_eq!(

@@ -591,3 +591,43 @@ fn session_reads_refuse_a_link_into_a_denied_folder_whether_or_not_its_target_ex
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn session_reads_refuse_links_at_a_denied_location_even_if_the_target_is_allowed() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let secret = f.main.join("src/secret");
+    std::fs::create_dir(&secret).unwrap();
+    std::os::unix::fs::symlink("../public.rs", secret.join("live.rs")).unwrap();
+    std::os::unix::fs::symlink("../missing.rs", secret.join("dangling.rs")).unwrap();
+    let via_alias = f.main.join("src/linked_dir");
+    std::os::unix::fs::symlink("secret", &via_alias).unwrap();
+    let ctx = f.context();
+    deny(&ctx, &secret);
+    settled(|| callers(&ctx, &public));
+
+    let read = |file: &Path| {
+        super::read::handle_read(
+            &super::callgraph_side_copies_tests::request("read", json!({"file": file})),
+            &ctx,
+        )
+    };
+    for restricted in [false, true] {
+        ctx.update_config(|config| config.restrict_to_project_root = restricted);
+        assert!(read(&public).success);
+        assert!(trace_to_file(&ctx, &public, &public).success);
+        for dir in [&secret, &via_alias] {
+            for name in ["missing.rs", "dangling.rs", "live.rs"] {
+                let path = dir.join(name);
+                for response in [read(&path), trace_to_file(&ctx, &public, &path)] {
+                    assert!(!response.success, "{path:?}: {response:?}");
+                    assert_eq!(
+                        response.data["code"], "denied_floor",
+                        "{path:?}: {response:?}"
+                    );
+                }
+            }
+        }
+    }
+}

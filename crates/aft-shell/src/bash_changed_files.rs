@@ -253,28 +253,46 @@ impl ReadPolicy {
     }
 
     fn allows(&self, path: &Path) -> bool {
+        use crate::access_policy::{AccessDecision, AccessOperation};
+        use crate::policy_path::{try_link_location, try_policy_path};
+
+        let Ok(target) = try_policy_path(path) else {
+            return false;
+        };
+        if self
+            .access
+            .decide_resolved(AccessOperation::Read, &target, false)
+            != AccessDecision::Allow
+            || !self.profile_allows(&target)
+        {
+            return false;
+        }
+        try_link_location(path, &target).is_ok_and(|location| {
+            location.is_none_or(|location| {
+                !self.access.read_link_location_is_blocked(&location)
+                    && self.profile_allows(&location)
+            })
+        })
+    }
+
+    fn profile_allows(&self, path: &Path) -> bool {
         // Compare normalized copies: Windows canonicalization can add a path
         // prefix that is absent from watcher paths. Keep launch paths unchanged.
-        let path = crate::path_identity::normalize_path(path);
-        self.access
-            .decide(crate::access_policy::AccessOperation::Read, &path, false)
-            == crate::access_policy::AccessDecision::Allow
-            && self.native_data.as_ref().is_none_or(|data| {
-                !data
-                    .deny
+        self.native_data.as_ref().is_none_or(|data| {
+            !data
+                .deny
+                .iter()
+                .any(|denied| path.starts_with(crate::path_identity::normalize_path(denied)))
+                || data
+                    .read_allow
                     .iter()
-                    .any(|denied| path.starts_with(crate::path_identity::normalize_path(denied)))
-                    || data.read_allow.iter().any(|allowed| {
-                        path.starts_with(crate::path_identity::normalize_path(allowed))
-                    })
-            })
-            && !self.deny_prefixes.iter().any(|prefix| {
-                let prefix = crate::path_identity::normalize_path(prefix);
-                path.as_os_str()
-                    .to_string_lossy()
-                    .starts_with(prefix.as_os_str().to_string_lossy().as_ref())
-            })
-            && !crate::project_content::is_excluded(&path)
+                    .any(|allowed| path.starts_with(crate::path_identity::normalize_path(allowed)))
+        }) && !self.deny_prefixes.iter().any(|prefix| {
+            let prefix = crate::path_identity::normalize_path(prefix);
+            path.as_os_str()
+                .to_string_lossy()
+                .starts_with(prefix.as_os_str().to_string_lossy().as_ref())
+        }) && !crate::project_content::is_excluded(path)
     }
 }
 

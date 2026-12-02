@@ -1893,6 +1893,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 
 mod checkout_suggestion;
 mod path_access;
+use path_access::resolve_with_existing_ancestors;
 #[doc(hidden)]
 pub mod path_approval;
 use path_approval::ReadAsk;
@@ -1930,31 +1931,6 @@ fn relative_components_under_root(path: &Path) -> Option<PathBuf> {
         relative.push(component.as_os_str());
     }
     Some(relative)
-}
-
-fn resolve_with_existing_ancestors(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut tail_segments = Vec::new();
-
-    while !existing.exists() {
-        if let Some(name) = existing.file_name() {
-            tail_segments.push(name.to_owned());
-        } else {
-            break;
-        }
-
-        existing = match existing.parent() {
-            Some(parent) => parent.to_path_buf(),
-            None => break,
-        };
-    }
-
-    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
-    for segment in tail_segments.into_iter().rev() {
-        resolved.push(segment);
-    }
-
-    resolved
 }
 
 fn path_error_response(
@@ -10191,6 +10167,9 @@ impl AppContext {
         }
         self.check_unrestored_path(req_id, &identity, artifact_session, preserve_final)?;
         let mut policy = self.shared_access_policy(req_id)?;
+        if operation == AccessOperation::Read && original != identity {
+            path_access::check_read_link_floor(self, req_id, original, &identity, &policy)?;
+        }
         // A lost thread-local route must not turn a known plugin host into the
         // legacy CLI allow path, even if that root's config has no harness yet.
         // It is reported after the policy decision so a path the policy denies

@@ -864,6 +864,20 @@ impl AccessPolicy {
         )
     }
 
+    /// Check a link entry itself after resolving its parent directory. Scope
+    /// and ownership are decided at the target, but neither a grant nor an
+    /// allowed target lets a read reach into a protected directory for a link.
+    pub fn read_link_location_is_blocked(&self, location: &Path) -> bool {
+        self.floor_for_path_using(
+            AccessOperation::Read,
+            location,
+            false,
+            floor_contains_resolved,
+            FloorView::FileTools,
+        )
+        .is_some()
+    }
+
     /// The read decision for `path`, a resolved location, judged by its name
     /// alone: the same as [`decide_resolved`](Self::decide_resolved) for a
     /// read that names no owned artifact, except that nothing is read from
