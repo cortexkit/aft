@@ -45,9 +45,21 @@ fn summary(samples: &mut [Duration]) -> String {
 /// measurement can run against an older tree. Run explicitly:
 /// `cargo test --profile ci-storm -p aft-tools --lib -- --ignored --nocapture
 /// session_callgraph_warm_latency`.
+///
+/// The cold-build time it prints is not a production time: this test binary
+/// routes every allocation through `aft_base::test_allocations::CountingAllocator`,
+/// which uses the system allocator and updates shared counters on each call.
+/// The `aft` binary uses `aft_base::alloc_trace::TracingAllocator` instead.
+/// Compare cold builds after swapping `TEST_ALLOCATOR` in this crate's
+/// `lib.rs` for that allocator.
 #[test]
 #[ignore = "latency measurement over the whole repository; run explicitly"]
 fn session_callgraph_warm_latency() {
+    // With `RUST_LOG` set (for example `aft=info`), print the index's own
+    // build log alongside the measurement.
+    if std::env::var_os("RUST_LOG").is_some() {
+        aft_base::logging::capture_log_lines(|| ());
+    }
     // `AFT_BENCH_ROOT` measures another tree with this build, to tell a
     // change in the code from a change in the files it indexes.
     let root = canonicalize_normalized(&std::env::var_os("AFT_BENCH_ROOT").map_or_else(

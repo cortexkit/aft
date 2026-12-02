@@ -251,3 +251,37 @@ fn session_callgraph_failure_text_omits_denied_paths() {
     assert_eq!(denied.data["code"], "callgraph_unavailable", "{denied:?}");
     assert!(!names(&denied, "private.rs"), "{denied:?}");
 }
+
+/// A build that failed before any view was published has no members to
+/// check. Its reason is shown when no rule of the request's read policy could
+/// refuse a file in the checkout, and replaced by the opaque diagnostic when
+/// one could.
+#[test]
+fn session_callgraph_build_failure_text_shows_only_when_nothing_can_be_denied() {
+    use crate::callgraph_store::CallGraphStoreError;
+
+    let f = Fixture::new();
+    let ctx = f.context();
+    let req = super::callgraph_side_copies_tests::request("callers", json!({}));
+    let failed = || {
+        super::data_callgraph::failed_build(
+            &req,
+            &ctx,
+            "callers",
+            CallGraphStoreError::Unavailable(
+                "the call graph is unavailable: src/private.rs: no space left".into(),
+            ),
+            &f.main,
+            None,
+        )
+    };
+    let shown = failed();
+    assert!(!shown.success, "{shown:?}");
+    assert!(names(&shown, "src/private.rs"), "{shown:?}");
+
+    deny(&ctx, &f.main.join("src/private.rs"));
+    let hidden = failed();
+    assert!(!hidden.success, "{hidden:?}");
+    assert_eq!(hidden.data["code"], "callgraph_unavailable", "{hidden:?}");
+    assert!(!names(&hidden, "private.rs"), "{hidden:?}");
+}

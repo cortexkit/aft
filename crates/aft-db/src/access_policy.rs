@@ -884,6 +884,51 @@ impl AccessPolicy {
         (PATH_ONLY.with(std::cell::Cell::get) == PathOnly::On).then_some(decision)
     }
 
+    /// Whether some rule of this policy could refuse a read of a path below
+    /// `root`, a resolved directory: `root` lies outside the policy's roots,
+    /// or a floor, private store or guarded temp folder lies inside it or
+    /// above it. `false` means no path-based rule reaches the tree. Rules
+    /// that judge a file by what it is (live databases, task folders, saved
+    /// tool results) are for the caller to check.
+    pub fn may_deny_read_under(&self, root: &Path) -> bool {
+        let overlaps = |floor: &Path| {
+            floor_contains_resolved(root, floor) || floor_contains_resolved(floor, root)
+        };
+        if !self.roots.iter().any(|allowed| root.starts_with(allowed)) {
+            return true;
+        }
+        if self.absolute_floor.iter().any(|floor| overlaps(floor)) {
+            return true;
+        }
+        if self
+            .floor_rules
+            .iter()
+            .any(|floor| matches!(floor.rule, FloorRule::AftStorage) && overlaps(&floor.path))
+        {
+            return true;
+        }
+        let in_worktree = self
+            .private_store_carveouts
+            .iter()
+            .any(|carveout| root.starts_with(carveout));
+        let excepted = self
+            .private_stores
+            .read_allow
+            .iter()
+            .any(|allowed| root.starts_with(allowed));
+        if !in_worktree
+            && (self.floor_rules.iter().any(|floor| {
+                matches!(floor.rule, FloorRule::CortexkitModuleData) && overlaps(&floor.path)
+            }) || (!excepted && self.private_stores.deny.iter().any(|floor| overlaps(floor))))
+        {
+            return true;
+        }
+        self.standalone_temp_guard_roots
+            .iter()
+            .chain(&self.standalone_managed_temp_roots)
+            .any(|guarded| overlaps(guarded))
+    }
+
     fn decide_inner(
         &self,
         operation: AccessOperation,
