@@ -35,6 +35,8 @@ pub(super) use shell_detaches::ShellDetaches;
 mod guidance_text_tests;
 #[cfg(test)]
 mod late_results_tests;
+#[cfg(test)]
+mod ledger_edge_tests;
 #[path = "remote_pins.rs"]
 pub(super) mod remote_pins;
 
@@ -3745,10 +3747,13 @@ impl LedgerEdge {
         }
     }
 
+    /// The connection is gone, so no request is answered. Admitted calls that
+    /// were never dispatched are settled `not_started`, as module drain does,
+    /// so they are not later reported as having run with an unknown outcome.
     pub(super) fn close(&self) {
         self.received.lock().unwrap().clear();
-        for signal in self.waiting.lock().unwrap().values() {
-            signal.cancel.cancel();
+        for (key, mut wait) in self.waiting.lock().unwrap().drain() {
+            self.retire_wait(key, &mut wait);
         }
     }
 
