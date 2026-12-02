@@ -2,6 +2,18 @@
 
 use super::*;
 
+pub(super) fn lane(
+    name: &str,
+    _arguments: &Value,
+    _actor_context: impl FnOnce() -> Option<Arc<AppContext>>,
+) -> Lane {
+    command_lane(name)
+}
+
+#[cfg(test)]
+#[path = "search_queue_tests.rs"]
+mod search_queue_tests;
+
 #[derive(Clone)]
 pub(super) struct AdmissionWait {
     route: RouteChannel,
