@@ -38,6 +38,14 @@ fn changes_files(name: &str, args: &Value) -> Option<bool> {
     })
 }
 
+pub(super) fn shell_starts_in_background(args: &Value) -> bool {
+    ["background", "pty"].iter().any(|key| {
+        args.get(*key)
+            .and_then(crate::subc_translate::model_boolean)
+            == Some(true)
+    })
+}
+
 type Request = (RouteChannel, u64);
 
 fn request(frame: &Frame) -> Request {
@@ -230,8 +238,8 @@ impl StepOrder {
         };
         let args = body.get("arguments").unwrap_or(&Value::Null);
         let writes = changes_files(name, args).unwrap_or(false);
-        let background_shell = matches!(name, "bash" | "powershell")
-            && args.get("background").and_then(Value::as_bool) == Some(true);
+        let background_shell =
+            matches!(name, "bash" | "powershell") && shell_starts_in_background(args);
         let ledger_key = body
             .get("call_key")
             .and_then(Value::as_str)
