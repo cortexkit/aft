@@ -903,7 +903,10 @@ fn ensure_additive_indexes(conn: &Connection) -> rusqlite::Result<()> {
             "CREATE INDEX IF NOT EXISTS idx_bash_watch_delivery_acks_acknowledged ON bash_watch_delivery_acks(acknowledged_at)",
         )?;
     }
-    for (table, index) in SCOPE_END_INDEXES {
+    // The owner-rename probe on every writable open looks up scope rows by
+    // their legacy parent key; see `LEGACY_PARENT_INDEX`.
+    let legacy_parent = ("access_scopes", access_grants::LEGACY_PARENT_INDEX);
+    for (table, index) in SCOPE_END_INDEXES.into_iter().chain([legacy_parent]) {
         if conn
             .prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1")?
             .exists([table])?

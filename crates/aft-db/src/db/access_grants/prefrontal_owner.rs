@@ -1,7 +1,36 @@
 use crate::access_policy::prefrontal::MODULE_ID;
 use rusqlite::{params, Connection, TransactionBehavior};
 
-const OLD_OWNER: &str = r#"{"kind":"reserved","module_id":"prefrontal-core"}"#;
+/// The legacy owner key as a string literal, so SQL text can spell it out.
+macro_rules! old_owner {
+    () => {
+        r#"{"kind":"reserved","module_id":"prefrontal-core"}"#
+    };
+}
+const OLD_OWNER: &str = old_owner!();
+
+/// Scope rows whose parent is still under the legacy key. After the move only
+/// the legacy key's own tombstones keep it, so the index stays a few thousand
+/// rows at most, and new rows never enter it. Without it, the pending probe
+/// that runs on every writable open reads all of `access_scopes`, stored
+/// configurations included. SQLite uses a partial index only when the query
+/// text itself implies the index's condition, so the queries below spell the
+/// key out instead of binding it.
+pub(crate) const LEGACY_PARENT_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS idx_access_scopes_legacy_parent ON access_scopes(owner, ended) ",
+    "WHERE parent_owner='",
+    old_owner!(),
+    "'"
+);
+
+/// Condition matching scope rows whose parent is still under the legacy key,
+/// other than the legacy key's own tombstones; its first term is the
+/// condition of [`LEGACY_PARENT_INDEX`].
+const LEGACY_PARENT_PENDING: &str = concat!(
+    "parent_owner='",
+    old_owner!(),
+    "' AND NOT (owner=?1 AND ended!=0)"
+);
 
 /// Move saved grants, their scope registrations, and saved catalog launch
 /// parameters, remote-exec policies and edit modes on the owning connection.
@@ -19,14 +48,15 @@ pub(crate) fn migrate_prefrontal_owner(conn: &mut Connection) -> rusqlite::Resul
     // After the first successful open, the legacy key is only in already
     // copied tombstones. Don't take the write lock on routine opens.
     let pending: bool = conn.query_row(
-        "SELECT EXISTS (
+        &format!(
+            "SELECT EXISTS (
             SELECT 1 FROM access_scopes AS old WHERE old.owner=?1 AND (
                 old.ended=0 OR NOT EXISTS (
                     SELECT 1 FROM access_scopes AS new WHERE new.owner=?2
                     AND new.scope_ref=old.scope_ref AND new.epoch=old.epoch AND new.ended!=0
                 )
             )
-            UNION ALL SELECT 1 FROM access_scopes WHERE parent_owner=?1 AND NOT (owner=?1 AND ended!=0)
+            UNION ALL SELECT 1 FROM access_scopes WHERE {LEGACY_PARENT_PENDING}
             UNION ALL SELECT 1 FROM access_grants WHERE owner=?1
             UNION ALL SELECT 1 FROM access_modes WHERE owner=?1
             UNION ALL SELECT 1 FROM access_scope_agents WHERE owner=?1
@@ -34,7 +64,8 @@ pub(crate) fn migrate_prefrontal_owner(conn: &mut Connection) -> rusqlite::Resul
             UNION ALL SELECT 1 FROM access_launch_params WHERE owner=?1
             UNION ALL SELECT 1 FROM remote_exec_policies WHERE owner=?1
             UNION ALL SELECT 1 FROM catalog_edit_modes WHERE owner=?1
-        )",
+        )"
+        ),
         owners,
         |row| row.get(0),
     )?;
@@ -59,7 +90,7 @@ pub(crate) fn migrate_prefrontal_owner(conn: &mut Connection) -> rusqlite::Resul
         owners,
     )?;
     tx.execute(
-        "UPDATE access_scopes SET parent_owner=?2 WHERE parent_owner=?1 AND NOT (owner=?1 AND ended!=0)",
+        &format!("UPDATE access_scopes SET parent_owner=?2 WHERE {LEGACY_PARENT_PENDING}"),
         owners,
     )?;
 
@@ -102,6 +133,21 @@ pub(crate) fn migrate_prefrontal_owner(conn: &mut Connection) -> rusqlite::Resul
             ),
             owners,
         )?;
+        if table == "remote_exec_policies" {
+            // Old-key policies whose scope has no row under either key were
+            // saved before the rename for scopes nothing registers any more.
+            // No scope end will ever reach them, so drop them instead of
+            // moving them. Only old-key rows: a policy saved under the new key
+            // belongs to the running build.
+            tx.execute(
+                "DELETE FROM remote_exec_policies WHERE owner=?1 AND NOT EXISTS (
+                    SELECT 1 FROM access_scopes AS s WHERE s.owner IN (?1,?2)
+                    AND s.scope_ref=remote_exec_policies.scope_ref
+                    AND s.epoch=remote_exec_policies.epoch
+                )",
+                owners,
+            )?;
+        }
         // On a collision the row already under the new key wins.
         tx.execute(
             &format!("UPDATE OR IGNORE {table} SET owner=?2 WHERE owner=?1"),
@@ -198,6 +244,7 @@ mod tests {
                 (new.as_str(), "live", "2", "kept", 6),
                 (new.as_str(), "old-ended", "1", "ended", 7),
                 (new.as_str(), "new-ended", "3", "ended", 8),
+                (new.as_str(), "unregistered-new", "5", "kept", 10),
                 ("other", "old-ended", "1", "foreign", 9),
             ] {
                 insert(&conn, table, row);
@@ -220,11 +267,21 @@ mod tests {
             row(&new, "live", "2", "kept", "6"),
             row(&new, "live", "2", "moved", "1"),
             row(&new, "unregistered", "4", "moved", "3"),
+            row(&new, "unregistered-new", "5", "kept", "10"),
             row("other", "old-ended", "1", "foreign", "9"),
         ];
         expected.sort();
+        // An old-key policy with no scope row under either key is dropped, not
+        // moved; the new key's own unregistered policy stays.
+        let expected_for = |table: &str| {
+            let mut rows = expected.clone();
+            if table == "remote_exec_policies" {
+                rows.retain(|r| r.1 != "unregistered");
+            }
+            rows
+        };
         for table in CATALOG_TABLES {
-            assert_eq!(rows(&conn, table), expected, "{table}");
+            assert_eq!(rows(&conn, table), expected_for(table), "{table}");
         }
         // The tombstones stay under both keys; only the catalog rows moved.
         let tombstones: i64 = conn
@@ -244,7 +301,11 @@ mod tests {
         migrate_prefrontal_owner(&mut conn).unwrap();
         assert_eq!(changes(&conn), before, "a second pass must change nothing");
         for table in CATALOG_TABLES {
-            assert_eq!(rows(&conn, table), expected, "{table} after a second pass");
+            assert_eq!(
+                rows(&conn, table),
+                expected_for(table),
+                "{table} after a second pass"
+            );
         }
     }
 
@@ -264,5 +325,44 @@ mod tests {
                 "{table}: {plan}"
             );
         }
+    }
+
+    #[test]
+    fn owner_move_probe_reads_only_rows_with_a_legacy_parent() {
+        use crate::db::bash_tasks::query_plan_tests::{explain, record};
+        let new = new_owner();
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+        // A file the move already finished: the old key's tombstone keeps its
+        // legacy parent, and every scope registered since has a new-key parent.
+        conn.execute(
+            "INSERT INTO access_scopes(owner,scope_ref,epoch,parent_owner,config,ended)
+             VALUES (?1,'old-ended','1',?1,'{}',1), (?2,'old-ended','1',?2,'{}',1)",
+            params![OLD_OWNER, new],
+        )
+        .unwrap();
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4000)
+             INSERT INTO access_scopes(owner,scope_ref,epoch,parent_owner,config)
+             SELECT ?1,'s'||i,'1',?1,'{}' FROM n",
+            [&new],
+        )
+        .unwrap();
+
+        let ((), statements) = record(&mut conn, |c| migrate_prefrontal_owner(c).unwrap());
+        let probe = statements
+            .iter()
+            .find(|s| s.template.trim_start().starts_with("SELECT EXISTS"))
+            .expect("the pending probe ran");
+        assert_eq!(statements.len(), 1, "nothing was pending: {statements:?}");
+        // The recorded text has the owner keys bound in, so it explains as run.
+        let plan = explain(&conn, &probe.sql);
+        assert!(
+            plan.contains("USING COVERING INDEX idx_access_scopes_legacy_parent")
+                && !plan.split("; ").any(|step| step == "SCAN access_scopes"),
+            "{plan}"
+        );
+        // A scan of the 4,000 new-parent rows would take several steps each.
+        assert!(probe.vm_steps < 500, "{probe:?}");
     }
 }

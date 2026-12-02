@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
 mod prefrontal_owner;
-pub(crate) use prefrontal_owner::migrate_prefrontal_owner;
+pub(crate) use prefrontal_owner::{migrate_prefrontal_owner, LEGACY_PARENT_INDEX};
 
 pub fn owner_key(principal: &subc_protocol::Principal) -> String {
     serde_json::to_string(principal).expect("scope owner serializes")
