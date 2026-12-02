@@ -54,7 +54,7 @@ jobs:
           node-version: "24"
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        uses: ./.github/actions/bun-install-retry
 
       - name: Fetch pinned subc-core
         id: subc_core
