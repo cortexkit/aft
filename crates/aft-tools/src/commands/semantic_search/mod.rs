@@ -16906,7 +16906,7 @@ mod split_request_tests {
         let site = Path::new("src").join("loader.rs");
         assert!(
             text.starts_with(&format!(
-                "[pattern `load_config`: 3 files matched the regex, 0 also found by the query; defined in {}:1]",
+                "[pattern `load_config`: 3 files matched the regex; defined in {}:1]",
                 site.display()
             )),
             "{text}"

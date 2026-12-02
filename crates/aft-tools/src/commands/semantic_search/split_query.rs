@@ -214,9 +214,9 @@ impl PatternSummary {
         let project_root = super::result_display_root(project_root);
         let Self {
             files,
-            overlap,
             sites,
             examination: examined,
+            ..
         } = self;
         if *files == 0 {
             return if examined.capped {
@@ -229,7 +229,7 @@ impl PatternSummary {
             };
         }
         let mut line = format!(
-            "[pattern `{pattern}`: {files} file{} matched the regex, {overlap} also found by the query",
+            "[pattern `{pattern}`: {files} file{} matched the regex",
             if *files == 1 { "" } else { "s" }
         );
         let sites = named_definition_sites(sites)
@@ -485,9 +485,8 @@ impl PatternList {
             .collect()
     }
 
-    /// One line describing the pattern's matches, computed from the pattern
-    /// list and the set of files the prose lanes enumerated, never from the
-    /// page, so every page of one search shows the same line.
+    /// Pattern facts, including the count of pattern files in the query's candidate set.
+    /// They are computed before paging so every page carries the same facts.
     pub(crate) fn summary(&self, prose_found: &HashSet<PathBuf>) -> PatternSummary {
         PatternSummary {
             files: self.len(),
@@ -1927,9 +1926,10 @@ mod tests {
         let prose = [PathBuf::from("/p/src/e.rs"), PathBuf::from("/p/src/a.rs")]
             .into_iter()
             .collect();
+        assert_eq!(list.summary(&prose).overlap, 2);
         assert_eq!(
             list.summary_line(&prose, Path::new("/p")),
-            "[pattern `load`: 5 files matched the regex, 2 also found by the query; defined in src/a.rs:7, src/b.rs:7, src/c.rs:7]"
+            "[pattern `load`: 5 files matched the regex; defined in src/a.rs:7, src/b.rs:7, src/c.rs:7]"
         );
     }
 
@@ -1942,7 +1942,7 @@ mod tests {
         );
         assert_eq!(
             list.summary_line(&HashSet::new(), Path::new("/p")),
-            "[pattern `autoSearch|auto_search|runAutoSearch`: 3 files matched the regex, 0 also found by the query; defined in pi/auto-search-pi.ts:256]"
+            "[pattern `autoSearch|auto_search|runAutoSearch`: 3 files matched the regex; defined in pi/auto-search-pi.ts:256]"
         );
         // With no module-level declaration the local binding is still named.
         let local_only = PatternList::from_collection(
@@ -1952,7 +1952,7 @@ mod tests {
         );
         assert_eq!(
             local_only.summary_line(&HashSet::new(), Path::new("/p")),
-            "[pattern `autoSearch`: 1 file matched the regex, 0 also found by the query; defined in dashboard/ConfigEditor.tsx:1362]"
+            "[pattern `autoSearch`: 1 file matched the regex; defined in dashboard/ConfigEditor.tsx:1362]"
         );
         // A broad alternative names only whole-name declarations: `Error` in
         // `ParseError` is not listed, `enum Error` is, after the selective
@@ -1997,7 +1997,7 @@ mod tests {
         );
         assert_eq!(
             list.summary_line(&HashSet::new(), Path::new("/p")),
-            "[pattern `old_name`: 1 file matched the regex, 0 also found by the query; no definition found; examined 1 of 11 candidate files]"
+            "[pattern `old_name`: 1 file matched the regex; no definition found; examined 1 of 11 candidate files]"
         );
     }
 
