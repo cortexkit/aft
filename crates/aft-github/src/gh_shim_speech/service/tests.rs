@@ -319,7 +319,8 @@ async fn binding_read_accepts_a_reply_after_one_and_a_half_seconds() {
     let reply = serde_json::json!({"repo_binding_generation": 1, "bindings": []});
     let delay = Duration::from_millis(1_500);
     let (daemon, received) =
-        crate::gh_shim_relay::tests::fake_daemon_with_delayed_read_reply(reply.clone(), delay).await;
+        crate::gh_shim_relay::tests::fake_daemon_with_delayed_read_reply(reply.clone(), delay)
+            .await;
     let relay = Arc::new(GhRelay {
         transport: daemon.transport().await,
     });

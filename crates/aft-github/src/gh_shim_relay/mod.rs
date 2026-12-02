@@ -57,8 +57,9 @@ const SPEECH_PROBE_WINDOW: Duration = Duration::from_millis(9_750);
 const WRITE_REPLY_TIMEOUT: Duration = Duration::from_secs(160);
 const RELAY_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const PRE_SEND_RETRY_DELAY: Duration = Duration::from_secs(4);
-// Surface a warming route's last typed refusal before the one-second
-// repository binding read expires, leaving room for the delayed pre-send retry.
+// Bound route-open retries so a refusal from a starting or reloading Plexus
+// reaches preflight before the binding-read deadline, leaving room for the
+// delayed pre-send retry.
 const PRE_SEND_ROUTE_RETRY_TIMEOUT: Duration = Duration::from_millis(500);
 static RELAY_OPERATIONS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(64)));

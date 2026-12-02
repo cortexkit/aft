@@ -17,6 +17,12 @@ use crate::db::access_grants::ScopeKey;
 use crate::gh_shim_relay::{facade_reply, GhRelay};
 use crate::gh_shim_ticket::spawn_metadata::{ColdTaskDecoder, ColdTaskMetadata};
 
+// Launch preparation and write preflight both read bindings through the daemon
+// to Plexus. A gh write can wait for that round trip, but a full 4 s read still
+// leaves 2 s of the 6 s launch window and 5.75 s of the 9.75 s write preflight
+// for other checks.
+const BINDING_READ_TIMEOUT: Duration = Duration::from_secs(4);
+
 #[doc(hidden)]
 pub type Describe = Arc<
     dyn Fn(
@@ -998,7 +1004,7 @@ impl Service {
         }
         .ok_or_else(|| binding_unverifiable("relay_unavailable"))?;
         tokio::time::timeout(
-            Duration::from_secs(1),
+            BINDING_READ_TIMEOUT,
             relay.read_bindings(project, session, agent),
         )
         .await
