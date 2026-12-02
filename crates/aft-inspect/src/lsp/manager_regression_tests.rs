@@ -1464,6 +1464,47 @@ fn diagnostic_authority_rename_retires_old_document_in_every_server() {
 }
 
 #[test]
+fn recreated_rust_file_keeps_compiler_errors_and_rejects_an_older_receipt() {
+    use crate::lsp::completed_rust_check::{CompletedRustCheck, Runtime};
+
+    let (_tmp, mut manager, key) = progress_overflow_client(ServerKind::Rust);
+    let file = key.root.join("lib.rs");
+    std::fs::write(&file, "pub fn f() {}\n").unwrap();
+    let cache = CompletedRustCheck::in_memory(
+        &key.root,
+        &key.root,
+        Runtime {
+            binary: crate::fake_lsp_test_helper::fake_server_binary().to_path_buf(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            options: None,
+            launch_env: None,
+            validation_gate: None,
+        },
+    )
+    .unwrap();
+    manager.clients.get_mut(&key).unwrap().completed_rust_check = Some(cache);
+    manager
+        .open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, "pub fn f() {}\n").unwrap();
+    manager.retire_removed_document(&file);
+    assert!(!manager.documents[&key].is_open(&file));
+
+    ordered_versionless_publish(&manager, &key, &file, 100, new_closed_diagnostics());
+    manager.drain_events();
+    ordered_versionless_publish(&manager, &key, &file, 99, json!([]));
+    manager.drain_events();
+    let cache = manager.clients[&key].completed_rust_check.as_ref().unwrap();
+    assert!(
+        matches!(cache.reports.get(&file), Some(rows) if rows.len() == 1),
+        "the newest compiler error must survive the document fence and an older clean receipt"
+    );
+    assert!(!manager.has_authoritative_report_for_file(&file));
+}
+
+#[test]
 fn late_versionless_close_cannot_certify_recreated_document() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture();
     std::fs::remove_file(&file).unwrap();
