@@ -1505,6 +1505,67 @@ fn recreated_rust_file_keeps_compiler_errors_and_rejects_an_older_receipt() {
 }
 
 #[test]
+fn reopened_versionless_file_accepts_second_empty_report_at_same_version() {
+    let (_tmp, mut manager, key, file) = versionless_push_fixture();
+    manager.retire_removed_document(&file);
+    manager
+        .open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
+    let document = manager.documents[&key].entry(&file).unwrap();
+    let version = document.version;
+    let order = document.sync_order.unwrap() + 10;
+
+    ordered_versionless_publish(&manager, &key, &file, order, json!([]));
+    manager.drain_events();
+    assert!(
+        manager
+            .diagnostics
+            .report_for_server_file(&key, &file)
+            .is_none(),
+        "the delayed empty close reply cannot stand in for the reopened report"
+    );
+    ordered_versionless_publish(&manager, &key, &file, order - 1, json!([]));
+    manager.drain_events();
+    assert!(
+        manager
+            .diagnostics
+            .report_for_server_file(&key, &file)
+            .is_none(),
+        "an older receipt cannot pass the reopen fence"
+    );
+    ordered_versionless_publish(&manager, &key, &file, order + 1, json!([]));
+    manager.drain_events();
+    let entry = manager
+        .diagnostics
+        .report_for_server_file(&key, &file)
+        .expect("the second receipt belongs to the reopened lifetime");
+    assert_eq!(entry.version, Some(version));
+    assert!(manager.push_settles_at(&key, &file).is_some());
+}
+
+#[test]
+fn reopened_versionless_file_accepts_first_nonempty_report() {
+    let (_tmp, mut manager, key, file) = versionless_push_fixture();
+    manager.retire_removed_document(&file);
+    manager
+        .open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
+    let document = manager.documents[&key].entry(&file).unwrap();
+    let version = document.version;
+    let order = document.sync_order.unwrap() + 10;
+
+    ordered_versionless_publish(&manager, &key, &file, order, new_closed_diagnostics());
+    manager.drain_events();
+    let entry = manager
+        .diagnostics
+        .report_for_server_file(&key, &file)
+        .expect("a delayed close reply cannot carry diagnostic rows");
+    assert_eq!(entry.version, Some(version));
+    assert_eq!(entry.diagnostics.len(), 1);
+    assert!(manager.push_settles_at(&key, &file).is_some());
+}
+
+#[test]
 fn late_versionless_close_cannot_certify_recreated_document() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture();
     std::fs::remove_file(&file).unwrap();
