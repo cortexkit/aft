@@ -1,0 +1,296 @@
+use super::*;
+use crate::subc::{access_grants, consent, secret_consent, stop_session};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit(
+    identity: RouteIdentity,
+    handles_progress: bool,
+    executor: &Arc<Executor>,
+    completion_tx: &mpsc::Sender<BashDeferredCompletion>,
+    poll_touch_tx: &mpsc::Sender<ProjectRootId>,
+    metrics: &Arc<DispatchPathMetrics>,
+    dispatch: DispatchFn,
+    root: ProjectRootId,
+    project_root: PathBuf,
+    session_id: String,
+    request_id: String,
+    route: RouteChannel,
+    corr: u64,
+    flags: Flags,
+    ver: u8,
+    arguments: Value,
+    format_context: crate::subc_format::FormatContext,
+    cancel: BashWaitCancel,
+    bind_trust: BindTrust,
+    spawn_principal: AuthenticatedPrincipal,
+    edit_slot_survives: Option<bool>,
+    call_key: Option<String>,
+    schema_pin: Option<String>,
+    repeat: Option<crate::run_tool_call::RepeatObservation>,
+    worker_session: bool,
+    worker_preset: bool,
+    worker_jail: bool,
+    server_completion: bool,
+    remote_source: crate::subc::remote_policy::RemoteSource,
+    reply_budget: crate::blocking_wait::ReplyBudget,
+) {
+    let executor = executor.clone();
+    let completion_tx = completion_tx.clone();
+    let poll_touch_tx = poll_touch_tx.clone();
+    let metrics = metrics.clone();
+    let initial_route = crate::access_policy::current_ask_route();
+    let request = request_id.clone();
+    let approval = metrics.held_bash_calls.register_approval(
+        route,
+        corr,
+        stop_session::key_for_route(&identity),
+        RequestFrameMeta {
+            ver,
+            flags,
+            deadline: None,
+        },
+    );
+    let held = consent::HeldCall {
+        reply_deadline: consent::program_reply_deadline(),
+        identity: identity.clone(),
+        tool: "bash".into(),
+        arguments: arguments.clone(),
+        request_id: request_id.clone(),
+        executor: executor.clone(),
+        route,
+        corr,
+        active: Arc::default(),
+        connection_cancel: cancel.connection.clone(),
+        drain: cancel.drain.clone(),
+        ledger_key: call_key.as_ref().map(|key| crate::db::call_ledger::Key {
+            carrier: identity.run_owner.as_ref().unwrap().ledger_carrier(),
+            call_key: key.clone(),
+        }),
+        shell_claim: Some(approval.claim.clone()),
+    };
+    tokio::spawn(async move {
+        let handed_off = Arc::new(AtomicBool::new(false));
+        let launch = |ask_route: crate::access_policy::AskRoute, permissions: Vec<String>| {
+            let approved_budget = if permissions.is_empty() {
+                reply_budget
+            } else {
+                crate::blocking_wait::ReplyBudget::new(Instant::now(), None)
+            };
+            let rx = approval.launch(|| {
+                let (tx, rx) = mpsc::channel(2);
+                let _scope = crate::access_policy::scope_guard(Some(
+                    access_grants::policy_scope_key(&identity),
+                ));
+                let _grants = crate::access_policy::scope_grants_guard(
+                    access_grants::scope_grants_denial(&identity),
+                );
+                let _identity = secret_consent::SecretIdentityGuard::install(identity.clone());
+                let _ask = crate::access_policy::ask_route_guard(Some(ask_route));
+                // The program's permission wait has its own budget. Startup
+                // and command execution get their ordinary fresh reply window.
+                submit_deferred_bash(
+                    handles_progress,
+                    &executor,
+                    &tx,
+                    &poll_touch_tx,
+                    &metrics,
+                    dispatch,
+                    root.clone(),
+                    project_root.clone(),
+                    session_id.clone(),
+                    request_id.clone(),
+                    route,
+                    corr,
+                    flags,
+                    ver,
+                    arguments.clone(),
+                    format_context.clone(),
+                    cancel.clone(),
+                    bind_trust.clone(),
+                    spawn_principal.clone(),
+                    edit_slot_survives,
+                    call_key.clone(),
+                    schema_pin.clone(),
+                    Some(permissions),
+                    repeat.clone(),
+                    worker_session,
+                    worker_preset,
+                    worker_jail,
+                    server_completion,
+                    remote_source.clone(),
+                    approved_budget,
+                );
+                rx
+            });
+            let metrics = metrics.clone();
+            let request_id = request_id.clone();
+            let completion_tx = completion_tx.clone();
+            let handed_off = handed_off.clone();
+            async move {
+                let mut rx = rx?;
+                match rx.recv().await {
+                    Some(done) => {
+                        decrement_counted_channel(&metrics.bash_deferred_queued);
+                        if done.result.is_none() {
+                            handed_off.store(true, Ordering::SeqCst);
+                            let _ = send_counted_channel(
+                                &completion_tx,
+                                &metrics.bash_deferred_queued,
+                                done,
+                            )
+                            .await;
+                            None
+                        } else {
+                            done.result.map(|result| (result.response, result.text))
+                        }
+                    }
+                    None => Some((
+                        Response::error(&request_id, "internal_error", "executor dropped"),
+                        String::new(),
+                    )),
+                }
+            }
+        };
+        let first = if matches!(bind_trust, BindTrust::Untrusted) {
+            let command = arguments
+                .get("params")
+                .unwrap_or(&arguments)
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Some((
+                Response::error_with_data(
+                    &request,
+                    crate::protocol::ERROR_PERMISSION_REQUIRED,
+                    "bash command requires permission",
+                    json!({"asks":[{
+                        "kind":"bash", "patterns":[command], "always":[],
+                    }]}),
+                ),
+                String::new(),
+            ))
+        } else {
+            launch(initial_route, Vec::new()).await
+        };
+        let Some(first) = first else {
+            if approval.stop_owns_terminal() && !handed_off.load(Ordering::SeqCst) {
+                send_bash_deferred_completion(
+                    &completion_tx,
+                    &metrics,
+                    route,
+                    corr,
+                    flags,
+                    ver,
+                    root,
+                    request_id,
+                    None,
+                    false,
+                )
+                .await;
+            }
+            return;
+        };
+        let needs_permission = first.0.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED;
+        if needs_permission {
+            if let Err(terminal_owned) = approval.wait_for_permission() {
+                let result = (!terminal_owned).then(|| {
+                    bash_result_from_response(
+                        Response::error(
+                            &request_id,
+                            "request_cancelled",
+                            "request cancelled before execution",
+                        ),
+                        &format_context,
+                    )
+                });
+                send_bash_deferred_completion(
+                    &completion_tx,
+                    &metrics,
+                    route,
+                    corr,
+                    flags,
+                    ver,
+                    root,
+                    request_id,
+                    result,
+                    false,
+                )
+                .await;
+                return;
+            }
+        }
+        metrics
+            .held_bash_calls
+            .insert_claim(route, corr, approval.claim.clone());
+        if needs_permission && call_key.is_some() {
+            if consent::persist_permission_hold(&held).await.is_err() {
+                send_bash_deferred_completion(
+                    &completion_tx,
+                    &metrics,
+                    route,
+                    corr,
+                    flags,
+                    ver,
+                    root,
+                    request_id,
+                    Some(ToolCallResult {
+                        response: first.0,
+                        text: first.1,
+                    }),
+                    false,
+                )
+                .await;
+                return;
+            }
+            let _ = send_counted_channel(
+                &completion_tx,
+                &metrics.bash_deferred_queued,
+                BashDeferredCompletion {
+                    route,
+                    corr,
+                    flags,
+                    ver,
+                    root: root.clone(),
+                    request_id: request_id.clone(),
+                    result: None,
+                    held_frame: None,
+                    fatal: false,
+                    settles_hold: false,
+                },
+            )
+            .await;
+        }
+        let result =
+            consent::run_with_consent(held, first, launch)
+                .await
+                .map(|(response, text)| {
+                    let text = text.unwrap_or_else(|| {
+                        crate::subc_format::format_response_with_context(
+                            "bash",
+                            &response,
+                            &format_context,
+                        )
+                    });
+                    ToolCallResult { response, text }
+                });
+        let fatal = result
+            .as_ref()
+            .is_some_and(|result| note_fatal_panic_response(&result.response));
+        if result.is_none() && handed_off.load(Ordering::SeqCst) {
+            return;
+        }
+        send_bash_deferred_completion(
+            &completion_tx,
+            &metrics,
+            route,
+            corr,
+            flags,
+            ver,
+            root,
+            request_id,
+            result,
+            fatal,
+        )
+        .await;
+    });
+}

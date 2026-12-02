@@ -9,6 +9,8 @@ pub(super) struct AdmissionWait {
     pub(super) meta: RequestFrameMeta,
     bare_name: String,
     pub(super) held_since: Instant,
+    pub(super) stop_owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+    pub(super) unresolved_owner_at: Option<u64>,
 }
 
 impl AdmissionWait {
@@ -23,7 +25,15 @@ impl AdmissionWait {
             },
             bare_name: bare_name.to_owned(),
             held_since: decoded.phase_trace.received_at(),
+            stop_owner: decoded.phase_trace.stop_owner().cloned(),
+            unresolved_owner_at: None,
         }
+    }
+
+    pub(super) fn with_unresolved_owner(mut self, order: u64) -> Self {
+        self.stop_owner = None;
+        self.unresolved_owner_at = Some(order);
+        self
     }
 
     pub(super) fn draining_frame(&self) -> Result<Frame, SubcError> {

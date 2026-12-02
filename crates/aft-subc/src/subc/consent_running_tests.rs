@@ -1,3 +1,52 @@
+#[tokio::test]
+async fn stop_session_withdraws_only_the_owner_program_shell_approval() {
+    use crate::subc::stop_session;
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.ctx
+        .update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+    let controlled = Controlled::install(f.fake.clone());
+    let run = program(&f, false, "run:stop-shell-approval");
+    let marker = f.head_root.join("late-approval-ran");
+    let mut replies = f
+        .send_tool(
+            &run,
+            "bash",
+            json!({
+                "command":format!("printf ran > '{}'", marker.display()), "sandbox":"host"
+            }),
+            9070,
+            escalation_dispatch,
+        )
+        .await;
+    held(&mut replies).await;
+    let request = controlled.request(0).await;
+    let metrics = f.metrics.lock().unwrap()[&9070].clone();
+    let owner = stop_session::key_for_route(&run).unwrap();
+    let carrier =
+        stop_session::key_for_principal(&run.run_owner.as_ref().unwrap().run_principal)
+            .unwrap();
+    assert_ne!(carrier, owner);
+    assert!(metrics.held_bash_calls.stop_approvals(&carrier).is_empty());
+    assert_eq!(
+        metrics.held_bash_calls.stop_approvals(&owner).len(),
+        1,
+        "the owning session can stop its held shell"
+    );
+    wait_for(|| !f.fake.calls("consent.withdraw").is_empty()).await;
+    controlled.answer(&request, "allow_scope");
+    wait_for(|| f.asks().is_empty()).await;
+    assert!(
+        !marker.exists(),
+        "a late approval must not launch the command"
+    );
+    assert!(
+        f.ctx.bash_background().list(0).is_empty(),
+        "no shell was launched"
+    );
+}
+
+
 fn shell_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     // The lib-test executable cannot act as the external sandbox launcher.
     // Exercise real process output delivered to scripted calls as late results,

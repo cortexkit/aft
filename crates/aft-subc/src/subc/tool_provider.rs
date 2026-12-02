@@ -3618,16 +3618,16 @@ impl LedgerEdge {
         }
     }
 
-    pub(super) fn stop_waiting_for_routes(
+    pub(super) fn stop_waiting_for_owner(
         &self,
-        routes: &std::collections::HashSet<super::RouteChannel>,
+        owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
     ) -> Vec<(super::RouteChannel, u64)> {
         self.waiting
             .lock()
             .unwrap()
             .iter()
             .filter_map(|(&key, wait)| {
-                routes.contains(&key.0).then(|| {
+                (wait.admission.stop_owner.as_ref() == Some(owner)).then(|| {
                     wait.cancel.cancel();
                     key
                 })

@@ -5,6 +5,7 @@ use crate::bash_background::TaskIdentityAuth;
 #[cfg(all(test, unix))]
 #[path = "bash_keepalive_tests.rs"]
 mod keepalive_wait_tests;
+mod program_approval;
 
 use super::*;
 
@@ -2143,211 +2144,38 @@ pub(super) fn submit_deferred_bash(
             )
     });
     if let Some(identity) = program.filter(|_| permissions_granted.is_none()) {
-        let executor = executor.clone();
-        let completion_tx = completion_tx.clone();
-        let poll_touch_tx = poll_touch_tx.clone();
-        let metrics = metrics.clone();
-        let initial_route = crate::access_policy::current_ask_route();
-        let request = request_id.clone();
-        let mut held = super::consent::HeldCall {
-            reply_deadline: super::consent::program_reply_deadline(),
-            identity: identity.clone(),
-            tool: "bash".into(),
-            arguments: arguments.clone(),
-            request_id: request_id.clone(),
-            executor: executor.clone(),
+        program_approval::submit(
+            identity,
+            handles_progress,
+            executor,
+            completion_tx,
+            poll_touch_tx,
+            metrics,
+            dispatch,
+            root,
+            project_root,
+            session_id,
+            request_id,
             route,
             corr,
-            active: Arc::default(),
-            connection_cancel: cancel.connection.clone(),
-            drain: cancel.drain.clone(),
-            ledger_key: call_key.as_ref().map(|key| crate::db::call_ledger::Key {
-                carrier: identity.run_owner.as_ref().unwrap().ledger_carrier(),
-                call_key: key.clone(),
-            }),
-            shell_claim: None,
-        };
-        tokio::spawn(async move {
-            let handed_off = Arc::new(AtomicBool::new(false));
-            let launch = |ask_route: crate::access_policy::AskRoute, permissions: Vec<String>| {
-                let approved_budget = if permissions.is_empty() {
-                    reply_budget
-                } else {
-                    crate::blocking_wait::ReplyBudget::new(Instant::now(), None)
-                };
-                let (tx, mut rx) = mpsc::channel(2);
-                let _scope = crate::access_policy::scope_guard(Some(
-                    super::access_grants::policy_scope_key(&identity),
-                ));
-                let _grants = crate::access_policy::scope_grants_guard(
-                    super::access_grants::scope_grants_denial(&identity),
-                );
-                let _identity =
-                    super::secret_consent::SecretIdentityGuard::install(identity.clone());
-                let _ask = crate::access_policy::ask_route_guard(Some(ask_route));
-                // The program's permission wait has its own budget. Startup
-                // and command execution get their ordinary fresh reply window.
-                submit_deferred_bash(
-                    handles_progress,
-                    &executor,
-                    &tx,
-                    &poll_touch_tx,
-                    &metrics,
-                    dispatch,
-                    root.clone(),
-                    project_root.clone(),
-                    session_id.clone(),
-                    request_id.clone(),
-                    route,
-                    corr,
-                    flags,
-                    ver,
-                    arguments.clone(),
-                    format_context.clone(),
-                    cancel.clone(),
-                    bind_trust.clone(),
-                    spawn_principal.clone(),
-                    edit_slot_survives,
-                    call_key.clone(),
-                    schema_pin.clone(),
-                    Some(permissions),
-                    repeat.clone(),
-                    worker_session,
-                    worker_preset,
-                    worker_jail,
-                    server_completion,
-                    remote_source.clone(),
-                    approved_budget,
-                );
-                let metrics = metrics.clone();
-                let request_id = request_id.clone();
-                let completion_tx = completion_tx.clone();
-                let handed_off = handed_off.clone();
-                async move {
-                    match rx.recv().await {
-                        Some(done) => {
-                            decrement_counted_channel(&metrics.bash_deferred_queued);
-                            if done.result.is_none() {
-                                handed_off.store(true, Ordering::SeqCst);
-                                let _ = send_counted_channel(
-                                    &completion_tx,
-                                    &metrics.bash_deferred_queued,
-                                    done,
-                                )
-                                .await;
-                                None
-                            } else {
-                                done.result.map(|result| (result.response, result.text))
-                            }
-                        }
-                        None => Some((
-                            Response::error(&request_id, "internal_error", "executor dropped"),
-                            String::new(),
-                        )),
-                    }
-                }
-            };
-            let first = if matches!(bind_trust, BindTrust::Untrusted) {
-                let command = arguments
-                    .get("params")
-                    .unwrap_or(&arguments)
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                Some((
-                    Response::error_with_data(
-                        &request,
-                        crate::protocol::ERROR_PERMISSION_REQUIRED,
-                        "bash command requires permission",
-                        json!({"asks":[{
-                            "kind":"bash", "patterns":[command], "always":[],
-                        }]}),
-                    ),
-                    String::new(),
-                ))
-            } else {
-                launch(initial_route, Vec::new()).await
-            };
-            let Some(first) = first else {
-                return;
-            };
-            let _claim = metrics.held_bash_calls.insert(route, corr);
-            held.shell_claim = Some(_claim.clone());
-            if first.0.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED
-                && call_key.is_some()
-            {
-                if super::consent::persist_permission_hold(&held)
-                    .await
-                    .is_err()
-                {
-                    send_bash_deferred_completion(
-                        &completion_tx,
-                        &metrics,
-                        route,
-                        corr,
-                        flags,
-                        ver,
-                        root,
-                        request_id,
-                        Some(ToolCallResult {
-                            response: first.0,
-                            text: first.1,
-                        }),
-                        false,
-                    )
-                    .await;
-                    return;
-                }
-                let _ = send_counted_channel(
-                    &completion_tx,
-                    &metrics.bash_deferred_queued,
-                    BashDeferredCompletion {
-                        route,
-                        corr,
-                        flags,
-                        ver,
-                        root: root.clone(),
-                        request_id: request_id.clone(),
-                        result: None,
-                        held_frame: None,
-                        fatal: false,
-                        settles_hold: false,
-                    },
-                )
-                .await;
-            }
-            let result = super::consent::run_with_consent(held, first, launch)
-                .await
-                .map(|(response, text)| {
-                    let text = text.unwrap_or_else(|| {
-                        crate::subc_format::format_response_with_context(
-                            "bash",
-                            &response,
-                            &format_context,
-                        )
-                    });
-                    ToolCallResult { response, text }
-                });
-            let fatal = result
-                .as_ref()
-                .is_some_and(|result| note_fatal_panic_response(&result.response));
-            if result.is_none() && handed_off.load(Ordering::SeqCst) {
-                return;
-            }
-            send_bash_deferred_completion(
-                &completion_tx,
-                &metrics,
-                route,
-                corr,
-                flags,
-                ver,
-                root,
-                request_id,
-                result,
-                fatal,
-            )
-            .await;
-        });
+            flags,
+            ver,
+            arguments,
+            format_context,
+            cancel,
+            bind_trust,
+            spawn_principal,
+            edit_slot_survives,
+            call_key,
+            schema_pin,
+            repeat,
+            worker_session,
+            worker_preset,
+            worker_jail,
+            server_completion,
+            remote_source,
+            reply_budget,
+        );
         return;
     }
     let received_at = reply_budget.received_at;

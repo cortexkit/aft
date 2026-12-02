@@ -15,7 +15,7 @@ use tokio::sync::watch;
 const STOP_BUDGET: Duration = Duration::from_secs(3);
 const RECEIPT_RETENTION: Duration = Duration::from_secs(10 * 60);
 const MAX_SESSION_RECEIPTS: usize = 4096;
-const MAX_PROVIDER_RECEIPTS: usize = 16_384;
+pub(super) const MAX_PROVIDER_RECEIPTS: usize = 16_384;
 const MAX_PROVIDER_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
 const EMPTY_RECEIPT: &[u8] = br#"{"items":[]}"#;
 
@@ -129,6 +129,7 @@ impl Requests {
         &self,
         body: &Value,
         key: Option<SessionKey>,
+        can_start: impl FnOnce(&SessionKey) -> bool,
     ) -> Result<Start, subc_protocol::ErrorBody> {
         if key.is_some() && body.get("call_key").is_some_and(Value::is_null) {
             return Err(cortexkit_role_tool_provider::errors::invalid_request(
@@ -149,14 +150,26 @@ impl Requests {
         })?;
         let arguments = stop_contract::check_request(&request, key.as_ref())?;
         let key = key.expect("checked bound session");
-        self.record(key, arguments.request_id, Instant::now())
+        let allowed = can_start(&key);
+        self.record_at(key, arguments.request_id, Instant::now(), allowed)
     }
 
+    #[cfg(test)]
     fn record(
         &self,
         key: SessionKey,
         request_id: String,
         now: Instant,
+    ) -> Result<Start, subc_protocol::ErrorBody> {
+        self.record_at(key, request_id, now, true)
+    }
+
+    fn record_at(
+        &self,
+        key: SessionKey,
+        request_id: String,
+        now: Instant,
+        allowed: bool,
     ) -> Result<Start, subc_protocol::ErrorBody> {
         let mut cache = self.0.lock().unwrap();
         cache.expire(now);
@@ -168,7 +181,8 @@ impl Requests {
                 Receipt::Uncached => Replay::Uncached,
             }));
         }
-        if cache.seen.len() >= MAX_PROVIDER_RECEIPTS
+        if !allowed
+            || cache.seen.len() >= MAX_PROVIDER_RECEIPTS
             || cache.counts.get(&key).copied().unwrap_or_default() >= MAX_SESSION_RECEIPTS
         {
             return Err(subc_protocol::ErrorBody::new(
@@ -517,12 +531,6 @@ pub(super) fn stop_calls(
     live_roots: &mut HashMap<ProjectRootId, RootMeta>,
     bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
 ) -> Result<(), SubcError> {
-    let owned: HashSet<_> = routes
-        .iter()
-        .filter_map(|(route, identity)| {
-            (key_for_route(identity).as_ref() == Some(key)).then_some(*route)
-        })
-        .collect();
     let items = &mut batch.items;
     let mut seen = HashSet::new();
     for (route, corr, request) in metrics.held_bash_calls.stop_approvals(key) {
@@ -564,14 +572,14 @@ pub(super) fn stop_calls(
             ),
         });
     }
-    for (route, corr) in ledger.stop_waiting_for_routes(&owned) {
+    for (route, corr) in ledger.stop_waiting_for_owner(key) {
         seen.insert((route, corr));
         items.push(call_item(route, corr, outcomes::STOPPED, None));
     }
     for (route, corr, request) in database_waits
-        .stop_for_routes(&owned)
+        .stop_for_owner(key)
         .into_iter()
-        .chain(run_scopes.stop_for_routes(&owned))
+        .chain(run_scopes.stop_for_owner(key))
     {
         if seen.insert((route, corr)) {
             batch
@@ -582,7 +590,9 @@ pub(super) fn stop_calls(
     }
     let asks_to_stop: Vec<_> = asks
         .iter()
-        .filter_map(|(id, ask)| owned.contains(&ask.route).then_some(*id))
+        .filter_map(|(id, ask)| {
+            (key_for_principal(&ask.spawn_principal).as_ref() == Some(key)).then_some(*id)
+        })
         .collect();
     for id in asks_to_stop {
         let ask = asks.remove(&id).expect("selected pending ask");
@@ -659,8 +669,10 @@ pub(super) fn stop_calls(
         items.push(call_item(route, corr, outcome, reason));
     }
     for entry in &deferred.entries {
-        if !(owned.contains(&entry.route) || active_keys.contains(&(entry.route, entry.corr)))
-            || !seen.insert((entry.route, entry.corr))
+        if !(entry.phase_trace.stop_owner().map_or_else(
+            || active_keys.contains(&(entry.route, entry.corr)),
+            |owner| owner == key,
+        )) || !seen.insert((entry.route, entry.corr))
         {
             continue;
         }

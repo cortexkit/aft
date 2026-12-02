@@ -77,13 +77,13 @@ impl BudgetWaits {
             .map(|wait| wait.meta)
     }
 
-    pub(super) fn stop_for_routes(
+    pub(super) fn stop_for_owner(
         &self,
-        routes: &std::collections::HashSet<RouteChannel>,
+        owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
     ) -> Vec<(RouteChannel, u64, RequestFrameMeta)> {
         let mut stopped = Vec::new();
         self.0.lock().unwrap().retain(|&(route, corr), wait| {
-            if !routes.contains(&route) {
+            if wait.stop_owner.as_ref() != Some(owner) {
                 return true;
             }
             stopped.push((route, corr, wait.meta));

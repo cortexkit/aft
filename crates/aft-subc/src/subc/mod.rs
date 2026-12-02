@@ -4778,6 +4778,7 @@ where
     );
     let mut shell_detaches = tool_provider::ShellDetaches::default();
     let loop_result: Result<ModuleLoopExit, SubcError> = 'module_loop: loop {
+        database_waits.prune_stop_fences();
         dispatch_path_metrics.mark_frame_loop_step("ShellDetaches::start", "", 0);
         shell_detaches.start(&ledger_edge, &executor, &routes);
         dispatch_path_metrics.mark_frame_loop_tick();
@@ -5376,10 +5377,11 @@ where
                                     .filter(|identity| identity.role == tool_provider::RouteRole::ToolProviderV1)
                                     .and_then(stop_session::key_for_route)
                                     .or_else(|| management_routes.get(&route).and_then(|identity| identity.stop_session.clone()));
-                                match session_stops.begin(body, key) {
+                                match session_stops.begin(body, key, |key| database_waits.can_fence_owner(key)) {
                                      Ok(start) => {
                                          let mut batch = stop_session::StopBatch::new();
                                          if let Some(key) = start.session_key() {
+                                             database_waits.fence_owner(key, decoded.phase_trace.arrival_order());
                                              batch.items = remote_calls.stop_session(key);
                                              if let Err(error) = stop_session::stop_calls(key, &mut batch, &dispatch_path_metrics,
                                                  &routes, &executor, &active_tool_calls, &pending_responses, &ledger_edge,
@@ -5517,7 +5519,7 @@ where
                         // every step below sees the owner-derived identity.
                         let codemode_routes;
                         ledger_edge.note_received(&decoded, &routes);
-                        let (decoded, routes_for_call, codemode_call) = match codemode_owners::admit_frame(&routes, route, decoded, &mut database_waits, &executor) {
+                        let (mut decoded, routes_for_call, codemode_call) = match codemode_owners::admit_frame(&routes, route, decoded, &mut database_waits, &executor) {
                             codemode_owners::FrameAdmission::Ready(decoded, None) => (decoded, &routes, false),
                             codemode_owners::FrameAdmission::Ready(decoded, Some(effective)) => {
                                 codemode_routes = codemode::overlay(&routes, route, effective);
@@ -5534,6 +5536,7 @@ where
                                 continue;
                             }
                         };
+                        decoded.phase_trace.set_stop_owner(routes_for_call.get(&route).and_then(stop_session::key_for_route));
                         // The run route's own health counter notes its calls; the
                         // head-derived identity does not count them again.
                         if let Some(run) = routes.get(&route).filter(|_| codemode_call) {
@@ -6727,9 +6730,11 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
+        let mut arrival_order = 0;
         loop {
             match read_frame(&mut read).await {
                 Ok(Some(frame)) => {
+                    arrival_order += 1;
                     let received_at = Instant::now();
                     #[cfg(any(test, feature = "test-timing-hooks"))]
                     let delay_after_ping =
@@ -6740,7 +6745,7 @@ where
                         launch_restore: None,
                         codemode_policies: None,
                         frame,
-                        phase_trace: PhaseTrace::new(received_at),
+                        phase_trace: PhaseTrace::new(received_at).with_arrival_order(arrival_order),
                     };
                     if tx.send(Ok(decoded)).await.is_err() {
                         // The loop is done with the connection. Keep consuming

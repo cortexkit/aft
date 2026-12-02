@@ -357,7 +357,7 @@ pub(super) struct HeldBashCalls {
 enum ApprovalPhase {
     Waiting,
     Starting,
-    Stopped,
+    Stopped { terminal_owned: bool },
 }
 
 pub(super) struct ProgramBashApproval {
@@ -371,20 +371,29 @@ impl ProgramBashApproval {
     /// Keep a stop from slipping between approval and startup registration.
     pub(super) fn launch<T>(&self, submit: impl FnOnce() -> T) -> Option<T> {
         let mut phase = self.phase.lock().unwrap();
-        if *phase == ApprovalPhase::Stopped {
+        if matches!(*phase, ApprovalPhase::Stopped { .. }) {
             return None;
         }
         *phase = ApprovalPhase::Starting;
         Some(submit())
     }
 
-    pub(super) fn wait_for_permission(&self) -> bool {
+    pub(super) fn wait_for_permission(&self) -> Result<(), bool> {
         let mut phase = self.phase.lock().unwrap();
-        if *phase == ApprovalPhase::Stopped {
-            return false;
+        if let ApprovalPhase::Stopped { terminal_owned } = *phase {
+            return Err(terminal_owned);
         }
         *phase = ApprovalPhase::Waiting;
-        true
+        Ok(())
+    }
+
+    pub(super) fn stop_owns_terminal(&self) -> bool {
+        matches!(
+            *self.phase.lock().unwrap(),
+            ApprovalPhase::Stopped {
+                terminal_owned: true
+            }
+        )
     }
 }
 
@@ -448,8 +457,13 @@ impl HeldBashCalls {
             .into_iter()
             .filter_map(|((route, corr), approval)| {
                 let mut phase = approval.phase.lock().unwrap();
+                if matches!(*phase, ApprovalPhase::Stopped { .. }) {
+                    return None;
+                }
                 let awaiting = *phase == ApprovalPhase::Waiting;
-                *phase = ApprovalPhase::Stopped;
+                *phase = ApprovalPhase::Stopped {
+                    terminal_owned: awaiting,
+                };
                 approval.claim.request_cancel();
                 awaiting.then_some((route, corr, approval.request))
             })
