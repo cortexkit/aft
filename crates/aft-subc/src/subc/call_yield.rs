@@ -644,16 +644,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_session_ends_a_restart_held_watch_without_killing_the_foreign_task() {
+        use crate::bash_background::{TaskIdentity, TaskIdentityAuth};
         use crate::db::call_ledger as ledger;
         crate::subc::lower_hooks::register();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         std::fs::create_dir_all(&root).unwrap();
         let ctx = recovery_context(&root, &dir.path().join("storage"));
-        let request = serde_json::from_value(json!({"id":"launch", "command":"bash", "session_id":"foreign", "params":{"command":"sleep 20", "background":true}})).unwrap();
-        let launched = crate::commands::bash::handle(&request, &ctx);
-        assert!(launched.success, "{launched:?}");
-        let task = launched.data["task_id"].as_str().unwrap();
         let observer = crate::sandbox_spawn::AuthenticatedPrincipal::RouteBind {
             trust: crate::sandbox_spawn::PrincipalTrust::FirstParty,
             route_channel: 8,
@@ -663,6 +660,25 @@ mod tests {
             session_id: "observer".into(),
             principal_id: Some("direct".into()),
         };
+        // Observation uses the canonical task harness. The raw alias is a
+        // different stop-session key and must not let the observer kill it.
+        let mut launcher = observer.clone();
+        if let crate::sandbox_spawn::AuthenticatedPrincipal::RouteBind { harness, .. } =
+            &mut launcher
+        {
+            *harness = "broca".into();
+        }
+        let request = serde_json::from_value(json!({"id":"launch", "command":"bash", "session_id":"observer", "params":{"command":"sleep 20", "background":true}})).unwrap();
+        let launched = crate::sandbox_spawn::with_authenticated_principal(launcher, || {
+            crate::commands::bash::handle(&request, &ctx)
+        });
+        assert!(launched.success, "{launched:?}");
+        let task = launched.data["task_id"].as_str().unwrap();
+        let task_identity = TaskIdentity::from_principal(&observer).unwrap();
+        assert!(ctx
+            .bash_background()
+            .session_stop_tasks(&task_identity, "runner", u64::MAX)
+            .is_empty());
         let key = ledger::Key {
             carrier: "observer".into(),
             call_key: "pending-watch".into(),
@@ -702,7 +718,7 @@ mod tests {
         let watches = WatchYields::default();
         recover_watches(ctx.clone(), &watches);
         let foreign = cortexkit_role_tool_provider::stop_session::SessionKey::new(
-            "direct", "runner", "foreign",
+            "direct", "broca", "observer",
         );
         assert!(watches.stop_session(&foreign).is_empty());
         let observer = cortexkit_role_tool_provider::stop_session::SessionKey::new(
@@ -726,13 +742,13 @@ mod tests {
         assert_ne!(body["isError"], true, "{body}");
         assert_eq!(
             ctx.bash_background()
-                .observed_status(task, "foreign", 0)
+                .observed_status(task, "observer", 0)
                 .unwrap()
                 .info
                 .status,
             crate::protocol::BgTaskStatus::Running
         );
-        assert!(ctx.bash_background().kill(task, "foreign").is_ok());
+        assert!(ctx.bash_background().kill(task, "observer").is_ok());
     }
 
     #[cfg(unix)]
