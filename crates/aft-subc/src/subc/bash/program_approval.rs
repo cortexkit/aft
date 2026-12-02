@@ -249,7 +249,7 @@ pub(super) fn submit(
                     ver,
                     root,
                     request_id,
-                    Some(ToolCallResult {
+                    approval.claim_terminal().then_some(ToolCallResult {
                         response: first.0,
                         text: first.1,
                     }),
@@ -300,6 +300,9 @@ pub(super) fn submit(
             gate.ready.notify_one();
             gate.release.notified().await;
         }
+        // A stop that claimed this reply sends the terminal itself. Complete
+        // the hold without a result so the receive loop only retires the wait.
+        let result = result.filter(|_| approval.claim_terminal());
         #[cfg(test)]
         if let Some(gate) = &handoff {
             *gate.terminal.lock().unwrap() = Some(result.is_some());

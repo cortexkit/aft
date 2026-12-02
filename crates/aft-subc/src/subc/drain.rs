@@ -358,6 +358,7 @@ enum ApprovalPhase {
     Waiting,
     Starting,
     Stopped { terminal_owned: bool },
+    ReplyClaimed,
 }
 
 pub(super) struct ProgramBashApproval {
@@ -371,7 +372,10 @@ impl ProgramBashApproval {
     /// Keep a stop from slipping between approval and startup registration.
     pub(super) fn launch<T>(&self, submit: impl FnOnce() -> T) -> Option<T> {
         let mut phase = self.phase.lock().unwrap();
-        if matches!(*phase, ApprovalPhase::Stopped { .. }) {
+        if matches!(
+            *phase,
+            ApprovalPhase::Stopped { .. } | ApprovalPhase::ReplyClaimed
+        ) {
             return None;
         }
         *phase = ApprovalPhase::Starting;
@@ -382,6 +386,9 @@ impl ProgramBashApproval {
         let mut phase = self.phase.lock().unwrap();
         if let ApprovalPhase::Stopped { terminal_owned } = *phase {
             return Err(terminal_owned);
+        }
+        if *phase == ApprovalPhase::ReplyClaimed {
+            return Err(true);
         }
         *phase = ApprovalPhase::Waiting;
         Ok(())
@@ -394,6 +401,21 @@ impl ProgramBashApproval {
                 terminal_owned: true
             }
         )
+    }
+
+    /// Reserve the original reply before enqueue can suspend the approval task.
+    pub(super) fn claim_terminal(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap();
+        if matches!(
+            *phase,
+            ApprovalPhase::Stopped {
+                terminal_owned: true
+            } | ApprovalPhase::ReplyClaimed
+        ) {
+            return false;
+        }
+        *phase = ApprovalPhase::ReplyClaimed;
+        true
     }
 }
 
@@ -457,7 +479,10 @@ impl HeldBashCalls {
             .into_iter()
             .filter_map(|((route, corr), approval)| {
                 let mut phase = approval.phase.lock().unwrap();
-                if matches!(*phase, ApprovalPhase::Stopped { .. }) {
+                if matches!(
+                    *phase,
+                    ApprovalPhase::Stopped { .. } | ApprovalPhase::ReplyClaimed
+                ) {
                     return None;
                 }
                 let awaiting = *phase == ApprovalPhase::Waiting;
