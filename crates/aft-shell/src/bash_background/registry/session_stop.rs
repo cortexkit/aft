@@ -18,6 +18,7 @@ pub struct SessionStopEntry {
     pub id: String,
     pub kind: SessionStopKind,
     pub description: Option<String>,
+    pub local_fate_unknown: bool,
 }
 
 impl SessionStopEntry {
@@ -59,6 +60,7 @@ impl SessionStopEntry {
             id: metadata.task_id.clone(),
             kind,
             description,
+            local_fate_unknown: local_fate_unknown(metadata),
         }
     }
 }
@@ -75,6 +77,13 @@ pub struct SessionStopTask {
 impl SessionStopTask {
     pub fn stop(self) -> SessionStopOutcome {
         use SessionStopOutcome::*;
+        if self
+            .task
+            .lock_state()
+            .is_ok_and(|state| local_fate_unknown(&state.metadata))
+        {
+            return Unconfirmed;
+        }
         if self.already_finished {
             return AlreadyFinished;
         }
@@ -148,7 +157,11 @@ fn possibly_running(metadata: &PersistedTask) -> bool {
             .live_descendants
             .as_ref()
             .is_some_and(|members| !members.is_empty())
-        || cfg!(unix) && metadata.status == BgTaskStatus::FateUnknown && metadata.remote.is_some()
+        || metadata.status == BgTaskStatus::FateUnknown
+}
+
+fn local_fate_unknown(metadata: &PersistedTask) -> bool {
+    metadata.status == BgTaskStatus::FateUnknown && metadata.remote.is_none()
 }
 
 impl BgTaskRegistry {
@@ -160,25 +173,30 @@ impl BgTaskRegistry {
         scope: &subc_protocol::scope::ScopeStamp,
         live: &[BgTaskRegistry],
     ) -> (Vec<BgTaskRegistry>, Vec<String>) {
-        let (recovered, errors) = Self::recover_saved_stop_tasks(storage_root, live, |dir| {
-            let Ok(entries) = fs::read_dir(dir.join("bash-tasks")) else {
-                return Vec::new();
-            };
-            let mut session_dirs: Vec<_> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_dir())
-                .collect();
-            session_dirs.sort();
-            saved_task_records(session_dirs, |metadata| {
-                !metadata.is_terminal()
-                    && metadata.lifecycle_scope().is_some_and(|stamp| {
-                        stamp.owner == scope.owner
-                            && stamp.scope_ref == scope.scope_ref
-                            && stamp.scope_epoch == scope.scope_epoch
-                    })
-            })
-        });
+        let (recovered, errors) = Self::recover_saved_stop_tasks(
+            storage_root,
+            live,
+            |dir| {
+                let Ok(entries) = fs::read_dir(dir.join("bash-tasks")) else {
+                    return Vec::new();
+                };
+                let mut session_dirs: Vec<_> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                    .collect();
+                session_dirs.sort();
+                saved_task_records(session_dirs, |metadata| {
+                    !metadata.is_terminal()
+                        && metadata.lifecycle_scope().is_some_and(|stamp| {
+                            stamp.owner == scope.owner
+                                && stamp.scope_ref == scope.scope_ref
+                                && stamp.scope_epoch == scope.scope_epoch
+                        })
+                })
+            },
+            |_| false,
+        );
         (
             recovered,
             errors
@@ -235,15 +253,33 @@ impl BgTaskRegistry {
         raw_harness: &str,
         cutoff: u64,
         live: &[BgTaskRegistry],
-    ) -> (Vec<BgTaskRegistry>, Vec<(SessionStopEntry, String)>) {
+    ) -> (
+        Vec<BgTaskRegistry>,
+        Vec<(SessionStopEntry, String)>,
+        Vec<SessionStopEntry>,
+    ) {
         let _owner = crate::bash_background::task_identity_scope(Some(owner.clone()));
-        let (recovered, errors) = Self::recover_saved_stop_tasks(storage_root, live, |dir| {
-            saved_task_records([session_tasks_dir(dir, &owner.session)], |metadata| {
-                owns(metadata, owner, raw_harness)
-                    && metadata.started_at <= cutoff
-                    && possibly_running(metadata)
-            })
-        });
+        let mut uncertain = Vec::new();
+        let (recovered, errors) = Self::recover_saved_stop_tasks(
+            storage_root,
+            live,
+            |dir| {
+                saved_task_records([session_tasks_dir(dir, &owner.session)], |metadata| {
+                    owns(metadata, owner, raw_harness)
+                        && metadata.started_at <= cutoff
+                        && possibly_running(metadata)
+                })
+            },
+            |metadata| {
+                if !local_fate_unknown(metadata) {
+                    return false;
+                }
+                // A saved unknown fate is reportable without adopting or trying
+                // to signal any process from the record.
+                uncertain.push(SessionStopEntry::for_task(metadata, None));
+                true
+            },
+        );
         for registry in &recovered {
             #[cfg(unix)]
             for task in registry.task_arcs() {
@@ -253,13 +289,14 @@ impl BgTaskRegistry {
             }
             registry.start_held_remote_workers();
         }
-        (recovered, errors)
+        (recovered, errors, uncertain)
     }
 
     fn recover_saved_stop_tasks(
         storage_root: &Path,
         live: &[BgTaskRegistry],
         select: impl Fn(&Path) -> Vec<PersistedTask>,
+        mut report_only: impl FnMut(&PersistedTask) -> bool,
     ) -> (Vec<BgTaskRegistry>, Vec<(SessionStopEntry, String)>) {
         let mut storage_dirs = vec![storage_root.to_path_buf()];
         if let Ok(entries) = fs::read_dir(storage_root) {
@@ -299,6 +336,9 @@ impl BgTaskRegistry {
                     .chain(&recovered)
                     .any(|other| other.task(&metadata.task_id).is_some())
                 {
+                    continue;
+                }
+                if report_only(&metadata) {
                     continue;
                 }
                 if let Err(error) = registry.recover_watch_task(
@@ -392,7 +432,7 @@ mod tests {
         let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
         let id = local_task(&registry, &dir, "runner", BgTaskStatus::FateUnknown);
         registry.detach();
-        let (recovered, errors) = BgTaskRegistry::recover_saved_session_tasks(
+        let (recovered, errors, uncertain) = BgTaskRegistry::recover_saved_session_tasks(
             dir.path(),
             &owner(),
             "runner",
@@ -400,12 +440,12 @@ mod tests {
             &[],
         );
         assert!(errors.is_empty());
-        let task = recovered
-            .iter()
-            .flat_map(|registry| registry.session_stop_tasks(&owner(), "runner", u64::MAX))
-            .find(|task| task.display.id == id)
-            .expect("include the saved unknown task");
-        assert!(matches!(task.stop(), SessionStopOutcome::Unconfirmed));
+        assert!(
+            recovered.is_empty(),
+            "don't adopt a process of unknown fate"
+        );
+        assert_eq!(uncertain.len(), 1);
+        assert_eq!(uncertain[0].id, id);
     }
 
     #[test]

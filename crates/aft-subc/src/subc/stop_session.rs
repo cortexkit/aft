@@ -337,7 +337,7 @@ pub(super) async fn stop_shells(
             }
         };
         schedule(&live);
-        let (saved, failures) = BgTaskRegistry::recover_saved_session_tasks(
+        let (saved, failures, uncertain) = BgTaskRegistry::recover_saved_session_tasks(
             &storage_dir,
             &owner,
             &key.harness,
@@ -345,6 +345,9 @@ pub(super) async fn stop_shells(
             &live,
         );
         schedule(&saved);
+        for task in uncertain {
+            let _ = progress.send(Progress::Task(unconfirmed_task(&task, None)));
+        }
         for (task, error) in failures {
             log::warn!("session stop could not recover {}: {error}", task.id);
             let _ = progress.send(Progress::Task(unconfirmed_task(
@@ -402,6 +405,11 @@ fn unconfirmed_task(task: &SessionStopEntry, reason: Option<&str>) -> StopItem {
             "Remote build",
             "The build server has not confirmed that the job stopped.",
         ),
+    };
+    let default_reason = if task.local_fate_unknown {
+        "The shell has not confirmed that it stopped."
+    } else {
+        default_reason
     };
     StopItem::new(
         kind,
