@@ -502,8 +502,6 @@ fn timed_out_traversal_does_not_publish_late_success() {
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let path = root.join("file");
     std::fs::write(&path, "contents").unwrap();
-    let budget = Budget::after(Duration::from_millis(250));
-    let caller_budget = budget.clone();
     let (started_tx, started_rx) = channel();
     let (release_tx, release_rx) = channel();
     let (finished_tx, finished_rx) = channel();
@@ -514,7 +512,9 @@ fn timed_out_traversal_does_not_publish_late_success() {
         }
     }
     let caller = std::thread::spawn(move || {
-        with_budget(Some(caller_budget), || {
+        // Start the budget on the caller thread so its scheduling delay does not count.
+        let budget = Budget::after(Duration::from_secs(2));
+        let error = with_budget(Some(budget.clone()), || {
             run_traversal(&path, move |path| {
                 let result = std::fs::metadata(path)?;
                 started_tx.send(()).unwrap();
@@ -523,15 +523,17 @@ fn timed_out_traversal_does_not_publish_late_success() {
             })
             .err()
             .unwrap()
-        })
+        });
+        (budget, error)
     });
-    let started = started_rx.recv_timeout(IO_BUDGET);
-    let error = caller.join().unwrap();
-    release_tx.send(()).unwrap();
-    finished_rx.recv_timeout(IO_BUDGET).unwrap();
-    started.expect("the stat must finish before holding its result past the deadline");
+    started_rx
+        .recv_timeout(IO_BUDGET)
+        .expect("the stat must finish before holding its result past the deadline");
+    let (budget, error) = caller.join().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(timeout_code(&error), "read_blocked");
+    release_tx.send(()).unwrap();
+    finished_rx.recv_timeout(IO_BUDGET).unwrap();
     with_budget(Some(budget), || assert!(!cached_traversal(&root)));
 }
 
