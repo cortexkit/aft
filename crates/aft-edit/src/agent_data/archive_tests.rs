@@ -79,7 +79,8 @@ impl SessionBarrier for LedgerBarrier {
             ReleaseTarget::Holder { holder, .. } => format!("release {cut} holder {holder}"),
             _ => format!("release {cut} unknown target"),
         });
-        // AFT records the tombstone but has no write fence yet.
+        // The tombstone is recorded, but AFT does not yet block later local
+        // writes, so the release reports that it is not enforced.
         Ok(false)
     }
     fn activate(&mut self, cut: &str, _: &[ResolvedSession]) -> Result<(), String> {
