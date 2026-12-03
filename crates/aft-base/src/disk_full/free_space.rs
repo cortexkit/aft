@@ -7,6 +7,11 @@ pub struct VolumeSpace {
     pub capacity: u64,
 }
 
+/// The daemon's shared low-disk enter rule: below 2 GiB or below 1% free.
+pub fn is_low_disk_space(space: VolumeSpace) -> bool {
+    space.available < 2 * (1 << 30) || space.available < space.capacity.div_ceil(100)
+}
+
 /// A retry observation, not a reserve or a prediction of write size.
 pub fn volume_space(path: &Path) -> Option<VolumeSpace> {
     #[cfg(any(test, feature = "test-support"))]
@@ -62,6 +67,29 @@ fn probe(path: &Path) -> Option<VolumeSpace> {
 #[cfg(not(any(unix, windows)))]
 fn probe(_path: &Path) -> Option<VolumeSpace> {
     None
+}
+
+#[cfg(test)]
+mod low_space_tests {
+    use super::{is_low_disk_space, VolumeSpace};
+
+    const GIB: u64 = 1 << 30;
+
+    fn low(available: u64, capacity: u64) -> bool {
+        is_low_disk_space(VolumeSpace {
+            available,
+            capacity,
+        })
+    }
+
+    #[test]
+    fn disk_space_enters_low_strictly_below_two_gib_or_one_percent() {
+        assert!(low(2 * GIB - 1, 100 * GIB));
+        assert!(!low(2 * GIB, 100 * GIB));
+        assert!(low(4 * GIB - 1, 400 * GIB));
+        assert!(!low(4 * GIB, 400 * GIB));
+        assert!(low(4 * GIB, 400 * GIB + 1));
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

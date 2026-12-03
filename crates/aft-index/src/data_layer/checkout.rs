@@ -52,7 +52,7 @@ mod build_report;
 #[doc(hidden)]
 pub mod composed_checks;
 mod conversion;
-mod disk_retry;
+pub mod disk_retry;
 pub(in crate::data_layer) use disk_retry::DiskWrite;
 pub(crate) use disk_retry::WriteClass;
 mod engines;
@@ -1008,7 +1008,7 @@ impl Checkout {
             layer,
             planes,
             root: root.to_path_buf(),
-            disk_retry: disk_retry::DiskRetry::for_family(&family),
+            disk_retry: disk_retry::DiskRetry::for_family(&family, root),
             family,
             checkout,
             live,
@@ -8878,10 +8878,38 @@ pub fn other() { callee(); }
         other.build().unwrap();
         drop(first);
         drop(sibling);
+        let mut expected = roots[..2]
+            .iter()
+            .map(|root| root.path().display().to_string())
+            .collect::<Vec<_>>();
+        expected.sort();
+        let pause = disk_retry::paused_families()
+            .into_iter()
+            .find(|row| row.roots == expected)
+            .expect("the shared pause and its roots survive checkout eviction");
+        assert_eq!(pause.writes.len(), 1);
+        let write = &pause.writes[0];
+        assert_eq!(write.class, disk_retry::WriteClass::Large);
+        assert!(write.since_ms > 0);
+        match write.retry {
+            disk_retry::RetryCondition::FreeSpaceGrowth {
+                max_growth_bytes,
+                no_growth_after_ms,
+                no_sample_after_ms,
+            } => {
+                assert_eq!(max_growth_bytes, 1 << 30);
+                assert!(no_sample_after_ms > write.since_ms);
+                assert!(no_growth_after_ms > no_sample_after_ms);
+            }
+            ref retry => panic!("expected a sampled retry, got {retry:?}"),
+        }
         let rebound = disk_retry_checkout(store.path(), roots[0].path(), family());
         assert!(matches!(rebound.build(), Err(DataError::DiskFullWaiting)));
         space.set(Some(100 + (1 << 30)));
         rebound.build().unwrap();
+        assert!(!disk_retry::paused_families()
+            .iter()
+            .any(|row| row.roots == expected));
     }
 
     #[test]

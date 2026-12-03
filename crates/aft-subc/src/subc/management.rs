@@ -1,0 +1,79 @@
+use super::{App, Response};
+use crate::data_layer::checkout::disk_retry::PausedFamily;
+use serde_json::{json, Value};
+
+pub(super) fn writes_census(app: &App, request: Option<&Value>) -> Response {
+    let default_params = json!({});
+    let params = request
+        .and_then(|value| value.get("params"))
+        .unwrap_or(&default_params);
+    let Some(params) = params.as_object() else {
+        return Response::error(
+            "management-writes-census",
+            "invalid_request",
+            "writes.census params must be an object",
+        );
+    };
+    match app.db() {
+        Some(db) => match db.try_lock() {
+            Ok(mut conn) => crate::commands::writes_census::handle_writes_census(&mut conn, params),
+            Err(std::sync::TryLockError::WouldBlock) => Response::error(
+                "management-writes-census",
+                "database_busy",
+                "writes.census database is busy; retry shortly",
+            ),
+            Err(std::sync::TryLockError::Poisoned(_)) => Response::error(
+                "management-writes-census",
+                "database_unavailable",
+                "writes.census database mutex is poisoned",
+            ),
+        },
+        None => Response::error(
+            "management-writes-census",
+            "database_unavailable",
+            "writes.census database is not configured",
+        ),
+    }
+}
+
+pub(super) fn index_disk_pauses(snapshot: impl FnOnce() -> Vec<PausedFamily>) -> Response {
+    Response::success(
+        "management-index-disk-pauses",
+        json!({ "families": snapshot() }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_layer::checkout::disk_retry::{PausedWrite, RetryCondition, WriteClass};
+
+    #[test]
+    fn index_disk_pauses_reports_roots_and_retry_conditions() {
+        let response = index_disk_pauses(|| {
+            vec![PausedFamily {
+                roots: vec!["/projects/a".into(), "/worktrees/b".into()],
+                writes: vec![PausedWrite {
+                    class: WriteClass::Large,
+                    since_ms: 100,
+                    retry: RetryCondition::FreeSpaceGrowth {
+                        max_growth_bytes: 1 << 30,
+                        no_growth_after_ms: 1_800_100,
+                        no_sample_after_ms: 5_100,
+                    },
+                }],
+            }]
+        });
+        assert!(response.success);
+        assert_eq!(
+            response.data,
+            json!({"families": [{
+                "roots": ["/projects/a", "/worktrees/b"],
+                "writes": [{"class": "large", "since_ms": 100, "retry": {
+                    "kind": "free_space_growth", "max_growth_bytes": 1_073_741_824_u64,
+                    "no_growth_after_ms": 1_800_100, "no_sample_after_ms": 5_100,
+                }}],
+            }]})
+        );
+    }
+}

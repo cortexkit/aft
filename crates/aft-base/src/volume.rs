@@ -9,13 +9,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Device number (Unix) or volume serial (Windows) for an existing path.
 #[cfg(unix)]
-fn device(path: &Path) -> Option<u64> {
+pub fn filesystem_device_id(path: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     fs::metadata(path).ok().map(|metadata| metadata.dev())
 }
+/// Device number (Unix) or volume serial (Windows) for an existing path.
 #[cfg(windows)]
-fn device(path: &Path) -> Option<u64> {
+pub fn filesystem_device_id(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -60,7 +62,7 @@ fn device(path: &Path) -> Option<u64> {
     Some(u64::from(serial))
 }
 #[cfg(not(any(unix, windows)))]
-fn device(_path: &Path) -> Option<u64> {
+pub fn filesystem_device_id(_path: &Path) -> Option<u64> {
     None
 }
 
@@ -119,7 +121,7 @@ fn volume_uuid(path: &Path) -> Option<String> {
 #[cfg(target_os = "linux")]
 fn volume_uuid(path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    let dev = device(path)?;
+    let dev = filesystem_device_id(path)?;
     for entry in fs::read_dir("/dev/disk/by-uuid").ok()? {
         let entry = entry.ok()?;
         if fs::metadata(entry.path()).ok()?.rdev() == dev {
@@ -131,7 +133,7 @@ fn volume_uuid(path: &Path) -> Option<String> {
 
 #[cfg(windows)]
 fn volume_uuid(path: &Path) -> Option<String> {
-    device(path).map(|serial| format!("windows-volume-serial:{serial}"))
+    filesystem_device_id(path).map(|serial| format!("windows-volume-serial:{serial}"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -167,14 +169,14 @@ pub fn volume_anchor(root: &Path) -> Option<(PathBuf, u64)> {
     #[cfg(target_os = "macos")]
     {
         let anchor = mount_point(root)?;
-        return Some((anchor.clone(), device(&anchor)?));
+        return Some((anchor.clone(), filesystem_device_id(&anchor)?));
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let dev = device(root)?;
+        let dev = filesystem_device_id(root)?;
         let mut anchor = root;
         while let Some(parent) = anchor.parent() {
-            if device(parent) != Some(dev) {
+            if filesystem_device_id(parent) != Some(dev) {
                 break;
             }
             anchor = parent;

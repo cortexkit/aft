@@ -460,6 +460,27 @@ fn main() {
         }
     }
 
+    // Measure disk space without starting the app or opening any stores.
+    if std::env::args().nth(1).as_deref() == Some("doctor-disk-space") {
+        let roots = std::env::args_os().skip(2).map(std::path::PathBuf::from);
+        match cli::doctor_disk_space::run(roots) {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if std::env::args().nth(1).as_deref() == Some("doctor-index-pauses") {
+        match cli::doctor_index_pauses::run() {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     // `aft fix-config` is the configuration migration behind `aft doctor --fix`.
     if std::env::args().nth(1).as_deref() == Some("fix-config") {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
