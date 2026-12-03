@@ -854,7 +854,7 @@ mod tests {
             let route = crate::subc::route_key(4, 1);
             let signal = watches.register(route, 9, Some(owner.clone()));
             let request = serde_json::from_value(json!({
-                "id":"watch", "command":"bash_watch", "params":{"task_id":"bash-live"}
+                "id":"watch", "command":"bash_watch", "task_id":"bash-live"
             }))
             .unwrap();
             crate::commands::bash_watch::restart::recover_watch_hold(
