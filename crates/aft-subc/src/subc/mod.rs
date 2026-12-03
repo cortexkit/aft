@@ -4763,25 +4763,21 @@ where
         deferred_reply::Delivery::spawn(&writer_tx, &dispatch_path_metrics, &shutdown);
     let mut pending_responses = PendingSubcResponses::new(deferred_replies);
     let mut database_waits = persistence::DatabaseWaits::default();
-    let health_rollup_cache = Arc::new(HealthRollupCache::new().with_dependencies(
-        dependencies.attach(bus_health, agent_commands.is_some(), a0.manifest_sync()),
-    ));
-    let health_rollup_worker = match lifecycle_probe
-        .as_ref()
-        .and_then(|probe| probe.health_rollup.clone())
-    {
-        Some(probe) => HealthRollupWorker::start_with_test_probe(
-            Arc::clone(&health_rollup_cache),
-            Arc::clone(&executor),
-            Arc::clone(&shared_app),
-            probe,
-        ),
-        None => HealthRollupWorker::start(
-            Arc::clone(&health_rollup_cache),
-            Arc::clone(&executor),
-            Arc::clone(&shared_app),
-        ),
-    };
+    let health_rollup_cache = Arc::new(
+        HealthRollupCache::new()
+            .with_dependencies(dependencies.attach(
+                bus_health.clone(),
+                agent_commands.is_some(),
+                a0.manifest_sync(),
+            ))
+            .with_storage_disk(storage_dir, startup_ctx.as_deref(), bus_health),
+    );
+    let health_rollup_worker = HealthRollupWorker::start_for_session(
+        Arc::clone(&health_rollup_cache),
+        Arc::clone(&executor),
+        Arc::clone(&shared_app),
+        lifecycle_probe.as_ref(),
+    );
 
     // Arm the existing promised-wake marker before the first turn too: a lock
     // taken before the first select must be just as recoverable as a later one.
