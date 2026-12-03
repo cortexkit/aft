@@ -241,7 +241,7 @@ pub(super) async fn hold_watch(
     corr: u64,
     ver: u8,
     flags: subc_protocol::Flags,
-) -> Result<subc_protocol::Frame, super::SubcError> {
+) -> Result<super::WriterFrame, super::SubcError> {
     let frame = restart_held_frame(ver, route, corr, flags, None)?;
     let retained = frame.body.clone();
     let structured = !matches!(identity.trust, super::BindTrust::Untrusted);
@@ -271,8 +271,9 @@ pub(super) fn restart_held_frame(
     corr: u64,
     flags: subc_protocol::Flags,
     detail: Option<Value>,
-) -> Result<subc_protocol::Frame, super::SubcError> {
-    let frame = super::wire::build_held_frame(ver, route, corr, flags, "running", detail)?;
+) -> Result<super::WriterFrame, super::SubcError> {
+    use cortexkit_role_tool_provider::result::held_reasons::RUNNING;
+    let frame = super::wire::build_held_frame(ver, route, corr, flags, RUNNING, detail)?;
     let mut body: Value = serde_json::from_slice(&frame.body).map_err(super::SubcError::Json)?;
     body["held"]["yielded"] = serde_json::json!(true);
     subc_protocol::Frame::build_with_version(
@@ -284,6 +285,7 @@ pub(super) fn restart_held_frame(
         corr,
         serde_json::to_vec(&body).map_err(super::SubcError::Json)?,
     )
+    .map(|frame| super::WriterFrame::held(frame, RUNNING, true))
     .map_err(super::SubcError::FrameBuild)
 }
 
