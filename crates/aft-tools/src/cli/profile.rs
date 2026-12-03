@@ -63,6 +63,8 @@ const WAIT_MARKERS: &[&str] = &[
     "__accept",
     "__sigsuspend",
     "__psynch_mutexwait",
+    "_dispatch_sema4_wait",
+    "_dispatch_sema4_timedwait",
 ];
 
 pub fn run(args: Vec<OsString>) -> Result<(), ProfileError> {
@@ -2776,6 +2778,9 @@ fn is_wait_frame(frame: &str) -> bool {
             "mach_msg",
             "mach_msg2",
             "mach_msg_overwrite",
+            // Exact symbol match: a substring would also catch names like
+            // `flock_something`, which may do real work under the lock.
+            "flock",
         ]
         .iter()
         .any(|name| {
