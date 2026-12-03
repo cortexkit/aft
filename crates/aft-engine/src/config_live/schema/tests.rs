@@ -164,6 +164,63 @@ fn config_settings_approved_titles_and_harness_copies() {
 }
 
 #[test]
+fn config_settings_served_group_titles_and_descriptions() {
+    let schema = validated();
+    let groups = schema.normalized()["properties"].as_object().unwrap();
+    for (name, group) in groups {
+        if let Some(title) = titles::title(name) {
+            assert_eq!(group["title"], title, "{name}");
+        }
+    }
+    for (name, title, description) in [
+        (
+            "backup",
+            "Undo backups",
+            "Set how AFT keeps undo backups of the files that agents change.",
+        ),
+        (
+            "idle",
+            "Idle cleanup",
+            "Set how long AFT keeps index data for folders and checkouts that no session is using.",
+        ),
+        (
+            "git",
+            "Git",
+            "Choose how commits that agents make name a co-author.",
+        ),
+        (
+            "pi",
+            "Pi and OMP",
+            "Settings that apply only to the Pi and OMP agent apps.",
+        ),
+        (
+            "sandbox",
+            "Command sandbox",
+            "Choose how strictly AFT limits what agent shell commands can read and write.",
+        ),
+        (
+            "lsp",
+            "Language servers",
+            "Set up the language servers that check code for errors.",
+        ),
+        (
+            "semantic",
+            "Meaning search",
+            "Choose the service that powers meaning search, and how AFT connects to it.",
+        ),
+    ] {
+        assert_eq!(
+            (
+                groups[name]["title"].as_str(),
+                groups[name]["description"].as_str()
+            ),
+            (Some(title), Some(description)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn config_settings_cache_dir_is_json_with_one_full_description() {
     const CACHE_DIR: &str = "/properties/storage/properties/cache_dir";
     let editor = editor_schema();

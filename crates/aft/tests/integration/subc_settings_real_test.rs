@@ -213,6 +213,12 @@ async fn subc_settings_real_daemon_declares_then_filters_ready_catalog_and_appli
         .iter()
         .any(|module| module.module_id == "aft" && module.schema_digest.is_some()));
     let schema = client.config_schema("aft").await.unwrap().schema;
+    let backup = &schema["properties"]["backup"];
+    assert_eq!(backup["title"], "Undo backups");
+    assert_eq!(
+        backup["description"],
+        "Set how AFT keeps undo backups of the files that agents change."
+    );
     assert_eq!(
         schema.pointer("/properties/storage/properties/cache_dir/x-ck-kind"),
         Some(&json!("json")),

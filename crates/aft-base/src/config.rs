@@ -375,12 +375,21 @@ pub struct InspectDuplicatesConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct InspectCategories {
+    #[schemars(description = "Report errors and warnings from the project's language servers.")]
     pub diagnostics: bool,
+    #[schemars(description = "Find to-do comments in the code.")]
     pub todos: bool,
+    #[schemars(description = "Find code that nothing uses.")]
     pub dead_code: bool,
+    #[schemars(description = "Find exports that no other file uses.")]
     pub unused_exports: bool,
+    #[schemars(description = "Find blocks of code that repeat in more than one place.")]
     pub duplicates: bool,
+    #[schemars(description = "Find files and modules that depend on each other in a loop.")]
     pub cycles: bool,
+    #[schemars(
+        description = "Find functions that are hard to follow because they are too complex."
+    )]
     pub complexity: bool,
 }
 
@@ -772,7 +781,7 @@ pub struct BashConfig {
 pub struct ShellConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Opt-in per-project environment export, run in the command workdir under its sandbox. Omit to preserve AFT's default environment. direnv is unsupported on Windows."
+        description = "Load each project's environment variables before shell commands run; off by default."
     )]
     pub env_provider: Option<ShellEnvProvider>,
 }
@@ -791,15 +800,13 @@ pub struct ShellEnvProvider {
     pub kind: ShellEnvProviderKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
-        description = "Provider argv. Defaults to mise env --json or direnv export json; required for custom."
+        description = "Set the command that prints the project's environment; a custom loader needs one."
     )]
     pub command: Option<Vec<String>>,
     #[serde(default = "default_env_provider_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default)]
-    #[schemars(
-        description = "Custom provider watch files, checked at every ancestor. A custom provider with no watches runs on every call."
-    )]
+    #[schemars(description = "List the files whose changes make a custom loader run again.")]
     pub watch: Vec<String>,
 }
 
