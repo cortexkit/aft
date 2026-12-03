@@ -107,14 +107,10 @@ impl LspClient {
         };
         let now = Instant::now();
         pending.retain(|_, response| !matches!(response, PendingResponse::ReopenBarrier(barrier) if !barrier.is_live(now)));
+        // An ordinary request can establish the same ordering when it replies,
+        // but a slow or unanswered request must not delay the barrier.
         if pending.values().any(|response| {
-            let marker = match response {
-                PendingResponse::Request(_, marker) | PendingResponse::RustCheckBarrier(marker) => {
-                    *marker
-                }
-                PendingResponse::ReopenBarrier(barrier) => Some(barrier.sent_after),
-            };
-            marker.is_some_and(|order| order >= open_order)
+            matches!(response, PendingResponse::ReopenBarrier(barrier) if barrier.sent_after >= open_order)
         }) || reply.load(Ordering::Acquire) != 0
         {
             return;
