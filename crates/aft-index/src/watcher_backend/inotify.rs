@@ -273,18 +273,30 @@ impl ProjectWatcher {
                         .is_some_and(|work| work.generation != generation)
                     {
                         // An old matcher's result must not restore its watch set.
-                        pending_rebuild = None;
+                        if let Some(cancel) = pending_rebuild
+                            .as_ref()
+                            .and_then(|work| work.cancel.as_ref())
+                        {
+                            // Keep the worker slot until cancellation takes
+                            // effect, even if a directory read is still blocked.
+                            cancel.store(true, Ordering::Release);
+                        } else {
+                            pending_rebuild = None;
+                        }
                     }
                     if let Some(outcome) = pending_rebuild.as_ref().and_then(|work| work.poll()) {
-                        let work = pending_rebuild
+                        let mut work = pending_rebuild
                             .take()
                             .expect("completed rebuild is pending");
+                        if work.generation != generation {
+                            continue;
+                        }
                         match outcome {
                             Ok(desired) => {
                                 // Create events can install replacement watches after the
                                 // helper recorded the old inode. Keep those installations
                                 // separate so the stale snapshot cannot evict them.
-                                let concurrent_watches = work.installed;
+                                let concurrent_watches = std::mem::take(&mut work.installed);
                                 let mut desired = desired_watch_directories(
                                     desired,
                                     &watched_directories,
@@ -430,15 +442,30 @@ impl ProjectWatcher {
                         let boundary = exclusion_state.boundary().cloned();
                         let walk_matcher = matcher.clone();
                         let walk_exclusions = exclusion_paths.clone();
-                        match start_watcher_rebuild(move || {
+                        let cancel = repair_sequence
+                            .is_some()
+                            .then(|| Arc::new(AtomicBool::new(false)));
+                        let walk_cancel = cancel.clone();
+                        let walk = move || {
                             boundary.map_or_else(BTreeMap::new, |boundary| {
-                                collect_watch_directories(
+                                collect_watch_directories_until(
                                     &boundary,
                                     &walk_matcher,
                                     &walk_exclusions,
+                                    || {
+                                        walk_cancel
+                                            .as_ref()
+                                            .is_some_and(|flag| flag.load(Ordering::Acquire))
+                                    },
                                 )
                             })
-                        }) {
+                        };
+                        let result = if repair_sequence.is_some() {
+                            start_mandatory_watch_repair(walk)
+                        } else {
+                            start_watcher_rebuild(walk)
+                        };
+                        match result {
                             Ok(result) => {
                                 if repair_sequence.is_some() {
                                     native_loss_after_request = None;
@@ -449,6 +476,7 @@ impl ProjectWatcher {
                                     installed: BTreeSet::new(),
                                     repair_sequence,
                                     from_plan,
+                                    cancel,
                                 })
                             }
                             Err(reason) => {
@@ -658,6 +686,33 @@ struct PendingWatchRebuild {
     installed: BTreeSet<PathBuf>,
     repair_sequence: Option<u64>,
     from_plan: bool,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for PendingWatchRebuild {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn start_mandatory_watch_repair(
+    walk: impl FnOnce() -> DirectoryWatches + Send + 'static,
+) -> Result<
+    mpsc::Receiver<Result<DirectoryWatches, ExclusionPlanUnavailable>>,
+    ExclusionPlanUnavailable,
+> {
+    let (result, receive) = mpsc::channel();
+    // Coverage recovery must finish even when a listing takes too long for
+    // the pool shared by optional exclusion walks. Start a dedicated worker.
+    let _worker = thread::Builder::new()
+        .name("aft-inotify-repair".to_string())
+        .spawn(move || {
+            let _ = result.send(Ok(walk()));
+        })
+        .map_err(|_| ExclusionPlanUnavailable::SpawnFailed)?;
+    Ok(receive)
 }
 
 #[derive(Default)]
@@ -1123,16 +1178,29 @@ fn register_initial_tree(
     })
 }
 
+#[cfg(test)]
 fn collect_watch_directories(
     boundary: &crate::watcher_filter::WatcherWalkBoundary,
     matcher: &SharedGitignore,
     exclusions: &[PathBuf],
 ) -> BTreeMap<PathBuf, DirectoryIdentity> {
+    collect_watch_directories_until(boundary, matcher, exclusions, || false)
+}
+
+fn collect_watch_directories_until(
+    boundary: &crate::watcher_filter::WatcherWalkBoundary,
+    matcher: &SharedGitignore,
+    exclusions: &[PathBuf],
+    cancelled: impl Fn() -> bool,
+) -> DirectoryWatches {
     let root = boundary.root().to_path_buf();
     let mut directories = BTreeMap::new();
     let mut stack = vec![root.clone()];
 
     while let Some(directory) = stack.pop() {
+        if cancelled() {
+            break;
+        }
         if exclusions
             .iter()
             .any(|excluded| directory.starts_with(excluded))
@@ -1149,10 +1217,16 @@ fn collect_watch_directories(
         directories.insert(directory.clone(), identity);
         #[cfg(test)]
         tests::block_watch_walk(&directory);
+        if cancelled() {
+            break;
+        }
         let Ok(entries) = crate::watcher_filter::exclusion_read_dir(&directory) else {
             continue;
         };
         for entry in entries.flatten() {
+            if cancelled() {
+                return directories;
+            }
             if entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
                 stack.push(entry.path());
             }
@@ -1459,6 +1533,46 @@ pub(super) mod tests {
             self.release();
             walk_gates().lock().unwrap().remove(&self.path);
         }
+    }
+
+    #[test]
+    fn watcher_review2_mandatory_repair_survives_slow_listing_in_one_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let generation = Arc::new(AtomicU64::new(1));
+        let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
+        let (raw_out, _raw_in) = mpsc::channel();
+        let (walk_out, walk_in) = mpsc::channel();
+        REPAIR_STARTED.set(Some(walk_out));
+        let _watcher = ProjectWatcher::create(
+            root.clone(),
+            Vec::new(),
+            raw_out,
+            Arc::new(RwLock::new(None)),
+            generation.clone(),
+        )
+        .unwrap();
+        let listing = WalkBlock::new(root);
+        let fence = counters.request_watch_repair(&generation);
+        listing.wait_for_walks(1);
+        walk_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Keep the listing blocked longer than the optional planner's two-second I/O deadline.
+        let restarted = walk_in.recv_timeout(Duration::from_millis(2800)).is_ok();
+        let pending_while_blocked = !fence.is_complete();
+        listing.release();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fence.is_complete() {
+            assert!(
+                Instant::now() < deadline,
+                "mandatory repair did not acknowledge"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pending_while_blocked);
+        assert!(
+            !restarted && walk_in.try_recv().is_err(),
+            "slow listing forced the same repair to walk again"
+        );
     }
 
     #[test]
