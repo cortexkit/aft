@@ -8567,8 +8567,7 @@ export function bannerUnused() {}
             );
 
             super::super::cache::CONTRIBUTION_LOAD_WORK.with(|work| work.set((0, 0, 0)));
-            let reused = manager
-                .tier2_quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
+            let reused = quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
                 .unwrap()
                 .expect("unchanged project must reuse its saved aggregate");
             assert_eq!(
@@ -8577,7 +8576,7 @@ export function bannerUnused() {}
                 "reuse must not decode contribution bodies"
             );
             assert_no_dead_code_gap(&reused.aggregate);
-            assert_eq!(reused.aggregate, first);
+            assert_eq!(reused.aggregate.as_ref(), &first);
 
             // Both writer and read-only project lookups return the saved
             // answer.
@@ -8624,11 +8623,10 @@ export function bannerUnused() {}
                 original_hash,
                 "fact-body damage does not change the analyzed source hashes"
             );
-            let reused = manager
-                .tier2_quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
+            let reused = quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
                 .unwrap()
                 .expect("unchanged source findings remain reusable");
-            assert_eq!(reused.aggregate, first);
+            assert_eq!(reused.aggregate.as_ref(), &first);
             assert_eq!(
                 fresh_payload(manager.tier2_read_cached(
                     snapshot.clone(),
@@ -8654,10 +8652,11 @@ export function bannerUnused() {}
                     .unwrap(),
                 original_hash
             );
-            assert!(manager
-                .tier2_quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
-                .unwrap()
-                .is_none());
+            assert!(
+                quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
+                    .unwrap()
+                    .is_none()
+            );
             let recomputed = manager
                 .tier2_run_with_reuse_job_result_with_options(
                     job,

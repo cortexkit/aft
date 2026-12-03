@@ -14286,7 +14286,7 @@ mod watcher_runtime_state_tests {
         assert_eq!(snapshot.watch_runtime_bytes, Some(expected));
         assert_eq!(rollup.attributed_bytes, snapshot.attributed_bytes);
         assert_eq!(
-            snapshot.attributed_bytes,
+            rollup.attributed_bytes,
             snapshot.with_watch_runtime_bytes(Some(0)).attributed_bytes + expected
         );
 
