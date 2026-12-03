@@ -6109,6 +6109,7 @@ mod tests {
         let mut root = json!({"project_root": "/projects/stalled-a", "state": "warming", "actor_count": 1,
             "search_index": {"status": "ready"}, "semantic_index": {"status": "disabled"},
             "tier2": {"status": "ready"}, "callgraph_store": plane});
+        root["callgraph_store"]["symbols"] = json!(9);
         assert!(reduce_health_root_details(&mut root));
         assert_eq!(root["callgraph_store"], plane);
         assert!(!progressing_health_root(&root, HEALTH_BUILD_STALL_MS + 3));
