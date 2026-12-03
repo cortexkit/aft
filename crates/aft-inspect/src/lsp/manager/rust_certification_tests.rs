@@ -454,6 +454,7 @@ fn scoped_sweep(
         &fixture.key.root,
         &[fixture.file()],
         std::slice::from_ref(&fixture.key),
+        |_, _| false,
         Instant::now() + budget,
     )
 }
