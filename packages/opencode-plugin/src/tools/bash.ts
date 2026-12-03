@@ -773,7 +773,16 @@ export function createBashKillTool(ctx: PluginContext): ToolDefinition {
       if (data.success === false) {
         throw new Error((data.message as string | undefined) ?? "bash_kill failed");
       }
-      const warning = [data.kill_state_warning, data.bot_write_revocation_warning]
+      const cancellationConfirmed =
+        data.remote_cancel === "runner confirmed cancellation" ||
+        data.remote_cancel === "runner reports job already ended";
+      const warning = [
+        data.status === "fate_unknown" && !cancellationConfirmed
+          ? "Termination not confirmed. Check bash_status before starting a replacement."
+          : undefined,
+        data.kill_state_warning,
+        data.bot_write_revocation_warning,
+      ]
         .filter((value) => typeof value === "string")
         .map((value) => `\n${value}`)
         .join("");

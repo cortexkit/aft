@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 import type { BridgePool, ToolCallOptions } from "@cortexkit/aft-bridge";
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import { astTools } from "../packages/opencode-plugin/src/tools/ast.ts";
-import { createBashStatusTool, createBashTool } from "../packages/opencode-plugin/src/tools/bash.ts";
+import { createBashKillTool, createBashStatusTool, createBashTool } from "../packages/opencode-plugin/src/tools/bash.ts";
 import { conflictTools } from "../packages/opencode-plugin/src/tools/conflicts.ts";
 import { createReadTool, hoistedTools } from "../packages/opencode-plugin/src/tools/hoisted.ts";
 import { inspectTools } from "../packages/opencode-plugin/src/tools/inspect.ts";
@@ -40,6 +40,7 @@ const HOME_ROOT_TOKEN = "<HOME>";
 type BareToolName =
   | "status"
   | "bash"
+  | "bash_kill"
   | "bash_status"
   | "read"
   | "write"
@@ -314,6 +315,7 @@ function tools(ctx: PluginContext): Record<BareToolName, ToolDefinition | undefi
     status: undefined,
     bash: createBashTool(ctx),
     bash_status: createBashStatusTool(ctx),
+    bash_kill: createBashKillTool(ctx),
     read: createReadTool(ctx),
     write: hoisted.write,
     edit: hoisted.edit,
@@ -586,6 +588,12 @@ const BASH_OUTCOMES = [
 ] as const;
 
 const FORMAT_CASES: FormatCase[] = [
+  {
+    name: "bash_kill_unknown_outcome",
+    tool_name: "bash_kill",
+    agent_args: { taskId: "bash-unknown" },
+    native_response_json: { id: "1", success: true, task_id: "bash-unknown", status: "fate_unknown" },
+  },
   {
     name: "bash_running_remote_job_status",
     tool_name: "bash_status",

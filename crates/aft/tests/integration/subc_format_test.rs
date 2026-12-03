@@ -217,6 +217,7 @@ fn subc_format_matches_typescript_golden_fixtures() {
 #[test]
 fn bash_unknown_outcome_format_matches_typescript_golden_fixtures() {
     let failures = [
+        "bash_kill_unknown_outcome",
         "bash_unknown_remote_job",
         "bash_unknown_remote_job_status",
         "bash_unknown_remote_no_job",

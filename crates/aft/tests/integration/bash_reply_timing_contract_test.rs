@@ -1240,14 +1240,9 @@ fn subc_worker_bash_watch_hands_back_at_the_worker_wait_limit() {
             assert_eq!(structured["waited"]["reason"], "timeout");
             assert_eq!(structured["waited"]["limit_ms"], 1_500);
             let text = tool_response_text(&reply);
-            assert!(
-                text.contains("The command is still running after"),
-                "{text}"
-            );
-            assert!(
-                text.contains("of watching; this is not a failure."),
-                "{text}"
-            );
+            assert!(text.contains("Still running after"), "{text}");
+            assert!(text.contains("of waiting (limit 1500ms)"), "{text}");
+            assert!(!text.contains("without match"), "{text}");
             assert!(text.contains("Recent output:\nstill-going"), "{text}");
             let expected_deadline_source = match structured["hard_kill"]["source"].as_str() {
                 Some("scoped_default") => "(its default background limit; worker waits can extend this deadline, but cannot extend the fixed Linux task scope limit)",

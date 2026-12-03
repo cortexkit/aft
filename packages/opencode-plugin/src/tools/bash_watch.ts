@@ -296,7 +296,7 @@ export function createBashWatchTool(ctx: PluginContext): ToolDefinition {
       if (waited)
         await metadataUpdater(context)({ taskId, status: data.status, waited, effectiveWaitMs });
       return withKillDeadline(
-        formatWatchResultText(taskId, data, waited, role, syncWaitCap),
+        formatWatchResultText(taskId, data, waited, role, syncWaitCap, waitFor !== undefined),
         data,
         role,
       );
@@ -398,6 +398,7 @@ function formatWatchResultText(
   waited: BashStatusWaited | undefined,
   role: WatchCallerRole,
   syncWaitCap: number,
+  hasPattern: boolean,
 ): string {
   const status = data.status as string;
   const exit = typeof data.exit_code === "number" ? ` (exit ${data.exit_code})` : "";
@@ -405,11 +406,14 @@ function formatWatchResultText(
     typeof data.duration_ms === "number" ? ` ${Math.round(data.duration_ms / 1000)}s` : "";
   let text = `Task ${taskId}: ${status}${exit}${dur}`;
   if (waited) {
+    const completionOnlyTimeout =
+      waited.reason === "timeout" && !hasPattern && !isTerminalStatus(data.status);
     // Only a primary's watch is bounded by the configured cap.
     const waitedText = formatWatchWaited(
       waited.elapsed_ms,
       waited.limit_ms,
       role === "primary" ? syncWaitCap : undefined,
+      completionOnlyTimeout,
     );
     if (waited.reason === "matched") {
       const stream = waited.match_stream ? ` in ${waited.match_stream}` : "";
@@ -417,17 +421,21 @@ function formatWatchResultText(
     } else if (waited.reason === "timeout" && isTerminalStatus(data.status)) {
       // The task exited, but the watch ran out of time before it scanned all
       // of the captured output: neither "still running" nor "no match" is true.
-      text += `\n${waitedText}; ${TERMINAL_SCAN_INCOMPLETE_TEXT}`;
+      text += `\n${waitedText}; ${hasPattern ? TERMINAL_SCAN_INCOMPLETE_TEXT : "task already exited."}`;
+    } else if (completionOnlyTimeout && role === "primary") {
+      text += `\n${waitedText}. Do other work or end your turn; the completion reminder wakes you.`;
     } else if (waited.reason === "timeout" && role === "worker") {
       // A watch deadline is not a failure of the command, and a delegated
       // worker that reads it as one declares a failed result mid-run. Tell it
       // the command is still running, how long it has run and what it last
       // printed, and how to wait again or stop it.
-      text += `\n${waitedText}; timeout reached without match. ${workerWatchStillRunning({
+      const separator = completionOnlyTimeout ? "." : "; timeout reached without match. ";
+      text += `\n${waitedText}${separator}${workerWatchStillRunning({
         taskId,
         waitedMs: waited.elapsed_ms,
         ranMs: typeof data.duration_ms === "number" ? data.duration_ms : undefined,
         output: data.output_preview as string | undefined,
+        completionOnly: completionOnlyTimeout,
       })}`;
     } else if (waited.reason === "timeout") {
       text += `\n${waitedText}; timeout reached without match. ${watchTimeoutSteer()}`;

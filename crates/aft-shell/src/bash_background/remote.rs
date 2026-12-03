@@ -5,6 +5,8 @@ mod admission;
 #[cfg(unix)]
 #[path = "remote/output_progress.rs"]
 mod output_progress;
+#[path = "remote/refusal_text.rs"]
+mod refusal_text;
 #[cfg(unix)]
 #[path = "remote_scope_fallback.rs"]
 mod scope_fallback;
@@ -31,6 +33,13 @@ use crate::exec_remote::{
 #[cfg(unix)]
 use crate::inspect::thousands;
 pub use crate::protocol::RemoteOomKill;
+use refusal_text::remote_refusal_message;
+#[cfg(unix)]
+pub(crate) use refusal_text::rendered_refusal_reason;
+#[cfg(unix)]
+use refusal_text::return_paths_unsupported;
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub(crate) use refusal_text::RETURN_PATHS_UNSUPPORTED_MESSAGE;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 pub(super) use source_cancel::unknown_remote_cancel_job;
@@ -89,42 +98,6 @@ pub(super) fn remote_oom_kill(metadata: &super::PersistedTask) -> Option<RemoteO
     })
 }
 
-pub(crate) fn rendered_refusal_reason(reason: &str, detail: Option<&str>) -> String {
-    let Some(detail) = detail else {
-        return reason.to_owned();
-    };
-    // The runner detail is caller-visible text, so keep it bounded and single-line.
-    let mut end = detail.len().min(1024);
-    while !detail.is_char_boundary(end) {
-        end -= 1;
-    }
-    let detail = detail[..end]
-        .chars()
-        .map(|character| {
-            if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect::<String>();
-    format!("{reason} ({detail})")
-}
-
-fn runon_refusal_message(reason: &str, detail: Option<&str>) -> String {
-    let reason = rendered_refusal_reason(reason, detail);
-    format!("runon refused: remote refused: {reason}; command was not run; retry, or omit runon to run locally")
-}
-
-fn retry_refusal_message(reason: &str, detail: Option<&str>, waited_ms: Option<u64>) -> String {
-    let Some(waited_ms) = waited_ms else {
-        return runon_refusal_message(reason, detail);
-    };
-    let reason = rendered_refusal_reason(reason, detail);
-    let waited = format!(" after retrying for {}", retry_duration(waited_ms));
-    format!("runon refused: remote refused: {reason}{waited}; command was not run; retry, or omit runon to run locally")
-}
-
 fn retry_duration(ms: u64) -> String {
     if ms < 1000 {
         return format!("{ms}ms");
@@ -137,49 +110,6 @@ fn retry_duration(ms: u64) -> String {
     } else {
         format!("{}m{}s", seconds / 60, seconds % 60)
     }
-}
-
-fn retry_waited_ms(remote: &RemoteTask) -> Option<u64> {
-    remote.retry.as_ref()?.waited_ms
-}
-
-/// The refusal text for a remote job. When the runner refused it for waiting
-/// behind this session's own earlier job in the same workspace, say so and
-/// name that job and its task instead of quoting the runner's queue report.
-/// When no runner that would take the job can copy files back, say that
-/// instead of suggesting a retry, which ck-motor refuses the same way.
-fn remote_refusal_message(reason: &str, detail: Option<&str>, remote: &RemoteTask) -> String {
-    let message = match &remote.workspace_holder {
-        _ if return_paths_unsupported(reason, detail) => {
-            RETURN_PATHS_UNSUPPORTED_MESSAGE.to_string()
-        }
-        _ if matches!(reason, "named_ignored_files_disabled" | "named_ignored_file_rejected") => {
-            let reason = rendered_refusal_reason(reason, detail);
-            format!("runon refused: {reason}; command was not run")
-        }
-        Some(holder) if reason == "queue_wait_exceeded" => format!(
-            "runon refused: your earlier job {} in this workspace is still running (task {}); this command waited behind it until the runner's queue wait limit passed and was not run; wait for task {} to end (bash_status shows it), then retry",
-            holder.job_id, holder.task_id, holder.task_id
-        ),
-        _ => retry_refusal_message(reason, detail, retry_waited_ms(remote)),
-    };
-    match remote
-        .job_id
-        .or_else(|| remote.terminal.as_ref().map(|record| record.job_id))
-    {
-        Some(job_id) => format!("{message}; remote job {job_id}"),
-        None => message,
-    }
-}
-
-/// ck-motor refuses a job with `return_paths` before start if its selected
-/// runner does not support copying files back. This `request_rejected`
-/// detail means an unchanged retry gets the same answer.
-const RETURN_PATHS_UNSUPPORTED_DETAIL: &str = "return_paths_unsupported";
-pub(crate) const RETURN_PATHS_UNSUPPORTED_MESSAGE: &str = "runon refused: return_paths is not supported on the runner that would take this job; the command was not run; an unchanged retry is refused the same way";
-
-fn return_paths_unsupported(reason: &str, detail: Option<&str>) -> bool {
-    reason == "request_rejected" && detail == Some(RETURN_PATHS_UNSUPPORTED_DETAIL)
 }
 
 /// The job IDs a `queue_wait_exceeded` refusal detail names as running, when

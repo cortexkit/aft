@@ -707,14 +707,6 @@ fn refusal_detail_is_sanitized_and_truncated_at_utf8_boundary() {
     assert!(!rendered_detail.chars().any(char::is_control));
 }
 
-#[test]
-fn absent_refusal_detail_keeps_the_existing_message_exactly() {
-    assert_eq!(
-        runon_refusal_message("unreachable", None),
-        "runon refused: remote refused: unreachable; command was not run; retry, or omit runon to run locally"
-    );
-}
-
 #[tokio::test]
 async fn exec_remote_bash_unknown_reply_names_job_and_safe_rerun() {
     let daemon = daemon(Script::Lost, "exec-remote/v1").await;

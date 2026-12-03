@@ -1,0 +1,127 @@
+use super::{retry_duration, Platform, RemoteTask};
+
+pub(crate) fn rendered_refusal_reason(reason: &str, detail: Option<&str>) -> String {
+    let Some(detail) = detail else {
+        return reason.to_owned();
+    };
+    // The runner detail is caller-visible text, so keep it bounded and single-line.
+    let mut end = detail.len().min(1024);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    let detail = detail[..end]
+        .chars()
+        .map(|character| {
+            if character.is_control() || matches!(character, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    format!("{reason} ({detail})")
+}
+
+fn retry_refusal_message(
+    reason: &str,
+    detail: Option<&str>,
+    waited_ms: Option<u64>,
+    can_reduce_cpus: bool,
+) -> String {
+    let next_step = match reason {
+        "request_rejected" => "correct the request before retrying on the same platform",
+        "queue_wait_exceeded"
+            if can_reduce_cpus
+                && detail.is_some_and(|text| text.starts_with("waiting_on=permits;")) =>
+        {
+            "retry on the same platform with fewer vCPUs"
+        }
+        _ => "retry on the same platform",
+    };
+    let reason = rendered_refusal_reason(reason, detail);
+    let waited = waited_ms
+        .map(|ms| format!(" after retrying for {}", retry_duration(ms)))
+        .unwrap_or_default();
+    format!("runon refused: remote refused: {reason}{waited}; command was not run; {next_step}")
+}
+
+/// Keeps the runner's refusal, timing and job ID unless a more specific
+/// explanation is available for this workspace or for unsupported file returns.
+pub(super) fn remote_refusal_message(
+    reason: &str,
+    detail: Option<&str>,
+    remote: &RemoteTask,
+) -> String {
+    let message = match &remote.workspace_holder {
+        _ if return_paths_unsupported(reason, detail) => {
+            RETURN_PATHS_UNSUPPORTED_MESSAGE.to_string()
+        }
+        _ if matches!(reason, "named_ignored_files_disabled" | "named_ignored_file_rejected") => {
+            let reason = rendered_refusal_reason(reason, detail);
+            format!("runon refused: {reason}; command was not run")
+        }
+        Some(holder) if reason == "queue_wait_exceeded" => format!(
+            "runon refused: your earlier job {} in this workspace is still running (task {}); this command waited behind it until the runner's queue wait limit passed and was not run; wait for task {} to end (bash_status shows it), then retry",
+            holder.job_id, holder.task_id, holder.task_id
+        ),
+        _ => {
+            let platform = remote.requested_platform.as_ref().or(remote.accepted_platform.as_ref());
+            // Linux is the default and is the only runon platform with a CPU option.
+            let can_reduce_cpus = !matches!(platform, Some(Platform::Windows | Platform::Macos))
+                && remote.requested_vcpus != Some(1);
+            retry_refusal_message(reason, detail, remote.retry.as_ref().and_then(|r| r.waited_ms), can_reduce_cpus)
+        }
+    };
+    match remote
+        .job_id
+        .or_else(|| remote.terminal.as_ref().map(|record| record.job_id))
+    {
+        Some(job_id) => format!("{message}; remote job {job_id}"),
+        None => message,
+    }
+}
+
+/// ck-motor refuses a job with `return_paths` before start if its selected
+/// runner does not support copying files back. This `request_rejected`
+/// detail means an unchanged retry gets the same answer.
+const RETURN_PATHS_UNSUPPORTED_DETAIL: &str = "return_paths_unsupported";
+pub(crate) const RETURN_PATHS_UNSUPPORTED_MESSAGE: &str = "runon refused: return_paths is not supported on the runner that would take this job; the command was not run; an unchanged retry is refused the same way";
+
+pub(super) fn return_paths_unsupported(reason: &str, detail: Option<&str>) -> bool {
+    reason == "request_rejected" && detail == Some(RETURN_PATHS_UNSUPPORTED_DETAIL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_refusal_with_no_detail_keeps_retry_on_the_requested_platform() {
+        assert_eq!(
+            retry_refusal_message("unreachable", None, None, true),
+            "runon refused: remote refused: unreachable; command was not run; retry on the same platform"
+        );
+    }
+
+    #[test]
+    fn remote_refusal_permit_timeout_suggests_fewer_cpus_only_when_supported() {
+        let detail = "waiting_on=permits; requested_permits=4; held_permits=4/4";
+        for (can_reduce_cpus, next_step) in [
+            (true, "retry on the same platform with fewer vCPUs"),
+            (false, "retry on the same platform"),
+        ] {
+            assert_eq!(
+                retry_refusal_message("queue_wait_exceeded", Some(detail), Some(66_000), can_reduce_cpus),
+                format!("runon refused: remote refused: queue_wait_exceeded ({detail}) after retrying for 1m6s; command was not run; {next_step}")
+            );
+        }
+    }
+
+    #[test]
+    fn remote_refusal_invalid_request_needs_correction() {
+        assert_eq!(
+            retry_refusal_message("request_rejected", Some("invalid path"), None, true),
+            "runon refused: remote refused: request_rejected (invalid path); command was not run; correct the request before retrying on the same platform"
+        );
+    }
+}

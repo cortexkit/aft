@@ -698,8 +698,8 @@ fn assert_bash_watch_handoff(test_name: &'static str, reason: &'static str) {
             assert_eq!(reply.header.ty, FrameType::Response);
             let text = result_text(&reply);
             assert!(text.contains(&format!("Task {task}: running")), "{text}");
-            assert!(text.contains("timeout reached without match"), "{text}");
-            assert!(text.contains("The command is still running"), "{text}");
+            assert!(!text.contains("without match"), "{text}");
+            assert!(text.contains("Still running after"), "{text}");
             assert!(alive(pid), "a yielded watch leaves its task running");
 
             send_yield(stream, 1, 600, &watch_key).await;

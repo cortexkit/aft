@@ -1150,6 +1150,31 @@ impl WatchJob {
                     Value::String(matched.clone())
                 ));
             }
+            WaitReason::Timeout if self.pattern.is_none() && !running => {
+                text.push_str(&format!("\n{waited_text}; task already exited."));
+            }
+            WaitReason::Timeout if self.pattern.is_none() => {
+                let elapsed = waited.elapsed_ms;
+                let limit = waited.limit_ms;
+                if snapshot.phase == Some("submitting") {
+                    text.push_str(&format!("\nStill submitting after {elapsed}ms of waiting (limit {limit}ms{cap_note}); the runner has not confirmed input capture."));
+                } else {
+                    text.push_str(&format!(
+                        "\nStill running after {elapsed}ms of waiting (limit {limit}ms{cap_note})."
+                    ));
+                }
+                if self.worker {
+                    if let Some(ms) = snapshot.info.duration_ms {
+                        text.push_str(&format!(" It has run for {}.", format_wait_limit(ms)));
+                    }
+                    text.push_str(" Call bash_watch again to keep waiting; don't report a result until the command finishes.\n");
+                    text.push_str(&worker_output(snapshot));
+                } else {
+                    text.push_str(
+                        " Do other work or end your turn; the completion reminder wakes you.",
+                    );
+                }
+            }
             WaitReason::Timeout if snapshot.phase == Some("submitting") => {
                 text.push_str(&format!(
                     "\n{waited_text}; timeout reached without match. The task is still submitting; the runner has not confirmed input capture. Call bash_watch again to keep waiting."
@@ -1214,12 +1239,7 @@ impl WatchJob {
             .duration_ms
             .map(|ms| format!(" It has run for {}.", format_wait_limit(ms)))
             .unwrap_or_default();
-        let tail = output_tail(&snapshot.output_preview);
-        let output = if tail.is_empty() {
-            "No output yet.".to_string()
-        } else {
-            format!("Recent output:\n{tail}")
-        };
+        let output = worker_output(snapshot);
         format!(
             "The command is still running after {} of watching; this is not a failure.{ran} Call bash_watch({{ taskId: \"{task_id}\" }}) again to keep waiting (without timeoutMs a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({{ taskId: \"{task_id}\" }}) if it should have finished by now. Don't report a result until it finishes.\n{output}",
             format_wait_limit(waited_ms)
@@ -1272,6 +1292,15 @@ fn status_name(status: &BgTaskStatus) -> String {
         .ok()
         .and_then(|value| value.as_str().map(str::to_string))
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn worker_output(snapshot: &BgTaskSnapshot) -> String {
+    let tail = output_tail(&snapshot.output_preview);
+    if tail.is_empty() {
+        "No output yet.".to_string()
+    } else {
+        format!("Recent output:\n{tail}")
+    }
 }
 
 /// The last lines of `output`, so a worker can judge whether a command is stuck.
@@ -1503,6 +1532,35 @@ mod tests {
         assert_eq!(
             result.matched,
             Some(("FINAL-MATCH".into(), 65534, Some("stdout")))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn completion_only_watch_preserves_remote_phase_without_match_language() {
+        let (_dir, mut job, mut snapshot) = approved_terminal_watch_fixture();
+        job.pattern = None;
+        snapshot.info.status = BgTaskStatus::Running;
+        snapshot.exit_code = None;
+        snapshot.remote_phase_note =
+            Some("The remote job is waiting for a free build host (2m 3s so far).".into());
+        let waited = Waited {
+            reason: WaitReason::Timeout,
+            elapsed_ms: 120_009,
+            limit_ms: 120_000,
+            matched: None,
+            scan_incomplete: false,
+        };
+        let text = job.render(&snapshot, &waited);
+        assert!(
+            text.contains("Still running after 120009ms of waiting"),
+            "{text}"
+        );
+        assert!(text.contains("the bash.watch_sync_max_ms cap"), "{text}");
+        assert!(!text.contains("without match"), "{text}");
+        assert!(
+            text.ends_with(snapshot.remote_phase_note.as_deref().unwrap()),
+            "{text}"
         );
     }
 
@@ -2287,6 +2345,7 @@ mod tests {
         assert!(response.data["output"]
             .as_str()
             .unwrap()
+            .to_ascii_lowercase()
             .contains("still running"));
     }
 

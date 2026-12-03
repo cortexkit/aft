@@ -238,13 +238,17 @@ export function formatWatchWaited(
   elapsedMs: number,
   limitMs: number | undefined,
   capMs: number | undefined,
+  stillRunning = false,
 ): string {
   let limit: string;
   if (limitMs === undefined) limit = "no wait limit";
   else if (capMs !== undefined && limitMs >= capMs)
     limit = `limit ${limitMs}ms, the bash.watch_sync_max_ms cap`;
   else limit = `limit ${limitMs}ms`;
-  return `Waited ${Math.round(elapsedMs)}ms (${limit})`;
+  const elapsed = `${Math.round(elapsedMs)}ms`;
+  return stillRunning
+    ? `Still running after ${elapsed} of waiting (${limit})`
+    : `Waited ${elapsed} (${limit})`;
 }
 
 /**
@@ -395,6 +399,7 @@ export function workerWatchStillRunning(options: {
   output: string | undefined;
   taskIdArg?: string;
   timeoutParam?: string;
+  completionOnly?: boolean;
 }): string {
   const taskIdArg = options.taskIdArg ?? "taskId";
   const timeoutParam = options.timeoutParam ?? "timeoutMs";
@@ -402,6 +407,7 @@ export function workerWatchStillRunning(options: {
     options.ranMs === undefined ? "" : ` It has run for ${formatWaitDuration(options.ranMs)}.`;
   const tail = outputTail(options.output);
   const output = tail === "" ? "No output yet." : `Recent output:\n${tail}`;
+  if (options.completionOnly) return `${ran} ${WORKER_KEEP_WAITING}\n${output}`;
   return `The command is still running after ${formatWaitDuration(options.waitedMs)} of watching; this is not a failure.${ran} Call bash_watch({ ${taskIdArg}: "${options.taskId}" }) again to keep waiting (without ${timeoutParam} a watch waits up to the worker wait limit, then reports it is still running), or bash_kill({ ${taskIdArg}: "${options.taskId}" }) if it should have finished by now. Don't report a result until it finishes.\n${output}`;
 }
 

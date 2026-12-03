@@ -1,0 +1,15 @@
+{
+  "tool_name": "bash_kill",
+  "native_response_json": {
+    "id": "1",
+    "success": true,
+    "task_id": "bash-unknown",
+    "status": "fate_unknown"
+  },
+  "ctx": {
+    "agent_args": {
+      "taskId": "bash-unknown"
+    },
+    "project_root": "<PROJECT_ROOT>"
+  }
+}
