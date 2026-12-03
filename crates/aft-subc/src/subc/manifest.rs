@@ -298,6 +298,11 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
     // The Subconscious transport requires daemon 0.39 for project-free route
     // opens. The manifest's wire shape itself first required daemon 0.17.20.
     let mut manifest = ModuleManifest::builder("aft", env!("CARGO_PKG_VERSION"))
+        // The desktop and the phone show this name for the module; without it
+        // they fall back to the module id. The constant is trimmed display
+        // text within the protocol's bounds, so the builder cannot refuse it.
+        .display_name(Some("Agent Foundational Toolkit".to_string()))
+        .expect("AFT's display name is valid display text")
         .protocol_ver(PROTOCOL_VERSION)
         .trust_tier(Some(TrustTier::FirstParty))
         .ready(false)
@@ -1227,6 +1232,15 @@ mod tests {
             top.insert(
                 "operation_delivery".to_owned(),
                 json!({"shells.output": "watch", "shells.watch": "watch"})
+            ),
+            None
+        );
+        // The snapshot predates the display name the apps show for the
+        // module; a module that declares none is shown by its id.
+        assert_eq!(
+            top.insert(
+                "display_name".to_owned(),
+                json!("Agent Foundational Toolkit")
             ),
             None
         );
