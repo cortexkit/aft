@@ -1436,7 +1436,8 @@ impl DiagnosticsStore {
             }))
     }
 
-    // Drop the report, its merge inputs and its secondary indexes together.
+    // Drop the report together with the separate push and pull reports it was
+    // merged from and its ordering, publish-time and file indexes.
     fn remove_cached_entry(&mut self, key: &(ServerKey, PathBuf)) -> bool {
         self.latest_push_for_pull_servers.remove(key);
         self.latest_pull_for_rust.remove(key);
