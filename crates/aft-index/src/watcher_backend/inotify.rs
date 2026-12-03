@@ -1044,6 +1044,7 @@ type DirectoryWatches = BTreeMap<PathBuf, DirectoryIdentity>;
 struct DirectoryIdentity {
     device: u64,
     inode: u64,
+    change_time: (i64, i64),
 }
 
 impl DirectoryIdentity {
@@ -1056,7 +1057,12 @@ impl DirectoryIdentity {
         Self {
             device: metadata.dev(),
             inode: metadata.ino(),
+            change_time: (metadata.ctime(), metadata.ctime_nsec()),
         }
+    }
+
+    fn same_inode(&self, other: &Self) -> bool {
+        self.device == other.device && self.inode == other.inode
     }
 }
 
@@ -1253,7 +1259,7 @@ fn desired_watch_directories(
                 .parent()
                 .is_some_and(|path| desired.contains(path)))
             && DirectoryIdentity::read(&directory)
-                .is_some_and(|current| repairing || current == identity)
+                .is_some_and(|current| repairing || current.same_inode(&identity))
         {
             desired.insert(directory);
         } else {
@@ -1646,6 +1652,52 @@ pub(super) mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn watcher_review2_changed_ctime_requires_listing_even_with_same_inode() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let boundary = crate::watcher_filter::WatcherWalkBoundary::for_root(&root).unwrap();
+        let matcher = Arc::new(RwLock::new(None));
+        let dir = root.join("old-watch");
+        std::fs::create_dir(&dir).unwrap();
+        let before = std::fs::symlink_metadata(&dir).unwrap();
+        let mut installed = fixture_watches([root.clone(), dir.clone()]);
+        let walked = collect_watch_directories(&boundary, &matcher, &[]);
+        let late = dir.join("late");
+        std::fs::create_dir(&late).unwrap();
+        // Ensure the fixture has different change times even on a filesystem
+        // that rounds two adjacent directory mutations to the same tick.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let after = std::fs::symlink_metadata(&dir).unwrap();
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+            if (after.ctime(), after.ctime_nsec()) != (before.ctime(), before.ctime_nsec()) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture did not advance directory ctime"
+            );
+            std::fs::File::create(dir.join("timestamp-tick")).unwrap();
+            std::fs::remove_file(dir.join("timestamp-tick")).unwrap();
+            thread::sleep(Duration::from_millis(2));
+        }
+        let desired = desired_watch_directories(walked, &installed, &matcher, &[], &root, true);
+        reconcile_watch_directories(
+            &root,
+            &mut installed,
+            desired,
+            &BTreeSet::new(),
+            Some((&boundary, &matcher, &[])),
+            |_, arm| Ok(arm),
+        )
+        .unwrap();
+        assert!(
+            installed.contains_key(&late),
+            "same inode with a different change time was rearmed without listing its child"
+        );
     }
 
     #[test]
@@ -2377,6 +2429,7 @@ pub(super) mod tests {
                 let identity = DirectoryIdentity::read(&path).unwrap_or(DirectoryIdentity {
                     device: 0,
                     inode: 0,
+                    change_time: (0, 0),
                 });
                 (path, identity)
             })
