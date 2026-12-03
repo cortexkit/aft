@@ -59,6 +59,8 @@ const WAIT_MARKERS: &[&str] = &[
     "__accept",
     "__sigsuspend",
     "__psynch_mutexwait",
+    "_dispatch_sema4_wait",
+    "_dispatch_sema4_timedwait",
 ];
 
 pub fn run(args: Vec<OsString>) -> Result<(), ProfileError> {
@@ -2678,6 +2680,9 @@ fn is_wait_frame(frame: &str) -> bool {
             "mach_msg",
             "mach_msg2",
             "mach_msg_overwrite",
+            // Exact symbol match: a substring would also catch names like
+            // `flock_something`, which may do real work under the lock.
+            "flock",
         ]
         .iter()
         .any(|name| {
@@ -3969,6 +3974,9 @@ mod tests {
             "7fff1234 read+0x10 (/lib/libc.so)",
             "__read$NOCANCEL (in libsystem_kernel.dylib) + 8",
             "accept (in libc) + 8",
+            "_dispatch_sema4_timedwait (in libdispatch.dylib) + 0",
+            "_dispatch_sema4_wait (in libdispatch.dylib) + 0",
+            "flock (in libsystem_kernel.dylib) + 8",
         ] {
             assert!(is_wait_frame(frame), "expected idle: {frame}");
         }
@@ -3977,6 +3985,7 @@ mod tests {
             "app::accept_connection (in aft) + 8",
             "app::sleepy_work (in aft) + 8",
             "app::parking_meter (in aft) + 8",
+            "flock_something (in aft) + 8",
         ] {
             assert!(!is_wait_frame(frame), "expected running: {frame}");
         }
