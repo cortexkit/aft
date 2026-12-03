@@ -216,6 +216,7 @@ enum WatchId {
 struct OwnedWatch {
     session: Option<SessionKey>,
     signal: Weak<crate::commands::bash_watch::YieldSignal>,
+    stop_selected: bool,
 }
 
 pub(super) struct WatchStop {
@@ -258,8 +259,35 @@ impl WatchYields {
             OwnedWatch {
                 session,
                 signal: Arc::downgrade(signal),
+                stop_selected: false,
             },
         );
+        true
+    }
+
+    fn move_to_held(
+        &self,
+        route: RouteChannel,
+        corr: u64,
+        key: &ledger::Key,
+        signal: &Arc<crate::commands::bash_watch::YieldSignal>,
+    ) -> bool {
+        let mut state = self.lock();
+        let request = WatchId::Request(route, corr);
+        let Some(watch) = state.watches.get(&request) else {
+            return false;
+        };
+        if !Weak::ptr_eq(&watch.signal, &Arc::downgrade(signal))
+            || watch.stop_selected
+            || watch
+                .session
+                .as_ref()
+                .is_some_and(|session| state.recovery_fences.contains(session))
+        {
+            return false;
+        }
+        let watch = state.watches.remove(&request).expect("watch is locked");
+        state.watches.insert(WatchId::Recovered(key.clone()), watch);
         true
     }
 
@@ -285,12 +313,15 @@ impl WatchYields {
         let mut registered = HashSet::new();
         let stops: Vec<_> = state
             .watches
-            .iter()
+            .iter_mut()
             .filter_map(|(id, watch)| {
                 if watch.session.as_ref() != Some(session) {
                     return None;
                 }
                 let signal = watch.signal.upgrade()?;
+                // Reserve the identity before dropping the lock, even when
+                // the fence for watches from the prior process has expired.
+                watch.stop_selected = true;
                 let request = match id {
                     WatchId::Request(route, corr) => Some((*route, *corr)),
                     WatchId::Recovered(key) => {
@@ -359,6 +390,7 @@ pub(super) fn watch_can_hold(signal: &crate::commands::bash_watch::YieldSignal) 
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn hold_watch(
+    metrics: Arc<super::DispatchPathMetrics>,
     signal: Arc<crate::commands::bash_watch::YieldSignal>,
     key: crate::db::call_ledger::Key,
     identity: &super::RouteIdentity,
@@ -366,17 +398,18 @@ pub(super) async fn hold_watch(
     corr: u64,
     ver: u8,
     flags: subc_protocol::Flags,
-) -> Result<super::WriterFrame, super::SubcError> {
+) -> Result<Option<super::WriterFrame>, super::SubcError> {
     let frame = restart_held_frame(ver, route, corr, flags, None)?;
     let retained = frame.body.clone();
     let structured = !matches!(identity.trust, super::BindTrust::Untrusted);
     let reset_signal = signal.clone();
-    tokio::task::spawn_blocking(move || {
+    let owns_reply = tokio::task::spawn_blocking(move || {
         crate::commands::bash_watch::restart::persist_watch_hold(
             &signal,
             key,
             structured,
             &retained,
+            |key| metrics.watch_yields.move_to_held(route, corr, key, &signal),
             settle_watch,
         )
     })
@@ -387,7 +420,7 @@ pub(super) async fn hold_watch(
         log::warn!("watch hold persistence failed: {error}");
         super::SubcError::WriterClosed
     })?;
-    Ok(frame)
+    Ok(owns_reply.then_some(frame))
 }
 
 pub(super) fn restart_held_frame(
@@ -636,13 +669,8 @@ fn recover_watches_with_fence_observer(
         ) {
             on_fenced(&key);
             if let Ok(conn) = db.lock() {
-                let error = ErrorBody::new("cancelled", "request cancelled");
-                let frame = ledger::RecordedFrame {
-                    ty: subc_protocol::FrameType::Error,
-                    body: serde_json::to_vec(&error).expect("cancel error serializes"),
-                };
                 if let Err(error) =
-                    ledger::settle(&conn, &key, &frame, "cancelled", None, ledger::now_ms())
+                    crate::commands::bash_watch::restart::settle_cancelled_watch(&conn, &key)
                 {
                     log::warn!("held watch stop settlement failed: {error}");
                 }
@@ -795,6 +823,159 @@ mod tests {
             .set_harness(crate::harness::Harness::Runner);
         ctx.bash_background().set_db_pool(db);
         ctx
+    }
+
+    struct LiveHeldWatch {
+        _dir: tempfile::TempDir,
+        ctx: Arc<crate::context::AppContext>,
+        watches: WatchYields,
+        owner: SessionKey,
+        key: ledger::Key,
+        scope: ledger::ScopeIdentity,
+        route: RouteChannel,
+        signal: Arc<crate::commands::bash_watch::YieldSignal>,
+    }
+
+    impl LiveHeldWatch {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = recovery_context(dir.path(), &dir.path().join("storage"));
+            let watches = WatchYields::default();
+            let owner = SessionKey::new("direct", "runner", "session");
+            let key = ledger::Key {
+                carrier: "runner".into(),
+                call_key: "live-watch".into(),
+            };
+            let scope = ledger::ScopeIdentity {
+                owner: "direct".into(),
+                scope_ref: "watch".into(),
+                scope_epoch: 1,
+            };
+            let route = crate::subc::route_key(4, 1);
+            let signal = watches.register(route, 9, Some(owner.clone()));
+            let request = serde_json::from_value(json!({
+                "id":"watch", "command":"bash_watch", "params":{"task_id":"bash-live"}
+            }))
+            .unwrap();
+            crate::commands::bash_watch::restart::recover_watch_hold(
+                &signal,
+                key.clone(),
+                true,
+                WatchWait::new(
+                    ctx.clone(),
+                    request,
+                    crate::blocking_wait::ReplyBudget::new(Instant::now(), None),
+                    3000,
+                ),
+            );
+            ledger::admit(
+                &ctx.db().unwrap().lock().unwrap(),
+                &key,
+                "digest",
+                Some(&scope),
+                ledger::State::DispatchStarted,
+            )
+            .unwrap();
+            Self {
+                _dir: dir,
+                ctx,
+                watches,
+                owner,
+                key,
+                scope,
+                route,
+                signal,
+            }
+        }
+
+        fn commit_hold(&self) -> bool {
+            crate::commands::bash_watch::restart::persist_watch_hold(
+                &self.signal,
+                self.key.clone(),
+                true,
+                br#"{"held":{"reason":"running","yielded":true}}"#,
+                |key| self.watches.move_to_held(self.route, 9, key, &self.signal),
+                |_, _, _, _| panic!("the watch has not finished"),
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn stop_before_live_hold_keeps_only_the_original_reply_and_cancels_the_ledger() {
+        let fixture = LiveHeldWatch::new();
+        let (stops, registered, _) = fixture.watches.stop_session_with_registered(&fixture.owner);
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].request, Some((fixture.route, 9)));
+        assert!(registered.is_empty());
+        assert!(
+            !fixture.commit_hold(),
+            "stop already owns the original reply"
+        );
+        assert!(fixture.watches.held(&fixture.key).is_none());
+        let db = fixture.ctx.db().unwrap();
+        let row = ledger::get(&db.lock().unwrap(), &fixture.key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, ledger::State::Settled);
+        let frame = row.frame.unwrap();
+        assert_eq!(frame.ty, subc_protocol::FrameType::Error);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.body).unwrap()["code"],
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn stop_after_live_hold_gets_only_the_durable_watch_witness() {
+        let fixture = LiveHeldWatch::new();
+        assert!(fixture.commit_hold());
+        assert!(fixture.watches.waiting(fixture.route, 9).is_none());
+        let (stops, registered, _) = fixture.watches.stop_session_with_registered(&fixture.owner);
+        assert_eq!(stops.len(), 1);
+        assert!(
+            stops[0].request.is_none(),
+            "do not answer the original correlation again"
+        );
+        assert!(Arc::ptr_eq(&stops[0].signal, &fixture.signal));
+        assert_eq!(registered, HashSet::from([fixture.key]));
+    }
+
+    #[test]
+    fn held_release_after_live_hold_finds_the_original_signal_by_durable_key() {
+        let fixture = LiveHeldWatch::new();
+        assert!(
+            crate::subc::held_release::held_watch_signal(&fixture.watches, &fixture.key).is_err()
+        );
+        assert!(fixture.commit_hold());
+        let db = fixture.ctx.db().unwrap();
+        let conn = db.lock().unwrap();
+        assert_eq!(
+            ledger::held_release_target(&conn, &fixture.key, &fixture.scope).unwrap(),
+            Some(ledger::HeldReleaseTarget::Watch("bash-live".into()))
+        );
+        let mut other_scope = fixture.scope.clone();
+        other_scope.owner = "other".into();
+        assert_eq!(
+            ledger::held_release_target(&conn, &fixture.key, &other_scope).unwrap(),
+            None,
+        );
+        drop(conn);
+        let signal =
+            crate::subc::held_release::held_watch_signal(&fixture.watches, &fixture.key).unwrap();
+        assert!(Arc::ptr_eq(&signal, &fixture.signal));
+        assert!(crate::commands::bash_watch::restart::request_watch_release(
+            &signal,
+            Box::new(|_, _, _, _| true),
+        ));
+        let other = ledger::Key {
+            carrier: "other".into(),
+            ..fixture.key
+        };
+        assert!(matches!(
+            crate::subc::held_release::held_watch_signal(&fixture.watches, &other),
+            Err(YieldAnswer::NotYieldable(NotYieldable::NotWaiting))
+        ));
     }
 
     #[test]

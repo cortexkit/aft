@@ -174,13 +174,16 @@ pub fn recover_watch_hold(
 /// Persist a reserved watch, or settle it if the response won the race.
 /// Takes the restart lock first, then the call-ledger lock. The settlement
 /// callback runs under the restart lock, with the call-ledger lock released.
+/// A refused ownership transfer settles the hold as cancelled without
+/// sending a held reply: the stop path already owns the original reply.
 pub fn persist_watch_hold(
     signal: &YieldSignal,
     key: ledger::Key,
     structured: bool,
     retained: &[u8],
+    claim_reply: impl FnOnce(&ledger::Key) -> bool,
     settle: impl FnOnce(&WatchWait, &ledger::Key, bool, Response),
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut state = signal.restart.lock().unwrap();
     let wait = state.wait.as_ref().ok_or("watch is no longer waiting")?;
     let db = wait.ctx.db().ok_or("Call ledger is unavailable")?;
@@ -192,6 +195,11 @@ pub fn persist_watch_hold(
         let conn = db.lock().map_err(|e| e.to_string())?;
         ledger::hold_watch(&conn, &key, &body.to_string().into_bytes())
             .map_err(|e| e.to_string())?;
+    }
+    if !claim_reply(&key) {
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        settle_cancelled_watch(&conn, &key).map_err(|e| e.to_string())?;
+        return Ok(false);
     }
     if state.unknown {
         let conn = db.lock().map_err(|e| e.to_string())?;
@@ -210,7 +218,19 @@ pub fn persist_watch_hold(
     } else {
         state.held = Some((key, structured));
     }
-    Ok(())
+    Ok(true)
+}
+
+pub fn settle_cancelled_watch(
+    conn: &rusqlite::Connection,
+    key: &ledger::Key,
+) -> rusqlite::Result<bool> {
+    let error = subc_protocol::ErrorBody::new("cancelled", "request cancelled");
+    let frame = ledger::RecordedFrame {
+        ty: subc_protocol::FrameType::Error,
+        body: serde_json::to_vec(&error).expect("cancel error serializes"),
+    };
+    ledger::settle(conn, key, &frame, "cancelled", None, ledger::now_ms())
 }
 
 /// Report whether the restart path reserved the watch; takes only the restart lock.
@@ -247,7 +267,7 @@ pub fn watch_finished(
                 }
             } else {
                 // A release still pending here lost to the watch's own end;
-                // dropping it below answers the release `unknown_call`.
+                // dropping it below answers that the watch is no longer waiting.
                 settle_watch(&wait, &key, structured, copy_watch_response(response));
             }
         }
@@ -372,6 +392,7 @@ mod tests {
             key.clone(),
             true,
             br#"{"held":{"yielded":true}}"#,
+            |_| true,
             |wait, settled_key, structured, response| {
                 assert_eq!(settled_key, &key);
                 assert!(structured);
@@ -389,9 +410,16 @@ mod tests {
             response.data["output"],
             "finished while the hold was reserved"
         );
-        assert!(persist_watch_hold(&signal, key, true, b"{}", |_, _, _, _| {
-            panic!("the terminal reply was consumed by the first settlement");
-        })
+        assert!(persist_watch_hold(
+            &signal,
+            key,
+            true,
+            b"{}",
+            |_| true,
+            |_, _, _, _| {
+                panic!("the terminal reply was consumed by the first settlement");
+            }
+        )
         .is_err());
     }
 
@@ -445,6 +473,7 @@ mod tests {
             key.clone(),
             true,
             br#"{"held":{"reason":"running","yielded":true}}"#,
+            |_| true,
             |_, _, _, _| panic!("nothing finished before the hold"),
         )
         .unwrap();

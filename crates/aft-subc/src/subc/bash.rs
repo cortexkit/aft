@@ -1239,14 +1239,18 @@ pub(super) async fn answer_yielded_bash_call(
                     ))
                     .is_file()
             }) {
-            wire::build_held_frame(
-                target.ver,
-                route,
-                corr,
-                target.flags,
+            WriterFrame::held(
+                wire::build_held_frame(
+                    target.ver,
+                    route,
+                    corr,
+                    target.flags,
+                    "running",
+                    Some(json!({"task_id": target.task_id})),
+                )?,
                 "running",
-                Some(json!({"task_id": target.task_id})),
-            )?
+                false,
+            )
         } else {
             frame
         };

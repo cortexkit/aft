@@ -3754,8 +3754,9 @@ impl LedgerEdge {
             }
             if let Some((corr, signal)) = held_watch {
                 match super::call_yield::hold_watch(
-                    signal.clone(),
-                    key.clone(),
+                    metrics.clone(),
+                    signal,
+                    key,
                     &identity,
                     route,
                     corr,
@@ -3764,8 +3765,7 @@ impl LedgerEdge {
                 )
                 .await
                 {
-                    Ok(frame) => {
-                        metrics.watch_yields.remember_held(key, &signal);
+                    Ok(Some(frame)) => {
                         let _ = super::send_reliable_writer_frame(
                             &writer,
                             &metrics,
@@ -3773,6 +3773,9 @@ impl LedgerEdge {
                             "yielded watch hold",
                         )
                         .await;
+                    }
+                    Ok(None) => {
+                        answer = YieldAnswer::NotYieldable(NotYieldable::NotWaiting);
                     }
                     Err(error) => {
                         log::warn!("runner restart watch hold failed: {error}");
