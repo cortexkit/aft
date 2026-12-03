@@ -1,0 +1,14 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs",
+    "followup-census:900019",
+    "followup-census:910003",
+    "followup-census:910005",
+    "crates/aft-base/src/file_kind.rs::reply_quality_rust_test_modules_are_test_files",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs::reply_quality_search_hides_untargeted_checksum_manifests"
+  ],
+  "note": "Require strict equality against the approved Linux reference. No row, presentation, ordering, or pattern-count exceptions are allowed."
+}
