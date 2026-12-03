@@ -11093,14 +11093,21 @@ mod tests {
                     ctx.probe_data_checkout(),
                     Some(DataCheckoutProbe::BindFailed(_))
                 ));
-                paths.push(root.as_path().display().to_string());
+                paths.push((
+                    root.as_path().display().to_string(),
+                    dir.path().display().to_string(),
+                ));
                 assert!(executor.register_actor(root, ctx));
                 dirs.push(dir);
             }
             paths.sort();
+            let (roots, temp_dirs): (Vec<_>, Vec<_>) = paths.into_iter().unzip();
             let cache = HealthRollupCache::new();
             refresh_until_root_count(&cache, &executor, &app, root_count as u64);
-            paths = fixed_health_fixture_root_names(&cache, &paths);
+            // The index-store errors name the storage folder under the temp
+            // directory as the OS spells it, which on Windows can differ from
+            // the root's canonical spelling (a short 8.3 folder name).
+            let paths = fixed_health_fixture_root_names_with_aliases(&cache, &roots, &temp_dirs);
             let report = build_health_report(
                 &cache,
                 &executor,
@@ -11387,6 +11394,16 @@ mod tests {
     // telemetry gets fixed project names, before rendering, so the length of
     // the OS temp path cannot decide which rows or root details fit the budget.
     fn fixed_health_fixture_root_names(cache: &HealthRollupCache, paths: &[String]) -> Vec<String> {
+        fixed_health_fixture_root_names_with_aliases(cache, paths, &[])
+    }
+
+    /// As [`fixed_health_fixture_root_names`], also renaming `aliases[i]`, a
+    /// second spelling of `paths[i]`, to the same fixed name.
+    fn fixed_health_fixture_root_names_with_aliases(
+        cache: &HealthRollupCache,
+        paths: &[String],
+        aliases: &[String],
+    ) -> Vec<String> {
         fn rename(value: &mut Value, from: &str, to: &str) {
             match value {
                 Value::String(text) => *text = text.replace(from, to),
@@ -11402,13 +11419,40 @@ mod tests {
         let mut fixed = Vec::new();
         for (index, path) in paths.iter().enumerate() {
             let name = format!("/health/root-{index:03}");
-            rename(&mut snapshot.metrics, path, &name);
-            if let Some(detail) = &mut snapshot.detail {
-                *detail = detail.replace(path, &name);
+            // Telemetry can spell one root several ways: the canonical form
+            // (on Windows with or without the `\\?\` prefix, on macOS under
+            // `/private`) beside the form the test registered. Replace every
+            // spelling, longest first so a prefixed form is never left half
+            // renamed, or Windows rows keep their long temp paths.
+            for from in fixture_path_spellings(path, aliases.get(index)) {
+                rename(&mut snapshot.metrics, &from, &name);
+                if let Some(detail) = &mut snapshot.detail {
+                    *detail = detail.replace(&from, &name);
+                }
             }
             fixed.push(name);
         }
         fixed
+    }
+
+    fn fixture_path_spellings(path: &str, alias: Option<&String>) -> Vec<String> {
+        let mut spellings = vec![path.to_owned()];
+        spellings.extend(alias.cloned());
+        for spelling in spellings.clone() {
+            if let Ok(canonical) = std::fs::canonicalize(&spelling) {
+                spellings.push(canonical.display().to_string());
+            }
+        }
+        for spelling in spellings.clone() {
+            match spelling.strip_prefix(r"\\?\") {
+                Some(plain) => spellings.push(plain.to_owned()),
+                None if cfg!(windows) => spellings.push(format!(r"\\?\{spelling}")),
+                None => {}
+            }
+        }
+        spellings.sort_by(|left, right| right.len().cmp(&left.len()).then(left.cmp(right)));
+        spellings.dedup();
+        spellings
     }
 
     fn meaning_fill_health_metrics(
