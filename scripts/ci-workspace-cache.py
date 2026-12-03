@@ -45,11 +45,10 @@ def changed_packages(changed, packages):
     names = set()
     for path in changed:
         owner = next((packages[p] for p in path.parents if p in packages), None)
-        # An input outside a package may be included by several crates. Do not
-        # infer ownership from an extension or a directory name at the root.
-        if owner is None:
-            return {pkg["name"] for pkg in packages.values()}
-        names.add(owner["name"])
+        # Cargo checks the restored mtimes of compiler inputs and paths watched
+        # by build scripts. Only purge fingerprints we can assign to a crate.
+        if owner is not None:
+            names.add(owner["name"])
     return names
 
 
@@ -102,7 +101,8 @@ def restore(target, cache_key, lib_only=False):
     packages = workspace_packages() if changed else {}
     names = changed_packages(changed, packages)
     restore_mtimes(tracked, changed)
-    invalidate(target, names)
+    if names:
+        invalidate(target, names)
     print(f"Workspace cache from {source}: {len(changed)} changed paths, dirty packages: {', '.join(sorted(names)) or 'none'}")
     return {
         str(Path(pkg["manifest_path"])): {
