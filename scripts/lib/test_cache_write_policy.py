@@ -5,9 +5,11 @@ import importlib.util
 from contextlib import redirect_stdout
 from datetime import datetime
 import io
+import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -22,6 +24,12 @@ PRUNE_SPEC = importlib.util.spec_from_file_location("prune_rust_cache", ROOT / "
 assert PRUNE_SPEC is not None and PRUNE_SPEC.loader is not None
 prune = importlib.util.module_from_spec(PRUNE_SPEC)
 PRUNE_SPEC.loader.exec_module(prune)
+
+CACHE_SPEC = importlib.util.spec_from_file_location("ci_workspace_cache", ROOT / "scripts/ci-workspace-cache.py")
+assert CACHE_SPEC is not None and CACHE_SPEC.loader is not None
+workspace_cache = importlib.util.module_from_spec(CACHE_SPEC)
+CACHE_SPEC.loader.exec_module(workspace_cache)
+
 
 def main_write_condition(file: str) -> str:
     condition = "github.ref == 'refs/heads/main'"
@@ -53,6 +61,41 @@ class CacheWritePolicyTests(unittest.TestCase):
                 self.assertNotIn("github.ref", step.get("if", ""))
                 self.assertNotIn("cache_write", step.get("if", ""))
         self.assertGreater(found, 0)
+
+    def test_workspace_targets_save_only_after_the_guard_on_writable_main_runs(self):
+        restore_name = "./.github/actions/workspace-cache-restore"
+        save_name = "./.github/actions/workspace-cache-save"
+        restore = parser.parse_workflow(str(ROOT / restore_name / "action.yml"))["runs"]["steps"]
+        save = parser.parse_workflow(str(ROOT / save_name / "action.yml"))["runs"]["steps"]
+        self.assertTrue(restore[1]["uses"].startswith("actions/cache/restore@"))
+        self.assertNotIn("if", restore[1])
+        self.assertIn("steps.restore.outputs.cache-matched-key", restore[2]["env"]["AFT_WORKSPACE_CACHE_MATCH"])
+        self.assertTrue(save[1]["uses"].startswith("actions/cache/save@"))
+        write_condition = "${{ github.ref == 'refs/heads/main' && env.AFT_CI_CACHE_READ_ONLY != 'true' && inputs.hit != 'true' }}"
+        self.assertEqual([step["if"] for step in save], [write_condition, write_condition])
+        self.assertEqual(restore[1]["with"]["path"], save[1]["with"]["path"])
+        self.assertEqual(save[1]["with"]["key"], "${{ inputs.key }}")
+
+        outputs = parser.parse_workflow(str(ROOT / restore_name / "action.yml"))["outputs"]
+        self.assertEqual(outputs["key"]["value"], restore[1]["with"]["key"])
+        self.assertEqual(outputs["hit"]["value"], "${{ steps.restore.outputs.cache-hit }}")
+        producers = set()
+        for file, name, workflow, job, step in steps():
+            if step.get("uses") != save_name:
+                continue
+            producers.add(name)
+            self.assertEqual(file, "_unit-suite.yml")
+            env = {**workflow.get("env", {}), **job.get("env", {}), **step.get("env", {})}
+            self.assertEqual(env.get("AFT_CI_CACHE_READ_ONLY"), "${{ !inputs.cache_write }}")
+            index = job["steps"].index(step)
+            prior = job["steps"][:index]
+            restored = next(s for s in prior if s.get("uses") == restore_name)
+            guard = next(s for s in prior if "ci-workspace-cache.py verify " in s.get("run", ""))
+            self.assertNotIn("continue-on-error", guard)
+            self.assertLess(prior.index(restored), prior.index(guard))
+            for output in ("key", "hit"):
+                self.assertEqual(step["with"][output], f"${{{{ steps.{restored['id']}.outputs.{output} }}}}")
+        self.assertEqual(producers, {"unit-linux-nextest-archive", "unit-macos-libtest-archive", "unit-windows-nextest-archive"})
 
     def test_sccache_backend_is_read_only_off_main_even_with_env_overrides(self):
         found = 0
@@ -171,6 +214,28 @@ class CacheRetentionTests(unittest.TestCase):
                              datetime.fromisoformat("2026-11-24T12:10:00+00:00"))
         api.assert_not_called()
 
+    def test_workspace_retention_replaces_linux_and_keeps_one_compatible_native_baseline(self):
+        def target(entry_id, minute, lane):
+            return dict(self.entry(entry_id, minute), key=f"aft-workspace-v1-{lane}-{'a' * 64}-{entry_id:040x}")
+
+        prefix = prune.NATIVE_LEGACY["macos-libtest"]
+        native = [dict(self.entry(i, i, ref=ref), key=f"{prefix}aaaaaaaa-{i:08x}") for i, ref in (
+            (2, prune.MAIN), (3, prune.MAIN), (4, "refs/heads/train/foo"),
+        )]
+        listed = [target(10, 10, "linux-archive"), target(11, 12, "linux-archive"), target(12, 12, "macos-libtest"),
+                  target(13, 1, "windows-x64-archive"), target(14, 2, "windows-x64-archive")]
+        api = Mock(side_effect=[None, None, {"actions_caches": native}, None])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            prune.prune_workspace_lanes(api, listed, [self.entry(1, 1)],
+                                       datetime.fromisoformat("2026-11-24T12:09:00+00:00"))
+        self.assertEqual(api.call_args_list, [
+            call("DELETE", "/actions/caches/10"), call("DELETE", "/actions/caches/1"),
+            call("GET", "/actions/caches", key=prefix, ref=prune.MAIN, per_page=100, page=1),
+            call("DELETE", "/actions/caches/2"),
+        ])
+        self.assertIn(f"{listed[1]['key']}: 100 compressed bytes", output.getvalue())
+
     def test_non_main_never_queries_the_cache_api(self):
         api = Mock()
         with patch.dict(os.environ, {"GITHUB_REF": "refs/pull/123/merge"}), redirect_stdout(io.StringIO()):
@@ -210,7 +275,7 @@ class CacheRetentionTests(unittest.TestCase):
         jobs = parser.parse_workflow(str(workflow))["jobs"]
         job = jobs["rust-cache-prune"]
         self.assertTrue(parser.is_cache_prune("rust-cache-prune", job))
-        self.assertEqual(job["needs"], ["unit", "e2e", "search-quality-binary"])
+        self.assertEqual(job["needs"], ["unit", "unit-windows-arm64", "e2e", "search-quality-binary"])
         self.assertEqual(job["permissions"], {"contents": "read", "actions": "write"})
         self.assertTrue(job["continue-on-error"])
         required = (ROOT / ".github/required-checks.txt").read_text().splitlines()
@@ -235,6 +300,54 @@ class CacheRetentionTests(unittest.TestCase):
                 self.assertNotIn(lane, matches)
             matches[lane] = job_id
         self.assertEqual(set(matches), set(prune.LANES))
+
+
+class WorkspaceFreshnessTests(unittest.TestCase):
+    def test_changed_crate_requires_non_fresh_cargo_artifacts(self):
+        manifest = str(Path("crates/changed/Cargo.toml"))
+        expected = {
+            manifest: {"name": "changed", "required": True},
+            str(Path("crates/test-false/Cargo.toml")): {"name": "test-false", "required": False},
+        }
+        artifact = {"reason": "compiler-artifact", "manifest_path": manifest,
+                    "target": {"name": "changed"}, "fresh": False}
+        finished = {"reason": "build-finished", "success": True}
+        with redirect_stdout(io.StringIO()):
+            workspace_cache.verify(map(json.dumps, [artifact, finished]), expected)
+        with self.assertRaisesRegex(ValueError, "Cargo reused a changed package: changed/changed"):
+            workspace_cache.verify(map(json.dumps, [dict(artifact, fresh=True), finished]), expected)
+        with self.assertRaisesRegex(ValueError, "Missing successful Cargo freshness evidence"):
+            workspace_cache.verify(map(json.dumps, [finished]), expected)
+
+    def test_mtime_restore_marks_new_files_and_surviving_deleted_parents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            changed, same, removed = (root / "a/new.rs", root / "b/lib.rs", root / "c/deleted/old.rs")
+            for path in (changed, same):
+                path.parent.mkdir()
+                path.touch()
+            removed.parent.parent.mkdir()
+            # Use paths relative to the fixture root, like git ls-files.
+            cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                workspace_cache.restore_mtimes({Path("a/new.rs"), Path("b/lib.rs")},
+                                               {Path("a/new.rs"), Path("c/deleted/old.rs")})
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(same.stat().st_mtime, workspace_cache.OLD_TIME)
+            self.assertGreater(changed.stat().st_mtime, workspace_cache.OLD_TIME)
+            self.assertGreater(removed.parent.parent.stat().st_mtime, workspace_cache.OLD_TIME)
+
+    def test_unknown_cache_commit_removes_the_entire_restored_target(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            target = Path(tmp) / "target"
+            target.mkdir()
+            commit = "1" * 40
+            (target / workspace_cache.STAMP).write_text(commit, encoding="ascii")
+            with patch.object(workspace_cache.subprocess, "run", return_value=Mock(returncode=1)):
+                self.assertEqual(workspace_cache.restore(target, f"cache-{commit}"), {})
+            self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":
