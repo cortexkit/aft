@@ -191,8 +191,11 @@ impl Phone {
             filed: Default::default(),
         })
     }
+    /// Waits for the proxy to file its `count`-th card. A positive wait: the
+    /// card follows a real client process start, a TLS handshake and a vault
+    /// request, which a loaded CI runner can take well over 5 s to finish.
     pub async fn card(&self, count: usize) -> SecretConsentRequest {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let notified = self.filed.notified();
                 if let Some(request) = self.state.lock().unwrap().requests.get(count - 1).cloned() {
