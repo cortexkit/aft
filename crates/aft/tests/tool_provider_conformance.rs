@@ -4618,6 +4618,15 @@ async fn conformance_inventory(subject: Subject) {
     assert_eq!(enabled, expected_enabled);
     assert_eq!(skipped, expected_skipped);
     assert_eq!(inapplicable, expected_inapplicable);
+    for case in std::iter::once("held_release_after_restart_yield").chain(stop_session::CASES) {
+        if expected_enabled.contains(case) {
+            assert_eq!(report.outcome(case), Some(&CaseOutcome::Passed), "{case}");
+            eprintln!(
+                "{} ({build}): {case} PASS",
+                subject.preset.unwrap_or("head")
+            );
+        }
+    }
     for case in [
         "tool_result_v1_valid",
         "tool_result_legacy_route_unchanged",
