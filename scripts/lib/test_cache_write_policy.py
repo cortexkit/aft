@@ -23,16 +23,13 @@ assert PRUNE_SPEC is not None and PRUNE_SPEC.loader is not None
 prune = importlib.util.module_from_spec(PRUNE_SPEC)
 PRUNE_SPEC.loader.exec_module(prune)
 
-MAIN_ONLY = "${{ github.ref == 'refs/heads/main' }}"
-MAIN_BACKEND = "${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}"
-NON_MAIN_REFS = (
-    "refs/heads/train/cache-policy",
-    "refs/pull/123/merge",
-    "refs/heads/gh-readonly-queue/main/pr-123-0123456789abcdef",
-    "refs/heads/ci-speed/release-measurement",
-    "refs/tags/v0.59.0",
-    "refs/heads/main-lookalike",
-)
+def main_write_condition(file: str) -> str:
+    condition = "github.ref == 'refs/heads/main'"
+    if file == "tests.yml":
+        return condition + " && toJSON(inputs.cache_write) != 'false'"
+    if file in ("_unit-suite.yml", "_e2e-suite.yml"):
+        return condition + " && inputs.cache_write"
+    return condition
 
 
 def steps():
@@ -52,14 +49,9 @@ class CacheWritePolicyTests(unittest.TestCase):
             found += 1
             with self.subTest(file=file, job=job_id):
                 policy = step.get("with", {}).get("save-if", "")
-                self.assertEqual(policy, MAIN_ONLY)
-                match = re.fullmatch(r"\$\{\{ github\.ref == '([^']+)' \}\}", policy)
-                assert match is not None
-                target = match.group(1)
-                self.assertEqual(target, "refs/heads/main")
-                for ref in NON_MAIN_REFS:
-                    self.assertNotEqual(ref, target)
+                self.assertEqual(policy, "${{ " + main_write_condition(file) + " }}")
                 self.assertNotIn("github.ref", step.get("if", ""))
+                self.assertNotIn("cache_write", step.get("if", ""))
         self.assertGreater(found, 0)
 
     def test_sccache_backend_is_read_only_off_main_even_with_env_overrides(self):
@@ -70,11 +62,12 @@ class CacheWritePolicyTests(unittest.TestCase):
             found += 1
             with self.subTest(file=file, job=job_id):
                 env = {**workflow.get("env", {}), **job.get("env", {}), **step.get("env", {})}
-                self.assertEqual(env.get("SCCACHE_GHA_RW_MODE"), MAIN_BACKEND)
+                backend = "${{ " + main_write_condition(file) + " && 'READ_WRITE' || 'READ_ONLY' }}"
+                self.assertEqual(env.get("SCCACHE_GHA_RW_MODE"), backend)
                 for later in job["steps"]:
                     overrides = later.get("env", {})
                     if "SCCACHE_GHA_RW_MODE" in overrides:
-                        self.assertEqual(overrides["SCCACHE_GHA_RW_MODE"], MAIN_BACKEND)
+                        self.assertEqual(overrides["SCCACHE_GHA_RW_MODE"], backend)
                     self.assertNotIn("SCCACHE_GHA_RW_MODE=", later.get("run", ""))
                 self.assertNotIn("github.ref", step.get("if", ""))
         self.assertGreater(found, 0)
@@ -88,19 +81,31 @@ class CacheWritePolicyTests(unittest.TestCase):
                 if not uses.startswith("actions/cache/save@"):
                     continue
                 found += 1
+                condition = re.escape(main_write_condition(file))
                 match = re.fullmatch(
-                    r"\$\{\{ github\.ref == 'refs/heads/main' && steps\.([\w-]+)\.outputs\.cache-hit != 'true' \}\}",
+                    rf"\$\{{\{{ {condition} && steps\.([\w-]+)\.outputs\.cache-hit != 'true' \}}\}}",
                     step.get("if", ""),
                 )
-                self.assertIsNotNone(match, "cache save must reject every non-main ref")
+                self.assertIsNotNone(match, "cache save must reject non-main refs and respect the soak's read-only policy")
                 assert match is not None
                 restore = next(s for s in job["steps"] if s.get("id") == match.group(1))
                 self.assertTrue(restore["uses"].startswith("actions/cache/restore@"))
                 self.assertEqual(step["with"]["path"], restore["with"]["path"])
                 self.assertEqual(step["with"]["key"], "${{ steps." + match.group(1) + ".outputs.cache-primary-key }}")
                 self.assertNotIn("github.ref", restore.get("if", ""))
+                self.assertNotIn("cache_write", restore.get("if", ""))
                 self.assertGreater(job["steps"].index(step), job["steps"].index(restore))
         self.assertGreater(found, 0)
+
+    def test_integration_shards_restore_typescript_servers_in_read_only_runs(self):
+        path = ROOT / ".github/actions/integration-shard/action.yml"
+        shard_steps = parser.parse_workflow(str(path))["runs"]["steps"]
+        restore = next(step for step in shard_steps if step.get("id") == "typescript-servers")
+        save = next(step for step in shard_steps if step.get("uses") == "actions/cache/save@v4")
+        self.assertEqual(restore["uses"], "actions/cache/restore@v4")
+        self.assertNotIn("AFT_CI_CACHE_READ_ONLY", restore["if"])
+        self.assertIn("env.AFT_CI_CACHE_READ_ONLY != 'true'", save["if"])
+        self.assertEqual(save["with"]["key"], "${{ steps.typescript-servers.outputs.cache-primary-key }}")
 
 
 class CacheRetentionTests(unittest.TestCase):

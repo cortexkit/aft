@@ -31,7 +31,7 @@ runs:
       continue-on-error: true
       uses: actions/download-artifact@v4
       with:
-        name: ${{ inputs.name }}
+        name: ${{ env.AFT_CI_ARTIFACT_PREFIX }}${{ inputs.name }}
         path: ${{ inputs.path }}
 
     # A successful artifact transfer can still leave a truncated zstd frame.
@@ -57,7 +57,7 @@ runs:
       continue-on-error: true
       uses: actions/download-artifact@v4
       with:
-        name: ${{ inputs.name }}
+        name: ${{ env.AFT_CI_ARTIFACT_PREFIX }}${{ inputs.name }}
         path: ${{ inputs.path }}
 
     - name: Verify zstd archive (attempt 2 of 3)
@@ -80,7 +80,7 @@ runs:
       if: ${{ !cancelled() && (steps.attempt-2.outcome == 'failure' || steps.verify-2.outcome == 'failure') }}
       uses: actions/download-artifact@v4
       with:
-        name: ${{ inputs.name }}
+        name: ${{ env.AFT_CI_ARTIFACT_PREFIX }}${{ inputs.name }}
         path: ${{ inputs.path }}
 
     - name: Verify zstd archive (attempt 3 of 3)

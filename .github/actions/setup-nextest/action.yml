@@ -12,9 +12,17 @@ runs:
   using: composite
   steps:
     - name: Cache cargo-nextest
-      if: runner.environment == 'github-hosted'
+      if: runner.environment == 'github-hosted' && env.AFT_CI_CACHE_READ_ONLY != 'true'
       id: nextest-cache
       uses: actions/cache@v4
+      with:
+        path: ~/.cargo/bin/cargo-nextest*
+        key: cargo-nextest-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Restore cargo-nextest without saving
+      if: runner.environment == 'github-hosted' && env.AFT_CI_CACHE_READ_ONLY == 'true'
+      id: nextest-read-only-cache
+      uses: actions/cache/restore@v4
       with:
         path: ~/.cargo/bin/cargo-nextest*
         key: cargo-nextest-${{ inputs.version }}-${{ runner.os }}-${{ runner.arch }}
@@ -32,7 +40,7 @@ runs:
         printf 'Native cargo-nextest PATH: %s\n' "$bin_dir"
 
     - name: Download and install cargo-nextest
-      if: steps.nextest-cache.outputs.cache-hit != 'true'
+      if: steps.nextest-cache.outputs.cache-hit != 'true' && steps.nextest-read-only-cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         NEXTEST_VERSION: ${{ inputs.version }}
