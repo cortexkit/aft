@@ -1850,18 +1850,31 @@ fn settled_health_root(root: &Value) -> bool {
         })
 }
 
+// Health consumers read these fields even on reduced rows, where zero is still a valid observation.
+const HEALTH_ROOT_CONTRACT_FIELDS: &[&str] = &[
+    "/project_root",
+    "/state",
+    "/actor_count",
+    "/search_index/status",
+    "/semantic_index/status",
+    "/callgraph_store/status",
+    "/callgraph_refresh",
+    "/tier2/status",
+    "/bash/running",
+    "/bash/pending_completions",
+];
+
 fn reduce_health_root_details(root: &mut Value) -> bool {
     fn retain_abnormal_fields(value: &mut Value, path: &str) {
         let Value::Object(fields) = value else { return };
         let current_loss = fields.get("loss_unrecovered") == Some(&Value::Bool(true));
         fields.retain(|key, value| {
             let field_path = format!("{path}/{key}");
-            if (key == "status" && path.rfind('/') == Some(0))
+            if HEALTH_ROOT_CONTRACT_FIELDS.contains(&field_path.as_str())
+                || (key == "status" && path.rfind('/') == Some(0))
                 || matches!(
                     field_path.as_str(),
-                    "/project_root"
-                        | "/root_id"
-                        | "/state"
+                    "/root_id"
                         | "/abbreviated"
                         | "/standing"
                         | "/standing_entry"
@@ -1880,7 +1893,6 @@ fn reduce_health_root_details(root: &mut Value) -> bool {
                         | "/callgraph_store/since_ms"
                         | "/callgraph_store/last_progress_at_ms"
                         | "/callgraph_store/stalled"
-                        | "/callgraph_refresh"
                         | "/watcher/directory_arrivals_total"
                         | "/watcher/overflows_total"
                 )
@@ -1920,21 +1932,7 @@ fn compact_health_root_fields(value: &mut Value, path: &str) {
     let Value::Object(fields) = value else { return };
     fields.retain(|key, value| {
         let field_path = format!("{path}/{key}");
-        // These scalars are read directly by health consumers. Zero is a
-        // valid observation, not permission to remove their contract fields.
-        if matches!(
-            field_path.as_str(),
-            "/project_root"
-                | "/state"
-                | "/actor_count"
-                | "/search_index/status"
-                | "/semantic_index/status"
-                | "/callgraph_store/status"
-                | "/callgraph_refresh"
-                | "/tier2/status"
-                | "/bash/running"
-                | "/bash/pending_completions"
-        ) {
+        if HEALTH_ROOT_CONTRACT_FIELDS.contains(&field_path.as_str()) {
             return true;
         }
         // A failure record can contain meaningful zero/false values (for
@@ -5746,6 +5744,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn health_budget_reduction_preserves_ready_root_contract() {
+        for actor_count in [json!(1), json!(0), Value::Null] {
+            let required = json!({
+                "project_root": "/project", "state": "ready", "actor_count": actor_count,
+                "search_index": {"status": "off"}, "semantic_index": {"status": "disabled"},
+                "callgraph_store": {"status": "off"}, "tier2": {"status": "disabled"},
+                "callgraph_refresh": {"refreshes": 0, "guard_fallbacks": 0, "precheck_fallbacks": 0},
+                "bash": {"running": 0, "pending_completions": 0},
+            });
+            let mut root = required.clone();
+            root["watcher"]["exclusion_planning"]["effective_prefixes"] = json!((0..40)
+                .map(|i| format!("generated/build-{i}"))
+                .collect::<Vec<_>>());
+            let mut report = json!({"actor_count": 1, "roots": [root]});
+            let metrics = report.as_object_mut().unwrap();
+            // The row fits the project ceiling, but not the space left by the overall budget.
+            budget_health_metrics_with_limits(metrics, 512, HEALTH_REPLY_HARD_LIMIT_BYTES);
+            assert_eq!(metrics["root_details_reduced"], 1);
+            assert_eq!(metrics["actor_count"], 1);
+            assert_eq!(metrics["roots"], json!([required]));
+        }
+    }
+
     fn recovered_overflow_health_fleet() -> serde_json::Map<String, Value> {
         let (_, mut metrics) =
             largest_meaning_fill_health_metrics(seventeen_active_large_read_sites());
@@ -6087,6 +6109,7 @@ mod tests {
         let mut root = json!({"project_root": "/projects/stalled-a", "state": "warming", "actor_count": 1,
             "search_index": {"status": "ready"}, "semantic_index": {"status": "disabled"},
             "tier2": {"status": "ready"}, "callgraph_store": plane});
+        root["callgraph_store"]["symbols"] = json!(9);
         assert!(reduce_health_root_details(&mut root));
         assert_eq!(root["callgraph_store"], plane);
         assert!(!progressing_health_root(&root, HEALTH_BUILD_STALL_MS + 3));
@@ -11070,14 +11093,22 @@ mod tests {
                     ctx.probe_data_checkout(),
                     Some(DataCheckoutProbe::BindFailed(_))
                 ));
-                paths.push(root.as_path().display().to_string());
+                paths.push((
+                    root.as_path().display().to_string(),
+                    dir.path().display().to_string(),
+                ));
                 assert!(executor.register_actor(root, ctx));
                 dirs.push(dir);
             }
             paths.sort();
+            let (roots, temp_dirs): (Vec<_>, Vec<_>) = paths.into_iter().unzip();
             let cache = HealthRollupCache::new();
             refresh_until_root_count(&cache, &executor, &app, root_count as u64);
-            paths = fixed_health_fixture_root_names(&cache, &paths);
+            // The index-store errors name the storage folder under the temp
+            // directory as the OS spells it, which on Windows can differ from
+            // the root's canonical spelling (a short 8.3 folder name).
+            let paths = fixed_health_fixture_root_names_with_aliases(&cache, &roots, &temp_dirs);
+            fixed_health_fixture_store_errors(&cache);
             let report = build_health_report(
                 &cache,
                 &executor,
@@ -11364,6 +11395,16 @@ mod tests {
     // telemetry gets fixed project names, before rendering, so the length of
     // the OS temp path cannot decide which rows or root details fit the budget.
     fn fixed_health_fixture_root_names(cache: &HealthRollupCache, paths: &[String]) -> Vec<String> {
+        fixed_health_fixture_root_names_with_aliases(cache, paths, &[])
+    }
+
+    /// As [`fixed_health_fixture_root_names`], also renaming `aliases[i]`, a
+    /// second spelling of `paths[i]`, to the same fixed name.
+    fn fixed_health_fixture_root_names_with_aliases(
+        cache: &HealthRollupCache,
+        paths: &[String],
+        aliases: &[String],
+    ) -> Vec<String> {
         fn rename(value: &mut Value, from: &str, to: &str) {
             match value {
                 Value::String(text) => *text = text.replace(from, to),
@@ -11379,13 +11420,56 @@ mod tests {
         let mut fixed = Vec::new();
         for (index, path) in paths.iter().enumerate() {
             let name = format!("/health/root-{index:03}");
-            rename(&mut snapshot.metrics, path, &name);
-            if let Some(detail) = &mut snapshot.detail {
-                *detail = detail.replace(path, &name);
+            // Telemetry can spell one root several ways: the canonical form
+            // (on Windows with or without the `\\?\` prefix, on macOS under
+            // `/private`) beside the form the test registered. Replace every
+            // spelling, longest first so a prefixed form is never left half
+            // renamed, or Windows rows keep their long temp paths.
+            for from in fixture_path_spellings(path, aliases.get(index)) {
+                rename(&mut snapshot.metrics, &from, &name);
+                if let Some(detail) = &mut snapshot.detail {
+                    *detail = detail.replace(&from, &name);
+                }
             }
             fixed.push(name);
         }
         fixed
+    }
+
+    /// Replace each root's index-store error text with one fixed string. The
+    /// text is the operating system's own message (much longer on Windows than
+    /// on Linux), so like the temp path it must not decide which rows fit the
+    /// reply budget.
+    fn fixed_health_fixture_store_errors(cache: &HealthRollupCache) {
+        let mut snapshot = cache.snapshot.write().unwrap();
+        let snapshot = Arc::make_mut(&mut snapshot);
+        if let Some(roots) = snapshot.metrics["roots"].as_array_mut() {
+            for root in roots {
+                if root["data_store"]["error"].is_string() {
+                    root["data_store"]["error"] = json!("fixture index store error");
+                }
+            }
+        }
+    }
+
+    fn fixture_path_spellings(path: &str, alias: Option<&String>) -> Vec<String> {
+        let mut spellings = vec![path.to_owned()];
+        spellings.extend(alias.cloned());
+        for spelling in spellings.clone() {
+            if let Ok(canonical) = std::fs::canonicalize(&spelling) {
+                spellings.push(canonical.display().to_string());
+            }
+        }
+        for spelling in spellings.clone() {
+            match spelling.strip_prefix(r"\\?\") {
+                Some(plain) => spellings.push(plain.to_owned()),
+                None if cfg!(windows) => spellings.push(format!(r"\\?\{spelling}")),
+                None => {}
+            }
+        }
+        spellings.sort_by(|left, right| right.len().cmp(&left.len()).then(left.cmp(right)));
+        spellings.dedup();
+        spellings
     }
 
     fn meaning_fill_health_metrics(
