@@ -550,7 +550,7 @@ impl PatternList {
     }
 
     pub(super) fn definition_lines(&self) -> HashMap<PathBuf, u32> {
-        self.definition_sites().into_iter().collect()
+        self.definition_sites().iter().cloned().collect()
     }
 
     /// The admission lane's candidates: the given admitted definition files,

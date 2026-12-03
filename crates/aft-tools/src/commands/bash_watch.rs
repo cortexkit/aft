@@ -1579,6 +1579,7 @@ mod tests {
             limit_ms: 120_000,
             matched: None,
             scan_incomplete: false,
+            output_skipped: false,
         };
         let text = job.render(&snapshot, &waited);
         assert!(

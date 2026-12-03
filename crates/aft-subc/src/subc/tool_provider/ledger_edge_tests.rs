@@ -546,6 +546,7 @@ fn route_close_tells_attached_repeats_the_call_keeps_running() {
                 terminal_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 undispatched: None,
                 attached_repeat: attached,
+                stop_report: None,
             },
         );
     }
