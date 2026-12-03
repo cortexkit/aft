@@ -279,7 +279,13 @@ pub fn drain_flycheck_end_for_maintenance_test(
         manager,
         &key,
         binary,
-        [("AFT_FAKE_LSP_SERVER_STATUS", "disabled")],
+        // Without this the fake registers for watched files right after
+        // initialization, and that request can arrive after the fixture's
+        // last drain, leaving work the caller does not expect.
+        [
+            ("AFT_FAKE_LSP_SERVER_STATUS", "disabled"),
+            ("AFT_FAKE_LSP_NO_WATCHED_FILES", "1"),
+        ],
     );
     client.set_rust_analyzer_quiescent(true);
     let cache = CompletedRustCheck::new(
@@ -310,6 +316,20 @@ pub fn drain_flycheck_end_for_maintenance_test(
         .rust_publish_settle_deadline()
         .unwrap();
     (key, settle_at)
+}
+
+/// How many certifications the Rust server's completed-check cache has handed
+/// to its worker. Zero after an overflow proves no ticket was requested for
+/// the invalidated check, without racing the worker that would save it.
+#[cfg(unix)]
+pub fn rust_certifications_requested_for_maintenance_test(
+    manager: &LspManager,
+    key: &ServerKey,
+) -> u64 {
+    manager.clients[key]
+        .completed_rust_check
+        .as_ref()
+        .map_or(0, |cache| cache.certifications_requested_for_test())
 }
 
 #[cfg(unix)]

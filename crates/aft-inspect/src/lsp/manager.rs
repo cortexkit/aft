@@ -3791,35 +3791,6 @@ impl LspManager {
         })
     }
 
-    pub fn saved_rust_checks(
-        &self,
-        deadline: Instant,
-    ) -> HashMap<ServerKey, super::completed_rust_check::SavedCheck> {
-        if self.rust_cargo_disabled_for_worker() {
-            return HashMap::new();
-        }
-        let mut saved: HashMap<_, _> = self
-            .clients
-            .iter()
-            .filter_map(|(key, client)| {
-                if key.kind != ServerKind::Rust
-                    || self.producer_failure(key).is_some()
-                    || self.rust_check_completed_current(key)
-                {
-                    return None;
-                }
-                let saved = client.completed_rust_check.as_ref()?.validated(deadline)?;
-                Some((key.clone(), saved))
-            })
-            .collect();
-        for (key, check) in &self.inspect_rust_checks {
-            if let Some(record) = check.try_lock().and_then(|check| check.validated(deadline)) {
-                saved.insert(key.clone(), record);
-            }
-        }
-        saved
-    }
-
     /// Transfer completed-check records from clients with automatic checks off
     /// to explicit inspect requests. Their shared mutex permits only one Cargo
     /// check at a time without holding the manager lock while Cargo runs.

@@ -149,6 +149,28 @@ fn cancellation_requested() -> bool {
         .is_some_and(|token| token.cancel_requested_before_commit())
 }
 
+/// Lets a test see that a sweep has looked at a Rust server and found it
+/// still checking. Counts are kept per workspace root, so tests running at
+/// the same time with their own roots do not see each other's sweeps.
+#[cfg(test)]
+pub(crate) mod test_observer {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::LazyLock;
+
+    static RUST_WAITS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, usize>>> =
+        LazyLock::new(Default::default);
+
+    pub(super) fn note_rust_wait(root: &Path) {
+        *RUST_WAITS.lock().entry(root.to_path_buf()).or_default() += 1;
+    }
+
+    /// How many times a sweep found the Rust server at `root` still checking.
+    pub(crate) fn rust_waits(root: &Path) -> usize {
+        RUST_WAITS.lock().get(root).copied().unwrap_or_default()
+    }
+}
+
 /// Pull one server's diagnostics for an open document. The manager lock is
 /// held only to send the request and to store the reply, never while the
 /// server works on it, which can take seconds. Returns the outcome and, when
@@ -424,7 +446,12 @@ pub(crate) fn sweep_scoped_files(
             let needs_compiler =
                 key.kind == ServerKind::Rust && !covered_by_saved_check(&key, file);
             if needs_compiler && lsp.rust_compiler_report_unproven(&key, file) {
-                recheck.entry(key.clone()).or_insert_with(|| file.clone());
+                // A certification still running can prove these rows. A new
+                // check would supersede it, so wait for it as for a running
+                // check instead of asking for one.
+                if !lsp.rust_certification_pending(&key) {
+                    recheck.entry(key.clone()).or_insert_with(|| file.clone());
+                }
                 retry_pulls.push((
                     file.clone(),
                     key,
@@ -599,6 +626,10 @@ pub(crate) fn sweep_scoped_files(
                     // the sweep waits.
                     RustCheckState::Unreported => unreported.push(key.clone()),
                 }
+            }
+            #[cfg(test)]
+            for key in &checking {
+                test_observer::note_rust_wait(&key.root);
             }
             let analysis_pending = involved
                 .iter()
