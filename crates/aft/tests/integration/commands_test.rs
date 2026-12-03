@@ -536,7 +536,7 @@ fn test_read_rejects_files_larger_than_50mb() {
     assert!(resp["message"]
         .as_str()
         .expect("message")
-        .contains("Use start_line/end_line to read sections"));
+        .contains("Use startLine/endLine to read sections"));
 
     let status = aft.shutdown();
     assert!(status.success());

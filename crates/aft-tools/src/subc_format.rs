@@ -1080,7 +1080,7 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                 _ => format!("files {files}"),
             };
             let mut lines = vec![header, files_line];
-            lines.extend(checkpoint_path_lines(&paths, &[]));
+            lines.extend(checkpoint_path_lines(&name, &paths, &[]));
             if file_count == 0 {
                 lines.push(if requested.is_none() {
                     "Nothing was snapshotted: no files were named and this session has no AFT-edited files to fall back on. Name the files to keep with 'files' or 'path'.".to_string()
@@ -1142,13 +1142,29 @@ fn format_safety(data: &Value, ctx: &FormatContext) -> String {
                     format!("files {files}"),
                 ]
             };
-            lines.extend(checkpoint_path_lines(&paths, &unchanged));
+            lines.extend(checkpoint_path_lines(&name, &paths, &unchanged));
             if let Some(durability) = import_string_field(response, "durability") {
                 lines.push(durability);
             }
             lines.join("\n")
         }
         Some("list") => {
+            if let Some(paths) = response.get("paths") {
+                let name = import_string_field(response, "name")
+                    .or_else(|| ctx.safety_name_arg.clone())
+                    .unwrap_or_else(|| "(checkpoint)".to_string());
+                let paths = string_array(Some(paths));
+                let mut lines = vec![
+                    format!("checkpoint {name}"),
+                    format!("files {}", paths.len()),
+                ];
+                lines.extend(
+                    paths
+                        .iter()
+                        .map(|path| format!("  ↳ {}", shorten_path(path))),
+                );
+                return lines.join("\n");
+            }
             let checkpoints = records_field(response, "checkpoints");
             let mut lines = vec![format!("{} checkpoint(s)", checkpoints.len())];
             if checkpoints.is_empty() {
@@ -1250,7 +1266,7 @@ const CHECKPOINT_PATH_LINE_LIMIT: usize = 10;
 
 /// One `↳ path` line per checkpoint file, marking those in `unchanged`, so an
 /// agent can see which files a checkpoint or restore actually covered.
-fn checkpoint_path_lines(paths: &[String], unchanged: &[String]) -> Vec<String> {
+fn checkpoint_path_lines(name: &str, paths: &[String], unchanged: &[String]) -> Vec<String> {
     let mut lines = paths
         .iter()
         .take(CHECKPOINT_PATH_LINE_LIMIT)
@@ -1264,8 +1280,9 @@ fn checkpoint_path_lines(paths: &[String], unchanged: &[String]) -> Vec<String> 
         .collect::<Vec<_>>();
     if paths.len() > CHECKPOINT_PATH_LINE_LIMIT {
         lines.push(format!(
-            "  ↳ … and {} more",
-            paths.len() - CHECKPOINT_PATH_LINE_LIMIT
+            "  ↳ … and {} more. List checkpoint files with op: \"list\", name: {}",
+            paths.len() - CHECKPOINT_PATH_LINE_LIMIT,
+            serde_json::json!(name),
         ));
     }
     lines
@@ -2151,7 +2168,7 @@ pub(crate) fn format_read_footer(agent_specified_range: bool, data: &Value) -> S
     let end = data.get("end_line").and_then(Value::as_u64);
     let total = data.get("total_lines").and_then(Value::as_u64);
     match (start, end, total) {
-        (Some(start), Some(end), Some(total)) => format!(
+        (Some(start), Some(end), Some(total)) if end < total => format!(
             "\n(Showing lines {start}-{end} of {total}. Use startLine/endLine or offset/limit to read other sections.)"
         ),
         _ => String::new(),

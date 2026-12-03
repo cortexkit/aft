@@ -50,7 +50,10 @@ const SafetyParams = Type.Object({
     }),
   ),
   name: Type.Optional(
-    Type.String({ description: "Checkpoint name (required for checkpoint, restore)" }),
+    Type.String({
+      description:
+        "Checkpoint name (required for checkpoint and restore; optional for list to show its files)",
+    }),
   ),
   files: Type.Optional(
     Type.Array(Type.String(), {
@@ -123,6 +126,9 @@ export function buildSafetySections(args: unknown, payload: unknown, theme: Them
   }
 
   if (op === "list") {
+    if (Array.isArray(response.paths) && typeof response.text === "string") {
+      return response.text.split("\n");
+    }
     const checkpoints = asRecords(response.checkpoints);
     const sections = [
       theme.fg("accent", `${checkpoints.length} checkpoint${checkpoints.length === 1 ? "" : "s"}`),
@@ -211,7 +217,7 @@ export function registerSafetyTool(pi: ExtensionAPI, ctx: PluginContext): void {
       name: "aft_safety",
       label: "safety",
       description:
-        "`undo` reverts a tool call (omit path) or latest file snapshot (irreversible); `history` lists snapshots; `checkpoint` saves named snapshots on disk across restarts, expiring after 14 days (contents may include secrets); `restore` restores a checkpoint, optionally scoped by path/files; `list` lists checkpoints; `purge` permanently deletes this session's undo backups and checkpoint copies of a file or directory `path` (cannot be undone). Undo keeps 20 snapshots/file (oldest evicted).",
+        "`undo` reverts a tool call (omit path) or latest file snapshot (irreversible); `history` lists snapshots; `checkpoint` saves named snapshots on disk across restarts, expiring after 14 days (contents may include secrets); `restore` restores a checkpoint, optionally scoped by path/files; `list` lists checkpoints, or every saved file in the checkpoint given by `name`, without restoring; `purge` permanently deletes this session's undo backups and checkpoint copies of a file or directory `path` (cannot be undone). Undo keeps 20 snapshots/file (oldest evicted).",
       parameters: SafetyParams,
       async execute(
         _toolCallId: string,

@@ -108,7 +108,7 @@ fn literal_git_pathspec(relative: &Path) -> OsString {
     pathspec
 }
 
-/// Find all conflicted files using index-unmerged state plus tracked working-tree markers.
+/// Find index-unmerged files, then tracked files with possible conflict markers.
 /// Returns the Git toplevel, unique file paths relative to that toplevel, the
 /// subset reported by Git as index-unmerged paths, and an error when scanning
 /// tracked files for additional conflict markers was incomplete.
@@ -189,7 +189,12 @@ fn discover_conflicted_files(
         }
     }
 
-    files.sort();
+    files.sort_by(|a, b| {
+        unmerged_files
+            .contains(b)
+            .cmp(&unmerged_files.contains(a))
+            .then_with(|| a.cmp(b))
+    });
     Ok((toplevel, files, unmerged_files, sweep_error))
 }
 
@@ -310,9 +315,11 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
     let mut sections = Vec::new();
     let mut total_conflicts = 0;
     let mut files_with_conflicts = 0;
+    let mut possible_regions = 0;
     let mut skipped_files = Vec::new();
 
     for file_path in &files {
+        let unmerged = unmerged_files.contains(file_path);
         let full_path = git_toplevel.join(file_path);
         let validated_path = match ctx.validate_read_path(&req.id, req.session(), &full_path) {
             Ok(path) => path,
@@ -329,7 +336,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
                 sections.push(FileSection::diagnostic(format!(
                     "── {display_path} [error: {e}] ──"
                 )));
-                if unmerged_files.contains(file_path) {
+                if unmerged {
                     skipped_files.push(serde_json::json!({
                         "file": display_path,
                         "reason": format!("read_error: {}", e),
@@ -343,22 +350,30 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
         let regions = find_conflict_regions(&content);
         crate::tool_progress::report();
         if regions.is_empty() {
-            // File is in unmerged state but has no conflict markers
-            // (could be a deleted-vs-modified conflict)
+            let reason = if unmerged {
+                "unmerged — no conflict markers found"
+            } else {
+                "no complete marker region found"
+            };
             sections.push(FileSection::diagnostic(format!(
-                "── {display_path} [unmerged — no conflict markers found] ──"
+                "── {display_path} [{reason}] ──"
             )));
             continue;
         }
 
-        total_conflicts += regions.len();
-        files_with_conflicts += 1;
+        if unmerged {
+            total_conflicts += regions.len();
+            files_with_conflicts += 1;
+        } else {
+            possible_regions += regions.len();
+        }
 
         sections.push(FileSection::from_regions(
             &display_path,
             &content,
             &regions,
             context_lines,
+            unmerged,
         ));
     }
 
@@ -381,25 +396,31 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
     } else {
         format!(" ({})", gap_summaries.join("; "))
     };
-    let header = format!(
-        "{} {}, {} {}{}\nChecked repo root: {}\n\n",
-        files_with_conflicts,
-        if files_with_conflicts == 1 {
-            "file"
-        } else {
-            "files"
-        },
-        total_conflicts,
-        if total_conflicts == 1 {
-            "conflict"
-        } else {
-            "conflicts"
-        },
-        gap_summary,
-        checked_root,
-    );
+    let unmerged_count = unmerged_files.len();
+    let file_suffix = if unmerged_count == 1 { "" } else { "s" };
+    let region_suffix = if total_conflicts == 1 { "" } else { "s" };
+    let summary = if unmerged_count == 0 {
+        "No merge conflicts found.".to_string()
+    } else if unmerged_count == files_with_conflicts {
+        format!("{unmerged_count} file{file_suffix}, {total_conflicts} conflict{region_suffix}")
+    } else {
+        format!("{unmerged_count} unmerged file{file_suffix}, {total_conflicts} conflict region{region_suffix}")
+    };
+    let header = format!("{summary}{gap_summary}\nChecked repo root: {checked_root}\n\n");
+    let possible_count = sections.len() - unmerged_count;
+    let possible_header = (possible_count > 0).then(|| {
+        let file_suffix = if possible_count == 1 { "" } else { "s" };
+        let region_suffix = if possible_regions == 1 { "" } else { "s" };
+        format!("Possible leftover conflict markers: {possible_count} file{file_suffix}, {possible_regions} region{region_suffix}\n\n")
+    });
 
-    let (text, envelope) = render_conflicts(&header, sections);
+    let (text, envelope) = render_conflicts(
+        &header,
+        sections,
+        possible_header
+            .as_deref()
+            .map(|text| (unmerged_count, text)),
+    );
 
     let mut data = serde_json::json!({
         "text": text,
@@ -453,7 +474,9 @@ mod tests {
                 content,
                 regions,
                 context_lines,
+                true,
             )],
+            None,
         )
         .0
     }
@@ -641,8 +664,12 @@ line 6"#;
             "a file path inside the repo should select that repo: {:?}",
             response.data
         );
-        assert_eq!(response.data["file_count"], 1);
-        assert_eq!(response.data["conflict_count"], 1);
+        assert_eq!(response.data["file_count"], 0);
+        assert_eq!(response.data["conflict_count"], 0);
+        assert!(response.data["text"]
+            .as_str()
+            .unwrap()
+            .contains("conflicted.txt [1 marker region]"));
     }
 
     #[test]
