@@ -1736,6 +1736,9 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     }
                 }
                 Ok(WatcherDispatchEvent::RescanRequired(reason)) => {
+                    if ctx.watcher_counters().pending_native_watch_loss().is_none() {
+                        ctx.data_rescan();
+                    }
                     dispatch_events_received += 1;
                     // A rescan means the watcher dropped the individual
                     // changed paths, so any of them may have changed the
@@ -2041,8 +2044,6 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                 watcher_counters.finish_native_watch_repair(sequence);
                 state.watch_repair = None;
                 ctx.rescan_after_watcher_gap(configure_generation, checkout_gap);
-            } else {
-                ctx.data_rescan();
             }
         }
         state.status_changed = false;
@@ -3416,6 +3417,57 @@ pub(crate) mod tests {
                 .as_ref()
                 .is_some_and(|state| state.rescan_required),
             "a fully-bound rescan must be acknowledged"
+        );
+    }
+
+    #[test]
+    fn watcher_review2_downstream_rescan_records_checkout_before_legacy_walk_finishes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("seed.rs"), "fn seed() {}\n").unwrap();
+        let (ctx, watcher_tx) = watcher_context(&root);
+        ctx.update_config(|config| config.indexes.trigram = true);
+        crate::index_test_binding::serve_text_index_for_test(&ctx);
+        let ctx = Arc::new(ctx);
+        let checkout = ctx.data_checkout().unwrap();
+        let changed = "lost_path.rs";
+        std::fs::write(root.join(changed), "fn changed() {}\n").unwrap();
+        let reason = RescanReason::UserDropped;
+        ctx.watcher_counters().note_overflow(reason, Vec::new());
+        watcher_tx
+            .send(WatcherDispatchEvent::RescanRequired(reason))
+            .unwrap();
+        let (entered, release) = install_watcher_rescan_gate_for_test(&ctx);
+        let drain_ctx = ctx.clone();
+        let drain = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while drain_watcher_events_bounded(&drain_ctx, usize::MAX).has_more {
+                assert!(Instant::now() < deadline, "legacy scan did not finish");
+                std::thread::yield_now();
+            }
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let started_before_legacy_finishes = loop {
+            if checkout
+                .view()
+                .unwrap()
+                .current_state()
+                .get(changed.as_bytes())
+                .is_some()
+            {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        release.send(()).unwrap();
+        drain.join().unwrap();
+        assert!(
+            started_before_legacy_finishes,
+            "downstream loss did not schedule its checkout scan at receipt"
         );
     }
 
