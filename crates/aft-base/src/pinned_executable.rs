@@ -717,6 +717,12 @@ fn linux_image_path() -> PathBuf {
 pub mod tests {
     use super::*;
 
+    fn release_fixture_lease(lease: std::fs::File) {
+        // A parallel test can fork while the lease is open. Closing our descriptor
+        // alone leaves the shared lock held until the child execs or exits.
+        lease.unlock().unwrap();
+    }
+
     #[test]
     fn pinned_executable_unpinned_path_is_current_exe() {
         assert!(PINNED.get().is_none());
@@ -748,7 +754,7 @@ pub mod tests {
             std::fs::create_dir(directory).unwrap();
             std::fs::write(directory.join("aft"), b"image").unwrap();
         }
-        drop(owner_lock(&reused).unwrap());
+        release_fixture_lease(owner_lock(&reused).unwrap());
         cleanup(run).unwrap();
         assert!(live.join("aft").exists());
         assert!(!reused.exists(), "a reused PID must not retain an old pin");
@@ -806,7 +812,7 @@ pub mod tests {
                 "a live PID with no lease needs more than a clock mismatch"
             );
             assert!(published.is_dir(), "the published lease blocks cleanup");
-            drop(lease);
+            release_fixture_lease(lease);
             cleanup(storage.path()).unwrap();
             assert!(legacy.is_dir());
             assert!(!published.exists(), "exclusive lease permits cleanup");
@@ -823,14 +829,22 @@ pub mod tests {
             .join(format!("aft-pinned-{pid}-{}", start - 1));
         std::fs::create_dir(&directory).unwrap();
         let lease = owner_lock(&directory).unwrap();
+        // On Unix a duplicate shares the same flock as a forked child's descriptor.
+        #[cfg(unix)]
+        let inherited = lease.try_clone().unwrap();
         cleanup(storage.path()).unwrap();
         assert!(
             directory.exists(),
             "a held lease must override an apparent PID reuse"
         );
-        drop(lease);
+        release_fixture_lease(lease);
         cleanup(storage.path()).unwrap();
-        assert!(!directory.exists());
+        assert!(
+            !directory.exists(),
+            "a released lease must not veto cleanup"
+        );
+        #[cfg(unix)]
+        drop(inherited);
     }
 
     #[cfg(unix)]
