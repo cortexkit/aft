@@ -30,6 +30,9 @@ fn bash_changed_files_watcher_slot_keeps_the_capture_journal_after_one_context_d
     drop(first);
     let sink = counters.bash_changes().get().unwrap();
     let matcher = Arc::new(std::sync::RwLock::new(None));
+    // On Windows a created path counts as a file only when it exists, because
+    // the watcher's subtree discovery can report a vanished directory as a file.
+    std::fs::write(project.join("after-first-context.txt"), "").unwrap();
     let event = notify::Event::new(notify::EventKind::Create(CreateKind::File))
         .add_path(project.join("after-first-context.txt"));
     sink.event_for_root(&event, &project, &matcher);

@@ -13,7 +13,15 @@ fn filesystem_activity_lease() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn capture(root: &Path, mode: BashChangedFiles) -> (Arc<Journal>, Arc<Capture>) {
-    let journal = Arc::new(Journal::default());
+    capture_with_journal(root, mode, Journal::default())
+}
+
+fn capture_with_journal(
+    root: &Path,
+    mode: BashChangedFiles,
+    journal: Journal,
+) -> (Arc<Journal>, Arc<Capture>) {
+    let journal = Arc::new(journal);
     // These tests check what the report says when git answers, not how fast
     // git starts; give the before-image capture an ample budget.
     TEST_GIT_CAPTURE_BUDGET.with(|slot| slot.set(Some(Duration::from_secs(30))));
@@ -39,6 +47,18 @@ fn capture(root: &Path, mode: BashChangedFiles) -> (Arc<Journal>, Arc<Capture>) 
     Arc::get_mut(&mut capture).unwrap().render_time_for_test = Duration::from_secs(30);
     (journal, capture)
 }
+
+fn windows_capture(root: &Path) -> (Arc<Journal>, Arc<Capture>) {
+    capture_with_journal(
+        root,
+        BashChangedFiles::List,
+        Journal {
+            require_file_evidence_for_test: true,
+            ..Journal::default()
+        },
+    )
+}
+
 #[test]
 fn bash_changed_files_list_and_diff_in_real_git_repo() {
     let root = repo();
@@ -356,6 +376,7 @@ fn bash_changed_files_caps_files_lines_bytes_and_overflow() {
 fn bash_changed_files_ring_overrun_and_outside_git_are_honest() {
     let root = tempfile::tempdir().unwrap();
     let (journal, capture) = capture(root.path(), BashChangedFiles::Diff);
+    std::fs::write(root.path().join("note.txt"), "contents").unwrap();
     for _ in 0..MAX_EVENTS + 2 {
         event(
             &journal,
@@ -474,6 +495,7 @@ fn bash_changed_files_small_repo_git_capture_latency() {
 fn bash_changed_files_sealed_window_excludes_later_events_and_overflow() {
     let root = tempfile::tempdir().unwrap();
     let (journal, capture) = capture(root.path(), BashChangedFiles::List);
+    std::fs::write(root.path().join("during.txt"), "contents").unwrap();
     event(
         &journal,
         root.path(),
@@ -481,6 +503,7 @@ fn bash_changed_files_sealed_window_excludes_later_events_and_overflow() {
         notify::EventKind::Create(CreateKind::File),
     );
     capture.seal();
+    std::fs::write(root.path().join("after.txt"), "contents").unwrap();
     event(
         &journal,
         root.path(),
@@ -678,6 +701,7 @@ fn bash_changed_files_production_marker_budget_reports_missing_ack() {
     capture.flush = Some(Arc::new(
         crate::watcher_backend::flush::FlushControl::default(),
     ));
+    std::fs::write(root.path().join("observed.txt"), "contents").unwrap();
     event(
         &journal,
         root.path(),
@@ -1073,6 +1097,163 @@ fn bash_changed_files_directory_rename_never_claims_a_deleted_directory_file() {
                 .iter()
                 .any(|reason| reason == NOT_CAUGHT_UP),
             "{report:?}"
+        );
+    }
+}
+
+#[test]
+fn bash_changed_files_kindless_rename_departure_does_not_claim_a_deleted_file() {
+    for kind in [
+        notify::EventKind::Remove(RemoveKind::Any),
+        notify::EventKind::Modify(ModifyKind::Any),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        let (journal, capture) = windows_capture(root.path());
+        std::fs::rename(root.path().join("src"), root.path().join("renamed")).unwrap();
+        event(
+            &journal,
+            root.path(),
+            "src",
+            notify::EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::From)),
+        );
+        event(&journal, root.path(), "src", kind);
+        // Seal before the arrival or any child events reach the journal.
+        let report = capture.finish();
+        assert!(report.files.is_empty(), "{kind:?}: {report:?}");
+        assert_eq!(report.incomplete, vec![NOT_CAUGHT_UP]);
+        assert!(report.changed_files_list_envelope.total.is_at_least());
+    }
+}
+
+#[test]
+fn bash_changed_files_windows_replacement_reports_file_at_former_directory_path() {
+    for file_event in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("src");
+        std::fs::create_dir(&path).unwrap();
+        let (journal, capture) = windows_capture(root.path());
+        let modify = notify::EventKind::Modify(ModifyKind::Any);
+        let create = notify::EventKind::Create(CreateKind::Any);
+        event(&journal, root.path(), "src", modify);
+        std::fs::write(path.join("child.txt"), "contents").unwrap();
+        event(&journal, root.path(), "src/child.txt", create);
+
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, "replacement").unwrap();
+        if file_event {
+            event(&journal, root.path(), "src", create);
+        }
+
+        let report = capture.finish();
+        let replacement = report.files.iter().find(|file| file.path == "src");
+        assert_eq!(
+            replacement.map(|file| file.status),
+            Some(if file_event { "added" } else { "modified" }),
+            "file event: {file_event}; {report:?}"
+        );
+        assert!(report
+            .files
+            .iter()
+            .any(|file| { file.path == "src/child.txt" && file.status == "deleted" }));
+        assert!(report.incomplete.is_empty(), "{report:?}");
+    }
+}
+
+#[test]
+fn bash_changed_files_windows_replacement_retains_latest_known_kind() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("src");
+    std::fs::create_dir(&path).unwrap();
+    let (journal, capture) = windows_capture(root.path());
+    event(
+        &journal,
+        root.path(),
+        "src",
+        notify::EventKind::Modify(ModifyKind::Any),
+    );
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "replacement").unwrap();
+    event(
+        &journal,
+        root.path(),
+        "src",
+        notify::EventKind::Create(CreateKind::Any),
+    );
+    std::fs::remove_file(&path).unwrap();
+    event(
+        &journal,
+        root.path(),
+        "src",
+        notify::EventKind::Remove(RemoveKind::Any),
+    );
+
+    let report = capture.finish();
+    assert_eq!(report.files.len(), 1, "{report:?}");
+    assert_eq!(report.files[0].path, "src");
+    assert_eq!(report.files[0].status, "deleted");
+    assert!(report.incomplete.is_empty(), "{report:?}");
+}
+
+#[test]
+fn bash_changed_files_windows_reports_only_deletions_with_file_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let (journal, capture) = windows_capture(root.path());
+    let remove = notify::EventKind::Remove(RemoveKind::Any);
+    let file_remove = notify::EventKind::Remove(RemoveKind::File);
+
+    std::fs::write(root.path().join("observed.txt"), "contents").unwrap();
+    event(
+        &journal,
+        root.path(),
+        "observed.txt",
+        notify::EventKind::Modify(ModifyKind::Any),
+    );
+    std::fs::remove_file(root.path().join("observed.txt")).unwrap();
+    event(&journal, root.path(), "observed.txt", remove);
+    event(&journal, root.path(), "typed.txt", file_remove);
+    event(&journal, root.path(), "folder", remove);
+    event(
+        &journal,
+        root.path(),
+        "folder/nested/child.txt",
+        file_remove,
+    );
+
+    let report = capture.finish();
+    let files: Vec<_> = report
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.status))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("folder/nested/child.txt", "deleted"),
+            ("observed.txt", "deleted"),
+            ("typed.txt", "deleted")
+        ]
+    );
+    assert!(report.incomplete.is_empty(), "{report:?}");
+}
+
+#[test]
+fn bash_changed_files_windows_kindless_deletion_marks_report_incomplete() {
+    let root = tempfile::tempdir().unwrap();
+    for kind in [
+        notify::EventKind::Remove(RemoveKind::Any),
+        // Directory discovery uses this kind even for a path that vanished
+        // before it could be identified as a file or directory.
+        notify::EventKind::Create(CreateKind::File),
+    ] {
+        let (journal, capture) = windows_capture(root.path());
+        event(&journal, root.path(), "unknown", kind);
+        let report = capture.finish();
+        assert!(report.files.is_empty(), "{kind:?}: {report:?}");
+        assert_eq!(report.incomplete, vec![NOT_CAUGHT_UP]);
+        assert_eq!(
+            report.changed_files_list_envelope.total,
+            crate::list_envelope::Total::AtLeast(0)
         );
     }
 }
