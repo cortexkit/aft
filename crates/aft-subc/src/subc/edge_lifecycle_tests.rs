@@ -154,7 +154,11 @@ async fn hold_lane(
         "hold-edge-lane".into(),
         Box::new(move |_| {
             let _ = entered.send(());
-            let _ = held.recv_timeout(Duration::from_secs(20));
+            // The test releases the lane explicitly. This limit only stops a
+            // failed test from holding the lane forever, so it must outlast
+            // every wait between taking the lane and releasing it (frame
+            // reads allow 30 s each).
+            let _ = held.recv_timeout(Duration::from_secs(120));
             Response::success("hold-edge-lane", json!({}))
         }),
     ));
