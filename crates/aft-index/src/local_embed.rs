@@ -899,6 +899,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn model_download_uses_socks_proxy_from_environment() {
+        const CHILD: &str = "AFT_TEST_MODEL_SOCKS_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Give reqwest a clean proxy environment without changing the environment
+            // of other tests in this process.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local_embed::tests::model_download_uses_socks_proxy_from_environment",
+                ])
+                .env(CHILD, "1")
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("all_proxy")
+                .env("ALL_PROXY", "socks5://127.0.0.1:0")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let cache = tempfile::tempdir().unwrap();
+        let error = super::run_hf_download(async {
+            // Both addresses are loopback with an unusable port. The proxy
+            // error distinguishes the chosen route from a direct connect.
+            let api = super::hf_download_builder(cache.path())
+                .with_endpoint("https://127.0.0.1:0".into())
+                .build()
+                .unwrap();
+            let repo = api.model(super::MINILM_REPO.into());
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                repo.get(super::MINILM_MODEL_FILE),
+            )
+            .await
+            .expect("loopback connection should fail promptly")
+            .expect_err("neither address can serve a model");
+            Ok(error)
+        })
+        .unwrap();
+        use std::error::Error;
+        assert!(
+            std::iter::successors(Some(&error as &dyn Error), |&cause| cause.source()).any(
+                |cause| cause
+                    .to_string()
+                    .contains("error connecting to socks proxy")
+            ),
+            "expected a SOCKS proxy connection error, got {error:?}"
+        );
+    }
+
     /// A cache volume that disappears after configure and leaves a writable
     /// empty folder at its path must not receive the model download: hf-hub
     /// would recreate the missing folders and put the model on the main disk.
