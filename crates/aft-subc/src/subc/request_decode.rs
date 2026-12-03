@@ -155,13 +155,13 @@ impl ToolCallRequest {
     /// downstream reads the resolved role's `is_worker()`.
     pub(super) fn caller_role(
         &self,
-        scoped_route: bool,
+        route_scope: Option<subc_protocol::scope::ScopeKind>,
     ) -> Result<tool_provider::CallerRole, subc_protocol::ErrorBody> {
         match self.v1_role {
             Some(role) => Ok(role),
             None => tool_provider::resolve_caller_role(
                 self.preset.as_deref(),
-                scoped_route,
+                route_scope,
                 self.worker_session,
             ),
         }
