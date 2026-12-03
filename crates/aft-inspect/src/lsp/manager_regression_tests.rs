@@ -1120,6 +1120,58 @@ fn scoped_publish_preserves_certified_history_for_a_stale_replacement() {
 }
 
 #[test]
+fn versionless_push_requires_scoped_repull_for_a_non_progress_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_lsp(tmp.path()).unwrap();
+    let file = root.join("main.go");
+    std::fs::write(&file, "package main\n").unwrap();
+    let key = ServerKey {
+        kind: ServerKind::Go,
+        root,
+    };
+    let mut lsp = LspManager::new();
+    let client = lifecycle_fake_client_with_env(&lsp, &key, &[("AFT_FAKE_LSP_PULL", "1")]);
+    assert!(!client.uses_analysis_progress());
+    lsp.clients.insert(key.clone(), client);
+    lsp.open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
+    let version = lsp.documents[&key].version(&file);
+    lsp.ingest_document_report(
+        &key,
+        &file,
+        version,
+        None,
+        serde_json::from_value(json!({"kind":"full", "items":[]})).unwrap(),
+    );
+    let epoch = lsp.diagnostic_epoch(&key, &file);
+    assert!(lsp.server_supports_pull_for_file(&key, &file));
+    assert!(lsp.has_report_for_open_document(&key, &file));
+
+    for order in [100, 101] {
+        assert!(lsp.handle_publish_diagnostics_ordered(key.kind.clone(), key.root.clone(),
+            &json!({"uri": uri_for_path(&file).unwrap(), "diagnostics": new_closed_diagnostics()}), Some(order)).is_none());
+        assert_eq!(
+            lsp.diagnostic_epoch(&key, &file),
+            epoch,
+            "the pull rows must not be evicted"
+        );
+        assert!(
+            !lsp.has_report_for_open_document(&key, &file),
+            "scoped inspect must ask the server again"
+        );
+    }
+    assert!(lsp.background_pull_pending.is_empty());
+    let pull = lsp
+        .begin_document_pull(&key, &file, Instant::now() + Duration::from_secs(3))
+        .unwrap();
+    assert!(matches!(
+        lsp.finish_document_pull(pull),
+        PullFileOutcome::Full { .. }
+    ));
+    assert!(lsp.has_report_for_open_document(&key, &file));
+}
+
+#[test]
 fn versionless_push_preserves_open_pull_certificate_and_queues_repull() {
     let tmp = tempfile::tempdir().unwrap();
     let root = canonicalize_for_lsp(tmp.path()).unwrap();
