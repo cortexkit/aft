@@ -376,6 +376,7 @@ fn bash_changed_files_caps_files_lines_bytes_and_overflow() {
 fn bash_changed_files_ring_overrun_and_outside_git_are_honest() {
     let root = tempfile::tempdir().unwrap();
     let (journal, capture) = capture(root.path(), BashChangedFiles::Diff);
+    std::fs::write(root.path().join("note.txt"), "contents").unwrap();
     for _ in 0..MAX_EVENTS + 2 {
         event(
             &journal,
@@ -494,6 +495,7 @@ fn bash_changed_files_small_repo_git_capture_latency() {
 fn bash_changed_files_sealed_window_excludes_later_events_and_overflow() {
     let root = tempfile::tempdir().unwrap();
     let (journal, capture) = capture(root.path(), BashChangedFiles::List);
+    std::fs::write(root.path().join("during.txt"), "contents").unwrap();
     event(
         &journal,
         root.path(),
@@ -501,6 +503,7 @@ fn bash_changed_files_sealed_window_excludes_later_events_and_overflow() {
         notify::EventKind::Create(CreateKind::File),
     );
     capture.seal();
+    std::fs::write(root.path().join("after.txt"), "contents").unwrap();
     event(
         &journal,
         root.path(),
@@ -698,6 +701,7 @@ fn bash_changed_files_production_marker_budget_reports_missing_ack() {
     capture.flush = Some(Arc::new(
         crate::watcher_backend::flush::FlushControl::default(),
     ));
+    std::fs::write(root.path().join("observed.txt"), "contents").unwrap();
     event(
         &journal,
         root.path(),
@@ -1167,20 +1171,22 @@ fn bash_changed_files_windows_reports_only_deletions_with_file_evidence() {
 #[test]
 fn bash_changed_files_windows_kindless_deletion_marks_report_incomplete() {
     let root = tempfile::tempdir().unwrap();
-    let (journal, capture) = windows_capture(root.path());
-    event(
-        &journal,
-        root.path(),
-        "unknown",
+    for kind in [
         notify::EventKind::Remove(RemoveKind::Any),
-    );
-    let report = capture.finish();
-    assert!(report.files.is_empty(), "{report:?}");
-    assert_eq!(report.incomplete, vec![NOT_CAUGHT_UP]);
-    assert_eq!(
-        report.changed_files_list_envelope.total,
-        crate::list_envelope::Total::AtLeast(0)
-    );
+        // Directory discovery uses this kind even for a path that vanished
+        // before it could be identified as a file or directory.
+        notify::EventKind::Create(CreateKind::File),
+    ] {
+        let (journal, capture) = windows_capture(root.path());
+        event(&journal, root.path(), "unknown", kind);
+        let report = capture.finish();
+        assert!(report.files.is_empty(), "{kind:?}: {report:?}");
+        assert_eq!(report.incomplete, vec![NOT_CAUGHT_UP]);
+        assert_eq!(
+            report.changed_files_list_envelope.total,
+            crate::list_envelope::Total::AtLeast(0)
+        );
+    }
 }
 
 #[test]
