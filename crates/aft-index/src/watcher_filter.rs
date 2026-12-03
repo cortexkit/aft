@@ -5875,6 +5875,9 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let (dispatch_tx, dispatch_rx) = crossbeam_channel::bounded(1);
         let (raw_tx, raw_rx) = raw_event_channel();
+        // Keep the samples alive after the filter exits so the planner can read them.
+        let _counters =
+            crate::watcher_backend::counters::watcher_counters_for_root(&canonical_root);
         let config = WatcherFilterConfig::new(canonical_root.clone(), None);
         let mut filter = WatcherFilterThread::new(
             config,
@@ -6436,13 +6439,13 @@ mod tests {
         // What the ring recorded in the specimen: two components of the
         // flooding path, naming a tracked package directory that no exclusion
         // can ever cover.
-        crate::watcher_backend::counters::watcher_counters_for_root(&canonical_root)
-            .set_observed_exclusion_prefixes(vec![
-                crate::watcher_backend::counters::WatcherOverflowPrefix {
-                    prefix: "packages/plugin".to_string(),
-                    count: 42,
-                },
-            ]);
+        let counters = crate::watcher_backend::counters::watcher_counters_for_root(&canonical_root);
+        counters.set_observed_exclusion_prefixes(vec![
+            crate::watcher_backend::counters::WatcherOverflowPrefix {
+                prefix: "packages/plugin".to_string(),
+                count: 42,
+            },
+        ]);
 
         let exclusions =
             derive_excluded_subtrees(&canonical_root, &matcher, Some(WATCHER_EXCLUSION_LIMIT));
@@ -6465,8 +6468,7 @@ mod tests {
                 .any(|exclusion| exclusion.path() == canonical_root.join("packages/plugin")),
             "a tracked directory must never be excluded"
         );
-        crate::watcher_backend::counters::watcher_counters_for_root(&canonical_root)
-            .set_observed_exclusion_prefixes(Vec::new());
+        counters.set_observed_exclusion_prefixes(Vec::new());
     }
 
     /// Paths reported by Windows can have both `\\?\` and backslash separators;
@@ -7179,13 +7181,13 @@ mod tests {
         assert_eq!(generated.source(), WatcherExclusionSource::Gitignore);
 
         let observed_nested = PathBuf::from("packages/four/node_modules");
-        crate::watcher_backend::counters::watcher_counters_for_root(&canonical_root)
-            .set_observed_exclusion_prefixes(vec![
-                crate::watcher_backend::counters::WatcherOverflowPrefix {
-                    prefix: observed_nested.to_string_lossy().into_owned(),
-                    count: 200,
-                },
-            ]);
+        let counters = crate::watcher_backend::counters::watcher_counters_for_root(&canonical_root);
+        counters.set_observed_exclusion_prefixes(vec![
+            crate::watcher_backend::counters::WatcherOverflowPrefix {
+                prefix: observed_nested.to_string_lossy().into_owned(),
+                count: 200,
+            },
+        ]);
         // Pin the exact-path coverage: this test is about copies that an
         // exact-path kernel filter must each name, and the compiled-in default
         // is Subtree on Linux, where the root copy covers the nested ones.
@@ -7213,8 +7215,7 @@ mod tests {
             "a directory the ring observed must outrank a plain ignored boundary: {:?}",
             watcher_exclusion_paths(&exclusions)
         );
-        crate::watcher_backend::counters::watcher_counters_for_root(&canonical_root)
-            .set_observed_exclusion_prefixes(Vec::new());
+        counters.set_observed_exclusion_prefixes(Vec::new());
     }
 
     #[test]
