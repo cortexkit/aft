@@ -7789,24 +7789,6 @@ impl AppContext {
         self.install_watcher_runtime_inner(rx, runtime, None, None);
     }
 
-    pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        let thread_live = self
-            .watcher_thread
-            .lock()
-            .as_ref()
-            .is_some_and(|runtime| !runtime.is_finished());
-        thread_live
-            && self.watcher_rx.lock().is_some()
-            && self
-                .watcher_runtime_identity
-                .lock()
-                .as_ref()
-                .is_some_and(|identity| {
-                    identity.root == root && identity.gitignore_generation == gitignore_generation
-                })
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn watcher_runtime_thread_id_for_test(&self) -> Option<std::thread::ThreadId> {
         self.watcher_runtime_identity
@@ -10170,7 +10152,9 @@ impl AppContext {
             crate::data_layer::surfaces::memory_estimate(self),
         );
         let data_layer = self.with_external_checkout_memory(data_layer, false);
-        Self::memory_root_snapshot_from(estimates).with_data_layer(data_layer)
+        Self::memory_root_snapshot_from(estimates)
+            .with_data_layer(data_layer)
+            .with_watch_runtime_bytes(self.watch_runtime_bytes())
     }
 
     /// Adds the data layer's text, call-graph and meaning bytes to this
@@ -10311,10 +10295,14 @@ impl AppContext {
                 .copied()
                 .unwrap_or(0),
         );
+        let watch_runtime_bytes = self.watch_runtime_bytes();
         let rollup = Self::memory_root_rollup_from(&estimates, data_layer.as_ref())
+            .with_watch_runtime_bytes(watch_runtime_bytes)
             .with_measured_age_ms(measured_age_ms);
         (
-            Self::memory_root_snapshot_from(estimates).with_data_layer(data_layer),
+            Self::memory_root_snapshot_from(estimates)
+                .with_data_layer(data_layer)
+                .with_watch_runtime_bytes(watch_runtime_bytes),
             rollup,
         )
     }
@@ -14086,6 +14074,60 @@ mod watcher_runtime_state_tests {
 
     fn test_context() -> AppContext {
         AppContext::new(Box::new(StubProvider), Config::default())
+    }
+
+    #[test]
+    fn memory_census_reports_installed_watcher_inbox_slots() {
+        use crate::watcher_filter::{self, WatcherFilterConfig, RAW_INBOX_CAPACITY};
+        use std::sync::mpsc;
+
+        let ctx = test_context();
+        assert_eq!(ctx.memory_root_snapshot().watch_runtime_bytes, Some(0));
+        let root = tempfile::tempdir().unwrap();
+        let config = WatcherFilterConfig::new(root.path().to_path_buf(), None);
+        let matcher = ctx.shared_gitignore();
+        let (dispatch_tx, dispatch_rx) = watcher_filter::watcher_dispatch_channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown);
+        let (queued, ready) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            watcher_filter::run_watcher_thread(
+                config,
+                Vec::new(),
+                matcher,
+                Arc::new(AtomicU64::new(0)),
+                dispatch_tx,
+                thread_shutdown,
+                move |_root, _extra_paths, sender| {
+                    // The filter cannot drain until attachment finishes.
+                    for _ in 0..RAW_INBOX_CAPACITY {
+                        sender
+                            .send(Ok(notify::Event::new(notify::EventKind::Any)))
+                            .unwrap();
+                    }
+                    queued.send(()).unwrap();
+                    proceed.recv_timeout(Duration::from_secs(30)).unwrap();
+                    Ok::<_, std::io::Error>(sender)
+                },
+            );
+        });
+        ctx.install_watcher_runtime(dispatch_rx, WatcherThreadHandle::new(shutdown, join));
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let (snapshot, rollup) = ctx.memory_root_snapshot_and_rollup();
+        let expected =
+            (RAW_INBOX_CAPACITY * std::mem::size_of::<notify::Result<notify::Event>>()) as u64;
+        assert_eq!(snapshot.watch_runtime_bytes, Some(expected));
+        assert_eq!(rollup.attributed_bytes, snapshot.attributed_bytes);
+        assert_eq!(
+            rollup.attributed_bytes,
+            snapshot.with_watch_runtime_bytes(Some(0)).attributed_bytes + expected
+        );
+
+        ctx.stop_watcher_runtime();
+        release.send(()).unwrap();
+        assert_eq!(ctx.memory_root_snapshot().watch_runtime_bytes, Some(0));
     }
 
     #[test]

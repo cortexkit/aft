@@ -32,8 +32,10 @@ use crate::callgraph_store::{
     MAX_DELTA_BYTES,
 };
 use crate::cold_build_limiter;
+use reuse::{quick_reuse_success, SharedTier2Success};
 use shared_flight::{builder_attempt_terminal, BuilderAttemptTerminal, DeferredReuseWaiter};
 
+mod reuse;
 mod shared_flight;
 
 const DEFAULT_SOFT_DEADLINE: Duration = Duration::from_secs(1);
@@ -2673,10 +2675,8 @@ impl InspectManager {
             }
         }
         if !options.has_force_paths() {
-            if let Ok(Some(success)) =
-                self.tier2_quick_reuse_success(&job, cache.as_ref(), &options)
-            {
-                let result = InspectResult::success(&job, success, started.elapsed());
+            if let Ok(Some(success)) = quick_reuse_success(&job, cache.as_ref(), &options) {
+                let result = InspectResult::success(&job, success.into_owned(), started.elapsed());
                 crate::slog_debug!(
                     "perf tier2 category={} reuse=hit ms={}",
                     job.category,
@@ -2733,7 +2733,9 @@ impl InspectManager {
             )
         } else {
             match scan_result {
-                Ok(success) => InspectResult::success(&job, success, started.elapsed()),
+                Ok(success) => {
+                    InspectResult::success(&job, success.into_owned(), started.elapsed())
+                }
                 Err(Tier2RunError::Failed(message)) => {
                     InspectResult::failed(&job, message, started.elapsed())
                 }
@@ -2871,65 +2873,13 @@ impl InspectManager {
         Ok(Some(hash))
     }
 
-    fn tier2_quick_reuse_success(
-        &self,
-        job: &InspectJob,
-        cache: &InspectCache,
-        options: &Tier2ReuseOptions,
-    ) -> Result<Option<InspectScanSuccess>, String> {
-        let cached_records = load_contribution_freshness(cache, job.category)?;
-        let current_by_relative = current_project_files(&job.project_root, &job.scope_files);
-        if cached_records.len() != current_by_relative.len() {
-            return Ok(None);
-        }
-        for record in &cached_records {
-            let relative = freshness_record_relative_key(record);
-            let Some(current_file) = current_by_relative.get(&relative) else {
-                return Ok(None);
-            };
-            match cache_freshness::metadata_matches(current_file, &record.freshness) {
-                Ok(true) => {}
-                Ok(false) => return Ok(None),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => {
-                    return Err(format!(
-                        "failed to stat {} for tier2 quick reuse: {error}",
-                        current_file.display()
-                    ));
-                }
-            }
-        }
-
-        let contribution_set_hash = cache
-            .contribution_set_hash_for_config(job.category, job.config.as_ref())
-            .map_err(|error| error.to_string())?;
-        let Some(aggregate) = cache
-            .load_aggregate_if_hash_matches(job.category, &contribution_set_hash)
-            .map_err(|error| error.to_string())?
-        else {
-            return Ok(None);
-        };
-        if !cached_tier2_aggregate_usable(job.category, options, &aggregate) {
-            return Ok(None);
-        }
-
-        cache
-            .touch_tier2_last_full_run(job.category)
-            .map_err(|error| error.to_string())?;
-        Ok(Some(InspectScanSuccess {
-            scanned_files: Vec::new(),
-            contributions: Vec::new(),
-            aggregate,
-        }))
-    }
-
     #[allow(clippy::too_many_lines)]
     fn tier2_run_with_reuse_job(
         &self,
         job: &InspectJob,
         cache: &InspectCache,
         options: &Tier2ReuseOptions,
-    ) -> Result<InspectScanSuccess, Tier2RunError> {
+    ) -> Result<SharedTier2Success, Tier2RunError> {
         let mut phases = Tier2PhaseTimings::default();
         self.record_build_progress(
             &job.key,
@@ -2971,7 +2921,7 @@ impl InspectManager {
         let require_callgraph_refresh =
             if job.category == InspectCategory::DeadCode && options.require_callgraph_snapshot {
                 !cache
-                    .get_aggregated_for_config(&job.key, job.config.as_ref())
+                    .get_aggregated_shared(&job.key, Some(job.config.as_ref()))
                     .map_err(|error| error.to_string())?
                     .is_some_and(|aggregate| {
                         aggregate
@@ -3125,7 +3075,7 @@ impl InspectManager {
             || !updates.metadata_updates.is_empty();
         if !has_updates && !dead_code_callgraph_refresh {
             if let Some(aggregate) = cache
-                .get_aggregated_for_config(&job.key, job.config.as_ref())
+                .get_aggregated_shared(&job.key, Some(job.config.as_ref()))
                 .map_err(|error| error.to_string())?
             {
                 if cached_tier2_aggregate_usable(job.category, options, &aggregate) {
@@ -3133,7 +3083,7 @@ impl InspectManager {
                         .touch_tier2_last_full_run(job.category)
                         .map_err(|error| error.to_string())?;
                     phases.log(job.category, &job.project_root);
-                    return Ok(InspectScanSuccess {
+                    return Ok(SharedTier2Success {
                         scanned_files: scan_files,
                         contributions: Vec::new(),
                         aggregate,
@@ -3167,7 +3117,7 @@ impl InspectManager {
                         .touch_tier2_last_full_run(job.category)
                         .map_err(|error| error.to_string())?;
                     phases.log(job.category, &job.project_root);
-                    return Ok(InspectScanSuccess {
+                    return Ok(SharedTier2Success {
                         scanned_files: scan_files,
                         contributions: if options.return_contributions {
                             load_contributions(cache, job)?
@@ -3273,7 +3223,7 @@ impl InspectManager {
                                 .touch_tier2_last_full_run(job.category)
                                 .map_err(|error| error.to_string())?;
                             phases.log(job.category, &job.project_root);
-                            return Ok(InspectScanSuccess {
+                            return Ok(SharedTier2Success {
                                 scanned_files: scan_files,
                                 contributions: if options.return_contributions {
                                     load_contributions(cache, job)?
@@ -3317,13 +3267,13 @@ impl InspectManager {
         {
             if options.require_callgraph_snapshot {
                 if let Some(reason) = callgraph_path_identity_gap(job)? {
-                    return Ok(InspectScanSuccess {
+                    return Ok(SharedTier2Success {
                         scanned_files: scan_files,
                         contributions: Vec::new(),
-                        aggregate: crate::inspect::scanners::dead_code::callgraph_unavailable_aggregate_with_reason(
+                        aggregate: Arc::new(crate::inspect::scanners::dead_code::callgraph_unavailable_aggregate_with_reason(
                             job.scope_files.len(),
                             Some(&reason),
-                        ),
+                        )),
                     });
                 }
             }
@@ -3332,13 +3282,14 @@ impl InspectManager {
             // cannot help. Return an unavailable result that names this cause
             // and carries no count, so it is not mistaken for zero dead code.
             if job.config.indexes.callgraph && job_is_borrow_only(job) {
-                return Ok(InspectScanSuccess {
+                return Ok(SharedTier2Success {
                     scanned_files: scan_files,
                     contributions: Vec::new(),
-                    aggregate:
+                    aggregate: Arc::new(
                         crate::inspect::scanners::dead_code::borrow_only_unavailable_aggregate(
                             job.scope_files.len(),
                         ),
+                    ),
                 });
             }
             if options.require_callgraph_snapshot {
@@ -3423,8 +3374,13 @@ impl InspectManager {
         if crate::executor::current_job_cancelled() {
             return Err("tier2 pass cancelled after rollup".to_string().into());
         }
+        let aggregate = Arc::new(aggregate);
         cache
-            .store_tier2_aggregate(job.key.clone(), &contribution_set_hash, aggregate.clone())
+            .store_tier2_aggregate(
+                job.key.clone(),
+                &contribution_set_hash,
+                Arc::clone(&aggregate),
+            )
             .map_err(|error| error.to_string())?;
         phases.rollup = rollup_started.elapsed();
         // The cost estimates predict today's store projections; a snapshot
@@ -3441,7 +3397,7 @@ impl InspectManager {
         }
         phases.log(job.category, &job.project_root);
 
-        Ok(InspectScanSuccess {
+        Ok(SharedTier2Success {
             scanned_files: scan_files,
             // Facts are already persisted. Move them only to direct readers, not aggregate-only completion.
             contributions: if options.return_contributions {
@@ -8611,8 +8567,7 @@ export function bannerUnused() {}
             );
 
             super::super::cache::CONTRIBUTION_LOAD_WORK.with(|work| work.set((0, 0, 0)));
-            let reused = manager
-                .tier2_quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
+            let reused = quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
                 .unwrap()
                 .expect("unchanged project must reuse its saved aggregate");
             assert_eq!(
@@ -8621,7 +8576,7 @@ export function bannerUnused() {}
                 "reuse must not decode contribution bodies"
             );
             assert_no_dead_code_gap(&reused.aggregate);
-            assert_eq!(reused.aggregate, first);
+            assert_eq!(reused.aggregate.as_ref(), &first);
 
             // Both writer and read-only project lookups return the saved
             // answer.
@@ -8668,11 +8623,10 @@ export function bannerUnused() {}
                 original_hash,
                 "fact-body damage does not change the analyzed source hashes"
             );
-            let reused = manager
-                .tier2_quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
+            let reused = quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
                 .unwrap()
                 .expect("unchanged source findings remain reusable");
-            assert_eq!(reused.aggregate, first);
+            assert_eq!(reused.aggregate.as_ref(), &first);
             assert_eq!(
                 fresh_payload(manager.tier2_read_cached(
                     snapshot.clone(),
@@ -8698,10 +8652,11 @@ export function bannerUnused() {}
                     .unwrap(),
                 original_hash
             );
-            assert!(manager
-                .tier2_quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
-                .unwrap()
-                .is_none());
+            assert!(
+                quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
+                    .unwrap()
+                    .is_none()
+            );
             let recomputed = manager
                 .tier2_run_with_reuse_job_result_with_options(
                     job,

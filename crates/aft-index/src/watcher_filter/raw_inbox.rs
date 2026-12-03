@@ -7,15 +7,16 @@
 //! count as a sender, so a shutdown request can wake an idle filter thread
 //! while a backend thread that dies alone still disconnects the inbox.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use parking_lot::{Condvar, Mutex};
 
 /// Events the inbox holds before it drops further ones and flags an overflow.
 pub const RAW_INBOX_CAPACITY: usize = 16 * super::WATCHER_MAX_BATCH_PATHS;
+const IDLE_INBOX_SLOTS: usize = 256;
 
 /// The event info that marks an inbox overflow, in the vocabulary
 /// [`super::RescanReason::from_event_info`] already reads.
@@ -23,26 +24,73 @@ pub(super) const RAW_INBOX_OVERFLOW_INFO: &str = "rescan: user dropped";
 
 type RawEvent = notify::Result<notify::Event>;
 
-/// A backend's end of the inbox. Sending never blocks.
+/// A backend's end of the inbox. Sending never waits for a slot to open.
 ///
 /// A backend can also feed a plain unbounded channel (the config-file
 /// watchers and backend tests do), through `From<mpsc::Sender<_>>`.
 #[derive(Clone)]
 pub struct RawEventSender(SenderKind);
 
-#[derive(Clone)]
 enum SenderKind {
-    Inbox {
-        events: Sender<RawEvent>,
-        state: Arc<InboxState>,
-    },
+    Inbox(Arc<InboxState>),
     Channel(mpsc::Sender<RawEvent>),
 }
 
-#[derive(Default)]
 struct InboxState {
-    overflowed: AtomicBool,
+    max_events: usize,
     attachment_root: OnceLock<PathBuf>,
+    queue: Mutex<Queue>,
+    ready: Condvar,
+}
+
+struct Queue {
+    events: VecDeque<RawEvent>,
+    sender_count: usize,
+    receiver_alive: bool,
+    overflowed: bool,
+    wake_pending: bool,
+}
+
+impl Queue {
+    fn pop_event(&mut self, max_events: usize) -> Option<RawEvent> {
+        let event = self.events.pop_front()?;
+        // Retain a small buffer after a burst without reserving any slots at startup.
+        if self.events.is_empty() {
+            let idle_slots = max_events.min(IDLE_INBOX_SLOTS);
+            if self.events.capacity() > idle_slots {
+                self.events.shrink_to(idle_slots);
+            }
+        }
+        Some(event)
+    }
+
+    fn waiting_for_event(&self) -> bool {
+        self.events.is_empty() && self.sender_count != 0
+    }
+}
+
+impl Clone for SenderKind {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Inbox(state) => {
+                state.queue.lock().sender_count += 1;
+                Self::Inbox(Arc::clone(state))
+            }
+            Self::Channel(sender) => Self::Channel(sender.clone()),
+        }
+    }
+}
+
+impl Drop for SenderKind {
+    fn drop(&mut self) {
+        if let Self::Inbox(state) = self {
+            let mut queue = state.queue.lock();
+            queue.sender_count -= 1;
+            if queue.sender_count == 0 {
+                state.ready.notify_all();
+            }
+        }
+    }
 }
 
 impl From<mpsc::Sender<RawEvent>> for RawEventSender {
@@ -56,7 +104,7 @@ impl RawEventSender {
     /// It belongs to this inbox, not to the process-wide root counters.
     #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn set_attachment_root(&self, root: &Path) {
-        if let SenderKind::Inbox { state, .. } = &self.0 {
+        if let SenderKind::Inbox(state) = &self.0 {
             let _ = state.attachment_root.set(root.to_path_buf());
         }
     }
@@ -68,40 +116,60 @@ impl RawEventSender {
     ///
     /// The receiver was dropped; the event is handed back.
     pub fn send(&self, event: RawEvent) -> Result<(), mpsc::SendError<RawEvent>> {
-        let (events, state) = match &self.0 {
-            SenderKind::Inbox { events, state } => (events, state),
+        let state = match &self.0 {
+            SenderKind::Inbox(state) => state,
             SenderKind::Channel(sender) => return sender.send(event),
         };
-        match events.try_send(event) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                state.overflowed.store(true, Ordering::Release);
-                Ok(())
-            }
-            Err(TrySendError::Disconnected(event)) => Err(mpsc::SendError(event)),
+        let mut queue = state.queue.lock();
+        if !queue.receiver_alive {
+            return Err(mpsc::SendError(event));
         }
+        if queue.events.len() == state.max_events {
+            queue.overflowed = true;
+        } else {
+            queue.events.push_back(event);
+            state.ready.notify_one();
+        }
+        Ok(())
     }
 }
 
 /// The filter thread's end of the inbox.
 pub struct RawEventReceiver {
-    events: Receiver<RawEvent>,
     state: Arc<InboxState>,
-    wake_rx: Receiver<()>,
-    /// Kept so the wake channel never disconnects: a disconnected channel
-    /// would make every wait return at once.
-    wake_tx: Sender<()>,
+}
+
+impl Drop for RawEventReceiver {
+    fn drop(&mut self) {
+        let events = {
+            let mut queue = self.state.queue.lock();
+            queue.receiver_alive = false;
+            std::mem::take(&mut queue.events)
+        };
+        drop(events);
+    }
 }
 
 /// Wakes a filter thread waiting on its inbox. Holding one does not keep the
 /// inbox connected.
 #[derive(Clone)]
-pub struct RawInboxWaker(Sender<()>);
+pub struct RawInboxWaker(Arc<InboxState>);
 
 impl RawInboxWaker {
+    pub(super) fn try_slot_bytes(&self) -> Option<u64> {
+        let slots = self.0.queue.try_lock()?.events.capacity();
+        Some(
+            crate::memory::usize_to_u64(slots)
+                .saturating_mul(std::mem::size_of::<RawEvent>() as u64),
+        )
+    }
+
     pub fn wake(&self) {
-        // A full wake channel already holds a wake.
-        let _ = self.0.try_send(());
+        let mut queue = self.0.queue.lock();
+        if queue.receiver_alive && !queue.wake_pending {
+            queue.wake_pending = true;
+            self.0.ready.notify_all();
+        }
     }
 }
 
@@ -115,20 +183,21 @@ pub fn raw_event_channel() -> (RawEventSender, RawEventReceiver) {
 pub(crate) fn raw_event_channel_with_capacity(
     capacity: usize,
 ) -> (RawEventSender, RawEventReceiver) {
-    let (events_tx, events_rx) = crossbeam_channel::bounded(capacity);
-    let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
-    let state = Arc::new(InboxState::default());
-    (
-        RawEventSender(SenderKind::Inbox {
-            events: events_tx,
-            state: Arc::clone(&state),
+    let state = Arc::new(InboxState {
+        max_events: capacity,
+        attachment_root: OnceLock::new(),
+        queue: Mutex::new(Queue {
+            events: VecDeque::new(),
+            sender_count: 1,
+            receiver_alive: true,
+            overflowed: false,
+            wake_pending: false,
         }),
-        RawEventReceiver {
-            events: events_rx,
-            state,
-            wake_rx,
-            wake_tx,
-        },
+        ready: Condvar::new(),
+    });
+    (
+        RawEventSender(SenderKind::Inbox(Arc::clone(&state))),
+        RawEventReceiver { state },
     )
 }
 
@@ -139,12 +208,12 @@ impl RawEventReceiver {
 
     #[must_use]
     pub fn waker(&self) -> RawInboxWaker {
-        RawInboxWaker(self.wake_tx.clone())
+        RawInboxWaker(Arc::clone(&self.state))
     }
 
     /// Whether an event was dropped since the last call, clearing the flag.
     pub fn take_overflow(&self) -> bool {
-        self.state.overflowed.swap(false, Ordering::AcqRel)
+        std::mem::take(&mut self.state.queue.lock().overflowed)
     }
 
     /// The next event, waiting up to `timeout`. A wake ends the wait early
@@ -155,10 +224,20 @@ impl RawEventReceiver {
     /// `Timeout` after `timeout` or a wake; `Disconnected` once every
     /// sender is gone and the inbox is empty.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<RawEvent, mpsc::RecvTimeoutError> {
-        crossbeam_channel::select! {
-            recv(self.events) -> event => event.map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-            recv(self.wake_rx) -> _ => Err(mpsc::RecvTimeoutError::Timeout),
-            default(timeout) => Err(mpsc::RecvTimeoutError::Timeout),
+        let mut queue = self.state.queue.lock();
+        self.state.ready.wait_while_for(
+            &mut queue,
+            |q| !q.wake_pending && q.waiting_for_event(),
+            timeout,
+        );
+        // Prefer the wake when both are ready, leaving queued events for later receives.
+        if std::mem::take(&mut queue.wake_pending) {
+            return Err(mpsc::RecvTimeoutError::Timeout);
+        }
+        match queue.pop_event(self.state.max_events) {
+            Some(event) => Ok(event),
+            None if queue.sender_count == 0 => Err(mpsc::RecvTimeoutError::Disconnected),
+            None => Err(mpsc::RecvTimeoutError::Timeout),
         }
     }
 
@@ -168,7 +247,13 @@ impl RawEventReceiver {
     ///
     /// Every sender is gone and the inbox is empty.
     pub fn recv(&self) -> Result<RawEvent, mpsc::RecvError> {
-        self.events.recv().map_err(|_| mpsc::RecvError)
+        let mut queue = self.state.queue.lock();
+        self.state
+            .ready
+            .wait_while(&mut queue, |q| q.waiting_for_event());
+        queue
+            .pop_event(self.state.max_events)
+            .ok_or(mpsc::RecvError)
     }
 
     /// The next queued event, if any.
@@ -178,20 +263,140 @@ impl RawEventReceiver {
     /// `Empty` with nothing queued; `Disconnected` once every sender is gone
     /// and the inbox is empty.
     pub fn try_recv(&self) -> Result<RawEvent, mpsc::TryRecvError> {
-        self.events.try_recv().map_err(|error| match error {
-            crossbeam_channel::TryRecvError::Empty => mpsc::TryRecvError::Empty,
-            crossbeam_channel::TryRecvError::Disconnected => mpsc::TryRecvError::Disconnected,
-        })
+        let mut queue = self.state.queue.lock();
+        match queue.pop_event(self.state.max_events) {
+            Some(event) => Ok(event),
+            None if queue.sender_count == 0 => Err(mpsc::TryRecvError::Disconnected),
+            None => Err(mpsc::TryRecvError::Empty),
+        }
     }
 
     /// Events queued now, for tests and measurements.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.events.len()
+        self.state.queue.lock().events.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
+        self.state.queue.lock().events.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_inbox_has_no_retained_storage() {
+        let (_tx, rx) = raw_event_channel();
+        assert_eq!(rx.state.queue.lock().events.capacity(), 0);
+    }
+
+    #[test]
+    fn full_inbox_drops_events_and_releases_burst_storage_afterward() {
+        let (tx, rx) = raw_event_channel();
+        let other_producer = tx.clone();
+        std::thread::scope(|scope| {
+            let produce = |sender: RawEventSender| {
+                for _ in 0..RAW_INBOX_CAPACITY {
+                    sender
+                        .send(Ok(notify::Event::new(notify::EventKind::Any)))
+                        .unwrap();
+                }
+            };
+            scope.spawn(move || produce(other_producer));
+            produce(tx.clone());
+        });
+        assert_eq!(rx.len(), RAW_INBOX_CAPACITY);
+        assert!(rx.take_overflow());
+        assert!(!rx.take_overflow());
+        tx.send(Ok(notify::Event::new(notify::EventKind::Other)))
+            .unwrap();
+        assert!(rx.take_overflow(), "a later drop must raise the flag again");
+        for _ in 0..RAW_INBOX_CAPACITY {
+            assert_eq!(rx.try_recv().unwrap().unwrap().kind, notify::EventKind::Any);
+        }
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(rx.state.queue.lock().events.capacity(), IDLE_INBOX_SLOTS);
+    }
+
+    #[test]
+    fn wake_is_coalesced_and_does_not_consume_events() {
+        let (tx, rx) = raw_event_channel();
+        let waker = rx.waker();
+        waker.wake();
+        waker.wake();
+        tx.send(Ok(notify::Event::new(notify::EventKind::Any)))
+            .unwrap();
+        tx.send(Ok(notify::Event::new(notify::EventKind::Other)))
+            .unwrap();
+        assert_eq!(rx.recv().unwrap().unwrap().kind, notify::EventKind::Any);
+        let first = rx.recv_timeout(Duration::ZERO);
+        let second = rx.recv_timeout(Duration::ZERO);
+        let event = match (first, second) {
+            (Ok(event), Err(mpsc::RecvTimeoutError::Timeout))
+            | (Err(mpsc::RecvTimeoutError::Timeout), Ok(event)) => event,
+            other => panic!("expected one wake and one event, got {other:?}"),
+        };
+        assert_eq!(event.unwrap().kind, notify::EventKind::Other);
+        assert!(!rx.state.queue.lock().wake_pending);
+    }
+
+    #[test]
+    fn a_wake_ends_an_idle_timed_receive() {
+        let (_tx, rx) = raw_event_channel();
+        let waker = rx.waker();
+        let (out, result) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                out.send(rx.recv_timeout(Duration::from_secs(10))).unwrap();
+            });
+            waker.wake();
+            assert!(matches!(
+                result.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+        });
+    }
+
+    #[test]
+    fn last_sender_disconnects_after_drain_even_with_a_waker() {
+        let (tx, rx) = raw_event_channel();
+        let waker = rx.waker();
+        let last_sender = tx.clone();
+        tx.send(Ok(notify::Event::new(notify::EventKind::Other)))
+            .unwrap();
+        drop(tx);
+        assert_eq!(rx.recv().unwrap().unwrap().kind, notify::EventKind::Other);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| rx.recv_timeout(Duration::from_secs(5)));
+            drop(last_sender);
+            assert!(matches!(
+                waiting.join().unwrap(),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+        });
+        assert!(rx.recv().is_err());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        drop(waker);
+    }
+
+    #[test]
+    fn dropping_the_receiver_releases_queued_events_and_rejects_sends() {
+        let (tx, rx) = raw_event_channel();
+        let waker = rx.waker();
+        tx.send(Ok(notify::Event::new(notify::EventKind::Any)))
+            .unwrap();
+        drop(rx);
+        let returned = tx
+            .send(Ok(notify::Event::new(notify::EventKind::Other)))
+            .unwrap_err();
+        assert_eq!(returned.0.unwrap().kind, notify::EventKind::Other);
+        assert_eq!(waker.0.queue.lock().events.capacity(), 0);
     }
 }

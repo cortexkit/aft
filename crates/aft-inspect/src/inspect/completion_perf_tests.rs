@@ -108,6 +108,12 @@ fn tier2_changed_rollup_loads_contributions_once() {
         .tier2_run_with_reuse_job(&job, &cache, &Tier2ReuseOptions::default())
         .unwrap();
     let work = super::super::cache::CONTRIBUTION_LOAD_WORK.with(std::cell::Cell::get);
+    let cached = cache
+        .get_aggregated_shared(&job.key, Some(&job.config))
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&result.aggregate, &cached));
+    let result = result.into_owned();
     println!(
         "changed duplicates SELECTs={} BLOB rows={} decoded bytes={}",
         work.0, work.1, work.2
@@ -134,11 +140,11 @@ fn tier2_changed_rollup_loads_contributions_once() {
     );
 
     super::super::cache::CONTRIBUTION_LOAD_WORK.with(|work| work.set((0, 0, 0)));
-    let manager = InspectManager::new();
-    assert!(manager
-        .tier2_quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
-        .unwrap()
-        .is_some());
+    assert!(
+        quick_reuse_success(&job, &cache, &Tier2ReuseOptions::default())
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         super::super::cache::CONTRIBUTION_LOAD_WORK.with(std::cell::Cell::get),
         (0, 0, 0)
@@ -198,7 +204,7 @@ fn duplicate_cache_upgrade_rebuilds_legacy_fragment_rows() {
             .tier2_run_with_reuse_job(&job, &cache, &Tier2ReuseOptions::default())
             .unwrap();
         assert_eq!(result.scanned_files, job.scope_files);
-        assert_eq!(result.aggregate, expected);
+        assert_eq!(result.aggregate.as_ref(), &expected);
         assert!(!cache.contributions_need_fact_refresh(job.category).unwrap());
         assert!(
             cache.load_tier2_contributions(job.category).unwrap()[0].contribution["fragments"]

@@ -28,6 +28,31 @@ pub(super) fn configure_background_scope(registry: &BgTaskRegistry, app: &App, c
 }
 
 impl AppContext {
+    pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
+        let _runtime_guard = self.watcher_runtime_lock.lock();
+        let thread_live = self
+            .watcher_thread
+            .lock()
+            .as_ref()
+            .is_some_and(|runtime| !runtime.is_finished());
+        thread_live
+            && self.watcher_rx.lock().is_some()
+            && self
+                .watcher_runtime_identity
+                .lock()
+                .as_ref()
+                .is_some_and(|identity| {
+                    identity.root == root && identity.gitignore_generation == gitignore_generation
+                })
+    }
+
+    pub(super) fn watch_runtime_bytes(&self) -> Option<u64> {
+        self.watcher_thread
+            .try_lock()?
+            .as_ref()
+            .map_or(Some(0), WatcherThreadHandle::try_raw_inbox_slot_bytes)
+    }
+
     pub(super) fn try_evict_idle_artifacts_for_root(
         &self,
         deleted_root: Option<&crate::path_identity::ProjectRootId>,
