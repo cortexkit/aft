@@ -4608,6 +4608,35 @@ fn native_completion_ack(name: &str) -> bool {
     name == "bash_ack_completions" && super::is_subc_native_plumbing_tool(name)
 }
 
+fn unserved_argument(
+    tool: &str,
+    key: &str,
+    properties: &serde_json::Map<String, Value>,
+) -> ErrorBody {
+    let display = match key.char_indices().nth(80) {
+        Some((end, _)) => format!("{:?}…", &key[..end]),
+        None => format!("{key:?}"),
+    };
+    let mut message = format!("Argument {display} is not in the served schema");
+    let mut served: Vec<&str> = properties
+        .iter()
+        .filter(|(_, property)| property["x-ck-audience"] != "host")
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if matches!((tool, key), ("bash_status", "stdoutOffset")) && served.contains(&"outputOffset") {
+        message.push_str("; use \"outputOffset\".");
+    } else {
+        message.push('.');
+        if (1..=12).contains(&served.len()) {
+            served.sort_unstable();
+            message.push_str(" Served arguments: ");
+            message.push_str(&served.join(", "));
+            message.push('.');
+        }
+    }
+    errors::invalid_request(key, message)
+}
+
 /// [`admit`] for a call whose role is already resolved.
 fn admit_as(
     call: &cortexkit_role_tool_provider::call::ToolCallRequest,
@@ -4635,10 +4664,7 @@ fn admit_as(
             .as_object()
             .ok_or_else(|| errors::invalid_request("arguments", "arguments must be an object"))?;
         if let Some(key) = arguments.keys().next() {
-            return Err(errors::invalid_request(
-                key,
-                "argument is absent from the served schema",
-            ));
+            return Err(unserved_argument(&call.name, key, &serde_json::Map::new()));
         }
         return Ok(());
     }
@@ -4758,10 +4784,7 @@ fn admit_arguments_for(
         // though the translator can combine them into a single batch.
         if arguments.contains_key("batch") {
             if let Some(key) = arguments.keys().find(|key| !properties.contains_key(*key)) {
-                return Err(errors::invalid_request(
-                    key,
-                    "argument is absent from the served schema",
-                ));
+                return Err(unserved_argument(&call.name, key, properties));
             }
         }
         // Legacy zoom spellings are runtime aliases, not catalog properties.
@@ -4784,10 +4807,7 @@ fn admit_arguments_for(
     };
     for key in arguments.keys() {
         if !properties.contains_key(key) {
-            return Err(errors::invalid_request(
-                key,
-                "argument is absent from the served schema",
-            ));
+            return Err(unserved_argument(&call.name, key, properties));
         }
         if properties[key].get("x-ck-audience").and_then(Value::as_str) == Some("host") {
             return Err(errors::invalid_request(key, "host-only argument"));
@@ -5180,6 +5200,44 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, errors::INVALID_REQUEST);
         assert_eq!(error.detail.unwrap()["field"], "not_served");
+    }
+
+    #[test]
+    fn schema_argument_refusal_names_key_and_offers_served_spellings() {
+        for (arguments, field, message) in [
+            (
+                json!({"stdoutOffset":0, "taskId":"bash-c1dd0f5b95c50e46"}),
+                "stdoutOffset",
+                "Argument \"stdoutOffset\" is not in the served schema; use \"outputOffset\".",
+            ),
+            (
+                json!({"compressed":false, "outputOffset":0, "taskId":"bash-dcad1ef2841853fa"}),
+                "compressed",
+                "Argument \"compressed\" is not in the served schema. Served arguments: outputMode, outputOffset, stderrOffset, taskId.",
+            ),
+        ] {
+            let error =
+                admit_plain(&call("bash_status", arguments), &[], true, "session", true)
+                    .unwrap_err();
+            assert_eq!(error.code, errors::INVALID_REQUEST);
+            assert_eq!(error.message, message);
+            assert_eq!(error.detail, Some(json!({"field":field})));
+        }
+    }
+
+    #[test]
+    fn schema_argument_refusal_bounds_and_quotes_malformed_keys() {
+        let key = format!("bad\n{}", "🍏".repeat(1_000));
+        let error = unserved_argument("read", &key, &serde_json::Map::new());
+        assert_eq!(error.detail, Some(json!({"field":key})));
+        assert_eq!(error.message.lines().count(), 1);
+        assert_eq!(
+            error.message,
+            format!(
+                "Argument \"bad\\n{}\"… is not in the served schema.",
+                "🍏".repeat(76)
+            )
+        );
     }
 
     #[test]
@@ -11885,14 +11943,12 @@ pub(in crate::subc) mod route_tests {
         )
         .await;
         assert_eq!(reply.header.ty, FrameType::Error);
-        assert_eq!(
-            serde_json::to_value(error_body(&reply)).unwrap(),
-            serde_json::to_value(errors::invalid_request(
-                "path",
-                "argument is absent from the served schema"
-            ))
-            .unwrap()
-        );
+        let error = error_body(&reply);
+        assert_eq!(error.code, errors::INVALID_REQUEST);
+        assert_eq!(error.detail, Some(json!({"field":"path"})));
+        assert!(error
+            .message
+            .starts_with("Argument \"path\" is not in the served schema."));
         assert_eq!(ACTIONS.load(Ordering::SeqCst), 0);
     }
 
@@ -11910,14 +11966,12 @@ pub(in crate::subc) mod route_tests {
         )
         .await;
         assert_eq!(reply.header.ty, FrameType::Error);
-        assert_eq!(
-            serde_json::to_value(error_body(&reply)).unwrap(),
-            serde_json::to_value(errors::invalid_request(
-                "bogus",
-                "argument is absent from the served schema"
-            ))
-            .unwrap()
-        );
+        let error = error_body(&reply);
+        assert_eq!(error.code, errors::INVALID_REQUEST);
+        assert_eq!(error.detail, Some(json!({"field":"bogus"})));
+        assert!(error
+            .message
+            .starts_with("Argument \"bogus\" is not in the served schema."));
         assert_eq!(ACTIONS.load(Ordering::SeqCst), 0);
     }
 

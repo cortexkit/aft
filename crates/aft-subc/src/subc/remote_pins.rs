@@ -97,9 +97,9 @@ pub(in crate::subc) fn validate(
         .as_object()
         .expect("embedded tool schema");
     for key in arguments.keys() {
-        let property = properties.get(key).ok_or_else(|| {
-            errors::invalid_request(key, "argument is absent from the served schema")
-        })?;
+        let property = properties
+            .get(key)
+            .ok_or_else(|| unserved_argument(&call.name, key, properties))?;
         if property["x-ck-audience"].as_str() == Some("host") {
             return Err(errors::invalid_request(key, "host-only argument"));
         }

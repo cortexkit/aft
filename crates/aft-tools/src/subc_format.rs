@@ -3650,7 +3650,7 @@ pub fn format_callgraph(op: &str, response_data: &Value, include_unresolved: boo
         "impact" => format_impact_sections(record),
         _ => format_trace_data_sections(record),
     };
-    if matches!(op, "callers" | "impact") {
+    if op == "impact" {
         if let Some(reason) = string_field(record, "incomplete_reason") {
             sections.insert(0, reason.to_string());
         }
@@ -4061,15 +4061,51 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
     } else {
         hub_summary_line(record)
     };
+    let visible_callers = number_field(record, "total_callers")
+        .unwrap_or(0)
+        .saturating_sub(hidden_test_callers);
     let total_str = if let Some(env) = &envelope {
         crate::list_envelope::render_total(&env.total)
     } else {
-        let total = number_field(record, "total_callers").unwrap_or(0);
-        format!("{}", total.saturating_sub(hidden_test_callers))
+        visible_callers.to_string()
     };
     let callback_note = callback_reference_count_suffix(record);
     let unresolved = record.get("unresolved_callers").and_then(Value::as_object);
-    let mut sections = if let Some(unresolved) = unresolved {
+    let incomplete_reason = string_field(record, "incomplete_reason");
+    let mut sections = if unresolved.is_some() {
+        vec!["No resolved callers.".to_string()]
+    } else {
+        let qualifier = if incomplete_reason.is_some() {
+            "resolved "
+        } else {
+            ""
+        };
+        vec![join_non_empty(&[
+            Some(format!(
+                "{total_str} {qualifier}caller{}{callback_note}",
+                if total_str == "1" { "" } else { "s" }
+            )),
+            Some(format!(
+                "{} file group{}",
+                groups.len(),
+                if groups.len() == 1 { "" } else { "s" }
+            )),
+            (!warning.is_empty()).then_some(warning),
+        ])]
+    };
+    if let Some(note) = string_field(record, "test_filter_note") {
+        sections.push(note.to_string());
+    }
+    if let Some(reason) = incomplete_reason {
+        // With no visible callers the producer reports a language-wide count, not name hits.
+        sections.push(
+            match (visible_callers, reason.strip_prefix("Incomplete: ")) {
+                (0, Some(detail)) => format!("Project-wide limit: {detail}"),
+                _ => reason.to_string(),
+            },
+        );
+    }
+    if let Some(unresolved) = unresolved {
         let total = number_field(unresolved, "total").unwrap_or(0).max(0) as usize;
         let name = string_field(unresolved, "name").unwrap_or_default();
         let site_phrase = if total == 1 {
@@ -4078,7 +4114,7 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
             "sites name"
         };
         let mut lines = vec![format!(
-            "No resolved callers; {total} unresolved call {site_phrase} `{name}` (possible callers, targets not confirmed)."
+            "{total} unresolved call {site_phrase} `{name}` (possible callers, targets not confirmed)."
         )];
         let sites = records_field(unresolved, "sites");
         for site in &sites {
@@ -4098,21 +4134,8 @@ fn format_callers_sections(record: &serde_json::Map<String, Value>) -> Vec<Strin
         {
             lines.push(trailer);
         }
-        vec![lines.join("\n")]
-    } else {
-        vec![join_non_empty(&[
-            Some(format!(
-                "{total_str} caller{}{callback_note}",
-                if total_str == "1" { "" } else { "s" }
-            )),
-            Some(format!(
-                "{} file group{}",
-                groups.len(),
-                if groups.len() == 1 { "" } else { "s" }
-            )),
-            (!warning.is_empty()).then_some(warning),
-        ])]
-    };
+        sections.push(lines.join("\n"));
+    }
     if let Some(summary) = hub_summary {
         sections.push(summary);
     }

@@ -206,7 +206,9 @@ fn tp2_same_major_uses_the_current_schema_and_existing_argument_refusals() {
     call.arguments["futureArgument"] = json!(true);
     let error = admit(&call).unwrap_err();
     assert_eq!(error.code, "invalid_request");
-    assert_eq!(error.message, "argument is absent from the served schema");
+    assert!(error
+        .message
+        .starts_with("Argument \"futureArgument\" is not in the served schema."));
     assert_eq!(error.detail, Some(json!({"field":"futureArgument"})));
 }
 

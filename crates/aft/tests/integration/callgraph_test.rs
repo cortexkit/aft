@@ -108,7 +108,7 @@ fn callgraph_python_imports_resolve_without_same_name_fallback() {
         if file == "unrelated.py" {
             assert_eq!(response["complete"], false, "{response:#}");
             assert!(
-                format_callgraph_response("callers", &response).contains("analyzed Python code"),
+                format_callgraph_response("callers", &response).contains("Project-wide limit:"),
                 "{response:#}"
             );
         }

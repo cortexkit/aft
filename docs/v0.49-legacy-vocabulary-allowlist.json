@@ -7606,7 +7606,7 @@
       "line": 709,
       "column": 92,
       "token": "filePath",
-      "text": "{ name: \"callgraph_building_error\", tool_name: \"callgraph\", agent_args: { op: \"callers\", filePath: \"src/main.ts\", symbol: \"run\" }, native_response_json: { id: \"1\", success: false, code: \"callgraph_building\", message: \"callers: call graph is still building\" } },",
+      "text": "{ name: \"callgraph_building_error\", tool_name: \"callgraph\", agent_args: { op: \"callers\", filePath: \"src/main.ts\", symbol: \"run\" }, native_response_json: { id: \"1\", success: false, code: \"callgraph_building\", message: \"Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph.\" } },",
       "location": "line 709, column 92",
       "ordinal": 1,
       "class": "audit-implementation",

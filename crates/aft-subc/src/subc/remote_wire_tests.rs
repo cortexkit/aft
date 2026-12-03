@@ -588,6 +588,27 @@ fn remote_pins_match_runon_variant_without_widening_base_arguments() {
     }
 }
 
+#[test]
+fn remote_schema_argument_refusal_uses_pinned_spellings() {
+    let request: cortexkit_role_tool_provider::call::ToolCallRequest =
+        serde_json::from_value(request(
+            "bash_status",
+            "worker",
+            json!({"stdoutOffset":0, "taskId":"bash-c1dd0f5b95c50e46"}),
+            "pin-only",
+            pin("bash_status", CatalogPreset::Head, false, false, None),
+        ))
+        .unwrap();
+    let pin = tool_provider::remote_pins::parse(&request).unwrap();
+    let error = tool_provider::remote_pins::validate(&request, &pin).unwrap_err();
+    assert_eq!(error.code, "invalid_request");
+    assert_eq!(
+        error.message,
+        "Argument \"stdoutOffset\" is not in the served schema; use \"outputOffset\"."
+    );
+    assert_eq!(error.detail, Some(json!({"field":"stdoutOffset"})));
+}
+
 fn check_rows(db: &record::Db, folder: &Path) {
     let conn = db.lock().unwrap();
     let mut rows = conn.prepare("SELECT received_at_ms, peer_box_id, pairing_id, caller_id, tool, folder, mode, decision, outcome FROM remote_tool_audit ORDER BY rowid").unwrap();

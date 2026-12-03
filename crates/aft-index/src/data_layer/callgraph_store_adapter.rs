@@ -2964,7 +2964,7 @@ pub fn index_refusal_response(
         CallgraphStoreAccess::Off => off_response(req_id, operation),
         CallgraphStoreAccess::Building => {
             note_callgraph_building(ctx, operation);
-            building_response(req_id, operation)
+            building_response(req_id)
         }
         CallgraphStoreAccess::Unavailable | CallgraphStoreAccess::Error(_) => {
             unavailable_for(req_id, operation, ctx)
@@ -2983,14 +2983,12 @@ pub fn off_response(req_id: &str, operation: &str) -> Response {
     )
 }
 
-/// The persisted callgraph store is cold-building in the background. The op did
-/// not block the request thread; the agent should retry shortly. Mirrors how
-/// semantic search reports a build in progress.
-pub fn building_response(req_id: &str, operation: &str) -> Response {
+/// Report a build in progress without promising a time for it to finish.
+pub fn building_response(req_id: &str) -> Response {
     callgraph_index_refusal(
         req_id,
         "callgraph_building",
-        format!("{operation}: callgraph store is building in the background; retry shortly"),
+        "Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph.".into(),
         IndexObservation::building(),
     )
 }

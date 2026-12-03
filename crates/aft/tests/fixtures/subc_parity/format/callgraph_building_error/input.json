@@ -4,7 +4,7 @@
     "id": "1",
     "success": false,
     "code": "callgraph_building",
-    "message": "callers: call graph is still building"
+    "message": "Call graph is building in the background. Use zoom on the symbol or grep for its name; neither gives a resolved call graph."
   },
   "ctx": {
     "agent_args": {
