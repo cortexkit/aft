@@ -238,7 +238,8 @@ fn startup_recovery_snapshot_benchmark() {
         0,
         "snapshot must not contain published cards"
     );
-    consent::install_test_transport(Some(Arc::new(NoCingulate)));
+    let transport = consent::TestTransportGuard::blocking_lock();
+    transport.install(Arc::new(NoCingulate));
     let expected = baseline_sessions(&db.lock().unwrap()).unwrap();
     println!(
         "warmup selected {} sessions / {} tasks",
@@ -271,5 +272,4 @@ fn startup_recovery_snapshot_benchmark() {
             holds[1].as_secs_f64()*1000.0, holds[2].as_secs_f64()*1000.0,
             delays[1].as_secs_f64()*1000.0, delays[2].as_secs_f64()*1000.0);
     }
-    consent::install_test_transport(None);
 }

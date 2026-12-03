@@ -510,10 +510,6 @@ use crate::sandbox_spawn::{
     resolve_sandbox_spawn, with_worker_jail, RequestedSandboxTier, SandboxTaskKind, SpawnPlan,
 };
 
-/// Serializes the consent tests: they share the process-wide test transport
-/// and test overrides for the answer-hold and directory-probe budgets.
-static CONSENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 #[cfg(unix)]
 struct DirectoryScopeProbeBudgetOverride(u64);
 

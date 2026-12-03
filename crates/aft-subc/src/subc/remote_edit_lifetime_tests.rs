@@ -588,15 +588,15 @@ async fn exercise_external_tools(
 
 #[tokio::test]
 async fn remote_edit_and_scope_end_enforce_attributed_authority() {
+    let transport_guard = consent::TestTransportGuard::lock().await;
     let _env = crate::test_env::process_env_lock();
-    let _transport = RestoreTransport;
     let (opened, mut cards) = mpsc::unbounded_channel();
     let transport = Arc::new(Cards {
         opened,
         answers: StdMutex::default(),
         count: AtomicU64::new(0),
     });
-    consent::install_test_transport(Some(transport.clone()));
+    transport_guard.install(transport.clone());
     let storage = tempfile::tempdir().unwrap();
     let (_project, root) = test_root("remote-edit-on-b");
     let original = root.as_path().join("in.txt");
