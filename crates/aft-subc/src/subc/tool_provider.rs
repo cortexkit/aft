@@ -78,6 +78,7 @@ pub(super) fn recognized_operation(op: &str) -> bool {
             | "tool.call"
             | "tool.withdraw"
             | "tool.yield"
+            | cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION
             | "late_results"
             | "late_results.ack"
             | "grants.list"
@@ -218,6 +219,7 @@ pub(super) fn describe() -> Value {
                     "tool.call".into(),
                     "tool.withdraw".into(),
                     super::call_yield::TOOL_YIELD.into(),
+                    cortexkit_role_tool_provider::ops::TOOL_STOP_SESSION.into(),
                     "late_results".into(),
                     "late_results.ack".into(),
                 ],
@@ -233,6 +235,7 @@ pub(super) fn describe() -> Value {
             cortexkit_role_tool_provider::SYSTEM_TEXT_FACTS_V1.into(),
             SESSION_NOTICES.into(),
             super::call_yield::CALL_YIELD.into(),
+            cortexkit_role_tool_provider::STOP_SESSION_V1.into(),
         ]),
     )
     .expect("the commons role declaration is JSON")
@@ -1960,6 +1963,21 @@ pub(super) struct LedgerEdge {
     // How long a yield waits for its call's admission before it is answered.
     yield_admission_wait: Duration,
     attachers: attach::Attachers,
+    #[cfg(test)]
+    handoff_gate: Option<std::sync::Arc<AdmissionHandoffGate>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct AdmissionHandoffGate {
+    pub(super) entered: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+    pub(super) recorded_result: bool,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_ADMISSION_HANDOFF: std::sync::Arc<AdmissionHandoffGate>;
 }
 
 #[cfg(test)]
@@ -2058,6 +2076,17 @@ struct LedgerWait {
     /// (`Admission::Repeat` on a running row). Route close must not tell it
     /// the tool did not run.
     attached_repeat: bool,
+    stop_report: Option<tokio::sync::oneshot::Sender<LedgerStopOutcome>>,
+}
+
+pub(super) enum LedgerStopOutcome {
+    Stopped,
+    Settled,
+}
+
+pub(super) struct LedgerStop {
+    pub request: (super::RouteChannel, u64),
+    pub confirmation: Option<tokio::sync::oneshot::Receiver<LedgerStopOutcome>>,
 }
 
 struct LedgerCall {
@@ -2597,6 +2626,8 @@ impl LedgerEdge {
                 ready,
                 yield_admission_wait,
                 attachers: Default::default(),
+                #[cfg(test)]
+                handoff_gate: TEST_ADMISSION_HANDOFF.try_with(Clone::clone).ok(),
             }),
             receiver,
         )
@@ -2965,6 +2996,7 @@ impl LedgerEdge {
                 terminal_claim: terminal_claim.clone(),
                 undispatched: None,
                 attached_repeat: false,
+                stop_report: None,
             },
         );
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -3016,6 +3048,9 @@ impl LedgerEdge {
                         if let Some(wait) = wait {
                             super::rich_ui::display::register(&response_key, &identity, &call);
                             wait.undispatched = undispatched.take();
+                            if let Some(report) = wait.stop_report.take() {
+                                let _ = report.send(LedgerStopOutcome::Stopped);
+                            }
                             edge.calls.lock().unwrap().insert(
                                 (route, decoded.frame.header.corr),
                                 LedgerCall {
@@ -3055,6 +3090,15 @@ impl LedgerEdge {
                     // admission check above and the send stay one step on the
                     // frame loop's single-threaded runtime.
                     admission_gate().await;
+                    #[cfg(test)]
+                    if let Some(gate) = edge
+                        .handoff_gate
+                        .as_ref()
+                        .filter(|gate| !gate.recorded_result)
+                    {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
                     let _ = edge.ready.send(decoded);
                 }
                 Ok((Admission::Repeat(row), _)) if row.state != State::Settled => {
@@ -3090,7 +3134,8 @@ impl LedgerEdge {
                         if terminal_claim.load(Ordering::SeqCst) {
                             break;
                         }
-                        if cancel.is_cancelled() {
+                        let cancelled_before_read = cancel.is_cancelled();
+                        if cancelled_before_read && !edge.stop_owns_wait(&decoded.frame) {
                             if terminal_claim.swap(true, Ordering::SeqCst) {
                                 break;
                             }
@@ -3126,11 +3171,35 @@ impl LedgerEdge {
                         );
                         tokio::select! {
                             _ = await_executor_response(rx, "ledger-attach".into()) => {},
-                            _ = cancel.cancelled() => continue,
+                            _ = cancel.cancelled(), if !cancelled_before_read => continue,
                         }
                         let read = row_rx.await.unwrap_or(attach::AttachRead::Unavailable);
                         let (frame, source) = match read {
                             attach::AttachRead::Running => {
+                                // Only an identity-matching running row read after the
+                                // stop token proves the repeat attachment can be stopped.
+                                // A missing or unreadable row keeps its own response.
+                                if edge.stop_owns_wait(&decoded.frame) {
+                                    if !cancelled_before_read {
+                                        continue;
+                                    }
+                                    if terminal_claim.swap(true, Ordering::SeqCst) {
+                                        break;
+                                    }
+                                    edge.report_wait_stop(
+                                        &decoded.frame,
+                                        LedgerStopOutcome::Stopped,
+                                    );
+                                    edge.finish_waiting(&decoded.frame);
+                                    let _ = send_reliable_writer_frame(
+                                        &writer,
+                                        &metrics,
+                                        Self::cancelled_frame(&decoded.frame).unwrap(),
+                                        "session-stopped ledger attachment",
+                                    )
+                                    .await;
+                                    break;
+                                }
                                 tokio::select! {
                                     _ = settled => {},
                                     _ = tokio::time::sleep(attach::ATTACH_RECHECK) => {},
@@ -3159,13 +3228,17 @@ impl LedgerEdge {
                             // The result this repeat attached to was acknowledged
                             // and deleted; a row under the same key now is a
                             // later call's, never this one's.
-                            attach::AttachRead::Gone => (
-                                edge.finish_replay(
-                                    &decoded.frame,
-                                    &ledger::not_retained(&response_key, "unknown"),
-                                ),
-                                None,
-                            ),
+                            attach::AttachRead::Gone => {
+                                let recorded = ledger::not_retained(&response_key, "unknown");
+                                let frame = if edge.stop_owns_wait(&decoded.frame) {
+                                    edge.finish_waiting(&decoded.frame);
+                                    Self::replay(&decoded.frame, &recorded)
+                                        .map_err(super::SubcError::FrameBuild)
+                                } else {
+                                    edge.finish_replay(&decoded.frame, &recorded)
+                                };
+                                (frame, None)
+                            }
                             attach::AttachRead::Settled(row) => (
                                 edge.finish_recorded_result(
                                     &decoded.frame,
@@ -3197,6 +3270,15 @@ impl LedgerEdge {
                     }
                 }
                 Ok((Admission::Repeat(row), _)) => {
+                    #[cfg(test)]
+                    if let Some(gate) = edge
+                        .handoff_gate
+                        .as_ref()
+                        .filter(|gate| gate.recorded_result)
+                    {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
                     if terminal_claim.swap(true, Ordering::SeqCst) {
                         return;
                     }
@@ -3784,9 +3866,18 @@ impl LedgerEdge {
     /// Marks a held request withdrawn before its question was filed. Returns
     /// false when the request already ended.
     pub(super) fn mark_withdrawn(&self, route: super::RouteChannel, corr: u64) -> bool {
+        self.mark_not_started(route, corr, "withdrawn")
+    }
+
+    pub(super) fn mark_not_started(
+        &self,
+        route: super::RouteChannel,
+        corr: u64,
+        reason: &'static str,
+    ) -> bool {
         match self.calls.lock().unwrap().get_mut(&(route, corr)) {
             Some(call) => {
-                call.withdrawn.get_or_insert("withdrawn");
+                call.withdrawn.get_or_insert(reason);
                 true
             }
             None => false,
@@ -3837,6 +3928,63 @@ impl LedgerEdge {
         let waiting = self.waiting.lock().unwrap();
         if let Some(signal) = waiting.get(&(route, corr)) {
             signal.cancel.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn stop_waiting_for_owner(
+        &self,
+        owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
+    ) -> Vec<LedgerStop> {
+        self.waiting
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter_map(|(&request, wait)| {
+                if wait.admission.stop_owner.as_ref() != Some(owner)
+                    || wait
+                        .terminal_claim
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    || !wait.cancel.cancel_once()
+                {
+                    return None;
+                }
+                let confirmation = if wait.undispatched.is_some() {
+                    None
+                } else {
+                    let (report, confirmation) = tokio::sync::oneshot::channel();
+                    wait.stop_report = Some(report);
+                    Some(confirmation)
+                };
+                Some(LedgerStop {
+                    request,
+                    confirmation,
+                })
+            })
+            .collect()
+    }
+
+    fn stop_owns_wait(&self, frame: &subc_protocol::Frame) -> bool {
+        let route = super::route_key(frame.header.channel, frame.header.epoch);
+        self.waiting
+            .lock()
+            .unwrap()
+            .get(&(route, frame.header.corr))
+            .is_some_and(|wait| wait.stop_report.is_some())
+    }
+
+    fn report_wait_stop(&self, frame: &subc_protocol::Frame, outcome: LedgerStopOutcome) -> bool {
+        let route = super::route_key(frame.header.channel, frame.header.epoch);
+        let report = self
+            .waiting
+            .lock()
+            .unwrap()
+            .get_mut(&(route, frame.header.corr))
+            .and_then(|wait| wait.stop_report.take());
+        if let Some(report) = report {
+            let _ = report.send(outcome);
             true
         } else {
             false
@@ -3932,7 +4080,8 @@ impl LedgerEdge {
         key: &crate::db::call_ledger::Key,
         recorded: Option<&crate::db::call_ledger::RecordedFrame>,
     ) -> Result<subc_protocol::Frame, super::SubcError> {
-        if self.finish_waiting(request) {
+        let stopped = self.report_wait_stop(request, LedgerStopOutcome::Settled);
+        if self.finish_waiting(request) && !stopped {
             return Self::cancelled_frame(request);
         }
         if let Some(recorded) = recorded {
@@ -4205,18 +4354,28 @@ impl LedgerEdge {
                                     );
                                 };
                                 let row = ledger::get(&conn, &call.key).ok().flatten();
+                                let not_started = call.withdrawn == Some("cancelled");
                                 let reason = row
                                     .as_ref()
                                     .filter(|row| row.state == State::Prepared && !detached)
                                     .map(|_| {
-                                        if std::time::Instant::now() >= call.expires_at {
+                                        if not_started {
+                                            "cancelled"
+                                        } else if std::time::Instant::now() >= call.expires_at {
                                             "expired"
                                         } else {
                                             "denied"
                                         }
                                     });
                                 let inferred = ledger::outcome(&record_for_job);
-                                let outcome = if reason.is_some() {
+                                let reason = if not_started {
+                                    Some("cancelled")
+                                } else {
+                                    reason
+                                };
+                                let outcome = if not_started {
+                                    "not_started".into()
+                                } else if reason.is_some() {
                                     "bash_denied_untrusted".into()
                                 } else if record_for_job.ty == FrameType::Response
                                     && inferred == "unknown"
@@ -5048,7 +5207,7 @@ mod tests {
 
     /// `role.describe` serves exactly the declaration pinned in the
     /// conformance fixture: `role.describe`, `tool.catalog` and `tool.call`
-    /// plus `tool.withdraw`, `tool.yield`, `late_results` and `late_results.ack`,
+    /// plus `tool.withdraw`, `tool.yield`, `tool.stop_session`, `late_results` and `late_results.ack`,
     /// and the root-confinement capability used for worker admission.
     #[test]
     fn slice_b_declaration_matches_independent_fixture_without_normalizing_other_fields() {
@@ -12463,7 +12622,7 @@ mod ledger_terminal_tests {
         let (edge, mut ready) = LedgerEdge::new_with_yield_admission_wait(Duration::from_secs(30));
         let (writer, mut receiver) = tokio::sync::mpsc::channel(10);
         let metrics = std::sync::Arc::new(DispatchPathMetrics::new());
-        let signal = metrics.watch_yields.register(route, 7);
+        let signal = metrics.watch_yields.register(route, 7, None);
         crate::tools_test_support::install_watch_wait_fixture(
             &signal,
             crate::subc::call_yield::WatchWait::new(
@@ -12751,6 +12910,7 @@ mod ledger_terminal_tests {
                 terminal_claim: terminal_claim.clone(),
                 undispatched: None,
                 attached_repeat: false,
+                stop_report: None,
             },
         );
         let census = crate::subc::drain::held_request_census(
@@ -12797,6 +12957,7 @@ mod ledger_terminal_tests {
                 terminal_claim: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 undispatched: None,
                 attached_repeat: false,
+                stop_report: None,
             },
         );
         let frame = edge
@@ -13443,6 +13604,7 @@ mod metadata_lane_tests {
             &active,
             route,
             7,
+            None,
             root,
             Lane::ProviderMetadata,
             "metadata".into(),

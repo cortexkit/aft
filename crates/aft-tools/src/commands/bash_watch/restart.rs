@@ -27,6 +27,7 @@ pub struct WatchWait {
     budget: crate::commands::blocking_wait::ReplyBudget,
     limit_ms: u64,
     principal: crate::sandbox_spawn::AuthenticatedPrincipal,
+    observation_only: bool,
 }
 
 impl WatchWait {
@@ -43,7 +44,13 @@ impl WatchWait {
             budget,
             limit_ms,
             principal: crate::sandbox_spawn::current_authenticated_principal(),
+            observation_only: false,
         }
+    }
+
+    pub fn with_observation_only(mut self, observation_only: bool) -> Self {
+        self.observation_only = observation_only;
+        self
     }
 
     /// Copy the context handle used by the original watch.
@@ -67,6 +74,7 @@ impl WatchWait {
             "deadline_ms": wall + self.budget.deadline.saturating_duration_since(now).as_millis() as i64,
             "limit_ms": self.limit_ms,
             "principal": self.principal,
+            "observation_only": self.observation_only,
             "worker_limit_ms": crate::commands::bash_orchestrate::worker_wait_max_ms(&self.ctx),
             "primary_cap_ms": self.ctx.config().bash.watch_sync_max_ms,
         })

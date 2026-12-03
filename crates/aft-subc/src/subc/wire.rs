@@ -825,6 +825,19 @@ pub(super) async fn send_reliable_writer_frame(
     send_reliable_writer_item(tx, metrics, frame.into(), context).await
 }
 
+pub(super) fn spawn_reliable_writer_frame(
+    writer: &WriterSender,
+    metrics: &Arc<DispatchPathMetrics>,
+    frame: Frame,
+    context: &'static str,
+) {
+    let (writer, metrics) = (writer.clone(), metrics.clone());
+    tokio::spawn(async move {
+        let _response = super::ResponseTaskGuard::new(&metrics);
+        let _ = send_reliable_writer_frame(&writer, &metrics, frame, context).await;
+    });
+}
+
 pub(super) async fn send_traced_tool_response_frame(
     tx: &WriterSender,
     metrics: &DispatchPathMetrics,

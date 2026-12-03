@@ -2,6 +2,7 @@
 
 use super::{dispatch::FileTool, record::Record, *};
 use crate::db::call_ledger::{self as ledger, RecordedFrame};
+use cortexkit_role_tool_provider::stop_session::{outcomes, SessionKey, StopItem};
 use cortexkit_role_tool_provider::{call::ToolCallRequest, catalog::composition_digest, errors};
 use remote_bash::{Running, Shell};
 use scope_describe::remote::{self as scope_lifetime, Lifetime};
@@ -84,7 +85,14 @@ pub(in crate::subc) struct Service {
     pub(in crate::subc) bash: Running,
 }
 
-type RequestCancels = Arc<StdMutex<HashMap<(RouteChannel, u64), CancellationToken>>>;
+type RequestCancels = Arc<StdMutex<HashMap<(RouteChannel, u64), CancellableRequest>>>;
+
+struct CancellableRequest {
+    token: CancellationToken,
+    session: Option<SessionKey>,
+    kind: &'static str,
+    label: String,
+}
 
 struct RequestCancel {
     requests: RequestCancels,
@@ -170,16 +178,44 @@ impl Service {
     }
 
     pub(in crate::subc) fn cancel(&self, route: RouteChannel, corr: u64) -> bool {
-        let token = self.requests.lock().unwrap().get(&(route, corr)).cloned();
-        if let Some(token) = token {
-            token.cancel();
+        if let Some(request) = self.requests.lock().unwrap().get(&(route, corr)) {
+            request.token.cancel();
             true
         } else {
             false
         }
     }
 
-    fn register_request(&self, frame: &Frame) -> Option<RequestCancel> {
+    pub(in crate::subc) fn stop_session(&self, session: &SessionKey) -> Vec<StopItem> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&(route, corr), request)| {
+                if request.session.as_ref() != Some(session) {
+                    return None;
+                }
+                request.token.cancel();
+                let reason = if request.kind == "shell" {
+                    "The shell has not confirmed that it stopped."
+                } else {
+                    "The tool call has not confirmed that it stopped."
+                };
+                Some(
+                    StopItem::new(request.kind, &request.label, outcomes::COULD_NOT_STOP)
+                        .with_id(format!("{route}/{corr}"))
+                        .with_reason(reason),
+                )
+            })
+            .collect()
+    }
+
+    fn register_request(
+        &self,
+        frame: &Frame,
+        session: Option<SessionKey>,
+        body: &Value,
+    ) -> Option<RequestCancel> {
         let key = (
             route_key(frame.header.channel, frame.header.epoch),
             frame.header.corr,
@@ -190,7 +226,26 @@ impl Service {
             return None;
         };
         let token = CancellationToken::new();
-        entry.insert(token.clone());
+        let (kind, label) = if body["name"] == "bash" {
+            let arguments = &body["arguments"];
+            let command = arguments["command"].as_str().unwrap_or_default().trim();
+            let description = arguments["description"]
+                .as_str()
+                .filter(|text| command.is_empty() || !text.contains(command))
+                .map(crate::log_redact::redact_command);
+            (
+                "shell",
+                crate::subc::stop_session::display_label(description.as_deref(), "Shell command"),
+            )
+        } else {
+            ("call", "Tool call".to_owned())
+        };
+        entry.insert(CancellableRequest {
+            token: token.clone(),
+            session,
+            kind,
+            label,
+        });
         Some(RequestCancel {
             requests: self.requests.clone(),
             key,
@@ -290,7 +345,9 @@ impl Service {
         let principal = principal_label(&identity.principal);
         let binding = binding.clone();
         let route_cancel = identity.shells_cancel.0.clone();
-        let Some(request_cancel) = self.register_request(&frame) else {
+        let Some(request_cancel) =
+            self.register_request(&frame, identity.stop_session.clone(), &body)
+        else {
             return;
         };
         let lookup = enumerate(
@@ -666,20 +723,21 @@ impl Edge {
             }),
         );
         let mut response = std::pin::pin!(await_executor_response(rx, "remote-file".into()));
-        tokio::select! {
+        let removed = tokio::select! {
             biased;
             _ = call.request_cancel.token.cancelled() => {
                 // Remove queued work now; if it started, wait for the worker
                 // before settling the ledger it may still be using.
-                self.executor.cancel_job(&root, &job);
+                let outcome = self.executor.cancel_job(&root, &job);
                 response.await;
+                outcome == crate::executor::JobCancelOutcome::QueuedRemoved
             }
-            _ = &mut response => {}
-        }
-        let result = if call.request_cancel.token.is_cancelled() {
-            Err(cancelled())
-        } else {
-            result_rx.await.unwrap_or_else(|_| Err(not_working()))
+            _ = &mut response => false,
+        };
+        let result = match result_rx.await {
+            Ok(result) => result,
+            Err(_) if removed => Err(cancelled()),
+            Err(_) => Err(not_working()),
         };
         let reply = self.tool_reply(&call, result);
         self.finish(&call.frame, call.record, Some(key), reply, decision, None)

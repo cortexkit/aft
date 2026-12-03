@@ -36,6 +36,8 @@ use tokio::{
 
 #[path = "helpers/aft_binary.rs"]
 mod aft_binary;
+#[path = "tool_provider_conformance/stop_session.rs"]
+mod stop_session;
 #[path = "tool_provider_conformance/versions.rs"]
 mod versions;
 #[cfg(feature = "test-hooks")]
@@ -579,6 +581,7 @@ struct Process {
     wire: Arc<Wire>,
     reader: tokio::task::JoinHandle<()>,
     root: PathBuf,
+    stop_work: Mutex<HashMap<String, Route>>,
 }
 /// One module connection. A reader task demultiplexes the module's frames:
 /// a reply goes to the request waiting on its `(channel, corr)`, a question
@@ -1119,6 +1122,7 @@ impl Harness for Subject {
         });
         let reader = spawn_reader(read, wire.clone(), unclaimed_tx, self.stand_in.clone());
         Ok(Process {
+            stop_work: Mutex::default(),
             child: Mutex::new(guard.0.take().unwrap()),
             wire,
             reader,
@@ -3490,6 +3494,7 @@ impl Route {
                     | "tool.catalog"
                     | "tool.withdraw"
                     | "tool.yield"
+                    | "tool.stop_session"
                     | "late_results"
                     | "late_results.ack"
             ) && body.get("name").is_some()
@@ -3590,6 +3595,24 @@ impl ToolRoute for Route {
 }
 #[async_trait]
 impl ToolProviderSubject for Subject {
+    async fn stop_session_fixture(
+        &self,
+        handle: &Process,
+    ) -> Result<
+        Option<cortexkit_role_tool_provider_conformance::StopSessionFixture<Route>>,
+        HarnessError,
+    > {
+        stop_session::fixture(handle).await
+    }
+
+    async fn stop_session_work_running(
+        &self,
+        handle: &Process,
+        id: &str,
+    ) -> Result<bool, HarnessError> {
+        stop_session::work_running(handle, id).await
+    }
+
     fn tool_version_fixture(
         &self,
     ) -> Option<cortexkit_role_tool_provider_conformance::ToolVersionFixture> {
@@ -4561,6 +4584,12 @@ async fn conformance_inventory(subject: Subject) {
             expected_inapplicable.insert("held_release_after_restart_yield".into());
         }
     }
+    if cfg!(windows) {
+        for case in stop_session::CASES {
+            expected_enabled.remove(case);
+            expected_inapplicable.insert(case.to_owned());
+        }
+    }
     // Case IDs are pinned from the conformance crate: the inventory names
     // every case the crate runs, each exactly once.
     let every: BTreeSet<String> = CASES.iter().map(|case| case.name.to_string()).collect();
@@ -4738,6 +4767,7 @@ fn registry_manifest_lock_fixture_equalities_and_independent_declaration() {
             "tool.call",
             "tool.withdraw",
             "tool.yield",
+            "tool.stop_session",
             "late_results",
             "late_results.ack"
         ])

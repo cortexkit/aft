@@ -298,6 +298,14 @@ impl BgTaskRegistry {
         self.record_remote_cancel_with_saves(task, owed, &mut KillStateSave::default())
     }
 
+    pub(in crate::bash_background::registry) fn claim_session_stop_cancel(
+        &self,
+        task: &Arc<BgTask>,
+    ) -> Result<bool, String> {
+        self.reserve_remote_cancel(task, true, &mut KillStateSave::default(), false, false)
+            .map(|claim| claim.is_some_and(|(_, first)| first))
+    }
+
     pub(super) fn record_remote_cancel_with_saves(
         &self,
         task: &Arc<BgTask>,
@@ -315,8 +323,9 @@ impl BgTaskRegistry {
         saves: &mut KillStateSave,
         reply_kill: bool,
         bound_kill_wait: bool,
-    ) -> Result<Option<bool>, String> {
+    ) -> Result<Option<(bool, bool)>, String> {
         let mut reply_reserved = false;
+        let mut first = false;
         {
             let mut db = DeferredDbWrites::new(self, task);
             let mut state = task.state.lock().map_err(|_| "task lock poisoned")?;
@@ -327,7 +336,7 @@ impl BgTaskRegistry {
                 let Some(remote) = state.metadata.remote.as_mut() else {
                     return Ok(None);
                 };
-                let first = !remote.cancel_requested;
+                first = !remote.cancel_requested;
                 request_cancel(remote, &task.paths, owed);
                 if let Some(deadline) = deadline {
                     remote.kill_deadline_ms.get_or_insert(deadline);
@@ -344,7 +353,7 @@ impl BgTaskRegistry {
         }
         task.remote_cancel_notify.notify_waiters();
         task.remote_cancel_notify.notify_one();
-        Ok(Some(reply_reserved))
+        Ok(Some((reply_reserved, first)))
     }
 
     #[cfg(test)]
@@ -390,7 +399,7 @@ impl BgTaskRegistry {
                             .await
                             .map_err(|_| "runner confirmation timed out".to_string())?
                     });
-                    let ended = result.as_ref().is_ok_and(|(_, ended)| *ended);
+                    let ended = result.as_ref().is_ok_and(|(_, proof)| proof.is_some());
                     if send_probe.send(result).is_ok()
                         && owes_cancel
                         && ended
@@ -413,6 +422,7 @@ impl BgTaskRegistry {
                 Err(error) => Err(error.to_string()),
             };
             let mut snapshot = self.snapshot_with_terminal_cache(task, 8 * 1024);
+            snapshot.stop_evidence = result.as_ref().ok().and_then(|(_, proof)| *proof);
             snapshot.remote_cancel = Some(result.map(|(note, _)| note).unwrap_or_else(|error| {
                 format!("remote cancellation unconfirmed; outcome is still unknown: {error}")
             }));
@@ -420,7 +430,7 @@ impl BgTaskRegistry {
             let _ = reply_built.send(());
             return Ok(snapshot);
         }
-        let Some(reply_reserved) =
+        let Some((reply_reserved, _)) =
             self.reserve_remote_cancel(task, false, &mut saves, reply_kill, true)?
         else {
             return self.kill(&task.task_id, &task.session_id);
@@ -505,7 +515,7 @@ pub(in crate::bash_background) fn unknown_remote_cancel_job(
 async fn cancel_unknown_remote(
     metadata: &PersistedTask,
     job_id: Uuid,
-) -> Result<(String, bool), String> {
+) -> Result<(String, Option<SessionStopOutcome>), String> {
     let remote = metadata
         .remote
         .as_ref()
@@ -520,8 +530,7 @@ async fn cancel_unknown_remote(
     )
     .await
     .map_err(|error| error.to_string())?;
-    client
-        .cancel_job(job_id)
+    matching_cancel_ack(&client, job_id)
         .await
         .map_err(|error| error.to_string())?;
     // A cancel reply only acknowledges intent. Do not reuse a terminal record
@@ -538,7 +547,12 @@ async fn cancel_unknown_remote(
     )
     .await
     .map_err(|error| error.to_string())?;
-    let note = match exec::grade(&terminal) {
+    let verdict = exec::grade(&terminal);
+    let proof = terminal_proof::has_terminal_proof(&terminal).then(|| match verdict {
+        Verdict::Cancelled | Verdict::CancelKilled => SessionStopOutcome::Stopped,
+        _ => SessionStopOutcome::AlreadyFinished,
+    });
+    let note = match verdict {
         Verdict::Cancelled | Verdict::CancelKilled => "runner confirmed cancellation",
         Verdict::Exited { .. }
         | Verdict::Signalled { .. }
@@ -547,7 +561,7 @@ async fn cancel_unknown_remote(
         _ if terminal.execution_ended() => "runner reports job already ended",
         _ => "remote cancellation requested; outcome is still unknown",
     };
-    Ok((note.into(), terminal_proof::has_terminal_proof(&terminal)))
+    Ok((note.into(), proof))
 }
 
 pub(super) async fn matching_cancel_ack(

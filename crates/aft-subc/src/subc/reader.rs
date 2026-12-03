@@ -15,9 +15,11 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
+        let mut arrival_order = 0;
         loop {
             match read_frame(&mut read).await {
                 Ok(Some(frame)) => {
+                    arrival_order += 1;
                     let received_at = Instant::now();
                     #[cfg(any(test, feature = "test-timing-hooks"))]
                     let delay_after_ping =
@@ -28,7 +30,7 @@ where
                         launch_restore: None,
                         codemode_policies: None,
                         frame,
-                        phase_trace: PhaseTrace::new(received_at),
+                        phase_trace: PhaseTrace::new(received_at).with_arrival_order(arrival_order),
                     };
                     if tx.send(Ok(decoded)).await.is_err() {
                         // The loop is done with the connection. Keep consuming

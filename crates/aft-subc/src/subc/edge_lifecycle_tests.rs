@@ -1,4 +1,11 @@
+use super::pong_priority_tests::{Gate, GatedWriter, ReleaseOnDrop};
 use super::*;
+
+struct EdgeGates {
+    writer: Arc<Gate>,
+    handoff: Arc<tool_provider::AdmissionHandoffGate>,
+    hooks: stall_watchdog::FrameLoopTestHooks,
+}
 
 struct Daemon {
     socket: tokio::io::DuplexStream,
@@ -18,6 +25,17 @@ impl Daemon {
         ack: Value,
         dispatch: DispatchFn,
         manage_settings: bool,
+    ) -> Self {
+        Self::start_inner(root, ctx, ack, dispatch, manage_settings, None).await
+    }
+
+    async fn start_inner(
+        root: &Path,
+        ctx: &Arc<AppContext>,
+        ack: Value,
+        dispatch: DispatchFn,
+        manage_settings: bool,
+        gates: Option<EdgeGates>,
     ) -> Self {
         let executor = Arc::new(Executor::new());
         assert!(executor.register_actor(ProjectRootId::from_path(root).unwrap(), ctx.clone()));
@@ -39,10 +57,18 @@ impl Daemon {
                     .build()
                     .unwrap();
                 let (read, write) = tokio::io::split(module);
-                runtime.block_on(run_module_loop_with_task_scopes(
+                let (writer_gate, handoff, hooks) = gates.map_or_else(
+                    || (Arc::default(), None, None),
+                    |gates| (gates.writer, Some(gates.handoff), Some(gates.hooks)),
+                );
+                let connection_path = root.join("missing-subc.json");
+                let serving = run_module_loop_with_task_scopes(
                     read,
-                    write,
-                    &root.join("missing-subc.json"),
+                    GatedWriter {
+                        inner: write,
+                        gate: writer_gate,
+                    },
+                    &connection_path,
                     app,
                     workers,
                     dispatch,
@@ -56,8 +82,13 @@ impl Daemon {
                     Some(module_metrics),
                     false,
                     None,
-                    None,
-                ))
+                    hooks,
+                );
+                if let Some(handoff) = handoff {
+                    runtime.block_on(tool_provider::TEST_ADMISSION_HANDOFF.scope(handoff, serving))
+                } else {
+                    runtime.block_on(serving)
+                }
             })
             .unwrap();
         let mut daemon = Self {
@@ -104,6 +135,11 @@ impl Daemon {
     }
 
     async fn bind_with_role(&mut self, root: &Path, channel: u16, provider_v1: bool) {
+        self.bind_session(root, channel, provider_v1, "edge-lifecycle")
+            .await;
+    }
+
+    async fn bind_session(&mut self, root: &Path, channel: u16, provider_v1: bool, session: &str) {
         let corr = u64::from(channel) + 100;
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
             route_channel: channel,
@@ -111,7 +147,7 @@ impl Daemon {
             target: RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            identity: subc_protocol::BindIdentity::new("opencode", "edge-lifecycle"),
+            identity: subc_protocol::BindIdentity::new("opencode", session),
             principal: Some(Principal::Direct),
             consumer_capabilities: None,
             admission_facts: Default::default(),
@@ -651,6 +687,296 @@ async fn step_order_swept_key_enters_gate_before_fresh_execution() {
 #[tokio::test]
 async fn step_order_swept_key_retransmission_during_wait_replays_one_execution() {
     step_order_swept_key_fixture(true).await;
+}
+
+async fn stop_ledger_fixture(
+    root: &ProjectRootId,
+    ctx: &Arc<AppContext>,
+    recorded_result: bool,
+) -> (Daemon, Arc<tool_provider::AdmissionHandoffGate>) {
+    let handoff = Arc::new(tool_provider::AdmissionHandoffGate {
+        recorded_result,
+        ..Default::default()
+    });
+    let mut daemon = Daemon::start_inner(
+        root.as_path(),
+        ctx,
+        json!({}),
+        |request, ctx| {
+            if request.command == "read" {
+                Response::success(request.id, json!({"content":"retained result"}))
+            } else {
+                dispatch(request, ctx)
+            }
+        },
+        false,
+        Some(EdgeGates {
+            writer: Arc::default(),
+            handoff: handoff.clone(),
+            hooks: stall_watchdog::FrameLoopTestHooks {
+                before_turn_work: None,
+                metrics: Arc::new(DispatchPathMetrics::new()),
+                config: None,
+                before_speech_open: None,
+                before_frame: Arc::new(|| {}),
+                writer_setup: None,
+            },
+        }),
+    )
+    .await;
+    daemon
+        .bind_session(root.as_path(), 1, true, "ledger-owner")
+        .await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+        .await;
+    (daemon, handoff)
+}
+
+fn stop_request(id: &str) -> Value {
+    json!({"name":"tool.stop_session", "arguments":{"request_id":id}})
+}
+
+#[tokio::test]
+async fn stop_session_distinct_ids_do_not_both_claim_one_ledger_wait() {
+    let (_dir, root) = test_support::test_root("stop-ledger-once");
+    let ctx = test_support::test_ctx();
+    let (mut daemon, handoff) = stop_ledger_fixture(&root, &ctx, false).await;
+    daemon
+        .send(
+            FrameType::Request,
+            1,
+            10,
+            json!({"name":"read", "arguments":{"path":"README.md"}, "call_key":"one-wait"}),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), handoff.entered.notified())
+        .await
+        .unwrap();
+    daemon
+        .send(FrameType::Request, 1, 11, stop_request("first"))
+        .await;
+    let first = serde_json::from_slice::<Value>(&daemon.reply(1, 11).await.body).unwrap();
+    daemon
+        .send(FrameType::Request, 1, 12, stop_request("second"))
+        .await;
+    let second = serde_json::from_slice::<Value>(&daemon.reply(1, 12).await.body).unwrap();
+    handoff.release.notify_one();
+    assert_eq!(first["items"][0]["outcome"], "stopped", "{first}");
+    assert_eq!(
+        second["items"],
+        json!([]),
+        "a different request must not claim that wait again"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&daemon.reply(1, 10).await.body).unwrap()["code"],
+        "cancelled"
+    );
+    daemon.finish().await;
+}
+
+#[tokio::test]
+async fn stop_session_preserves_a_recorded_result_already_waiting_for_delivery() {
+    let (_dir, root) = test_support::test_root("stop-settled-attachment");
+    let ctx = test_support::test_ctx();
+    let (mut daemon, handoff) = stop_ledger_fixture(&root, &ctx, true).await;
+    let read = json!({"name":"read", "arguments":{"path":"README.md"}, "call_key":"recorded"});
+    daemon.send(FrameType::Request, 1, 10, read.clone()).await;
+    let original = daemon.reply(1, 10).await;
+    assert_eq!(original.header.ty, FrameType::Response);
+    daemon.send(FrameType::Request, 1, 11, read).await;
+    tokio::time::timeout(Duration::from_secs(5), handoff.entered.notified())
+        .await
+        .unwrap();
+    daemon
+        .send(FrameType::Request, 1, 12, stop_request("at-replay"))
+        .await;
+    daemon.send(FrameType::Ping, 0, 99, Value::Null).await;
+    let mut stopped = None;
+    loop {
+        let frame = daemon.recv().await;
+        if (frame.header.channel, frame.header.corr) == (1, 12) {
+            stopped = Some(frame);
+        } else if frame.header.ty == FrameType::Pong && frame.header.corr == 99 {
+            break;
+        }
+    }
+    handoff.release.notify_one();
+    let mut replay = None;
+    while stopped.is_none() || replay.is_none() {
+        let frame = daemon.recv().await;
+        match (frame.header.channel, frame.header.corr) {
+            (1, 12) => stopped = Some(frame),
+            (1, 11) => replay = Some(frame),
+            _ => {}
+        }
+    }
+    let replay = replay.unwrap();
+    assert_eq!(
+        (replay.header.ty, replay.body),
+        (original.header.ty, original.body)
+    );
+    let receipt: Value = serde_json::from_slice(&stopped.unwrap().body).unwrap();
+    assert!(
+        !receipt["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["outcome"] == "stopped"),
+        "{receipt}"
+    );
+    daemon.finish().await;
+}
+
+#[tokio::test]
+async fn stop_session_ledger_ready_cancel_does_not_block_another_route() {
+    let (_dir, root) = test_support::test_root("stop-ledger-ready-full-writer");
+    let ctx = test_support::test_ctx();
+    let writer_gate = Arc::new(Gate::default());
+    let _release = ReleaseOnDrop(writer_gate.clone());
+    let handoff = Arc::new(tool_provider::AdmissionHandoffGate::default());
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (setup_tx, mut setup_rx) = mpsc::unbounded_channel();
+    let (received_tx, mut received) = mpsc::unbounded_channel();
+    let hooks = stall_watchdog::FrameLoopTestHooks {
+        before_turn_work: None,
+        metrics: metrics.clone(),
+        config: None,
+        before_speech_open: None,
+        before_frame: Arc::new(move || {
+            let _ = received_tx.send(());
+        }),
+        writer_setup: Some(Arc::new(move |writer| {
+            setup_tx.send(writer).unwrap();
+        })),
+    };
+    let mut daemon = Daemon::start_inner(
+        root.as_path(),
+        &ctx,
+        json!({}),
+        |request, ctx| {
+            if request.command != "glob" {
+                return dispatch(request, ctx);
+            }
+            let project = ctx.config().project_root.clone().unwrap();
+            std::fs::write(project.join("other-route-served"), b"yes").unwrap();
+            Response::success(request.id, json!({}))
+        },
+        false,
+        Some(EdgeGates {
+            writer: writer_gate.clone(),
+            handoff: handoff.clone(),
+            hooks,
+        }),
+    )
+    .await;
+    let writer = setup_rx.recv().await.unwrap();
+    daemon
+        .bind_session(root.as_path(), 1, true, "stop-owner")
+        .await;
+    daemon
+        .bind_session(root.as_path(), 2, true, "other-route")
+        .await;
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+        .await;
+    daemon
+        .send(
+            FrameType::Request,
+            1,
+            10,
+            json!({"name":"read", "arguments":{"path":"README.md"}, "call_key":"handoff"}),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), handoff.entered.notified())
+        .await
+        .expect("keyed call was admitted and held before handoff");
+
+    writer_gate.blocked.store(true, Ordering::SeqCst);
+    for index in 0..(2 * WRITER_QUEUE_CAPACITY + 2) {
+        let frame = Frame::build(
+            FrameType::Response,
+            control_flags(),
+            0,
+            0,
+            2000 + index as u64,
+            Vec::new(),
+        )
+        .unwrap();
+        match tokio::time::timeout(
+            Duration::from_millis(200),
+            send_reliable_writer_frame(&writer, &metrics, frame, "bulk fixture"),
+        )
+        .await
+        {
+            Ok(sent) => sent.unwrap(),
+            Err(_) => break,
+        }
+        if index == 0 {
+            writer_gate.entered.notified().await;
+        }
+    }
+    assert_eq!(writer.capacity(), 0);
+    let depth = metrics.writer_queued.load(Ordering::Relaxed);
+    daemon
+        .send(
+            FrameType::Request,
+            1,
+            11,
+            json!({"name":"tool.stop_session", "arguments":{"request_id":"at-handoff"}}),
+        )
+        .await;
+    daemon.send(FrameType::Ping, 0, 99, Value::Null).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while metrics.writer_queued.load(Ordering::Relaxed) == depth {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the Pong lane proves stop ran before releasing the handoff");
+    while received.try_recv().is_ok() {}
+    handoff.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), received.recv())
+        .await
+        .expect("the cancelled ledger frame reached the loop")
+        .unwrap();
+    daemon
+        .send(
+            FrameType::Request,
+            2,
+            20,
+            json!({"name":"glob", "arguments":{"pattern":"*"}}),
+        )
+        .await;
+    let serviced = tokio::time::timeout(Duration::from_secs(2), async {
+        while !root.as_path().join("other-route-served").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        serviced.is_ok(),
+        "a cancelled ledger handoff cannot block another route on writer capacity"
+    );
+    assert_eq!(writer.capacity(), 0);
+    writer_gate.release();
+    let mut replies = HashMap::new();
+    while replies.len() < 3 {
+        let frame = daemon.recv().await;
+        if matches!(
+            (frame.header.channel, frame.header.corr),
+            (1, 10) | (1, 11) | (2, 20)
+        ) {
+            assert!(replies.insert(frame.header.corr, frame).is_none());
+        }
+    }
+    assert_eq!(replies[&10].header.ty, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replies[&10].body).unwrap()["code"],
+        "cancelled"
+    );
+    assert_eq!(replies[&11].header.ty, FrameType::Response);
+    assert_eq!(replies[&20].header.ty, FrameType::Response);
+    drop(writer);
+    daemon.finish().await;
 }
 
 #[tokio::test]

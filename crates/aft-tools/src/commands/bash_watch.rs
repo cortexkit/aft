@@ -391,6 +391,20 @@ pub struct YieldSignal {
     requested: AtomicBool,
     waiter: std::sync::Mutex<YieldWaiter>,
     restart: std::sync::Mutex<restart::WatchRestart>,
+    stop_state: std::sync::atomic::AtomicU8,
+    finished: tokio::sync::Notify,
+}
+
+const WATCH_ACTIVE: u8 = 0;
+const WATCH_STOPPING: u8 = 1;
+const WATCH_ENDED: u8 = 2;
+
+struct WatchExit(Arc<YieldSignal>);
+
+impl Drop for WatchExit {
+    fn drop(&mut self) {
+        self.0.mark_finished();
+    }
 }
 
 #[derive(Default)]
@@ -415,6 +429,48 @@ impl Drop for YieldWaitRegistration<'_> {
 }
 
 impl YieldSignal {
+    pub fn stop_for_session(&self) -> bool {
+        if self
+            .stop_state
+            .compare_exchange(
+                WATCH_ACTIVE,
+                WATCH_STOPPING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        self.request();
+        if let Some(cancellation) = &self.waiter.lock().unwrap().cancellation {
+            cancellation.request_cancel();
+        }
+        true
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop_state.load(Ordering::SeqCst) == WATCH_STOPPING
+    }
+
+    pub fn mark_finished(&self) {
+        self.stop_state.store(WATCH_ENDED, Ordering::SeqCst);
+        self.finished.notify_waiters();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.stop_state.load(Ordering::SeqCst) == WATCH_ENDED
+    }
+
+    pub async fn wait_until_finished(&self) {
+        let finished = self.finished.notified();
+        tokio::pin!(finished);
+        finished.as_mut().enable();
+        if !self.is_finished() {
+            finished.await;
+        }
+    }
+
     /// Ask the watch to end. False when it was already asked.
     pub fn request(&self) -> bool {
         if self.requested.swap(true, Ordering::SeqCst) {
@@ -438,6 +494,9 @@ impl YieldSignal {
         let mut waiter = self.waiter.lock().unwrap();
         waiter.generation = waiter.generation.wrapping_add(1);
         waiter.cancellation = Some(cancellation.clone());
+        if self.stop_requested() {
+            cancellation.request_cancel();
+        }
         YieldWaitRegistration {
             signal: self,
             generation: waiter.generation,
@@ -455,6 +514,9 @@ pub fn handle_deferred_yieldable(
     yield_signal: Option<Arc<YieldSignal>>,
     timing_sink: Option<WatchReplyTimingSink>,
 ) -> DispatchOutcome {
+    let watch_exit = yield_signal
+        .as_ref()
+        .map(|signal| WatchExit(signal.clone()));
     let id = req.id.clone();
     let params = match parse_params(req) {
         Ok(params) => params,
@@ -527,12 +589,14 @@ pub fn handle_deferred_yieldable(
     let thread_id = id.clone();
     let ask_route = crate::access_policy::capture_ask_route();
     let grant_scope = crate::access_policy::current_scope();
-    let restart_wait = yield_signal
-        .as_ref()
-        .map(|_| restart::WatchWait::new(Arc::clone(&ctx), req.clone(), budget, limit_ms));
+    let restart_wait = yield_signal.as_ref().map(|_| {
+        restart::WatchWait::new(Arc::clone(&ctx), req.clone(), budget, limit_ms)
+            .with_observation_only(observation_only)
+    });
     if let Err(error) = crate::bash_background::worker_thread::spawn(
         crate::bash_background::worker_thread::Worker::Watch,
         move || {
+            let _watch_exit = watch_exit;
             let _ask_route = ask_route.install();
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
             crate::sandbox_spawn::with_authenticated_principal(principal, || {
@@ -541,7 +605,13 @@ pub fn handle_deferred_yieldable(
                 // Configure acknowledges the route before its replay tail finishes.
                 // Resolve the durable record before starting the wait, off executor
                 // slots, and without replaying unrelated tasks or relaxing the session.
-                if !observation_only && registry.observed_status(&task_id, &session, 0).is_none() {
+                let stopping = yield_signal
+                    .as_ref()
+                    .is_some_and(|signal| signal.stop_requested());
+                if !stopping
+                    && !observation_only
+                    && registry.observed_status(&task_id, &session, 0).is_none()
+                {
                     registry.set_worker_wait_window(Duration::from_millis(worker_limit_ms));
                     if let Err(error) = registry.recover_watch_task(
                         &storage_dir,
@@ -576,7 +646,7 @@ pub fn handle_deferred_yieldable(
                     project_root,
                     yield_signal,
                 };
-                if measure(&mut timing.status, || watch.observed_status(0)).is_none() {
+                if !stopping && measure(&mut timing.status, || watch.observed_status(0)).is_none() {
                     let response = Response::error(
                         &thread_id,
                         "task_not_found",
@@ -743,6 +813,13 @@ impl WatchJob {
             output_skipped: false,
         };
         loop {
+            if self
+                .yield_signal
+                .as_ref()
+                .is_some_and(|signal| signal.stop_requested())
+            {
+                return Some(waited(WaitReason::Timeout, None));
+            }
             let held = self
                 .yield_signal
                 .as_ref()
@@ -869,7 +946,7 @@ impl WatchJob {
                 && !self
                     .yield_signal
                     .as_ref()
-                    .is_some_and(|signal| restart::watch_is_held(signal))
+                    .is_some_and(|signal| restart::watch_is_held(signal) || signal.stop_requested())
             {
                 return None;
             }
@@ -1225,6 +1302,24 @@ mod tests {
     #[cfg(unix)]
     use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
     use aft_engine::test_bridge::bash_remote::ReplyBudgetTestExt as _;
+
+    #[test]
+    fn stop_session_requests_yield_and_cancels_the_watch_executor_token() {
+        for already_waiting in [false, true] {
+            let signal = super::YieldSignal::default();
+            let token = crate::executor::JobCancellation::new();
+            let waiter = already_waiting.then(|| signal.register_waiter(&token));
+            assert!(signal.stop_for_session());
+            let _waiter = waiter.unwrap_or_else(|| signal.register_waiter(&token));
+            assert!(signal.requested());
+            assert!(token.cancel_already_requested());
+            assert!(!signal.is_finished());
+            signal.mark_finished();
+            assert!(signal.is_finished());
+            assert!(!signal.stop_for_session());
+        }
+    }
+
     #[test]
     fn remote_progress_sentences_keep_the_approved_final_period() {
         assert_eq!(

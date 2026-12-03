@@ -358,16 +358,22 @@ impl SpawnReceipt {
     /// for this to return `Refused` and for a commit to succeed afterwards.
     #[doc(hidden)]
     pub fn expire(&self) -> StartupOutcome {
+        self.expire_with_claim().0
+    }
+
+    #[doc(hidden)]
+    pub fn expire_with_claim(&self) -> (StartupOutcome, bool) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*state {
-            SpawnReceiptState::Committed(id) => StartupOutcome::Task(id.clone()),
-            SpawnReceiptState::CommittedInline => StartupOutcome::Inline,
-            SpawnReceiptState::Pending | SpawnReceiptState::Refused => {
+            SpawnReceiptState::Committed(id) => (StartupOutcome::Task(id.clone()), false),
+            SpawnReceiptState::CommittedInline => (StartupOutcome::Inline, false),
+            SpawnReceiptState::Refused => (StartupOutcome::Refused, false),
+            SpawnReceiptState::Pending => {
                 *state = SpawnReceiptState::Refused;
-                StartupOutcome::Refused
+                (StartupOutcome::Refused, true)
             }
         }
     }

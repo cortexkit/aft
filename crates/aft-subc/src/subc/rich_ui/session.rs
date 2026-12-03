@@ -303,6 +303,7 @@ pub(in crate::subc) async fn submit(
         active,
         route,
         frame.header.corr,
+        crate::subc::stop_session::key_for_route(&carrier),
         carrier.root.clone(),
         command_lane(&name),
         id.clone(),

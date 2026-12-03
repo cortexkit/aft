@@ -72,6 +72,8 @@ pub(crate) fn take_edit_target_probes_for_test() -> Vec<String> {
 #[derive(Debug)]
 pub struct PhaseTrace {
     frame_decoded: Instant,
+    arrival_order: u64,
+    stop_owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     launch_restore_wait: std::time::Duration,
     executor_submitted: Option<Instant>,
     job_admitted: Option<Instant>,
@@ -121,6 +123,26 @@ pub(crate) use aft_engine::read_trace;
 pub use crate::tool_progress::{ToolCallPhaseCpu, ToolCallPhaseDurations, WaitingOn};
 
 impl PhaseTrace {
+    pub fn with_arrival_order(mut self, order: u64) -> Self {
+        self.arrival_order = order;
+        self
+    }
+
+    pub fn arrival_order(&self) -> u64 {
+        self.arrival_order
+    }
+
+    pub fn set_stop_owner(
+        &mut self,
+        owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+    ) {
+        self.stop_owner = owner;
+    }
+
+    pub fn stop_owner(&self) -> Option<&cortexkit_role_tool_provider::stop_session::SessionKey> {
+        self.stop_owner.as_ref()
+    }
+
     /// Return the time the tool call was received.
     pub fn received_at(&self) -> Instant {
         self.frame_decoded
@@ -139,6 +161,8 @@ impl PhaseTrace {
     pub fn new(frame_decoded: Instant) -> Self {
         Self {
             frame_decoded,
+            arrival_order: 0,
+            stop_owner: None,
             launch_restore_wait: std::time::Duration::ZERO,
             executor_submitted: None,
             job_admitted: None,
@@ -2079,6 +2103,8 @@ mod tests {
         let t0 = Instant::now();
         let trace = PhaseTrace {
             frame_decoded: t0,
+            arrival_order: 0,
+            stop_owner: None,
             launch_restore_wait: Duration::ZERO,
             executor_submitted: Some(t0 + Duration::from_millis(1)),
             job_admitted: Some(t0 + Duration::from_millis(3)),

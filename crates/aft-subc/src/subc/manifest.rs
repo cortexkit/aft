@@ -315,6 +315,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 super::tool_provider::SESSION_NOTICES.to_string(),
                 super::scope_background_tasks::CAPABILITY.to_string(),
                 super::call_yield::CALL_YIELD.to_string(),
+                cortexkit_role_tool_provider::STOP_SESSION_V1.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::scope::WORKER_RUNS_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.to_string(),
@@ -791,6 +792,7 @@ mod tests {
                 "session-notices/v1".to_string(),
                 "scope-background-tasks/v1".to_string(),
                 "call-yield/v1".to_string(),
+                "stop-session/v1".to_string(),
                 "flow-scopes/v1".to_string(),
                 "worker-runs/v1".to_string(),
                 "scope-on-behalf-of/v1".to_string(),
@@ -815,6 +817,7 @@ mod tests {
                 "session-notices/v1",
                 "scope-background-tasks/v1",
                 "call-yield/v1",
+                "stop-session/v1",
                 "flow-scopes/v1",
                 "worker-runs/v1",
                 "scope-on-behalf-of/v1",
@@ -1163,7 +1166,7 @@ mod tests {
         assert_eq!(
             top.insert(
                 "capabilities".to_string(),
-                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "user-commands/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
+                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "user-commands/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
             ),
             None
         );

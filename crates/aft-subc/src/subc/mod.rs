@@ -217,6 +217,8 @@ mod call_policy;
 pub(crate) mod call_yield;
 mod carrier_read_only;
 pub(crate) mod lower_hooks;
+mod stop_session;
+use stop_session::{cancel_active_tool_call, end_withdrawn_bash_ask};
 #[cfg(test)]
 mod straddling_tests;
 #[cfg(test)]
@@ -656,6 +658,7 @@ struct RequestFrameMeta {
 #[derive(Clone)]
 struct ActiveToolCall {
     root_id: ProjectRootId,
+    stop_key: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     cancellation: JobCancellation,
     detach_policy: RouteDetachPolicy,
     /// Tool name and submission time, reported by the drain census.
@@ -984,9 +987,7 @@ impl PersistentCancelSignal {
     }
 
     fn cancel(&self) {
-        if !self.inner.cancelled.swap(true, Ordering::SeqCst) {
-            self.inner.notify.notify_waiters();
-        }
+        self.cancel_once();
     }
 
     fn is_cancelled(&self) -> bool {
@@ -1018,6 +1019,7 @@ fn submit_active_tool_call(
     active: &ActiveToolCalls,
     route: RouteChannel,
     corr: u64,
+    stop_key: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     root_id: ProjectRootId,
     lane: Lane,
     request_id: String,
@@ -1036,6 +1038,7 @@ fn submit_active_tool_call(
         (route, corr),
         ActiveToolCall {
             root_id: root_id.clone(),
+            stop_key,
             cancellation: cancellation.clone(),
             detach_policy,
             tool: tool.to_string(),
@@ -1595,6 +1598,7 @@ struct PendingBind {
 struct ManagementIdentity {
     principal: Option<Principal>,
     harness: Option<String>,
+    stop_session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     scope: Option<subc_protocol::scope::ScopeStamp>,
     admission: ManagementAdmission,
     shells_cancel: ShellsRouteLifetime,
@@ -3467,52 +3471,6 @@ async fn cancel_pending_bash_ask_for_tool_call(
     Ok(())
 }
 
-/// Ends a held bash call that `tool.withdraw` settled while its permission
-/// question was pending. The question is already removed, so a later answer
-/// finds nothing to act on; the request gets the `not_started` frame recorded
-/// on its ledger row.
-#[allow(clippy::too_many_arguments)]
-async fn end_withdrawn_bash_ask(
-    tx: &WriterSender,
-    ledger_edge: &tool_provider::LedgerEdge,
-    pending: PendingBashAsk,
-    routes: &HashMap<RouteChannel, RouteIdentity>,
-    live_roots: &mut HashMap<ProjectRootId, RootMeta>,
-    route_bash_cancels: &mut HashMap<RouteChannel, bash::RouteBashCancel>,
-    shutdown: &Arc<Notify>,
-    metrics: &DispatchPathMetrics,
-) -> Result<(), SubcError> {
-    let route = pending.route;
-    let withdrawn = ledger_edge.withdrawn_frame(
-        pending.route,
-        pending.tool_corr,
-        pending.tool_ver,
-        pending.tool_flags,
-    );
-    bash::handle_bash_deferred_completion(
-        tx,
-        bash::bash_withdrawn_completion(
-            pending.route,
-            pending.tool_corr,
-            pending.tool_flags,
-            pending.tool_ver,
-            pending.root,
-            pending.request_id,
-        ),
-        routes,
-        live_roots,
-        route_bash_cancels,
-        shutdown,
-        metrics,
-    )
-    .await?;
-    if let Some(frame) = withdrawn.filter(|_| routes.contains_key(&route)) {
-        let frame = frame.map_err(SubcError::FrameBuild)?;
-        send_reliable_writer_frame(tx, metrics, frame, "withdrawn held call").await?;
-    }
-    Ok(())
-}
-
 fn insert_bg_subscription_index(
     bg_sub_by_session: &mut BgSubsBySession,
     root: ProjectRootId,
@@ -4777,6 +4735,7 @@ where
     let mut live_roots: HashMap<ProjectRootId, RootMeta> = HashMap::new();
     let mut pending_binds: HashMap<RouteChannel, PendingBind> = HashMap::new();
     let mut pending_bash_asks: HashMap<ReverseCorrKey, PendingBashAsk> = HashMap::new();
+    let session_stops = stop_session::Requests::new();
     let mut next_bash_ask_corr: u64 = 1;
     let mut route_bash_cancels: HashMap<RouteChannel, bash::RouteBashCancel> = HashMap::new();
     let active_tool_calls: ActiveToolCalls = Arc::new(StdMutex::new(HashMap::new()));
@@ -4816,6 +4775,7 @@ where
     );
     let mut shell_detaches = tool_provider::ShellDetaches::default();
     let loop_result: Result<ModuleLoopExit, SubcError> = 'module_loop: loop {
+        database_waits.prune_stop_fences();
         dispatch_path_metrics.mark_frame_loop_step("ShellDetaches::start", "", 0);
         shell_detaches.start(&ledger_edge, &executor, &routes);
         dispatch_path_metrics.mark_frame_loop_tick();
@@ -5428,6 +5388,34 @@ where
                             }
                             continue;
                         }
+                        if let Ok(body) = decoded.body() {
+                            if stop_session::is_request(body) {
+                                let key = routes.get(&route)
+                                    .filter(|identity| identity.role == tool_provider::RouteRole::ToolProviderV1)
+                                    .and_then(stop_session::key_for_route)
+                                    .or_else(|| management_routes.get(&route).and_then(|identity| identity.stop_session.clone()));
+                                match session_stops.begin(body, key, |key| database_waits.can_fence_owner(key) && dispatch_path_metrics.watch_yields.can_fence_owner(key)) {
+                                     Ok(start) => {
+                                         let mut batch = stop_session::StopBatch::new();
+                                         if let Some(key) = start.session_key() {
+                                             database_waits.fence_owner(key, decoded.phase_trace.arrival_order());
+                                             batch.items = remote_calls.stop_session(key);
+                                             if let Err(error) = stop_session::stop_calls(key, &mut batch, &dispatch_path_metrics,
+                                                 &routes, &executor, &active_tool_calls, &pending_responses, &ledger_edge,
+                                                 &mut database_waits, &run_scopes, &mut pending_bash_asks,
+                                                 &mut live_roots, &mut route_bash_cancels) {
+                                                 break Err(error);
+                                             }
+                                         }
+                                         stop_session::spawn(&writer_tx, &dispatch_path_metrics, &decoded.frame, &executor, storage_dir, start, batch);
+                                     }
+                                     Err(refusal) => {
+                                         stop_session::spawn_refusal(&writer_tx, &dispatch_path_metrics, &decoded.frame, refusal);
+                                     }
+                                }
+                                continue;
+                            }
+                        }
                         if let Some(identity @ ManagementIdentity { admission: ManagementAdmission::RemoteTools(binding), .. }) = management_routes.get(&route) {
                             let body = decoded.body().ok().cloned();
                             remote_calls.request(decoded.frame, body, identity, binding);
@@ -5548,7 +5536,7 @@ where
                         // every step below sees the owner-derived identity.
                         let codemode_routes;
                         ledger_edge.note_received(&decoded, &routes);
-                        let (decoded, routes_for_call, codemode_call) = match codemode_owners::admit_frame(&routes, route, decoded, &mut database_waits, &executor) {
+                        let (mut decoded, routes_for_call, codemode_call) = match codemode_owners::admit_frame(&routes, route, decoded, &mut database_waits, &executor) {
                             codemode_owners::FrameAdmission::Ready(decoded, None) => (decoded, &routes, false),
                             codemode_owners::FrameAdmission::Ready(decoded, Some(effective)) => {
                                 codemode_routes = codemode::overlay(&routes, route, effective);
@@ -5565,6 +5553,7 @@ where
                                 continue;
                             }
                         };
+                        decoded.phase_trace.set_stop_owner(routes_for_call.get(&route).and_then(stop_session::key_for_route));
                         // The run route's own health counter notes its calls; the
                         // head-derived identity does not count them again.
                         if let Some(run) = routes.get(&route).filter(|_| codemode_call) {
@@ -5642,10 +5631,7 @@ where
                                 Ok(frame) => frame,
                                 Err(error) => break Err(error),
                             };
-                            if let Err(error) = send_reliable_writer_frame(&writer_tx, &dispatch_path_metrics,
-                                cancelled, "cancelled ledger admission").await {
-                                break Err(error);
-                            }
+                            wire::spawn_reliable_writer_frame(&writer_tx, &dispatch_path_metrics, cancelled, "cancelled ledger admission");
                             continue;
                         }
                         let result = if management_routes.contains_key(&route)
@@ -6180,7 +6166,7 @@ where
                 if let Some(keys) = completion.unacked_bg_keys {
                     bg_unacked_keys_by_root.insert(root_id.clone(), keys);
                     if let Some(ctx) = executor.actor_context(&root_id) {
-                        tokio::task::spawn_blocking(move || call_yield::recover_watches(ctx));
+                         call_yield::schedule_recovery(ctx, dispatch_path_metrics.clone());
                     }
                 }
                 if let Some(ctx) = executor.actor_context(&root_id) {
@@ -7706,6 +7692,16 @@ async fn handle_control_request(
                         ControlCompletion::ManagementAckWritten {
                             route: route_id,
                             identity: ManagementIdentity {
+                                stop_session: (project_free
+                                    && route_role == tool_provider::RouteRole::ToolProviderV1)
+                                    .then(|| {
+                                        stop_session::key(
+                                            principal_id(&principal),
+                                            &identity.harness,
+                                            &identity.session,
+                                        )
+                                    })
+                                    .flatten(),
                                 principal,
                                 harness: Some(identity.harness.clone()),
                                 scope,
@@ -8327,7 +8323,7 @@ async fn handle_management_request(
                 .and_then(|v| v.get("params"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            spawn_bash_kill_scope(
+            stop_session::spawn_bash_kill_scope(
                 tx,
                 frame,
                 executor,
@@ -8800,59 +8796,6 @@ fn spawn_page_operation(
     });
 }
 
-fn spawn_bash_kill_scope(
-    tx: &WriterSender,
-    frame: &Frame,
-    executor: &Arc<Executor>,
-    metrics: &Arc<DispatchPathMetrics>,
-    principal: Option<Principal>,
-    params: Value,
-    storage_dir: PathBuf,
-) {
-    let tx = tx.clone();
-    let frame = frame.clone();
-    let executor = Arc::clone(executor);
-    let metrics = Arc::clone(metrics);
-    // Signal grace periods and remote cancellation must not hold the frame loop.
-    tokio::spawn(async move {
-        let _response_task = ResponseTaskGuard::new(&metrics);
-        let result = tokio::task::spawn_blocking(move || {
-            let registries = executor
-                .actor_contexts()
-                .iter()
-                .map(|ctx| ctx.bash_background().clone())
-                .collect::<Vec<_>>();
-            // Projects not bound since the module started hold their saved
-            // tasks only on disk, under the module's storage root.
-            crate::commands::bash_kill_scope::handle_bash_kill_scope_with_saved_tasks(
-                params,
-                principal.as_ref(),
-                &registries,
-                Some(&storage_dir),
-            )
-        })
-        .await
-        .unwrap_or_else(|error| {
-            Response::error(
-                "management-bash-kill-scope",
-                "internal_error",
-                error.to_string(),
-            )
-        });
-        if let Err(error) = send_management_response(
-            &tx,
-            &frame,
-            crate::commands::bash_kill_scope::BASH_KILL_SCOPE_OPERATION,
-            result,
-            &metrics,
-        )
-        .await
-        {
-            log::warn!("bash.kill_scope: could not queue the reply: {error}");
-        }
-    });
-}
-
 /// Run a backup purge off the frame loop. Removing a large tree of backups can
 /// take seconds, and the loop must keep serving other routes meanwhile.
 ///
@@ -9121,6 +9064,7 @@ async fn submit_provider_read(
         active,
         route,
         corr,
+        stop_session::key_for_route(&identity),
         identity.root.clone(),
         Lane::ProviderMetadata,
         request_id.clone(),
@@ -10396,7 +10340,13 @@ async fn handle_tool_call_with_capabilities(
     // A keyed watch retains its signal through a runner restart. Only heads
     // use the separate person-message handoff.
     let watch_yield = (bare_name == "bash_watch" && ledger_key.is_some() && identity.call_yield)
-        .then(|| metrics.watch_yields.register(route_id, frame.header.corr));
+        .then(|| {
+            metrics.watch_yields.register(
+                route_id,
+                frame.header.corr,
+                stop_session::key_for_route(&identity),
+            )
+        });
     // Decided before the arguments move into the job: slow-call logging needs
     // to know whether a person is waiting on this call.
     let caller = if manifest::is_native_plumbing_call(&bare_name, &arguments) {
@@ -11155,6 +11105,7 @@ async fn handle_tool_call_with_capabilities(
             active_tool_calls,
             route_id,
             frame.header.corr,
+            stop_session::key_for_route(&identity),
             identity.root.clone(),
             lane,
             request_id.clone(),
@@ -11371,6 +11322,7 @@ async fn handle_tool_call_with_capabilities(
         active_tool_calls,
         route_id,
         frame.header.corr,
+        stop_session::key_for_route(&identity),
         identity.root.clone(),
         lane,
         request_id.clone(),
@@ -11889,8 +11841,8 @@ async fn deliver_resolved_subc_response(
     let trace = ToolResponseWriteTrace::new(
         std::mem::replace(&mut entry.phase_trace, PhaseTrace::new(Instant::now())),
         entry.bare_name.clone(),
-        // Only `inspect` and LSP navigation take the deferred-response path,
-        // and both are agent tools.
+        // Deferred agent tools, including a yielded watch, use this shared
+        // receive-loop writer path. Stop changes the watch wait, not delivery.
         crate::logging::ToolCallCaller::Agent,
         identity.project_root.clone(),
         entry.session_id.clone(),
@@ -13546,6 +13498,7 @@ pub(crate) mod test_support {
             &active,
             route,
             41,
+            None,
             root.clone(),
             Lane::Mutating,
             "delete-cancel".into(),
@@ -13640,6 +13593,7 @@ pub(crate) mod test_support {
             (route, 41),
             ActiveToolCall {
                 root_id: root.clone(),
+                stop_key: None,
                 cancellation,
                 detach_policy: RouteDetachPolicy::CancelOnDetach,
                 tool: "inspect".to_string(),
@@ -13761,6 +13715,7 @@ pub(crate) mod test_support {
             &active,
             route,
             42,
+            None,
             root.clone(),
             Lane::PureRead,
             "tracked-search".to_string(),
@@ -13805,6 +13760,7 @@ pub(crate) mod test_support {
             &active,
             route,
             43,
+            None,
             root.clone(),
             Lane::PureRead,
             "teardown-terminal".to_string(),
@@ -13926,6 +13882,7 @@ pub(crate) mod test_support {
             (route, 42),
             ActiveToolCall {
                 root_id: root.clone(),
+                stop_key: None,
                 cancellation,
                 detach_policy: RouteDetachPolicy::CancelOnDetach,
                 tool: "inspect".to_string(),
@@ -14039,6 +13996,7 @@ pub(crate) mod test_support {
         ));
         let active_call = |root: &ProjectRootId, cancellation, tool: &str| ActiveToolCall {
             root_id: root.clone(),
+            stop_key: None,
             cancellation,
             detach_policy: RouteDetachPolicy::CancelOnDetach,
             tool: tool.to_string(),
@@ -15557,6 +15515,7 @@ mod tests {
                 (route, corr),
                 ActiveToolCall {
                     root_id: root.clone(),
+                    stop_key: None,
                     cancellation: JobCancellation::new(),
                     detach_policy: RouteDetachPolicy::RetainForReplay,
                     tool: "grep".to_string(),
@@ -15681,6 +15640,7 @@ mod tests {
                 (route, 78),
                 ActiveToolCall {
                     root_id: root.clone(),
+                    stop_key: None,
                     cancellation: JobCancellation::new(),
                     detach_policy: RouteDetachPolicy::RetainForReplay,
                     tool: "edit".to_string(),
@@ -15782,6 +15742,7 @@ mod tests {
                 (route, corr),
                 ActiveToolCall {
                     root_id: root.clone(),
+                    stop_key: None,
                     cancellation: JobCancellation::new(),
                     detach_policy: RouteDetachPolicy::RetainForReplay,
                     tool: "grep".to_string(),
@@ -21708,6 +21669,7 @@ mod terminal_lifecycle_tests {
             (route, corr),
             ActiveToolCall {
                 root_id: root.clone(),
+                stop_key: None,
                 cancellation: cancellation.clone(),
                 detach_policy: RouteDetachPolicy::CancelOnDetach,
                 tool: tool.into(),
@@ -21982,7 +21944,12 @@ mod compile_fence_tests {
             !branch.contains('?'),
             "cancelled admissions must leave through loop_result, not return early"
         );
-        assert_eq!(branch.matches("break Err(error)").count(), 2);
+        assert_eq!(branch.matches("break Err(error)").count(), 1);
+        assert!(branch.contains("wire::spawn_reliable_writer_frame"));
+        assert!(
+            !branch.contains(".await"),
+            "delivery of a cancelled admission must not park the receive loop"
+        );
     }
 
     #[test]
@@ -22422,28 +22389,28 @@ mod pong_priority_tests {
     use std::task::{Context as TaskContext, Poll, Waker};
 
     #[derive(Default)]
-    struct Gate {
-        blocked: AtomicBool,
+    pub(super) struct Gate {
+        pub(super) blocked: AtomicBool,
         waiter: StdMutex<Option<Waker>>,
-        entered: Notify,
+        pub(super) entered: Notify,
     }
     impl Gate {
-        fn release(&self) {
+        pub(super) fn release(&self) {
             self.blocked.store(false, Ordering::SeqCst);
             if let Some(waiter) = self.waiter.lock().unwrap().take() {
                 waiter.wake();
             }
         }
     }
-    struct ReleaseOnDrop(Arc<Gate>);
+    pub(super) struct ReleaseOnDrop(pub(super) Arc<Gate>);
     impl Drop for ReleaseOnDrop {
         fn drop(&mut self) {
             self.0.release();
         }
     }
-    struct GatedWriter<W> {
-        inner: W,
-        gate: Arc<Gate>,
+    pub(super) struct GatedWriter<W> {
+        pub(super) inner: W,
+        pub(super) gate: Arc<Gate>,
     }
     impl<W: AsyncWrite + Unpin> AsyncWrite for GatedWriter<W> {
         fn poll_write(
