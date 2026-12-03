@@ -65,6 +65,82 @@ impl RegisteredPulls {
 }
 
 impl LspManager {
+    /// Validate successful pulls under the same manager lock that reads their
+    /// diagnostics. A language server that exited or was replaced may no
+    /// longer hold a diagnostic report for this file.
+    pub fn revalidate_file_pulls(&self, file: &Path, results: &mut [PullFileResult]) {
+        let file = normalize_lookup_path(file);
+        for result in results {
+            let key = &result.server_key;
+            if matches!(
+                result.outcome,
+                PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
+            ) && (result.watched_epoch.is_none()
+                || result.watched_epoch != self.watched_epoch(key)
+                || !self
+                    .diagnostics
+                    .report_for_server_file(key, &file)
+                    .is_some_and(|entry| {
+                        self.report_matches_current_content(key, &file, entry)
+                            && (entry.from_document_pull
+                                || (!entry.from_receive_order
+                                    && self
+                                        .documents
+                                        .get(key)
+                                        .and_then(|store| store.version(&file))
+                                        .is_some_and(|open| entry.version == Some(open))))
+                    }))
+            {
+                result.outcome = failed("document_changed_while_pulling");
+            }
+        }
+    }
+
+    pub(super) fn begin_recovering_file_pulls(
+        &mut self,
+        file: &Path,
+        keys: &[ServerKey],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<DocumentPull>, LspError> {
+        let file = canonicalize_for_lsp(file)?;
+        let uri = uri_for_path(&file)?;
+        self.apply_ingress_overflows();
+        Ok(keys
+            .iter()
+            .map(|key| {
+                let result = self
+                    .resync_drifted_document(&file, std::slice::from_ref(key))
+                    .and_then(|()| {
+                        self.open_document_for_servers(&file, std::slice::from_ref(key))
+                    });
+                let opened = match result {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        return DocumentPull {
+                            key: key.clone(),
+                            canonical_path: file.clone(),
+                            document_version: None,
+                            document_snapshot: None,
+                            watched_epoch: None,
+                            previous_report: None,
+                            opened_for_pull: None,
+                            state: DocumentPullState::Done(failed(error.to_string())),
+                        }
+                    }
+                };
+                let mut pull = self.begin_open_document_pull(key.clone(), &file, &uri, deadline);
+                if !opened.is_empty() && !matches!(pull.state, DocumentPullState::Done(_)) {
+                    pull.opened_for_pull = self
+                        .clients
+                        .get(key)
+                        .map(|client| client.instance)
+                        .zip(pull.document_version);
+                }
+                pull
+            })
+            .collect())
+    }
+
     pub(super) fn begin_open_document_pull(
         &mut self,
         key: ServerKey,
@@ -86,7 +162,7 @@ impl LspManager {
                 .documents
                 .get(&key)
                 .and_then(|store| store.entry(&canonical_path))
-                .cloned(),
+                .map(|entry| entry.synchronized_text()),
             watched_epoch: self.watched_epoch(&key),
             previous_report: self
                 .diagnostics
@@ -133,6 +209,7 @@ impl LspManager {
             .and_then(|c| c.diagnostic_capabilities_for_file(&pull.canonical_path))
             .is_some_and(|caps| caps.pull_diagnostics);
         if !supports_pull {
+            self.ensure_document_reopen_barrier(&pull.key, &pull.canonical_path);
             return pull;
         }
 
@@ -207,8 +284,9 @@ impl LspManager {
         &mut self,
         key: &ServerKey,
         file: &Path,
-        document: Option<&DocumentEntry>,
+        document: Option<SynchronizedText>,
         previous: Option<&DiagnosticEntry>,
+        watched_epoch: Option<(ServerInstanceId, u64)>,
         pulls: RegisteredPulls,
     ) -> PullFileOutcome {
         // Apply queued pushes first. They must not overwrite a complete pull
@@ -223,7 +301,15 @@ impl LspManager {
         else {
             return failed("document_changed_while_pulling");
         };
-        if self.documents.get(key).and_then(|store| store.entry(file)) != document {
+        if self.watched_epoch(key) != watched_epoch
+            || self
+                .documents
+                .get(key)
+                .and_then(|store| store.entry(file))
+                .map(|entry| entry.synchronized_text())
+                != document
+            || document.and_then(|stamp| stamp.content_hash) != file_content_hash(file)
+        {
             return failed("document_changed_while_pulling");
         }
         let generations = client.registered_document_provider_generations(file);

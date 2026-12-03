@@ -183,6 +183,7 @@ pub(crate) fn sweep_scoped_files(
     project_root: &Path,
     candidates: &[PathBuf],
     producers: &[ServerKey],
+    covered_by_saved_check: impl Fn(&ServerKey, &Path) -> bool,
     deadline: Instant,
 ) -> ScopedSweep {
     let manager = ctx.lsp_manager();
@@ -198,11 +199,22 @@ pub(crate) fn sweep_scoped_files(
     // The cap applies to the file iterator: files past it are only counted
     // and attributed, never opened.
     let mut tsconfig_membership = TsconfigMembershipCache::new();
+    let rust_ready = {
+        let lsp = manager.lock();
+        producers
+            .iter()
+            .filter(|key| {
+                key.kind == ServerKind::Rust && lsp.has_client(key) && !lsp.server_is_warming(key)
+            })
+            .copied()
+            .collect::<HashSet<_>>()
+    };
     let mut eligible = candidates.iter().filter_map(|file| {
         let keys = producer_keys_for_file(file, config, project_root)
             .into_iter()
             .filter(|key| {
                 producers.contains(key)
+                    && (!covered_by_saved_check(key, file) || rust_ready.contains(key))
                     && (!matches!(key.kind, ServerKind::TypeScript(_))
                         || !tsconfig_membership.should_skip_diagnostics(file))
             })
@@ -213,6 +225,14 @@ pub(crate) fn sweep_scoped_files(
         .by_ref()
         .take(SCOPED_SWEEP_FILE_CAP)
         .collect::<Vec<_>>();
+    let rust_needing_compiler = selected
+        .iter()
+        .flat_map(|(file, keys)| {
+            keys.iter()
+                .filter(|key| key.kind == ServerKind::Rust && !covered_by_saved_check(key, file))
+        })
+        .cloned()
+        .collect::<HashSet<_>>();
     let mut involved: HashSet<ServerKey> = selected
         .iter()
         .flat_map(|(_, keys)| keys.iter().cloned())
@@ -258,7 +278,7 @@ pub(crate) fn sweep_scoped_files(
         // Apply queued compiler pushes first, so the files whose compiler
         // errors could not be matched to their content are known below.
         lsp.drain_events();
-        for key in involved.iter().filter(|key| key.kind == ServerKind::Rust) {
+        for key in &rust_needing_compiler {
             lsp.rearm_unreported_rust_check(key);
         }
         lsp.scoped_report_lease()
@@ -299,15 +319,28 @@ pub(crate) fn sweep_scoped_files(
         // the current text first, so the decisions below are about the
         // file as it is. If that fails the server analyzes old text, so the
         // file is reported unknown rather than certified from it.
-        if lsp.resync_drifted_document(file, keys).is_err() {
-            for key in keys {
-                sweep.unanswered.insert(
-                    file.clone(),
-                    (key.clone(), DRIFT_RESYNC_FAILED_REASON.to_string()),
-                );
-            }
-            continue;
-        }
+        let keys = keys
+            .iter()
+            .filter(|key| {
+                if lsp
+                    .resync_drifted_document(file, std::slice::from_ref(*key))
+                    .is_ok()
+                {
+                    true
+                } else {
+                    sweep.unanswered.insert(
+                        file.clone(),
+                        ((*key).clone(), DRIFT_RESYNC_FAILED_REASON.to_string()),
+                    );
+                    sweep.requested_reports.insert(
+                        (file.clone(), (*key).clone()),
+                        Err(DRIFT_RESYNC_FAILED_REASON.into()),
+                    );
+                    false
+                }
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         let before = keys
             .iter()
             .map(|key| {
@@ -318,7 +351,7 @@ pub(crate) fn sweep_scoped_files(
                 )
             })
             .collect::<Vec<_>>();
-        let opened = match lsp.open_document_for_servers(file, keys) {
+        let opened = match lsp.open_document_for_servers(file, &keys) {
             Ok(opened) => opened,
             Err(err) => {
                 for key in keys {
@@ -360,6 +393,9 @@ pub(crate) fn sweep_scoped_files(
                 to_pull.push((file.clone(), key, epoch_before));
                 continue;
             }
+            if !pulls {
+                lsp.ensure_document_reopen_barrier(&key, file);
+            }
             let repull_open = pulls
                 && (matches!(key.kind, ServerKind::Rust | ServerKind::Python)
                     || matches!(&key.kind, ServerKind::Custom(id) if id.as_ref() == "basedpyright"));
@@ -385,7 +421,9 @@ pub(crate) fn sweep_scoped_files(
             // check published them), so the pulled report would lack them.
             // Ask for a new check once every document is open, whose results
             // then carry document versions, and pull after it.
-            if key.kind == ServerKind::Rust && lsp.rust_compiler_report_unproven(&key, file) {
+            let needs_compiler =
+                key.kind == ServerKind::Rust && !covered_by_saved_check(&key, file);
+            if needs_compiler && lsp.rust_compiler_report_unproven(&key, file) {
                 recheck.entry(key.clone()).or_insert_with(|| file.clone());
                 retry_pulls.push((
                     file.clone(),
@@ -399,8 +437,7 @@ pub(crate) fn sweep_scoped_files(
             // change can succeed with the old native analysis, not only
             // be cancelled. Request it after the current compiler check
             // settles, when the analyzer has processed the change/save.
-            if key.kind == ServerKind::Rust && lsp.rust_check_state(&key) != RustCheckState::Current
-            {
+            if needs_compiler && lsp.rust_check_state(&key) != RustCheckState::Current {
                 retry_pulls.push((
                     file.clone(),
                     key,
@@ -528,15 +565,11 @@ pub(crate) fn sweep_scoped_files(
         }
     }
 
-    let rust_producers = involved
-        .iter()
-        .cloned()
-        .filter(|key| key.kind == ServerKind::Rust)
-        .collect::<Vec<_>>();
     loop {
         let (checking, unreported, analysis_pending, newly_registered) = {
             let mut lsp = manager.lock();
             lsp.drain_events();
+            let through = Instant::now().min(deadline);
             let mut newly_registered = Vec::new();
             waiting.retain(|(file, key, before)| {
                 if late_registrations.contains(&(file.clone(), key.clone()))
@@ -548,13 +581,16 @@ pub(crate) fn sweep_scoped_files(
                 }
                 lsp.has_client(key)
                     && (!lsp.analysis_progress_certifies_file(key, file)
+                        || lsp
+                            .push_settles_at(key, file)
+                            .is_some_and(|at| at > through)
                         || !lsp
                             .diagnostic_epoch(key, file)
                             .is_some_and(|epoch| before.is_none_or(|before| epoch > before)))
             });
             let mut checking = Vec::new();
             let mut unreported = Vec::new();
-            for key in &rust_producers {
+            for key in &rust_needing_compiler {
                 match lsp.rust_check_state(key) {
                     RustCheckState::Current => {}
                     RustCheckState::Running => checking.push(key.clone()),
@@ -609,9 +645,19 @@ pub(crate) fn sweep_scoped_files(
         let now = Instant::now();
         if now >= deadline || cancellation_requested() {
             for (file, key, _) in waiting {
-                let reason = if manager.lock().diagnostic_epoch(&key, &file).is_none() {
+                let lsp = manager.lock();
+                if lsp
+                    .push_settles_at(&key, &file)
+                    .is_some_and(|at| at > deadline)
+                {
+                    // This request cannot use a report that settles after its budget.
+                    sweep
+                        .requested_reports
+                        .insert((file.clone(), key.clone()), Err(NO_PUBLISH_REASON.into()));
+                }
+                let reason = if lsp.diagnostic_epoch(&key, &file).is_none() {
                     NO_PUBLISH_REASON
-                } else if !manager.lock().analysis_progress_certifies_file(&key, &file) {
+                } else if !lsp.analysis_progress_certifies_file(&key, &file) {
                     "analysis_progress_pending: the server has not completed analysis after didOpen; retry aft_inspect"
                 } else {
                     NO_PUBLISH_REASON
@@ -691,7 +737,9 @@ pub(crate) fn sweep_scoped_files(
                 // Compiler errors that still cannot be matched to the file's
                 // content would be missing from the union, which would then
                 // read as compiler-clean. Leave the file unknown instead.
-                if lsp.rust_compiler_report_unproven(&key, &file) {
+                if !covered_by_saved_check(&key, &file)
+                    && lsp.rust_compiler_report_unproven(&key, &file)
+                {
                     sweep
                         .unanswered
                         .insert(file, (key, NO_PUBLISH_REASON.to_string()));

@@ -33,9 +33,11 @@ pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_t
 
 mod watcher_changes;
 mod watcher_slice;
+mod watcher_drain_phase;
 #[doc(hidden)]
 pub use watcher_changes::{BashChanges, WatcherCountersHandle};
 pub(crate) use watcher_slice::{WatcherDrainSliceState, WatcherDrainSource};
+pub(crate) use watcher_drain_phase::{WatcherDrainApplyPhase, WatcherDrainPhase};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{self, BufWriter};
@@ -1029,30 +1031,6 @@ impl Default for ConfigurePhaseTiming {
             steps: Vec::new(),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum WatcherDrainApplyPhase {
-    #[default]
-    PendingTier2,
-    PendingIndexes,
-    SymbolCache,
-    SearchIndex,
-    SemanticIndex,
-    LspDiagnostics,
-    Complete,
-}
-
-#[derive(Debug, Default)]
-pub(crate) enum WatcherDrainPhase {
-    #[default]
-    Collect,
-    Apply {
-        stage: WatcherDrainApplyPhase,
-        paths: VecDeque<PathBuf>,
-        remaining: usize,
-        oversized_inline_batch: bool,
-    },
 }
 
 #[derive(Debug)]

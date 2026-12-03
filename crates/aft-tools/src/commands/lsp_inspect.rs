@@ -45,7 +45,6 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
         &config,
     );
 
-    let mut pull_results_json = Vec::new();
     let mut diagnostics_gaps = outcomes
         .attempts
         .iter()
@@ -60,7 +59,7 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
     let mut pull_results = Vec::new();
     if !outcomes.successful.is_empty() {
         pull_results = {
-            match crate::lsp::manager::pull_file_diagnostics_unlocked(
+            match crate::lsp::manager::pull_file_diagnostics_recovering_unlocked(
                 || ctx.lsp(),
                 &canonical,
                 &config,
@@ -79,28 +78,35 @@ pub fn handle_lsp_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
                 }
             }
         };
-        pull_results_json = pull_results
-            .iter()
-            .map(|result| {
-                if !matches!(
-                    &result.outcome,
-                    PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
-                ) {
-                    diagnostics_gaps.push(serde_json::json!({
-                        "server_id": result.server_key.kind.id_str(),
-                        "reason": pull_status(&result.outcome),
-                    }));
-                }
-                serde_json::json!({
-                    "server_id": result.server_key.kind.id_str(),
-                    "workspace_root": result.server_key.root.display().to_string(),
-                    "status": pull_status(&result.outcome),
-                })
-            })
-            .collect();
     }
-
-    let diagnostics = collect_file_diagnostics(ctx, &canonical);
+    let diagnostics = {
+        let mut lsp = ctx.lsp();
+        lsp.drain_events();
+        lsp.revalidate_file_pulls(&canonical, &mut pull_results);
+        lsp.get_diagnostics_for_file(&canonical)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let pull_results_json = pull_results
+        .iter()
+        .map(|result| {
+            if !matches!(
+                &result.outcome,
+                PullFileOutcome::Full { .. } | PullFileOutcome::Unchanged
+            ) {
+                diagnostics_gaps.push(serde_json::json!({
+                    "server_id": result.server_key.kind.id_str(),
+                    "reason": pull_status(&result.outcome),
+                }));
+            }
+            serde_json::json!({
+                "server_id": result.server_key.kind.id_str(),
+                "workspace_root": result.server_key.root.display().to_string(),
+                "status": pull_status(&result.outcome),
+            })
+        })
+        .collect::<Vec<_>>();
     // Documents opened only to answer this query are closed again; their
     // diagnostics stay stored.
     ctx.lsp()
@@ -265,14 +271,6 @@ fn pull_failure_gaps(server_ids: &[String], reason: &str) -> Vec<serde_json::Val
                 "reason": format!("pull_failed: {reason}"),
             })
         })
-        .collect()
-}
-
-fn collect_file_diagnostics(ctx: &AppContext, canonical: &Path) -> Vec<StoredDiagnostic> {
-    let lsp = ctx.lsp();
-    lsp.get_diagnostics_for_file(canonical)
-        .into_iter()
-        .cloned()
         .collect()
 }
 

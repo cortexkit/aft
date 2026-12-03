@@ -1,6 +1,139 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocumentClose {
+    DiscardDiagnostics,
+    KeepDiagnostics,
+    Deleted,
+}
+
 impl LspManager {
+    /// Clear cached diagnostics and retire the LSP document if the file was removed.
+    pub fn clear_diagnostics_for_file(&mut self, file: &Path) -> bool {
+        self.clear_diagnostics_for_path(file, !file.exists())
+    }
+
+    /// Retire the old document even if the watcher finds a replacement at this path.
+    pub fn retire_removed_document(&mut self, file: &Path) -> bool {
+        self.clear_diagnostics_for_path(file, true)
+    }
+
+    fn clear_diagnostics_for_path(&mut self, file: &Path, deleted: bool) -> bool {
+        let mut candidates = diagnostic_path_candidates(file);
+        if deleted {
+            let resolved = resolve_for_lsp_uri(file);
+            if !candidates.contains(&resolved) {
+                candidates.push(resolved);
+            }
+        }
+        let mut removed = false;
+        for path in candidates {
+            removed |= self.diagnostics.clear_for_file(&path);
+            if deleted {
+                self.retire_open_or_replaying_path(&path);
+            }
+        }
+        removed
+    }
+
+    fn retire_open_or_replaying_path(&mut self, path: &Path) {
+        let mut deferred = HashSet::new();
+        for (key, reservation) in &mut self.starting {
+            if reservation.notification_versions.contains_key(path) {
+                reservation.pending_notifications.remove(path);
+                if reservation.replay_pid.is_some() {
+                    // Any already queued didOpen must precede our didClose.
+                    reservation.removed_during_replay.insert(path.to_path_buf());
+                    deferred.insert(key.clone());
+                }
+            }
+        }
+        let owners = self
+            .documents
+            .iter()
+            .filter_map(|(key, store)| {
+                (store.is_open(path) && !deferred.contains(key)).then(|| key.clone())
+            })
+            .collect::<Vec<_>>();
+        self.close_removed_path(path, &owners);
+    }
+
+    fn close_removed_path(&mut self, path: &Path, owners: &[ServerKey]) {
+        if !owners.is_empty() {
+            if let Err(err) = self.close_documents_at_path(path, owners, DocumentClose::Deleted) {
+                slog_warn!("could not close deleted document {}: {err}", path.display());
+            }
+        }
+    }
+
+    pub(super) fn finish_notification_replay(
+        &mut self,
+        key: &ServerKey,
+        result: StartupReplayResult,
+    ) {
+        if self
+            .clients
+            .get(key)
+            .is_none_or(|client| client.child_pid() != result.pid)
+        {
+            self.fail_notification_replay(key, "server not found".into());
+            return;
+        }
+        self.install_replayed_documents(key, result.documents);
+        if !self.clients.contains_key(key) {
+            self.fail_notification_replay(key, "server not found".into());
+        } else if let Some(error) = result.error {
+            self.fail_notification_replay(key, error.to_string());
+        } else if self
+            .starting
+            .get(key)
+            .is_some_and(|r| !r.pending_notifications.is_empty())
+        {
+            self.start_notification_replay(key);
+        } else {
+            self.complete_startup_outcome(key, None);
+        }
+    }
+
+    fn fail_notification_replay(&mut self, key: &ServerKey, reason: String) {
+        self.complete_startup_outcome(
+            key,
+            Some(ServerAttemptResult::SpawnFailed {
+                binary: self.server_binaries.get(key).cloned().unwrap_or_default(),
+                reason,
+            }),
+        );
+    }
+
+    fn install_replayed_documents(
+        &mut self,
+        key: &ServerKey,
+        documents: Vec<StartupReplayDocument>,
+    ) {
+        let retired = self
+            .starting
+            .get_mut(key)
+            .map(|reservation| std::mem::take(&mut reservation.removed_during_replay))
+            .unwrap_or_default();
+        for document in documents {
+            self.documents
+                .entry(key.clone())
+                .or_default()
+                .sync_at_version(document.path.clone(), document.version, &document.disk);
+            if !retired.contains(&document.path) {
+                if let Ok(uri) = uri_for_path(&document.path) {
+                    if let Some(client) = self.clients.get_mut(key) {
+                        client.record_startup_sync(&uri, document.opened, document.saved);
+                    }
+                }
+                self.note_document_sync_for_diagnostics(key, &document.path);
+            }
+        }
+        for path in retired {
+            self.close_removed_path(&path, std::slice::from_ref(key));
+        }
+    }
+
     /// Close a document only in the specified servers.
     ///
     /// Scoped inspection uses this to release documents it opened without
@@ -10,61 +143,82 @@ impl LspManager {
         file_path: &Path,
         server_keys: &[ServerKey],
     ) -> Result<(), LspError> {
-        self.close_documents(file_path, server_keys, false)
+        let canonical_path = canonicalize_for_lsp(file_path)?;
+        self.close_documents_at_path(
+            &canonical_path,
+            server_keys,
+            DocumentClose::DiscardDiagnostics,
+        )
     }
 
-    fn close_documents(
+    fn close_documents_at_path(
         &mut self,
-        file_path: &Path,
+        canonical_path: &Path,
         server_keys: &[ServerKey],
-        keep_diagnostics: bool,
+        mode: DocumentClose,
     ) -> Result<(), LspError> {
-        let canonical_path = canonicalize_for_lsp(file_path)?;
-        let uri = uri_for_path(&canonical_path)?;
+        let uri = uri_for_path(canonical_path)?;
         let mut first_error = None;
+        let mut retired = Vec::new();
 
         for key in server_keys {
             let was_open = self
                 .documents
                 .get(key)
-                .is_some_and(|store| store.is_open(&canonical_path));
+                .is_some_and(|store| store.is_open(canonical_path));
             if !was_open {
                 continue;
             }
 
+            let mut close_order = None;
             if let Some(client) = self.clients.get_mut(key) {
-                if let Err(err) =
-                    client.send_notification::<DidCloseTextDocument>(DidCloseTextDocumentParams {
+                let sent = client.send_notification_ordered::<DidCloseTextDocument>(
+                    DidCloseTextDocumentParams {
                         text_document: TextDocumentIdentifier::new(uri.clone()),
-                    })
-                {
+                    },
+                );
+                close_order = sent.as_ref().ok().copied();
+                if let Err(err) = sent {
                     let was_queued = matches!(err, LspError::Timeout(_));
                     if first_error.is_none() {
                         first_error = Some(err);
                     }
                     if !was_queued {
-                        // A pre-queue rejection leaves the server's document
-                        // open. Keep local state so a later retry sends didClose
-                        // rather than a duplicate didOpen.
-                        continue;
+                        if mode != DocumentClose::Deleted {
+                            // Keep the open entry so a later retry sends
+                            // didClose rather than a duplicate didOpen.
+                            continue;
+                        }
+                        // Detach the client so a later didOpen cannot duplicate
+                        // the document it failed to close.
+                        retired.push((key.clone(), self.detach_idle_client(key)));
                     }
                 }
-                if keep_diagnostics {
-                    self.note_inspect_closed_document(key, &canonical_path);
+                if mode == DocumentClose::KeepDiagnostics {
+                    self.note_inspect_closed_document(key, canonical_path);
                 }
             }
 
             if let Some(store) = self.documents.get_mut(key) {
-                store.close(&canonical_path);
+                store.close(canonical_path);
+                if mode == DocumentClose::Deleted {
+                    store.note_removed_uri(canonical_path, close_order);
+                }
             }
-            if !keep_diagnostics {
-                self.diagnostics.clear_for_server_file(key, &canonical_path);
+            if mode != DocumentClose::KeepDiagnostics {
+                self.diagnostics.clear_for_server_file(key, canonical_path);
                 // Clear earlier scoped-close bookkeeping that would suppress
                 // the empty report from this close.
                 self.late_close_replies
-                    .remove(&(key.clone(), canonical_path.clone()));
+                    .remove(&(key.clone(), canonical_path.to_path_buf()));
+            }
+            if mode == DocumentClose::Deleted {
+                self.note_document_sync_for_diagnostics(key, canonical_path);
+                self.end_inspect_close_exception(canonical_path);
+                self.invalidate_diagnostic_content(key, canonical_path);
             }
         }
+        Self::spawn_idle_lsp_reap(retired);
 
         match first_error {
             Some(err) => Err(err),
@@ -86,7 +240,8 @@ impl LspManager {
         file_path: &Path,
         server_keys: &[ServerKey],
     ) -> Result<(), LspError> {
-        self.close_documents(file_path, server_keys, true)
+        let canonical_path = canonicalize_for_lsp(file_path)?;
+        self.close_documents_at_path(&canonical_path, server_keys, DocumentClose::KeepDiagnostics)
     }
 
     /// Close the documents a file pull opened only to ask about them (see

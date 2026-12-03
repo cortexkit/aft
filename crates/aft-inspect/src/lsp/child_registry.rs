@@ -87,6 +87,8 @@ pub struct LspChildHealth {
 #[derive(Clone, Debug, Default)]
 struct TrackedChild {
     process: TrackedProcess,
+    /// Keep a detached child's slot until its tracked process disappears.
+    _capacity_slot: Option<Arc<super::manager::ServerCapacitySlot>>,
     health_probe: Arc<health_probes::HealthProbeCache>,
     root: Option<PathBuf>,
     server_root: Option<PathBuf>,
@@ -155,6 +157,7 @@ impl LspChildRegistry {
                 pid,
                 TrackedChild {
                     process: TrackedProcess::new(pid, kind),
+                    _capacity_slot: None,
                     health_probe: Arc::default(),
                     root: root.map(Path::to_path_buf),
                     server_root: server_root.map(Path::to_path_buf),
@@ -207,6 +210,7 @@ impl LspChildRegistry {
             child.id(),
             TrackedChild {
                 process: process.clone(),
+                _capacity_slot: None,
                 health_probe: Arc::default(),
                 root: root.map(Path::to_path_buf),
                 server_root: server_root.map(Path::to_path_buf),
@@ -217,6 +221,21 @@ impl LspChildRegistry {
             },
         );
         Ok((child, process))
+    }
+
+    pub(super) fn retain_capacity_slot(
+        &self,
+        process: &TrackedProcess,
+        slot: Arc<super::manager::ServerCapacitySlot>,
+    ) {
+        if let Ok(mut children) = self.inner.lock() {
+            if let Some(child) = children
+                .get_mut(&process.pid())
+                .filter(|child| child.process.same_entry(process))
+            {
+                child._capacity_slot = Some(slot);
+            }
+        }
     }
 
     /// Mark that a returned `LspClient` owns a tracked child.

@@ -415,14 +415,16 @@ fn spawn_lsp_child(
     }
 }
 
+mod reopen_barrier;
 mod rust_check_barrier;
 mod rust_check_inputs;
 use rust_check_barrier::RustCheckBarrier;
 use rust_check_inputs::{RustCheckBegin, RustCheckInputFence};
 
 enum PendingResponse {
-    Request(Sender<JsonRpcResponse>),
-    RustCheckBarrier,
+    Request(Sender<JsonRpcResponse>, Option<u64>),
+    RustCheckBarrier(Option<u64>),
+    ReopenBarrier(reopen_barrier::PendingReopenBarrier),
 }
 
 type PendingMap = HashMap<RequestId, PendingResponse>;
@@ -1184,6 +1186,7 @@ pub struct LspClient {
 
     /// Pending request responses, keyed by request ID.
     pending: Arc<Mutex<PendingMap>>,
+    reopen_barriers: Arc<reopen_barrier::ReopenBarriers>,
     /// Last outbound request or document open/change/save, not server-pushed traffic.
     last_used_at: Instant,
     diagnostic_input_generation: u64,
@@ -1491,6 +1494,8 @@ impl LspClient {
             }
         };
         let pending = Arc::new(Mutex::new(PendingMap::new()));
+        let reopen_barriers = Arc::new(reopen_barrier::ReopenBarriers::default());
+        let reader_reopen_barriers = Arc::clone(&reopen_barriers);
         let watched_file_registrations = Arc::new(Mutex::new(HashMap::new()));
         let diagnostic_registrations = Arc::new(Mutex::new(
             super::diagnostic_registration::DiagnosticRegistrations::default(),
@@ -1524,17 +1529,28 @@ impl LspClient {
                 match transport::read_message(&mut reader) {
                     Ok(Some(ServerMessage::Response(response))) => {
                         let receive_order = reader_writer.note_received();
-                        if let Ok(pending) = reader_pending
-                            .lock()
-                            .map(|mut guard| guard.remove(&response.id))
-                        {
+                        if let Ok(pending) = reader_pending.lock().map(|mut guard| {
+                            let pending = guard.remove(&response.id);
+                            let marker = match &pending {
+                                Some(
+                                    PendingResponse::Request(_, marker)
+                                    | PendingResponse::RustCheckBarrier(marker),
+                                ) => *marker,
+                                Some(PendingResponse::ReopenBarrier(barrier)) => {
+                                    barrier.unexpired_marker(Instant::now())
+                                }
+                                None => None,
+                            };
+                            reader_reopen_barriers.note_response(marker, receive_order);
+                            pending
+                        }) {
                             match pending {
-                                Some(PendingResponse::Request(tx)) => {
+                                Some(PendingResponse::Request(tx, _)) => {
                                     if tx.send(response).is_err() {
                                         log::debug!("response channel closed");
                                     }
                                 }
-                                Some(PendingResponse::RustCheckBarrier) => {
+                                Some(PendingResponse::RustCheckBarrier(_)) => {
                                     let _ = event_tx.send_ordered(
                                         LspEvent::RustCheckBarrier {
                                             server_kind: reader_kind.clone(),
@@ -1546,7 +1562,7 @@ impl LspClient {
                                         Some(receive_order),
                                     );
                                 }
-                                None => {}
+                                Some(PendingResponse::ReopenBarrier(_)) | None => {}
                             }
                         } else {
                             let _ = event_tx.send(LspEvent::ServerExited {
@@ -1686,6 +1702,7 @@ impl LspClient {
             child_pid,
             writer,
             pending,
+            reopen_barriers,
             last_used_at: Instant::now(),
             diagnostic_input_generation: 0,
             next_id: AtomicI64::new(1),
@@ -2175,10 +2192,12 @@ impl LspClient {
         self.writer.is_unresponsive()
     }
 
+    #[cfg(test)]
     pub(crate) fn received_message_count(&self) -> u64 {
         self.writer.received_count()
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_unresponsive_if_silent(&self, observed: u64) {
         self.writer.mark_unresponsive_if_silent(observed);
     }
@@ -2796,8 +2815,9 @@ impl LspClient {
         let id = RequestId::Int(self.next_id.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = bounded(1);
         {
+            let marker = self.reopen_request_marker();
             let mut pending = self.lock_pending()?;
-            pending.insert(id.clone(), PendingResponse::Request(tx));
+            pending.insert(id.clone(), PendingResponse::Request(tx, marker));
         }
 
         let received_before_request = self.writer.received_count();
@@ -2935,7 +2955,9 @@ impl LspClient {
     pub(crate) fn has_pending_requests(&self) -> bool {
         self.pending
             .lock()
-            .map_or(true, |pending| !pending.is_empty())
+            .map_or(true, |pending| pending.values().any(|response| {
+                !matches!(response, PendingResponse::ReopenBarrier(barrier) if !barrier.is_live(Instant::now()))
+            }))
     }
 
     pub(super) fn can_reclaim_worker_analyzer(&self) -> bool {
@@ -3118,6 +3140,11 @@ impl LspClient {
         self.child_process.clone()
     }
 
+    pub(super) fn retain_capacity_slot(&self, slot: Arc<super::manager::ServerCapacitySlot>) {
+        self.child_registry
+            .retain_capacity_slot(&self.child_process, slot);
+    }
+
     fn try_wait_child(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.child_registry
             .try_wait_client(&self.child_process, &mut self.child)
@@ -3272,6 +3299,15 @@ impl LspClient {
         if let Ok(mut pending) = self.pending.lock() {
             pending.remove(id);
         }
+    }
+
+    pub(super) fn fail_pending_requests(&self) {
+        // Dropping the senders wakes blocked callers even if the child has
+        // stopped reading and the shutdown handshake cannot finish yet.
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 }
 

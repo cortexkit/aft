@@ -366,8 +366,8 @@ pub fn overflow_flycheck_inbox_for_maintenance_test(
         .completed_rust_check
         .as_ref()
         .unwrap()
-        .reports
-        .contains_key(file));
+        .report_rows_for_test(file)
+        .is_some());
     let dropped = fill_progress_queue(manager, key, 4);
     send_work_done(manager, key, dropped, "discarded", "report");
     manager.drain_events();

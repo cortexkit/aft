@@ -201,6 +201,11 @@ pub enum WatcherDispatchEvent {
     Paths(Vec<PathBuf>),
     /// Every path had only explicit data modifications, never topology events.
     ContentOnlyPaths(Vec<PathBuf>),
+    /// A removal or the source side of a rename was observed, even if the path exists again.
+    PathsWithRemovals {
+        paths: Vec<PathBuf>,
+        removed: BTreeSet<PathBuf>,
+    },
     /// Ordered control; preceding changes must enter the driver before its ack.
     CookieObserved(PathBuf),
     RescanRequired(RescanReason),
@@ -2663,6 +2668,7 @@ struct WatcherFilterThread {
     intake: intake::Intake,
     raw_paths: BTreeSet<PathBuf>,
     content_only_paths: BTreeSet<PathBuf>,
+    removed_paths: BTreeSet<PathBuf>,
     recent_paths: VecDeque<(PathBuf, Instant)>,
     flush_deadline: Option<Instant>,
     next_root_check: Instant,
@@ -2706,6 +2712,7 @@ impl WatcherFilterThread {
             intake: intake::Intake::default(),
             raw_paths: BTreeSet::new(),
             content_only_paths: BTreeSet::new(),
+            removed_paths: BTreeSet::new(),
             recent_paths: VecDeque::with_capacity(WATCHER_ATTRIBUTION_RING_CAPACITY),
             flush_deadline: None,
             next_root_check: Instant::now(),
@@ -2852,6 +2859,7 @@ impl WatcherFilterThread {
                         self.finish_intake_batch("overflow", None);
                         self.raw_paths.clear();
                         self.content_only_paths.clear();
+                        self.removed_paths.clear();
                         self.flush_deadline = None;
                         // Dropped events may include a config file edit; the
                         // reload compares contents, so asking is cheap.
@@ -2876,7 +2884,8 @@ impl WatcherFilterThread {
                     if !empty_arrival && watcher_event_invalidates(&event.kind) {
                         self.config.counters.note_invalidating_event();
                         let content_only = watcher_event_is_content_only(&event.kind);
-                        if !self.push_raw_paths_with_kind(event.paths, content_only) {
+                        let removed = observed_removal_count(&event.kind, event.paths.len());
+                        if !self.push_raw_paths_with_removals(event.paths, content_only, removed) {
                             return;
                         }
                     }
@@ -2980,6 +2989,7 @@ impl WatcherFilterThread {
         }
         self.raw_paths.clear();
         self.content_only_paths.clear();
+        self.removed_paths.clear();
         let _ = self.send_dispatch_final(WatcherDispatchEvent::RootDeleted);
         true
     }
@@ -3187,8 +3197,18 @@ impl WatcherFilterThread {
         self.push_raw_paths_with_kind(paths, false)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn push_raw_paths_with_kind(&mut self, paths: Vec<PathBuf>, content_only: bool) -> bool {
-        for path in paths {
+        self.push_raw_paths_with_removals(paths, content_only, 0)
+    }
+
+    fn push_raw_paths_with_removals(
+        &mut self,
+        paths: Vec<PathBuf>,
+        content_only: bool,
+        removed: usize,
+    ) -> bool {
+        for (index, path) in paths.into_iter().enumerate() {
             // Drop high-churn ignored dirs (target/, node_modules/, agent infra)
             // on the RAW path before canonicalizing. `canonicalize_watcher_path`
             // is a realpath syscall; a build floods FSEvents with hundreds of
@@ -3221,6 +3241,9 @@ impl WatcherFilterThread {
             #[cfg(feature = "test-timing-hooks")]
             note_watcher_intake_for_test(&path);
             let fresh = self.raw_paths.insert(path.clone());
+            if index < removed {
+                self.removed_paths.insert(path.clone());
+            }
             if content_only && (fresh || self.content_only_paths.contains(&path)) {
                 self.content_only_paths.insert(path);
             } else {
@@ -3322,6 +3345,7 @@ impl WatcherFilterThread {
 
         let raw_paths = std::mem::take(&mut self.raw_paths);
         let content_only_paths = std::mem::take(&mut self.content_only_paths);
+        let removed_paths = std::mem::take(&mut self.removed_paths);
         self.flush_deadline = None;
         let initial = filter_canonical_paths(&self.config, &self.matcher, raw_paths.clone());
         let filtered = if initial.ignore_file_changed {
@@ -3352,6 +3376,7 @@ impl WatcherFilterThread {
                 // lifecycle transition may have deferred the original rebuild.
                 self.raw_paths.extend(raw_paths);
                 self.content_only_paths.extend(content_only_paths);
+                self.removed_paths.extend(removed_paths);
                 self.flush_deadline = Some(Instant::now() + WATCHER_FLUSH_WINDOW);
                 return (
                     self.send_dispatch(WatcherDispatchEvent::RescanRequired(RescanReason::Unknown))
@@ -3371,8 +3396,15 @@ impl WatcherFilterThread {
         }
         let paths = filtered.changed.into_iter().collect::<Vec<_>>();
         let content_only = paths.iter().all(|path| content_only_paths.contains(path));
+        let removed = paths
+            .iter()
+            .filter(|path| removed_paths.contains(*path))
+            .cloned()
+            .collect::<BTreeSet<_>>();
         let path_count = paths.len();
-        let event = if content_only {
+        let event = if !removed.is_empty() {
+            WatcherDispatchEvent::PathsWithRemovals { paths, removed }
+        } else if content_only {
             WatcherDispatchEvent::ContentOnlyPaths(paths)
         } else {
             WatcherDispatchEvent::Paths(paths)
@@ -3498,13 +3530,14 @@ impl WatcherFilterThread {
             .iter()
             .any(|held| matches!(held, WatcherDispatchEvent::RescanRequired(_)));
         match event {
-            WatcherDispatchEvent::Paths(paths) | WatcherDispatchEvent::ContentOnlyPaths(paths)
-                if rescan_held =>
-            {
-                drop(paths);
+            event if rescan_held && is_path_batch(&event) => {}
+            WatcherDispatchEvent::Paths(paths) => self.hold_paths(paths, false, BTreeSet::new()),
+            WatcherDispatchEvent::ContentOnlyPaths(paths) => {
+                self.hold_paths(paths, true, BTreeSet::new())
             }
-            WatcherDispatchEvent::Paths(paths) => self.hold_paths(paths, false),
-            WatcherDispatchEvent::ContentOnlyPaths(paths) => self.hold_paths(paths, true),
+            WatcherDispatchEvent::PathsWithRemovals { paths, removed } => {
+                self.hold_paths(paths, false, removed)
+            }
             WatcherDispatchEvent::RescanRequired(reason) => {
                 // Losing the paths before a held cookie also loses its proof.
                 self.backlog.retain(|held| {
@@ -3535,33 +3568,37 @@ impl WatcherFilterThread {
         }
     }
 
-    fn hold_paths(&mut self, paths: Vec<PathBuf>, content_only: bool) {
-        match self.backlog.back_mut() {
-            Some(WatcherDispatchEvent::Paths(held)) => merge_paths(held, paths),
-            Some(held @ WatcherDispatchEvent::ContentOnlyPaths(_)) => {
-                let WatcherDispatchEvent::ContentOnlyPaths(held_paths) = held else {
-                    unreachable!()
+    fn hold_paths(&mut self, paths: Vec<PathBuf>, content_only: bool, removed: BTreeSet<PathBuf>) {
+        let (paths, content_only, removed) = if self.backlog.back().is_some_and(is_path_batch) {
+            let (mut held, held_content_only, mut held_removed) =
+                match self.backlog.pop_back().unwrap() {
+                    WatcherDispatchEvent::Paths(paths) => (paths, false, BTreeSet::new()),
+                    WatcherDispatchEvent::ContentOnlyPaths(paths) => (paths, true, BTreeSet::new()),
+                    WatcherDispatchEvent::PathsWithRemovals { paths, removed } => {
+                        (paths, false, removed)
+                    }
+                    _ => unreachable!(),
                 };
-                let mut merged = std::mem::take(held_paths);
-                merge_paths(&mut merged, paths);
-                *held = if content_only {
-                    WatcherDispatchEvent::ContentOnlyPaths(merged)
-                } else {
-                    WatcherDispatchEvent::Paths(merged)
-                };
-            }
-            _ => self.backlog.push_back(if content_only {
-                WatcherDispatchEvent::ContentOnlyPaths(paths)
-            } else {
-                WatcherDispatchEvent::Paths(paths)
-            }),
-        }
+            merge_paths(&mut held, paths);
+            held_removed.extend(removed);
+            (held, content_only && held_content_only, held_removed)
+        } else {
+            (paths, content_only, removed)
+        };
+        self.backlog.push_back(if !removed.is_empty() {
+            WatcherDispatchEvent::PathsWithRemovals { paths, removed }
+        } else if content_only {
+            WatcherDispatchEvent::ContentOnlyPaths(paths)
+        } else {
+            WatcherDispatchEvent::Paths(paths)
+        });
         let held_paths: usize = self
             .backlog
             .iter()
             .map(|held| match held {
                 WatcherDispatchEvent::Paths(paths)
-                | WatcherDispatchEvent::ContentOnlyPaths(paths) => paths.len(),
+                | WatcherDispatchEvent::ContentOnlyPaths(paths)
+                | WatcherDispatchEvent::PathsWithRemovals { paths, .. } => paths.len(),
                 _ => 0,
             })
             .sum();
@@ -3592,8 +3629,22 @@ impl Drop for WatcherFilterThread {
 fn is_path_batch(event: &WatcherDispatchEvent) -> bool {
     matches!(
         event,
-        WatcherDispatchEvent::Paths(_) | WatcherDispatchEvent::ContentOnlyPaths(_)
+        WatcherDispatchEvent::Paths(_)
+            | WatcherDispatchEvent::ContentOnlyPaths(_)
+            | WatcherDispatchEvent::PathsWithRemovals { .. }
     )
+}
+
+fn observed_removal_count(kind: &notify::EventKind, count: usize) -> usize {
+    use notify::{
+        event::{ModifyKind, RenameMode},
+        EventKind,
+    };
+    match kind {
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => count,
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => 1,
+        _ => 0,
+    }
 }
 
 /// Adds `more` to `held`, keeping each path once.
@@ -4151,6 +4202,46 @@ mod tests {
             };
             assert_eq!(rx.try_recv().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn observed_rename_source_survives_recreation_and_batch_coalescing() {
+        use notify::event::{ModifyKind, RenameMode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("source.py");
+        let destination = root.join("destination.py");
+        for file in [&source, &destination] {
+            std::fs::write(file, "print(0)").unwrap();
+        }
+        let (tx, rx) = watcher_dispatch_channel();
+        let mut filter = WatcherFilterThread::new(
+            WatcherFilterConfig::new(root, None),
+            Arc::new(RwLock::new(None)),
+            Arc::new(AtomicU64::new(0)),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let paths = vec![source.clone(), destination.clone()];
+        let kind = notify::EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+        let removed = observed_removal_count(&kind, paths.len());
+        assert!(filter.push_raw_paths_with_removals(paths, false, removed));
+        assert!(filter.push_raw_paths_with_kind(vec![source.clone()], true));
+        assert!(filter.flush_pending());
+        let event = rx.try_recv().unwrap();
+        filter.hold_event(event);
+        filter.hold_event(WatcherDispatchEvent::ContentOnlyPaths(vec![source.clone()]));
+        let Some(WatcherDispatchEvent::PathsWithRemovals { paths, removed }) =
+            filter.backlog.pop_front()
+        else {
+            panic!("the held path batch must retain observed removals");
+        };
+        assert_eq!(
+            paths.into_iter().collect::<BTreeSet<_>>(),
+            [source.clone(), destination].into_iter().collect()
+        );
+        assert_eq!(removed, [source].into_iter().collect());
     }
 
     #[test]

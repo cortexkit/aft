@@ -347,7 +347,7 @@ fn unversioned_push_queued_before_the_latest_text_sync_is_not_current() {
     assert_eq!(
         manager.version_for_unversioned_push(&key(dir.path()), &file, Some(sync_order + 1)),
         Some(2),
-        "control: a later receipt with matching content can certify this push-only file"
+        "control: a later receipt with matching content is a candidate for settling"
     );
     drop(pause);
     let receipt = next(&manager);
@@ -381,12 +381,18 @@ fn unversioned_push_authority_tracks_disk_content_and_dynamic_pull_registration(
         + 1;
     let mut message = diagnostics(&file, "fresh unversioned report");
     message["params"].as_object_mut().unwrap().remove("version");
+    let wait_for_settle = |manager: &LspManager| {
+        let at = manager.push_settles_at(&key, &file).unwrap();
+        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+    };
     manager.handle_publish_diagnostics_ordered(
         key.kind.clone(),
         key.root.clone(),
         &message["params"],
         Some(order),
     );
+    assert!(!manager.has_authoritative_report_for_file(&file));
+    wait_for_settle(&manager);
     assert!(manager.has_authoritative_report_for_file(&file));
     assert!(
         manager.diagnostics.entries_for_file(&file)[0]
@@ -409,6 +415,7 @@ fn unversioned_push_authority_tracks_disk_content_and_dynamic_pull_registration(
         &message["params"],
         Some(order + 2),
     );
+    wait_for_settle(&manager);
     assert!(manager.has_authoritative_report_for_file(&file));
 
     manager
@@ -490,6 +497,7 @@ fn startup_replay_preserves_reader_instance() {
             notification_versions: Default::default(),
             pending_notifications: Default::default(),
             replay_pid: None,
+            removed_during_replay: Default::default(),
             deferred_events: Vec::new(),
             clients_generation: manager.clients_generation,
             signal: Arc::new(StartSignal::default()),

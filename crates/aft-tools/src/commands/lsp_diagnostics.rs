@@ -192,7 +192,7 @@ fn handle_file_mode(
     // Step 3: pull diagnostics from every server that supports it. Track
     // which servers we got a fresh result for. The manager lock is released
     // while servers work on the requests.
-    let pull_results = {
+    let mut pull_results = {
         let config = ctx.config();
         match crate::lsp::manager::pull_file_diagnostics_with_cargo_check_unlocked(
             || ctx.lsp(),
@@ -214,27 +214,26 @@ fn handle_file_mode(
         wait_deadline,
         &mut still_checking,
     );
-    update_status_with_pull(&mut server_status, &pull_results);
-
     // Step 4: for servers that didn't support pull, drain push events for
     // the requested wait_ms. Empty publishes are preserved as "checked
     // clean" so we can read them back.
-    if needs_push_wait(&pull_results) && wait_ms > 0 {
+    let push_deadline = (wait_ms > 0).then(|| Instant::now() + Duration::from_millis(wait_ms));
+    if let Some(deadline) = push_deadline.filter(|_| needs_push_wait(&pull_results)) {
         let push_servers = servers_needing_push(&outcomes.successful, &pull_results);
-        wait_for_push(ctx, &canonical, &push_servers, &pre_push_snapshot, wait_ms);
+        wait_for_push(ctx, &canonical, &push_servers, &pre_push_snapshot, deadline);
     }
 
     // Step 5: read the cache and build the response.
     //
     // v0.17.3 honest-reporting fix: `complete` is true only if every
-    // expected server gave us a deterministically-fresh result for this
+    // expected server gave us a current result for this
     // file. The rules:
     //
     //   - `pull_ok` / `pull_unchanged`: LSP protocol guarantees freshness.
     //   - `push_only`: server doesn't support pull. We can only claim
     //     freshness if we actually waited (`wait_ms > 0`) AND the cache
-    //     has an entry from this server for this file (proving a publish
-    //     arrived during the wait, not before it). With the default
+    //     has a report for the synchronized text. A versionless push must
+    //     settle inside the wait budget. With the default
     //     `wait_ms = 0` no wait happened, so push_only is reported but
     //     does NOT contribute to completeness.
     //   - everything else (`pull_failed`, `binary_not_installed`, etc.):
@@ -252,14 +251,16 @@ fn handle_file_mode(
     let (proven_push_servers, diagnostics) = {
         let mut lsp = ctx.lsp();
         lsp.drain_events();
+        lsp.revalidate_file_pulls(&canonical, &mut pull_results);
+        update_status_with_pull(&mut server_status, &pull_results);
         rust_check_gate(&lsp, Some(&canonical), &rust_servers, &mut still_checking);
-        let proven_push_servers: HashSet<ServerKey> = if wait_ms > 0 {
+        let proven_push_servers: HashSet<ServerKey> = if let Some(deadline) = push_deadline {
             outcomes
                 .successful
                 .iter()
                 .filter(|key| {
                     let pre = pre_push_snapshot.get(key).copied().unwrap_or_default();
-                    lsp.diagnostic_entry_is_fresh_for_document(&canonical, key, pre)
+                    lsp.diagnostic_entry_is_fresh_for_document(&canonical, key, pre, deadline)
                 })
                 .cloned()
                 .collect()
@@ -710,29 +711,34 @@ fn wait_for_push(
     canonical: &Path,
     push_servers: &[ServerKey],
     pre_push_snapshot: &HashMap<ServerKey, PreEditSnapshot>,
-    wait_ms: u64,
+    deadline: Instant,
 ) {
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
     let wait = ctx.lsp().subscribe_events();
     let mut event = None;
     loop {
         note_wait_wakeup();
-        let all_published = {
+        let (all_published, next_wake) = {
             let mut lsp = ctx.lsp();
             lsp.handle_waited_event(event);
             let all_published = push_servers.iter().all(|key| {
                 !lsp.has_client(key) || {
                     let pre = pre_push_snapshot.get(key).copied().unwrap_or_default();
-                    lsp.diagnostic_entry_is_fresh_for_document(canonical, key, pre)
+                    lsp.diagnostic_entry_is_fresh_for_document(canonical, key, pre, deadline)
                 }
             });
+            let now = Instant::now();
+            let next_wake = push_servers
+                .iter()
+                .filter_map(|key| lsp.push_settles_at(key, canonical))
+                .filter(|at| *at > now)
+                .fold(deadline, Instant::min);
             wait.clear_pending_wake();
-            all_published
+            (all_published, next_wake)
         };
         if all_published || Instant::now() >= deadline {
             break;
         }
-        event = wait.next_event(deadline);
+        event = wait.next_event(next_wake);
     }
     ctx.lsp().unsubscribe_events(wait);
 }

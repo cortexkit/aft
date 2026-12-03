@@ -248,6 +248,7 @@ pub(crate) struct WatcherDrainSliceState {
     /// an earlier phase used up the slice budget.
     pub(crate) lsp_diagnostics_lock_contended: bool,
     pub(crate) pending_paths: VecDeque<PathBuf>,
+    pub(crate) observed_removals: std::collections::HashSet<PathBuf>,
     pub(crate) ignore_changed: bool,
     pub(crate) ignore_refresh_due: Option<Instant>,
     pub(crate) ignore_changed_paths: Vec<PathBuf>,
@@ -271,6 +272,7 @@ impl WatcherDrainSliceState {
         self.rescan_ignore_checked = false;
         self.rescan_reason = reason;
         self.pending_paths.clear();
+        self.observed_removals.clear();
         self.phase = WatcherDrainPhase::Collect;
         self.semantic_refresh_paths.clear();
         self.scheduler_changed_path_count = 0;
@@ -283,6 +285,7 @@ impl WatcherDrainSliceState {
             phase: WatcherDrainPhase::Collect,
             lsp_diagnostics_lock_contended: false,
             pending_paths: VecDeque::new(),
+            observed_removals: Default::default(),
             ignore_changed: false,
             ignore_refresh_due: None,
             ignore_changed_paths: Vec::new(),
@@ -305,6 +308,7 @@ impl WatcherDrainSliceState {
         let mut dropped = 0;
         let before = self.pending_paths.len();
         self.pending_paths.retain(keep);
+        self.observed_removals.retain(keep);
         dropped += before - self.pending_paths.len();
         if let WatcherDrainPhase::Apply {
             paths, remaining, ..

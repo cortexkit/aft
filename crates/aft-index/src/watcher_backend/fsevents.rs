@@ -2131,6 +2131,7 @@ mod tests {
                 Ok(
                     WatcherDispatchEvent::Paths(_)
                     | WatcherDispatchEvent::ContentOnlyPaths(_)
+                    | WatcherDispatchEvent::PathsWithRemovals { .. }
                     | WatcherDispatchEvent::CookieObserved(_)
                     | WatcherDispatchEvent::IgnoreRulesChanged { .. }
                     | WatcherDispatchEvent::RootDeleted,

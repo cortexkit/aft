@@ -140,10 +140,11 @@ impl LspClient {
         if self.watched_stale || self.ensure_can_send().is_err() {
             return;
         }
+        let marker = self.reopen_request_marker();
         let Ok(mut pending) = self.lock_pending() else {
             return;
         };
-        pending.insert(id.clone(), PendingResponse::RustCheckBarrier);
+        pending.insert(id.clone(), PendingResponse::RustCheckBarrier(marker));
         drop(pending);
         match self.writer.try_enqueue(payload) {
             Ok(()) => {
