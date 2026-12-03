@@ -1417,16 +1417,23 @@ fn versionless_push_fixture() -> (tempfile::TempDir, LspManager, ServerKey, Path
 fn versionless_push_fixture_with_reopen_mode(
     mode: &str,
 ) -> (tempfile::TempDir, LspManager, ServerKey, PathBuf) {
+    versionless_push_fixture_with_env(mode, &[])
+}
+
+fn versionless_push_fixture_with_env(
+    mode: &str,
+    extra: &[(&str, &str)],
+) -> (tempfile::TempDir, LspManager, ServerKey, PathBuf) {
     // Content mode suppresses the fake's automatic empty didOpen and didClose
     // reports. Pull capability stays off, so tests control every publication.
-    let (tmp, mut manager, key) = progress_overflow_client_with_env(
-        ServerKind::TypeScript(None),
-        &[
-            ("AFT_FAKE_LSP_PULL", "0"),
-            ("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1"),
-            ("AFT_FAKE_LSP_REOPEN_BARRIER", mode),
-        ],
-    );
+    let mut env = vec![
+        ("AFT_FAKE_LSP_PULL", "0"),
+        ("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1"),
+        ("AFT_FAKE_LSP_REOPEN_BARRIER", mode),
+    ];
+    env.extend_from_slice(extra);
+    let (tmp, mut manager, key) =
+        progress_overflow_client_with_env(ServerKind::TypeScript(None), &env);
     let file = key.root.join("main.ts");
     let text = "const n = 2;\n";
     std::fs::write(&file, text).unwrap();
@@ -1738,6 +1745,38 @@ fn reopened_file_does_not_certify_two_backlogged_publications() {
             "old publishes and a late close are not proof for the reopened file: {outcome:?}"
         );
     }
+}
+
+#[test]
+fn review4_probe_server_publishing_once_on_did_open_stays_unknown() {
+    let (_tmp, mut manager, key, file) =
+        versionless_push_fixture_with_env("error", &[("AFT_FAKE_LSP_PULL_FROM_CONTENT", "0")]);
+    manager.retire_removed_document(&file);
+    assert!(!manager.documents[&key].is_open(&file));
+    // The fake handles messages in order. A hover reply guarantees that the
+    // reader has seen every response the server sent before reopening.
+    manager
+        .clients
+        .get_mut(&key)
+        .unwrap()
+        .send_request::<lsp_types::request::HoverRequest>(idle_hover_params(&file))
+        .unwrap();
+    let pre = manager.snapshot_pre_edit_state(&file);
+    manager
+        .open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
+    let version = manager.documents[&key].version(&file).unwrap();
+    let outcome = manager.wait_for_post_edit_diagnostics(
+        &file,
+        &Config::default(),
+        &[(key.clone(), version)],
+        &pre,
+        Duration::from_secs(2),
+    );
+    assert!(
+        outcome.complete() && outcome.diagnostics.is_empty(),
+        "the only didOpen report must count: {outcome:?}"
+    );
 }
 
 #[test]
