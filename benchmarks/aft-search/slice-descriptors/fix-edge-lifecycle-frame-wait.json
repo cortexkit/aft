@@ -5,5 +5,5 @@
   "fixtures": [
     "harness-goldens"
   ],
-  "note": "Daemon-edge lifecycle tests give positive waits the 30 s budget (20 s for queued-state polls); no search code or ranking input changes."
+  "note": "Daemon-edge lifecycle tests get the 30 s wait budget, and the bridge's archive-tool runner also completes when Bun drops a finished child's exit events; no search code or ranking input changes."
 }
