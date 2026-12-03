@@ -47,9 +47,6 @@ if a == ['--status']:
     inputs = {'agent_credentials_present': 'env:GH_TOKEN' if s.get('ambient_credentials') else 'absent'}
     answer({'executing_image': image,
             'last_rung': {'rung': s.get('rung', 'R3'), 'determination_inputs': inputs}})
-if a == ['--co-author-line']:
-    if not s.get('unbound'): print('Co-authored-by: alfonso-aft <289616620+alfonso-aft@users.noreply.github.com>')
-    sys.exit(0)
 if a[:2] == ['repo', 'view']: answer({'nameWithOwner': 'example/repo'})
 if a[:2] == ['pr', 'view']: answer({'headRefOid': 'f'*40 if s.get('wrong_head') else head()})
 if a[:3] == ['pr', 'checks', '7']:
@@ -334,7 +331,8 @@ class PRFixture(unittest.TestCase):
                         AFT_MERGE_PR_GREPTILE_TIMEOUT_SECONDS="60",
                         AFT_MERGE_PR_MERGEABLE_POLL_SECONDS="0.01",
                         AFT_MERGE_PR_QUEUE_CONFIRM_POLL_SECONDS="0.01",
-                        OPERATOR_GH_FALLBACK_PATHS="")
+                        OPERATOR_GH_FALLBACK_PATHS="",
+                        AFT_GIT_CO_AUTHOR="alfonso-aft <289616620+alfonso-aft@users.noreply.github.com>")
         Path(self.env["HOME"]).mkdir()
         for file in ("merge-pr.sh", "land-pr.sh", "landing-policy.py", "merge-queue-search.py",
                      "release.sh", "release-ci-gate.sh", "lib/land_pr.py", "lib/landing_policy.py",
@@ -957,17 +955,17 @@ class DeliveryTests(PRFixture):
             env={"AFT_GH_SHIMS_DIR": str(other_dir)},
         )
 
-    def test_prefixed_shim_coauthor_line_allows_landing(self) -> None:
+    def test_agent_environment_coauthor_allows_landing(self) -> None:
         result = self.run_script("land-pr.sh", "delivery")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(["--co-author-line"], [call["args"] for call in self.calls()])
 
-    def test_empty_unbound_shim_coauthor_uses_hook_identity(self) -> None:
-        self.write_state(unbound=True)
-        result = self.run_script(
-            "land-pr.sh", "delivery",
-            env={"AFT_GIT_CO_AUTHOR": "alfonso-aft <289616620+alfonso-aft@users.noreply.github.com>"},
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def test_missing_or_foreign_coauthor_refuses_landing(self) -> None:
+        for coauthor in ("", "someone <1+someone@users.noreply.github.com>"):
+            with self.subTest(coauthor=coauthor):
+                result = self.run_script("land-pr.sh", "delivery", env={"AFT_GIT_CO_AUTHOR": coauthor})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("AFT_GIT_CO_AUTHOR must name the alfonso-aft co-author", result.stderr)
 
     def test_delivery_is_idempotent_and_reports_final_merge_oid(self) -> None:
         result = self.run_script("land-pr.sh", "delivery", env={"GH_SHIM_BYPASS": "operator"})
