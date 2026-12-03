@@ -273,7 +273,7 @@ jobs:
 
       - uses: ./.github/actions/setup-nextest
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -483,7 +483,7 @@ jobs:
           env-vars: ImageOS
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -847,7 +847,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -946,7 +946,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1057,7 +1057,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1140,7 +1140,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1255,7 +1255,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1285,7 +1285,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1315,7 +1315,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1355,7 +1355,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1453,7 +1453,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1551,7 +1551,7 @@ jobs:
           python-version: "3.14"
       - uses: ./.github/actions/native-ci-state
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1733,7 +1733,7 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1853,7 +1853,7 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -1945,7 +1945,7 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -2021,7 +2021,7 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -2052,7 +2052,7 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -2083,7 +2083,7 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -2126,7 +2126,7 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}
@@ -2226,7 +2226,7 @@ jobs:
         with:
           rust-target: ${{ runner.arch == 'ARM64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
           token: ${{ github.token }}

@@ -60,7 +60,7 @@ class CratesPublicationTests(unittest.TestCase):
         self.assertEqual(publish["working-directory"], "release-source")
         self.assertEqual(publish["run"], 'bash ../automation/scripts/publish-crates.sh "$RETRY_TAG"')
         self.assertEqual(publish["env"]["CARGO_REGISTRY_TOKEN"], "${{ secrets.CARGO_REGISTRY_TOKEN }}")
-        for action in ("oven-sh/setup-bun@v2", "dtolnay/rust-toolchain@stable"):
+        for action in ("./automation/.github/actions/setup-bun", "dtolnay/rust-toolchain@stable"):
             self.assertTrue(any(step.get("uses") == action for step in steps))
 
     def fixture(self):

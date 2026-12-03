@@ -39,9 +39,9 @@ use tokio::sync::mpsc;
 
 use super::helpers::ReleaseOnDrop;
 
+#[cfg(feature = "test-hooks")]
 mod management_surface;
 mod readiness;
-use management_surface::drive_management_surface_daemon;
 use readiness::{ack_catalog_update, empty_hello_ack, read_ready_catalog_update};
 
 static BRIDGE_STATE: OnceLock<Mutex<Option<Arc<BridgeState>>>> = OnceLock::new();
@@ -1332,7 +1332,7 @@ fn run_subc_bridge_test_with_response_body_limit<F, Fut, A>(
         Some(response_body_limit),
         bridge_dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         None,
     );
@@ -1368,7 +1368,7 @@ fn run_subc_bridge_test_with_env<E, F, Fut, A>(
         None,
         bridge_dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         None,
     );
@@ -1408,7 +1408,7 @@ fn run_subc_bridge_production_test_with_dispatch<F, Fut, A>(
         None,
         dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         None,
     );
@@ -1438,7 +1438,7 @@ fn run_subc_bridge_production_test_with_user_config<F, Fut, A>(
         None,
         dispatch,
         bridge_executor_config(),
-        false,
+        None,
         Some(user_doc),
         None,
     );
@@ -1465,7 +1465,7 @@ pub(super) fn run_subc_bridge_test_with_dispatch<F, Fut, A>(
         None,
         dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         None,
     );
@@ -1492,7 +1492,7 @@ pub(super) fn run_subc_bridge_test_with_dispatch_and_lifecycle_probe<F, Fut, A>(
         None,
         dispatch,
         bridge_executor_config(),
-        true,
+        Some(std::convert::identity),
         None,
         None,
     );
@@ -1520,7 +1520,7 @@ pub(super) fn run_subc_bridge_test_with_dispatch_and_executor_config<F, Fut, A>(
         None,
         dispatch,
         executor_config,
-        false,
+        None,
         None,
         None,
     );
@@ -1551,7 +1551,7 @@ fn run_subc_bridge_test_with_dispatch_lifecycle_and_executor_config<F, Fut, A>(
         None,
         dispatch,
         executor_config,
-        true,
+        Some(std::convert::identity),
         None,
         None,
     );
@@ -1568,7 +1568,7 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
     response_body_limit: Option<usize>,
     dispatch: aft::subc::DispatchFn,
     executor_config: ExecutorConfig,
-    with_lifecycle_probe: bool,
+    configure_lifecycle_probe: Option<fn(SubcTestLifecycleProbe) -> SubcTestLifecycleProbe>,
     user_config_doc: Option<&'static str>,
     health_rollup_probe: Option<SubcTestHealthRollupProbe>,
 ) where
@@ -1640,10 +1640,10 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
     let (lifecycle_probe, lifecycle_events): (
         Option<SubcTestLifecycleProbe>,
         Option<mpsc::UnboundedReceiver<SubcLifecycleEvent>>,
-    ) = if with_lifecycle_probe {
+    ) = if let Some(configure) = configure_lifecycle_probe {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         (
-            Some(SubcTestLifecycleProbe::new(events_tx)),
+            Some(configure(SubcTestLifecycleProbe::new(events_tx))),
             Some(events_rx),
         )
     } else {
@@ -1748,19 +1748,18 @@ fn run_subc_bridge_test_inner<E, F, Fut, A>(
             Some(user_config_path),
             response_body_limit,
         )
+    } else if let Some(lifecycle_probe) = lifecycle_probe {
+        run_subc_mode_for_test_with_lifecycle_probe(
+            &conn_path,
+            ctx,
+            executor,
+            dispatch,
+            Some(user_config_path),
+            lifecycle_probe,
+            allow_native_passthrough,
+        )
     } else if allow_native_passthrough {
-        if let Some(lifecycle_probe) = lifecycle_probe {
-            run_subc_mode_for_test_with_lifecycle_probe(
-                &conn_path,
-                ctx,
-                executor,
-                dispatch,
-                Some(user_config_path),
-                lifecycle_probe,
-            )
-        } else {
-            run_subc_mode_for_test(&conn_path, ctx, executor, dispatch, Some(user_config_path))
-        }
+        run_subc_mode_for_test(&conn_path, ctx, executor, dispatch, Some(user_config_path))
     } else {
         run_subc_mode(&conn_path, ctx, executor, dispatch, Some(user_config_path))
     };
@@ -1881,6 +1880,7 @@ where
         initial_attach_dispatch,
         Some(user_config_path),
         SubcTestLifecycleProbe::new(events_tx),
+        true,
     );
     daemon.join().expect("fake daemon joins");
     let mut events = Vec::new();
@@ -2203,7 +2203,7 @@ fn subc_bridge_fresh_bind_actor_opens_aft_db_in_the_module_storage_root() {
         None,
         real_configure_bridge_dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         None,
     );
@@ -3155,13 +3155,9 @@ fn subc_bridge_module_hello_advertises_health_and_tool_descriptions() {
 }
 
 #[test]
+#[cfg(feature = "test-hooks")]
 fn subc_bridge_management_surface_is_passive_closed_and_first_party() {
-    run_subc_bridge_production_test(
-        "subc_bridge_management_surface_is_passive_closed_and_first_party",
-        Duration::from_secs(30),
-        drive_management_surface_daemon,
-        |_, _, _| {},
-    );
+    management_surface::run();
 }
 
 #[test]
@@ -3198,7 +3194,7 @@ fn subc_bridge_health_check_returns_root_status_report() {
         None,
         bridge_dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         Some(SubcTestHealthRollupProbe::new()),
     );
@@ -3379,7 +3375,7 @@ fn subc_bridge_bash_wait_true_outlasts_slow_startup_reply() {
         None,
         slow_bash_startup_reply_dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         None,
     );
@@ -3425,7 +3421,7 @@ fn subc_bridge_repeat_breaker_steers_bash_on_every_answer_path() {
         None,
         bash_repeat_dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         None,
     );
@@ -3719,7 +3715,7 @@ fn subc_bridge_bash_promote_failure_is_normal_tool_error() {
         None,
         slow_shell_startup_dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         None,
     );
@@ -3780,7 +3776,7 @@ fn subc_bridge_bash_started_promotion_hands_off_before_transport_deadline() {
         None,
         slow_started_promotion_dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         None,
     );
@@ -3813,7 +3809,7 @@ fn subc_bridge_bash_late_promote_failure_keeps_deadline_handoff_and_module_alive
         None,
         slow_started_promotion_dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         None,
     );

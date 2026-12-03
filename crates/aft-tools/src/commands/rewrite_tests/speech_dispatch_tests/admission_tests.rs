@@ -134,6 +134,13 @@ async fn preparation_distinguishes_absent_runtime_from_entered_tokio_runtime() {
 }
 
 async fn call_ticket(fixture: &Fixture) -> crate::gh_shim_ticket::ScopedTicket {
+    call_ticket_after(fixture, || ()).await.0
+}
+
+async fn call_ticket_after<T: Send + 'static>(
+    fixture: &Fixture,
+    before_mint: impl FnOnce() -> T + Send + 'static,
+) -> (crate::gh_shim_ticket::ScopedTicket, T) {
     let speech = aft_engine::test_bridge::bash_remote::speech_for_ticket(
         fixture.params["ticket"].as_str().unwrap(),
     )
@@ -153,7 +160,10 @@ async fn call_ticket(fixture: &Fixture) -> crate::gh_shim_ticket::ScopedTicket {
     tokio::task::spawn_blocking(move || {
         std::thread::spawn(move || {
             crate::gh_shim_speech::service::with_launch(Some(seed), &root, || {
-                crate::gh_shim_ticket::ScopedTicket::issue(&session, "foreground", &project)
+                let ready = before_mint();
+                let ticket =
+                    crate::gh_shim_ticket::ScopedTicket::issue(&session, "foreground", &project);
+                (ticket, ready)
             })
         })
         .join()
@@ -175,6 +185,77 @@ async fn post_params(fixture: &Fixture, params: &Value, routes: &RouteScopes) ->
         &|_| {},
     )
     .await
+}
+
+fn hold_mint_writer(writer: crate::db::TrackedConnection) -> std::thread::JoinHandle<()> {
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    std::thread::spawn(move || {
+        // Exceed the ordinary 50 ms busy wait, but release well within the
+        // 250 ms budget given to mint-time transactions.
+        std::thread::sleep(Duration::from_millis(125));
+        writer.execute_batch("ROLLBACK").unwrap();
+    })
+}
+
+#[tokio::test]
+async fn scoped_mint_posts_after_transient_storage_busy() {
+    let _lock = crate::test_env::process_env_lock();
+    let fixture = Fixture::new(false).await;
+    let capture_writer = Arc::new(Mutex::new(None));
+    fixture.partners(|partners| {
+        let binding_read = partners.bindings().clone();
+        let capture_writer = capture_writer.clone();
+        let writer = fixture.service.store.test_connect().unwrap();
+        let writer = Mutex::new(Some(writer));
+        *partners.bindings_mut() = Arc::new(move |project, session| {
+            let reply = binding_read(project, session)?;
+            // Policy registration has finished. Hold a second writer lock so
+            // inserting the captured authority also has to wait.
+            if let Some(writer) = writer.lock().unwrap().take() {
+                *capture_writer.lock().unwrap() = Some(hold_mint_writer(writer));
+            }
+            Ok(reply)
+        });
+    });
+    let writer = fixture.service.store.test_connect().unwrap();
+    let (ticket, policy_writer) =
+        call_ticket_after(&fixture, move || hold_mint_writer(writer)).await;
+    policy_writer.join().unwrap();
+    let capture_writer = capture_writer.lock().unwrap().take();
+    let held_during_capture = capture_writer.is_some();
+    if let Some(writer) = capture_writer {
+        writer.join().unwrap();
+    }
+    let mut params = fixture.params.clone();
+    params["ticket"] = json!(ticket.value().unwrap());
+    params["request_nonce"] = json!("transient-busy-at-scoped-mint");
+    let reply = post_params(&fixture, &params, &fixture.routes(true)).await;
+    assert!(reply.ok, "{:?}", reply.data);
+    assert!(held_during_capture, "capture contention was not exercised");
+    assert_eq!(fixture.plex.state.lock().unwrap().sends, 1);
+}
+
+#[tokio::test]
+async fn scoped_mint_refuses_when_storage_stays_busy() {
+    let _lock = crate::test_env::process_env_lock();
+    let fixture = Fixture::new(false).await;
+    let writer = fixture.service.store.test_connect().unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let ticket = tokio::time::timeout(Duration::from_secs(3), call_ticket(&fixture)).await;
+    writer.execute_batch("ROLLBACK").unwrap();
+    let ticket = ticket.expect("scoped mint must not wait indefinitely for a database writer");
+    let mut params = fixture.params.clone();
+    params["ticket"] = json!(ticket.value().unwrap());
+    params["request_nonce"] = json!("persistent-busy-at-scoped-mint");
+    let reply = post_params(&fixture, &params, &fixture.routes(true)).await;
+    assert!(!reply.ok, "{:?}", reply.data);
+    assert_eq!(reply.data["refusal_code"], "task_gh_authority_unavailable");
+    assert_eq!(reply.data["reason"], "storage_busy");
+    assert_eq!(
+        reply.data["message"],
+        "bot writes from background commands are briefly unavailable (storage_busy); retry in a few seconds."
+    );
+    assert_eq!(fixture.plex.state.lock().unwrap().sends, 0);
 }
 
 #[tokio::test]
@@ -559,6 +640,9 @@ async fn existing_storage_and_project_aliases_keep_capture_and_path_spellings() 
     )
     .unwrap();
     let template = speech.prepared().context().seed().clone();
+    // Keep each scoped ticket alive until both alias pairs are checked. Dropping
+    // a ticket queues a revocation that could race the next mint's database writes.
+    let mut scoped_tickets = Vec::new();
     for (seed_project, ticket_project) in [
         (
             canonical_project.display().to_string(),
@@ -595,10 +679,17 @@ async fn existing_storage_and_project_aliases_keep_capture_and_path_spellings() 
         })
         .await
         .unwrap();
-        for raw in [pending.value().unwrap(), call.value().unwrap()] {
+        for (kind, raw) in [
+            ("pending", pending.value().unwrap()),
+            ("scoped", call.value().unwrap()),
+        ] {
             let attached = aft_engine::test_bridge::bash_remote::speech_for_ticket(raw)
                 .expect("equivalent existing path aliases must retain launch context");
-            assert!(attached.failure().unwrap().is_none());
+            let failure = attached.failure().unwrap();
+            assert!(
+                failure.is_none(),
+                "{kind} ticket recorded a launch failure (seed {seed_project}, ticket {ticket_project}): {failure:?}"
+            );
             assert!(attached.prepared().policy().is_some());
             assert_eq!(
                 attached.prepared().context().seed().project_root,
@@ -622,5 +713,6 @@ async fn existing_storage_and_project_aliases_keep_capture_and_path_spellings() 
                 .as_str(),
             seed_project
         );
+        scoped_tickets.push(call);
     }
 }
