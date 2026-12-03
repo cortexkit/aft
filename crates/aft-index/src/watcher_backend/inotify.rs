@@ -10,7 +10,7 @@ use notify::event::{CreateKind, Flag, ModifyKind, RenameMode};
 use notify::{ErrorKind, Event, EventKind, RecursiveMode, Watcher};
 
 use super::mailbox::{self, Message, Wake};
-use super::watch_repair::BackendWatchRepair;
+use super::watch_repair::{BackendWatchRepair, WatchRepairSlot};
 use crate::watcher_filter::{
     derive_watcher_exclusion_plan, start_watcher_rebuild, watcher_directory_is_ignored_by_matcher,
     watcher_exclusion_paths, watcher_path_is_ignored_by_matcher, ExclusionPlanUnavailable,
@@ -34,6 +34,7 @@ const NEW_DIRECTORY_REPORT_DELAY: Duration = Duration::from_millis(100);
 pub struct ProjectWatcher {
     shutdown: Arc<AtomicBool>,
     wake: Arc<Wake>,
+    repair: Arc<BackendWatchRepair>,
     join: Option<JoinHandle<()>>,
     watched_directory_count: Arc<AtomicUsize>,
     #[cfg(test)]
@@ -111,10 +112,9 @@ impl ProjectWatcher {
         // observed" and the rebuild it requires would never run.
         let (backend_tx, backend_rx, wake) = mailbox::channel();
         let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
-        let repair = Arc::new(BackendWatchRepair::new(
-            counters.pending_native_watch_loss(),
-        ));
-        let generation = counters.register_matcher_wake(&matcher_generation, &wake, &repair);
+        let repair = Arc::new(BackendWatchRepair::default());
+        let thread_repair = repair.clone();
+        let generation = counters.register_matcher_wake(&matcher_generation, &wake);
         let mut planning = crate::watcher_filter::WatcherExclusionRetry::default();
         let outcome = planning
             .attempt(&root, generation, &counters, || derive(&root, &matcher))
@@ -242,6 +242,8 @@ impl ProjectWatcher {
         let join = thread::Builder::new()
             .name("aft-inotify-backend".to_string())
             .spawn(move || {
+                let repair = thread_repair;
+                let _lifetime = repair.lifetime();
                 let mut exclusions = exclusions;
                 let mut exclusion_paths = exclusion_paths;
                 let mut exclusion_state = exclusion_state;
@@ -515,7 +517,7 @@ impl ProjectWatcher {
                         Ok(Message::Events(Ok(event))) => {
                             if event.need_rescan() {
                                 native_loss_after_request = Some(repair.pending().unwrap_or(0));
-                                counters.note_native_watch_loss();
+                                repair.note_loss();
                             }
                             let directory_arrival = is_directory_arrival(&event);
                             if event.paths.iter().any(|path| {
@@ -652,7 +654,7 @@ impl ProjectWatcher {
                             // can undo a replacement watch installed by the repair.
                             retained_before_loss = backend_rx.retained_len();
                             native_loss_after_request = Some(repair.pending().unwrap_or(0));
-                            counters.note_native_watch_loss();
+                            repair.note_loss();
                             if tx.send(Ok(mailbox::loss_event())).is_err() {
                                 return;
                             }
@@ -667,11 +669,24 @@ impl ProjectWatcher {
         Ok(Self {
             shutdown,
             wake,
+            repair,
             join: Some(join),
             watched_directory_count,
             #[cfg(test)]
             native_sender,
         })
+    }
+
+    #[doc(hidden)]
+    pub fn install_watch_repair_slot(&self, slot: &WatchRepairSlot) {
+        slot.install(&self.repair, &self.wake);
+    }
+
+    #[cfg(test)]
+    fn request_watch_repair(&self) -> super::watch_repair::WatchRepair {
+        let slot = WatchRepairSlot::default();
+        self.install_watch_repair_slot(&slot);
+        slot.request_watch_repair()
     }
 
     #[cfg(test)]
@@ -1542,15 +1557,83 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn watcher_review2_repair_targets_installed_not_constructing_backend() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let matcher = Arc::new(RwLock::new(None));
+        let generation = Arc::new(AtomicU64::new(1));
+        let (raw_out, raw_in) = mpsc::channel();
+        let (walk_out, walk_in) = mpsc::channel();
+        REPAIR_STARTED.set(Some(walk_out));
+        let installed = ProjectWatcher::create(
+            root.clone(),
+            Vec::new(),
+            raw_out,
+            matcher.clone(),
+            generation.clone(),
+        )
+        .unwrap();
+        let (other_out, _other_in) = mpsc::channel();
+        let (entered_out, entered_in) = mpsc::channel();
+        let (release_out, release_in) = mpsc::channel();
+        let replacement_generation = generation.clone();
+        let replacement = thread::spawn(move || {
+            let mut first = true;
+            ProjectWatcher::create_with_watch(
+                root,
+                Vec::new(),
+                other_out,
+                matcher,
+                replacement_generation,
+                move |watcher, path| {
+                    if std::mem::take(&mut first) {
+                        entered_out.send(()).unwrap();
+                        release_in.recv_timeout(Duration::from_secs(8)).unwrap();
+                    }
+                    watcher.watch(path, RecursiveMode::NonRecursive)
+                },
+            )
+            .unwrap()
+        });
+        entered_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(installed
+            .native_sender
+            .send(Ok(mailbox::loss_event()))
+            .unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let event = raw_in
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .unwrap();
+            if event.need_rescan() {
+                break;
+            }
+        }
+        let fence = installed.request_watch_repair();
+        let started_on_installed = walk_in.recv_timeout(Duration::from_secs(2)).is_ok();
+        let until = Instant::now() + Duration::from_secs(2);
+        while started_on_installed && !fence.is_complete() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let covered_before_replacement = fence.is_complete();
+        release_out.send(()).unwrap();
+        drop(replacement.join().unwrap());
+        assert!(
+            started_on_installed && covered_before_replacement,
+            "a constructing replacement took the installed backend's repair"
+        );
+    }
+
+    #[test]
     fn watcher_review2_mandatory_repair_survives_slow_listing_in_one_walk() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let generation = Arc::new(AtomicU64::new(1));
-        let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
         let (raw_out, _raw_in) = mpsc::channel();
         let (walk_out, walk_in) = mpsc::channel();
         REPAIR_STARTED.set(Some(walk_out));
-        let _watcher = ProjectWatcher::create(
+        let watcher = ProjectWatcher::create(
             root.clone(),
             Vec::new(),
             raw_out,
@@ -1559,7 +1642,7 @@ pub(super) mod tests {
         )
         .unwrap();
         let listing = WalkBlock::new(root);
-        let fence = counters.request_watch_repair(&generation);
+        let fence = watcher.request_watch_repair();
         listing.wait_for_walks(1);
         walk_in.recv_timeout(Duration::from_secs(5)).unwrap();
         // Keep the listing blocked longer than the optional planner's two-second I/O deadline.
@@ -1579,79 +1662,6 @@ pub(super) mod tests {
             !restarted && walk_in.try_recv().is_err(),
             "slow listing forced the same repair to walk again"
         );
-    }
-
-    #[test]
-    fn watcher_review_repair_retry_backs_off_to_a_bounded_delay() {
-        let now = Instant::now();
-        let mut retry = RepairRetry::default();
-        for millis in [250, 500, 1000, 2000, 4000, 8000, 8000] {
-            retry.failed(now);
-            assert_eq!(retry.at, Some(now + Duration::from_millis(millis)));
-        }
-    }
-
-    #[test]
-    fn watcher_review_repair_arms_children_created_before_parent_watch() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let missed = root.join("missed");
-        let deep = missed.join("sub/deep");
-        let file = deep.join("mod.rs");
-        let generation = Arc::new(AtomicU64::new(1));
-        let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
-        let (raw_out, raw_in) = mpsc::channel();
-        let (paused_out, paused_in) = mpsc::channel();
-        let (resume_out, resume_in) = mpsc::channel();
-        ALLOW_NATIVE_PATH.set(Some(file.clone()));
-        let missed_for_watch = missed.clone();
-        let mut pause_once = true;
-        let watcher = ProjectWatcher::create_with_watch(
-            root,
-            Vec::new(),
-            raw_out,
-            Arc::new(RwLock::new(None)),
-            generation.clone(),
-            move |watcher, path| {
-                if path == missed_for_watch && std::mem::take(&mut pause_once) {
-                    paused_out.send(()).unwrap();
-                    resume_in.recv_timeout(Duration::from_secs(5)).unwrap();
-                }
-                watcher.watch(path, RecursiveMode::NonRecursive)
-            },
-        )
-        .unwrap();
-        // Hide the native create, as if overflow dropped it. Wait until the
-        // recovery walk has finished looking at the parent but not armed it.
-        std::fs::create_dir(&missed).unwrap();
-        let repair = counters.request_watch_repair(&generation);
-        paused_in.recv_timeout(Duration::from_secs(5)).unwrap();
-        std::fs::create_dir_all(&deep).unwrap();
-        std::fs::write(&file, "v1").unwrap();
-        resume_out.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !repair.is_complete() {
-            assert!(Instant::now() < deadline, "repair never acknowledged");
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
-        assert_eq!(
-            watcher.watched_directory_count(),
-            4,
-            "repair acknowledged while a directory was still unwatched"
-        );
-        std::fs::write(&file, "v2").unwrap();
-        loop {
-            let event = raw_in
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap()
-                .unwrap();
-            if event.paths.contains(&file)
-                && crate::watcher_filter::watcher_event_invalidates(&event.kind)
-            {
-                break;
-            }
-        }
     }
 
     #[test]
@@ -1698,6 +1708,78 @@ pub(super) mod tests {
             installed.contains_key(&late),
             "same inode with a different change time was rearmed without listing its child"
         );
+    }
+
+    #[test]
+    fn watcher_review_repair_retry_backs_off_to_a_bounded_delay() {
+        let now = Instant::now();
+        let mut retry = RepairRetry::default();
+        for millis in [250, 500, 1000, 2000, 4000, 8000, 8000] {
+            retry.failed(now);
+            assert_eq!(retry.at, Some(now + Duration::from_millis(millis)));
+        }
+    }
+
+    #[test]
+    fn watcher_review_repair_arms_children_created_before_parent_watch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let missed = root.join("missed");
+        let deep = missed.join("sub/deep");
+        let file = deep.join("mod.rs");
+        let generation = Arc::new(AtomicU64::new(1));
+        let (raw_out, raw_in) = mpsc::channel();
+        let (paused_out, paused_in) = mpsc::channel();
+        let (resume_out, resume_in) = mpsc::channel();
+        ALLOW_NATIVE_PATH.set(Some(file.clone()));
+        let missed_for_watch = missed.clone();
+        let mut pause_once = true;
+        let watcher = ProjectWatcher::create_with_watch(
+            root,
+            Vec::new(),
+            raw_out,
+            Arc::new(RwLock::new(None)),
+            generation.clone(),
+            move |watcher, path| {
+                if path == missed_for_watch && std::mem::take(&mut pause_once) {
+                    paused_out.send(()).unwrap();
+                    resume_in.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                watcher.watch(path, RecursiveMode::NonRecursive)
+            },
+        )
+        .unwrap();
+        // Hide the native create, as if overflow dropped it. Wait until the
+        // recovery walk has finished looking at the parent but not armed it.
+        std::fs::create_dir(&missed).unwrap();
+        let repair = watcher.request_watch_repair();
+        paused_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(&file, "v1").unwrap();
+        resume_out.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !repair.is_complete() {
+            assert!(Instant::now() < deadline, "repair never acknowledged");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1");
+        assert_eq!(
+            watcher.watched_directory_count(),
+            4,
+            "repair acknowledged while a directory was still unwatched"
+        );
+        std::fs::write(&file, "v2").unwrap();
+        loop {
+            let event = raw_in
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .unwrap();
+            if event.paths.contains(&file)
+                && crate::watcher_filter::watcher_event_invalidates(&event.kind)
+            {
+                break;
+            }
+        }
     }
 
     #[test]
@@ -1775,7 +1857,7 @@ pub(super) mod tests {
         generation.fetch_add(1, Ordering::Release);
         counters.wake_for_matcher(&generation);
         barrier();
-        let repair = counters.request_watch_repair(&generation);
+        let repair = watcher.request_watch_repair();
         while !repair.is_complete() {
             assert!(Instant::now() < deadline, "repair never acknowledged");
             thread::sleep(Duration::from_millis(5));
@@ -1824,7 +1906,7 @@ pub(super) mod tests {
 
         generation.fetch_add(1, Ordering::Release);
         counters.wake_for_matcher(&generation);
-        let repair = counters.request_watch_repair(&generation);
+        let repair = watcher.request_watch_repair();
         repair_walk.wait_for_walks(1);
         assert_eq!(watcher.watched_directory_count(), 1);
         let mut scanned = repair
@@ -1932,8 +2014,7 @@ pub(super) mod tests {
                 break;
             }
         }
-        let counters = crate::watcher_backend::counters::watcher_counters_for_root(&root);
-        let _repair = counters.request_watch_repair(&generation);
+        let _repair = watcher.request_watch_repair();
 
         let watched_at_repair = started_in.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(

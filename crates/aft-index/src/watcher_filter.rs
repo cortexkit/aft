@@ -224,6 +224,7 @@ pub fn watcher_event_is_content_only(kind: &notify::EventKind) -> bool {
 pub struct WatcherThreadHandle {
     shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    repair: crate::watcher_backend::watch_repair::WatchRepairSlot,
 }
 
 /// Result of a bounded watcher-thread join.
@@ -237,7 +238,26 @@ impl WatcherThreadHandle {
         Self {
             shutdown,
             join: Some(join),
+            repair: Default::default(),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn set_watch_repair_slot(
+        &mut self,
+        repair: crate::watcher_backend::watch_repair::WatchRepairSlot,
+    ) {
+        self.repair = repair;
+    }
+
+    #[doc(hidden)]
+    pub fn watch_repair_slot(&self) -> crate::watcher_backend::watch_repair::WatchRepairSlot {
+        self.repair.clone()
+    }
+
+    #[doc(hidden)]
+    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        self.shutdown.clone()
     }
 
     pub fn request_shutdown(&self) {

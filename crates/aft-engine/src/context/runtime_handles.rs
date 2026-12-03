@@ -82,19 +82,18 @@ impl AppContext {
         let gap = Arc::clone(&self.watcher_gap);
         let generation = Arc::clone(&self.configure_generation);
         let notify_status = self.status_completion_notifier();
-        let counters = self.index_watcher_counters();
-        let pending_native_loss = counters.pending_native_watch_loss();
-        if pending_native_loss.is_some_and(|sequence| {
-            counters.native_watch_loss_covered_by_attachment(&self.gitignore_generation())
-                != Some(sequence)
-        }) {
-            // Only a replacement watcher that registered after this loss can
-            // skip repairing individually watched directories.
+        let WatcherDrainSource {
+            repair, shutdown, ..
+        } = self.watcher_drain_source();
+        if repair.pending_native_loss().is_some() {
             return;
         }
         let clear = move || {
             if generation.load(Ordering::Acquire) == expected_generation
-                && counters.pending_native_watch_loss() == pending_native_loss
+                && !shutdown
+                    .as_ref()
+                    .is_some_and(|shutdown| shutdown.load(Ordering::Acquire))
+                && repair.pending_native_loss().is_none()
                 && gap
                     .epoch
                     .compare_exchange(
@@ -105,9 +104,6 @@ impl AppContext {
                     )
                     .is_ok()
             {
-                if let Some(sequence) = pending_native_loss {
-                    counters.finish_native_watch_repair(sequence);
-                }
                 #[cfg(any(test, feature = "test-support"))]
                 gap.cleared.notify_waiters();
                 notify_status();

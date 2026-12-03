@@ -664,23 +664,32 @@ fn prepare_project_watcher(
     }
     let matcher = ctx.shared_gitignore();
     let matcher_generation = ctx.gitignore_generation();
+    #[cfg(target_os = "linux")]
+    let repair_slot = crate::watcher_backend::watch_repair::WatchRepairSlot::default();
+    #[cfg(target_os = "linux")]
+    let native_repair_slot = repair_slot.clone();
     let mut prepared = prepare_project_watcher_runtime(
         ctx,
         root_path,
         extra_watch_paths,
         move |root, extra_watch_paths, tx| {
-            crate::watcher_backend::create_project_watcher(
+            let watcher = crate::watcher_backend::create_project_watcher(
                 root,
                 extra_watch_paths,
                 tx,
                 matcher,
                 matcher_generation,
-            )
+            )?;
+            #[cfg(target_os = "linux")]
+            watcher.install_watch_repair_slot(&native_repair_slot);
+            Ok::<_, notify::Error>(watcher)
         },
         |builder, job| builder.spawn(job),
         await_backend,
     )?;
     prepared.sees_config = Some(sees_config);
+    #[cfg(target_os = "linux")]
+    prepared.runtime.set_watch_repair_slot(repair_slot);
     Some(prepared)
 }
 

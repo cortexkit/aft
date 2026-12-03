@@ -1634,9 +1634,13 @@ fn rebuild_gitignore_for_drain(
     change
 }
 
-fn stop_failed_project_watcher(ctx: &AppContext, error: &str) {
+fn stop_failed_project_watcher(
+    ctx: &AppContext,
+    source: &crate::context::WatcherDrainSource,
+    error: &str,
+) {
     let counters = ctx.watcher_counters();
-    if ctx.watcher_gap_pending() || counters.pending_native_watch_loss().is_some() {
+    if ctx.watcher_gap_pending() || source.repair.pending_native_loss().is_some() {
         // A checkout scan already queued against the old watcher cannot
         // clear the gap after that watcher has stopped observing edits.
         ctx.mark_watcher_gap_pending();
@@ -1679,7 +1683,8 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         return outcome;
     }
     let _in_flight = ctx.watcher_drain_guard();
-    let mut state = match ctx.watcher_drain_slice().lock().take() {
+    let (source, continuation) = ctx.take_watcher_drain();
+    let mut state = match continuation {
         Some(state) if state.configure_generation == configure_generation => state,
         // Lifecycle-only generation change (transient unbind + equivalent
         // rebind): the retained paths are still valid for this configuration.
@@ -1699,7 +1704,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
     {
         // The slot protects receiver identity, not event application. Keep it
         // available to pending-change snapshots while this guarded drain does I/O.
-        let rx_ref = ctx.watcher_rx().lock().clone();
+        let rx_ref = &source.receiver;
         // Idle verification must also run when no watcher receiver is installed.
         while let Some(rx) = rx_ref.as_ref() {
             match rx.try_recv() {
@@ -1736,7 +1741,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     }
                 }
                 Ok(WatcherDispatchEvent::RescanRequired(reason)) => {
-                    if ctx.watcher_counters().pending_native_watch_loss().is_none() {
+                    if source.repair.pending_native_loss().is_none() {
                         ctx.data_rescan();
                     }
                     dispatch_events_received += 1;
@@ -1852,12 +1857,12 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         return outcome;
     }
     if let Some(error) = watcher_failed {
-        stop_failed_project_watcher(ctx, &error);
+        stop_failed_project_watcher(ctx, &source, &error);
         return outcome;
     }
 
     if state.rescan_required {
-        if let Some(sequence) = ctx.watcher_counters().pending_native_watch_loss() {
+        if let Some(sequence) = source.repair.pending_native_loss() {
             if state
                 .native_watch_loss
                 .is_none_or(|(tracked, _)| tracked != sequence)
@@ -1950,10 +1955,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                 .as_ref()
                 .is_none_or(|(prepared, _)| *prepared != generation)
             {
-                state.watch_repair = Some((
-                    generation,
-                    ctx.watcher_counters().request_watch_repair(&matcher),
-                ));
+                state.watch_repair = Some((generation, source.repair.request_watch_repair()));
             }
             use crate::watcher_backend::watch_repair::RepairStatus;
             match state.watch_repair.as_ref().unwrap().1.status() {
@@ -1964,7 +1966,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     return outcome;
                 }
                 RepairStatus::Failed => {
-                    stop_failed_project_watcher(ctx, "watcher channel disconnected");
+                    stop_failed_project_watcher(ctx, &source, "watcher channel disconnected");
                     return outcome;
                 }
             }
@@ -2015,7 +2017,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         // The refresh boolean reports status changes, not completion: a root
         // with no cache-backed work also returns false and must be acknowledged.
         let _ = ctx.run_if_subc_bound_generation(configure_generation, || {
-            let native_loss = watcher_counters.pending_native_watch_loss();
+            let native_loss = source.repair.pending_native_loss();
             if native_loss.is_some()
                 && native_loss != state.native_watch_loss.map(|(sequence, _)| sequence)
             {
@@ -2041,7 +2043,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
             // walk confirms no loss was deferred. Its own gap epoch stays
             // open until every bound checkout has finished comparing disk.
             if let Some((sequence, checkout_gap)) = state.native_watch_loss.take() {
-                watcher_counters.finish_native_watch_repair(sequence);
+                source.repair.finish_native_loss(sequence);
                 state.watch_repair = None;
                 ctx.rescan_after_watcher_gap(configure_generation, checkout_gap);
             }
@@ -3488,12 +3490,16 @@ pub(crate) mod tests {
         let (ctx, watcher_tx) = watcher_context(&root);
         let ctx = Arc::new(ctx);
         #[cfg(target_os = "linux")]
-        let _watcher = native.then(|| review_native_watcher(&ctx, &root));
+        let (_watcher, watcher_tx) = if native {
+            let (watcher, inbox) = review_native_watcher(&ctx, &root);
+            let (watcher_tx, rx) = crossbeam_channel::unbounded();
+            let slot = install_review_native_watcher(&ctx, &watcher, rx);
+            slot.note_native_loss_for_test();
+            (Some((watcher, inbox)), watcher_tx)
+        } else {
+            (None, watcher_tx)
+        };
         let reason = RescanReason::UserDropped;
-        #[cfg(target_os = "linux")]
-        if native {
-            ctx.watcher_counters().note_native_watch_loss();
-        }
         #[cfg(not(target_os = "linux"))]
         assert!(!native);
         ctx.watcher_counters().note_overflow(reason, Vec::new());
@@ -3538,6 +3544,53 @@ pub(crate) mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn install_review_native_watcher(
+        ctx: &AppContext,
+        backend: &crate::watcher_backend::ProjectWatcher,
+        receiver: crossbeam_channel::Receiver<WatcherDispatchEvent>,
+    ) -> crate::watcher_backend::watch_repair::WatchRepairSlot {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let slot = crate::watcher_backend::watch_repair::WatchRepairSlot::default();
+        backend.install_watch_repair_slot(&slot);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = shutdown.clone();
+        let join = std::thread::spawn(move || {
+            while !thread_shutdown.load(Ordering::Acquire) {
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+        });
+        let mut runtime = crate::watcher_filter::WatcherThreadHandle::new(shutdown, join);
+        runtime.set_watch_repair_slot(slot.clone());
+        ctx.install_watcher_runtime(receiver, runtime);
+        slot
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watcher_review2_late_loss_of_superseded_backend_does_not_hold_gap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (ctx, _tx) = watcher_context(&root);
+        let (first, _first_inbox) = review_native_watcher(&ctx, &root);
+        let (_first_tx, first_rx) = crossbeam_channel::unbounded();
+        let first_slot = install_review_native_watcher(&ctx, &first, first_rx);
+        let (_replacement, _replacement_inbox) = review_native_watcher(&ctx, &root);
+        let (_replacement_tx, replacement_rx) = crossbeam_channel::unbounded();
+        let replacement_slot = install_review_native_watcher(&ctx, &_replacement, replacement_rx);
+        // The retiring backend can observe more events before it shuts down.
+        first_slot.note_native_loss_for_test();
+        drop(first);
+        assert_eq!(first_slot.pending_native_loss(), Some(1));
+        assert_eq!(replacement_slot.pending_native_loss(), None);
+        ctx.mark_watcher_gap_pending();
+        ctx.rescan_after_watcher_gap(ctx.configure_generation(), ctx.watcher_gap_epoch());
+        assert!(
+            !ctx.watcher_gap_pending(),
+            "loss from the retired watcher blocked the replacement's scan"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn watcher_review_dropped_repair_backend_keeps_gap_until_restarted_scan() {
         use crate::data_layer::host::{IndexHost, TextView};
@@ -3555,8 +3608,10 @@ pub(crate) mod tests {
 
         let (watcher, _raw_in) = review_native_watcher(&ctx, &root);
         let counters = ctx.watcher_counters();
-        counters.note_native_watch_loss();
-        let loss = counters.pending_native_watch_loss().unwrap();
+        let (_native_tx, native_rx) = crossbeam_channel::unbounded();
+        let slot = install_review_native_watcher(&ctx, &watcher, native_rx);
+        slot.note_native_loss_for_test();
+        let loss = slot.pending_native_loss().unwrap();
         counters.note_overflow(RescanReason::KernelDropped, Vec::new());
         counters.start_rescan();
         ctx.mark_watcher_gap_pending();
@@ -3570,7 +3625,7 @@ pub(crate) mod tests {
         let matcher = ctx.gitignore_generation();
         state.watch_repair = Some((
             matcher.load(std::sync::atomic::Ordering::Acquire),
-            counters.request_watch_repair(&matcher),
+            slot.request_watch_repair(),
         ));
         *ctx.watcher_drain_slice().lock() = Some(state);
         drop(watcher);
@@ -3581,12 +3636,14 @@ pub(crate) mod tests {
         let report = crate::data_layer::surfaces::report(&ctx).unwrap();
         assert_eq!(report.text.status, "building");
         assert_eq!(report.callgraph.status, "building");
-        assert_eq!(counters.pending_native_watch_loss(), Some(loss));
+        assert_eq!(slot.pending_native_loss(), Some(loss));
         assert!(counters.snapshot().loss_unrecovered);
 
         let new_file = "while_stopped.rs";
         std::fs::write(root.join(new_file), "fn while_stopped() {}\n").unwrap();
         let (_replacement, _replacement_inbox) = review_native_watcher(&ctx, &root);
+        let (_replacement_tx, replacement_rx) = crossbeam_channel::unbounded();
+        let replacement_slot = install_review_native_watcher(&ctx, &_replacement, replacement_rx);
         ctx.rescan_after_watcher_gap(ctx.configure_generation(), ctx.watcher_gap_epoch());
         let deadline = Instant::now() + Duration::from_secs(10);
         while ctx.watcher_gap_pending() {
@@ -3596,7 +3653,7 @@ pub(crate) mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(counters.pending_native_watch_loss(), None);
+        assert_eq!(replacement_slot.pending_native_loss(), None);
         assert_eq!(
             crate::data_layer::surfaces::text_plane_ready(&ctx),
             Some(true)

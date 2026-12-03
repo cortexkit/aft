@@ -35,7 +35,7 @@ mod watcher_changes;
 mod watcher_slice;
 #[doc(hidden)]
 pub use watcher_changes::{BashChanges, WatcherCountersHandle};
-pub(crate) use watcher_slice::WatcherDrainSliceState;
+pub(crate) use watcher_slice::{WatcherDrainSliceState, WatcherDrainSource};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{self, BufWriter};
@@ -7851,35 +7851,6 @@ impl AppContext {
         self.install_watcher_runtime_inner(rx, runtime, Some(thread_id));
     }
 
-    fn install_watcher_runtime_inner(
-        &self,
-        rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
-        runtime: WatcherThreadHandle,
-        _thread_id: Option<std::thread::ThreadId>,
-    ) {
-        let root = self.watcher_root_path();
-        // Changes made while no watcher was installed were not observable.
-        crate::lsp::manager::invalidate_applicability_walk(
-            &root,
-            crate::lsp::manager::InvalidationCause::WatcherInstalled,
-        );
-        let gitignore_generation = self.gitignore_generation.load(Ordering::SeqCst);
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        let replaced = self.watcher_thread.lock().replace(runtime);
-        self.app.watcher_started();
-        if let Some(runtime) = replaced {
-            Self::spawn_watcher_shutdown(Arc::clone(&self.app), root.clone(), runtime);
-        }
-        *self.watcher_rx.lock() = Some(rx);
-        *self.watcher_drain_slice.lock() = None;
-        *self.watcher_runtime_identity.lock() = Some(WatcherRuntimeIdentity {
-            root,
-            gitignore_generation,
-            #[cfg(any(test, feature = "test-support"))]
-            thread_id: _thread_id,
-        });
-    }
-
     pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
         let _runtime_guard = self.watcher_runtime_lock.lock();
         let thread_live = self
@@ -7956,6 +7927,9 @@ impl AppContext {
     fn take_watcher_runtime(&self) -> Option<WatcherThreadHandle> {
         let _runtime_guard = self.watcher_runtime_lock.lock();
         let runtime = self.watcher_thread.lock().take();
+        if let Some(runtime) = &runtime {
+            runtime.request_shutdown();
+        }
         *self.watcher_rx.lock() = None;
         *self.watcher_drain_slice.lock() = None;
         *self.watcher.lock() = None;
@@ -7993,7 +7967,11 @@ impl AppContext {
             *rx = None;
             *slice = None;
             *watcher = None;
-            Some((thread.take(), identity.take()))
+            let runtime = thread.take();
+            if let Some(runtime) = &runtime {
+                runtime.request_shutdown();
+            }
+            Some((runtime, identity.take()))
         })();
         let Some((runtime, identity)) = taken else {
             return false;
@@ -8026,6 +8004,9 @@ impl AppContext {
                 return false;
             }
             let runtime = self.watcher_thread.lock().take();
+            if let Some(runtime) = &runtime {
+                runtime.request_shutdown();
+            }
             *self.watcher_rx.lock() = None;
             *self.watcher_drain_slice.lock() = None;
             *self.watcher.lock() = None;

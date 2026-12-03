@@ -1,11 +1,78 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
-use crate::watcher_backend::watch_repair::WatchRepair;
-use crate::watcher_filter::RescanReason;
+use crate::watcher_backend::watch_repair::{WatchRepair, WatchRepairSlot};
+use crate::watcher_filter::{RescanReason, WatcherDispatchEvent, WatcherThreadHandle};
 
-use super::{PreparedGitignoreRebuild, WatcherDrainPhase};
+use super::{AppContext, PreparedGitignoreRebuild, WatcherDrainPhase, WatcherRuntimeIdentity};
+
+pub(crate) struct WatcherDrainSource {
+    pub(crate) receiver: Option<crossbeam_channel::Receiver<WatcherDispatchEvent>>,
+    pub(crate) repair: WatchRepairSlot,
+    pub(crate) shutdown: Option<Arc<AtomicBool>>,
+}
+
+impl AppContext {
+    fn watcher_drain_source_locked(&self) -> WatcherDrainSource {
+        let runtime = self.watcher_thread.lock();
+        WatcherDrainSource {
+            receiver: self.watcher_rx.lock().clone(),
+            repair: runtime
+                .as_ref()
+                .map(WatcherThreadHandle::watch_repair_slot)
+                .unwrap_or_default(),
+            shutdown: runtime.as_ref().map(WatcherThreadHandle::shutdown_flag),
+        }
+    }
+
+    pub(crate) fn watcher_drain_source(&self) -> WatcherDrainSource {
+        let _runtime = self.watcher_runtime_lock.lock();
+        self.watcher_drain_source_locked()
+    }
+
+    pub(crate) fn take_watcher_drain(
+        &self,
+    ) -> (WatcherDrainSource, Option<WatcherDrainSliceState>) {
+        let _runtime = self.watcher_runtime_lock.lock();
+        (
+            self.watcher_drain_source_locked(),
+            self.watcher_drain_slice.lock().take(),
+        )
+    }
+
+    pub(super) fn install_watcher_runtime_inner(
+        &self,
+        rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
+        runtime: WatcherThreadHandle,
+        _thread_id: Option<std::thread::ThreadId>,
+    ) {
+        let root = self.watcher_root_path();
+        // Changes made while no watcher was installed were not observable.
+        crate::lsp::manager::invalidate_applicability_walk(
+            &root,
+            crate::lsp::manager::InvalidationCause::WatcherInstalled,
+        );
+        let gitignore_generation = self.gitignore_generation.load(Ordering::SeqCst);
+        let _runtime = self.watcher_runtime_lock.lock();
+        let replaced = self.watcher_thread.lock().replace(runtime);
+        self.app.watcher_started();
+        if let Some(runtime) = replaced {
+            runtime.request_shutdown();
+            Self::spawn_watcher_shutdown(Arc::clone(&self.app), root.clone(), runtime);
+        }
+        *self.watcher_rx.lock() = Some(rx);
+        *self.watcher_drain_slice.lock() = None;
+        *self.watcher_runtime_identity.lock() = Some(WatcherRuntimeIdentity {
+            root,
+            gitignore_generation,
+            #[cfg(any(test, feature = "test-support"))]
+            thread_id: _thread_id,
+        });
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct WatcherDrainSliceState {

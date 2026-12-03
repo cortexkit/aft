@@ -167,10 +167,6 @@ pub struct WatcherCounters {
     /// Legacy rescan work coalesces repeated drops, but a newly installed views
     /// snapshot must still learn that delivery was lost during that work.
     pub(crate) checkout_watcher_gap_pending: AtomicBool,
-    #[cfg(target_os = "linux")]
-    native_watch_loss: AtomicU64,
-    #[cfg(target_os = "linux")]
-    native_watch_repaired: AtomicU64,
     fsevents_stream_creations_total: AtomicU64,
     raw_events_total: AtomicU64,
     raw_events_since_last_rescan: AtomicU64,
@@ -226,8 +222,6 @@ pub struct WatcherCounters {
 struct MatcherWake {
     generation: std::sync::Weak<AtomicU64>,
     sender: std::sync::Weak<super::mailbox::Wake>,
-    #[cfg(target_os = "linux")]
-    repair: std::sync::Weak<super::watch_repair::BackendWatchRepair>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,15 +247,12 @@ impl WatcherCounters {
         &self,
         generation: &Arc<AtomicU64>,
         sender: &Arc<super::mailbox::Wake>,
-        #[cfg(target_os = "linux")] repair: &Arc<super::watch_repair::BackendWatchRepair>,
     ) -> u64 {
         let mut wakes = self.matcher_wakes.lock().unwrap();
         wakes.retain(|wake| wake.sender.strong_count() != 0);
         wakes.push(MatcherWake {
             generation: Arc::downgrade(generation),
             sender: Arc::downgrade(sender),
-            #[cfg(target_os = "linux")]
-            repair: Arc::downgrade(repair),
         });
         drop(wakes);
         #[cfg(any(test, feature = "test-support"))]
@@ -279,56 +270,6 @@ impl WatcherCounters {
             };
             wake.generation.as_ptr() != Arc::as_ptr(generation) || sender.signal()
         });
-    }
-
-    #[doc(hidden)]
-    pub fn request_watch_repair(
-        &self,
-        generation: &Arc<AtomicU64>,
-    ) -> super::watch_repair::WatchRepair {
-        #[cfg(target_os = "linux")]
-        for wake in self.matcher_wakes.lock().unwrap().iter().rev() {
-            if wake.generation.as_ptr() == Arc::as_ptr(generation) {
-                if let (Some(repair), Some(sender)) = (wake.repair.upgrade(), wake.sender.upgrade())
-                {
-                    let request = super::watch_repair::WatchRepair::request(&repair);
-                    sender.signal();
-                    return request;
-                }
-            }
-        }
-        #[cfg(target_os = "linux")]
-        if self.pending_native_watch_loss().is_some() {
-            return super::watch_repair::WatchRepair::unavailable();
-        }
-        // Recursive native watches need no per-directory repair.
-        let _ = generation;
-        super::watch_repair::WatchRepair::default()
-    }
-
-    #[doc(hidden)]
-    pub fn native_watch_loss_covered_by_attachment(
-        &self,
-        generation: &Arc<AtomicU64>,
-    ) -> Option<u64> {
-        #[cfg(target_os = "linux")]
-        return self
-            .matcher_wakes
-            .lock()
-            .unwrap()
-            .iter()
-            .rev()
-            .find_map(|wake| {
-                (wake.generation.as_ptr() == Arc::as_ptr(generation))
-                    .then(|| wake.repair.upgrade())
-                    .flatten()
-            })
-            .and_then(|repair| repair.attached_after_loss);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = generation;
-            None
-        }
     }
 
     pub(crate) fn note_directory_arrival(&self) {
@@ -542,34 +483,6 @@ impl WatcherCounters {
     #[cfg(target_os = "linux")]
     pub(crate) fn note_watch_lost_race(&self) {
         self.watch_lost_races_total.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[doc(hidden)]
-    pub fn note_native_watch_loss(&self) {
-        // The raw inbox can itself be full. Preserve the need for watch
-        // repair independently of the notification it forwards to the drain.
-        self.native_watch_loss.fetch_add(1, Ordering::Release);
-    }
-
-    #[doc(hidden)]
-    pub fn pending_native_watch_loss(&self) -> Option<u64> {
-        #[cfg(target_os = "linux")]
-        {
-            let loss = self.native_watch_loss.load(Ordering::Acquire);
-            return (loss > self.native_watch_repaired.load(Ordering::Acquire)).then_some(loss);
-        }
-        #[cfg(not(target_os = "linux"))]
-        None
-    }
-
-    #[doc(hidden)]
-    pub fn finish_native_watch_repair(&self, sequence: u64) {
-        #[cfg(target_os = "linux")]
-        self.native_watch_repaired
-            .fetch_max(sequence, Ordering::AcqRel);
-        #[cfg(not(target_os = "linux"))]
-        let _ = sequence;
     }
 
     #[doc(hidden)]
