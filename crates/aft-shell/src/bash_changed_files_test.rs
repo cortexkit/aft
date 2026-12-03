@@ -1078,6 +1078,31 @@ fn bash_changed_files_directory_rename_never_claims_a_deleted_directory_file() {
 }
 
 #[test]
+fn bash_changed_files_kindless_rename_departure_does_not_claim_a_deleted_file() {
+    for kind in [
+        notify::EventKind::Remove(RemoveKind::Any),
+        notify::EventKind::Modify(ModifyKind::Any),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        let (journal, capture) = capture(root.path(), BashChangedFiles::List);
+        std::fs::rename(root.path().join("src"), root.path().join("renamed")).unwrap();
+        event(
+            &journal,
+            root.path(),
+            "src",
+            notify::EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::From)),
+        );
+        event(&journal, root.path(), "src", kind);
+        // Seal before the arrival or any child events reach the journal.
+        let report = capture.finish();
+        assert!(report.files.is_empty(), "{kind:?}: {report:?}");
+        assert_eq!(report.incomplete, vec![NOT_CAUGHT_UP]);
+        assert!(report.changed_files_list_envelope.total.is_at_least());
+    }
+}
+
+#[test]
 fn bash_changed_files_directory_kind_is_retained_after_rename() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("src")).unwrap();
