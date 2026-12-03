@@ -11108,6 +11108,7 @@ mod tests {
             // directory as the OS spells it, which on Windows can differ from
             // the root's canonical spelling (a short 8.3 folder name).
             let paths = fixed_health_fixture_root_names_with_aliases(&cache, &roots, &temp_dirs);
+            fixed_health_fixture_store_errors(&cache);
             let report = build_health_report(
                 &cache,
                 &executor,
@@ -11433,6 +11434,22 @@ mod tests {
             fixed.push(name);
         }
         fixed
+    }
+
+    /// Replace each root's index-store error text with one fixed string. The
+    /// text is the operating system's own message (much longer on Windows than
+    /// on Linux), so like the temp path it must not decide which rows fit the
+    /// reply budget.
+    fn fixed_health_fixture_store_errors(cache: &HealthRollupCache) {
+        let mut snapshot = cache.snapshot.write().unwrap();
+        let snapshot = Arc::make_mut(&mut snapshot);
+        if let Some(roots) = snapshot.metrics["roots"].as_array_mut() {
+            for root in roots {
+                if root["data_store"]["error"].is_string() {
+                    root["data_store"]["error"] = json!("fixture index store error");
+                }
+            }
+        }
     }
 
     fn fixture_path_spellings(path: &str, alias: Option<&String>) -> Vec<String> {
