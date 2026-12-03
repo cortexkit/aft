@@ -135,7 +135,7 @@ fn render_root_row(root: &str, detail: &crate::memory::RootMemorySnapshot) -> Va
     let callgraph_projection = detail.callgraph_projection.estimated_bytes.unwrap_or(0);
     let inspect = detail.inspect.estimated_bytes.unwrap_or(0);
     let pending_install = detail.pending_install.estimated_bytes.unwrap_or(0);
-    let planes_total = [
+    let attributed_bytes = [
         &detail.trigram,
         &detail.semantic,
         &detail.symbols,
@@ -152,7 +152,7 @@ fn render_root_row(root: &str, detail: &crate::memory::RootMemorySnapshot) -> Va
     .into_iter()
     .chain(detail.data_layer.as_ref())
     .filter_map(|estimate| estimate.estimated_bytes)
-    .fold(0u64, u64::saturating_add);
+    .fold(detail.watch_runtime_bytes.unwrap_or(0), u64::saturating_add);
     let mut row = json!({
         "root": root,
         "root_id": root,
@@ -175,7 +175,8 @@ fn render_root_row(root: &str, detail: &crate::memory::RootMemorySnapshot) -> Va
             "lsp": detail.lsp.estimated_bytes.unwrap_or(0),
             "parser_pool": detail.parser_pool.estimated_bytes.unwrap_or(0),
         },
-        "attributed_bytes": planes_total,
+        "attributed_bytes": attributed_bytes,
+        "watch_runtime_bytes": detail.watch_runtime_bytes,
         "exact_memo": detail.exact_memo,
         "compression_filters": detail.compression_filters,
         "lsp": detail.lsp,
@@ -209,6 +210,7 @@ pub struct CensusRootRows {
 #[derive(PartialEq, Eq)]
 struct RootRowInputs {
     planes: [u64; 12],
+    watch_runtime_bytes: Option<u64>,
     exact_memo: crate::memory::MemoryEstimate,
     compression_filters: crate::memory::MemoryEstimate,
     lsp: crate::memory::MemoryEstimate,
@@ -238,6 +240,7 @@ impl From<&crate::memory::RootMemorySnapshot> for RootRowInputs {
                 &detail.parser_pool,
             ]
             .map(|plane| plane.estimated_bytes.unwrap_or(0)),
+            watch_runtime_bytes: detail.watch_runtime_bytes,
             exact_memo: detail.exact_memo.clone(),
             compression_filters: detail.compression_filters.clone(),
             lsp: detail.lsp.clone(),
@@ -450,6 +453,26 @@ mod tests {
                 render_root_row("/repo", &snapshot.roots["/repo"])
             );
         }
+    }
+
+    #[test]
+    fn memory_census_attributes_watcher_slots_and_refreshes_cached_rows() {
+        let mut snapshot = row_cache_fixture();
+        let mut rows = CensusRootRows::default();
+        let first = rows.render(&snapshot);
+        assert_eq!(first["/repo"]["watch_runtime_bytes"], 0);
+        assert_eq!(first["/repo"]["attributed_bytes"], 0);
+
+        let row = snapshot
+            .roots
+            .remove("/repo")
+            .unwrap()
+            .with_watch_runtime_bytes(Some(1024));
+        assert_eq!(row.rollup().attributed_bytes, 1024);
+        snapshot.roots.insert("/repo".into(), row);
+        let updated = rows.render(&snapshot);
+        assert_eq!(updated["/repo"]["watch_runtime_bytes"], 1024);
+        assert_eq!(updated["/repo"]["attributed_bytes"], 1024);
     }
 
     #[test]

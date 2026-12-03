@@ -156,6 +156,14 @@ impl Drop for RawEventReceiver {
 pub struct RawInboxWaker(Arc<InboxState>);
 
 impl RawInboxWaker {
+    pub(super) fn try_slot_bytes(&self) -> Option<u64> {
+        let slots = self.0.queue.try_lock()?.events.capacity();
+        Some(
+            crate::memory::usize_to_u64(slots)
+                .saturating_mul(std::mem::size_of::<RawEvent>() as u64),
+        )
+    }
+
     pub fn wake(&self) {
         let mut queue = self.0.queue.lock();
         if queue.receiver_alive && !queue.wake_pending {

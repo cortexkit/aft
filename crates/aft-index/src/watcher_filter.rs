@@ -249,6 +249,17 @@ impl WatcherThreadHandle {
         self.join.as_ref().is_none_or(|join| join.is_finished())
     }
 
+    /// Bytes reserved for raw event slots, not the events' heap or kernel watches.
+    /// `None` if the census would have to wait for the runtime.
+    pub fn try_raw_inbox_slot_bytes(&self) -> Option<u64> {
+        let waker = shutdown_wakers()
+            .try_lock()
+            .ok()?
+            .get(&(Arc::as_ptr(&self.shutdown) as usize))
+            .cloned();
+        waker.map_or(Some(0), |waker| waker.try_slot_bytes())
+    }
+
     pub fn shutdown_and_join(mut self) {
         self.request_shutdown();
         if let Some(join) = self.join.take() {
