@@ -280,6 +280,19 @@ fn legacy_probe_key(tool: &str, arguments: &Value) -> String {
 
 /// Report the differing JSON pointer and bounded expected and actual values;
 /// keep the complete-reply comparison unchanged.
+fn expected_legacy_reply(tool: &str, arguments: &Value, frozen: &Value, project: &Path) -> Value {
+    // An unknown inspect section is an argument error, not a phase failure.
+    if tool == "inspect" && arguments == &json!({"sections": "__invalid_probe_section__"}) {
+        let message = "inspect: unknown inspect category '__invalid_probe_section__'. Accepted sections: diagnostics, metrics, todos, dead_code, unused_exports, duplicates, cycles, complexity, all. Omit sections for a summary.";
+        return json!({
+            "content": [{"type": "text", "text": message}], "isError": true,
+            "structuredContent": {"id": "conformance-result-probe", "success": false,
+                "code": "invalid_request", "message": message, "text": message}
+        });
+    }
+    expand_legacy_project_paths(frozen.clone(), project)
+}
+
 fn legacy_mismatch_diagnostic(expected: &Value, actual: &Value) -> Option<String> {
     fn difference(
         expected: Option<&Value>,
@@ -3755,7 +3768,7 @@ impl ToolProviderSubject for Subject {
         let row = legacy_row_for_probe(&rows, preset, tool, arguments);
         let project = self.project.lock().unwrap();
         let project = project.as_ref()?;
-        let expected = expand_legacy_project_paths(row["reply"].clone(), project);
+        let expected = expected_legacy_reply(tool, arguments, &row["reply"], project);
         self.legacy_diagnostics
             .lock()
             .unwrap()
@@ -4356,20 +4369,7 @@ async fn assert_legacy_probe_wire_bytes_at(subject: Subject, root: &Path) {
             expected["wire_body"].as_str().unwrap(),
             "pinned legacy JSON and bytes must describe the same reply"
         );
-        // Inspect now lists valid sections for an unknown section instead of
-        // telling the caller to retry the same invalid request.
-        let expected_reply = if name == "inspect"
-            && arguments == json!({"sections": "__invalid_probe_section__"})
-        {
-            let message = "inspect: unknown inspect category '__invalid_probe_section__'. Accepted sections: diagnostics, metrics, todos, dead_code, unused_exports, duplicates, cycles, complexity, all. Omit sections for a summary.";
-            json!({
-                "content": [{"type": "text", "text": message}], "isError": true,
-                "structuredContent": {"id": "conformance-result-probe", "success": false,
-                    "code": "invalid_request", "message": message, "text": message}
-            })
-        } else {
-            expand_legacy_project_paths(expected["reply"].clone(), &project)
-        };
+        let expected_reply = expected_legacy_reply(&name, &arguments, &expected["reply"], &project);
         let expected_wire_body = serde_json::to_string(&expected_reply).unwrap();
         let diagnostic = serde_json::from_str::<Value>(&actual)
             .ok()
