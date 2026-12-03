@@ -10,6 +10,8 @@ use crate::protocol::{RawRequest, Response};
 #[cfg(test)]
 mod backup_bookkeeping_tests;
 #[cfg(test)]
+mod concurrent_change_tests;
+#[cfg(test)]
 mod outline_wait_probe;
 #[cfg(test)]
 mod pipeline_path_tests;
@@ -708,6 +710,7 @@ pub fn finish_tool_call_response(
     }
     let mut text =
         crate::subc_format::format_response_with_context(bare_name, &response, format_context);
+    crate::concurrent_change::prepend_note(&response, &mut text);
     if surface_downgraded {
         append_hashline_downgrade_text(&mut text);
     }
@@ -910,6 +913,7 @@ fn run_tool_call_with_origin(
     // The preflight below and the dispatched command share one config
     // snapshot, even if a live config reload publishes in between.
     let _config_pin = app_ctx.pin_config();
+    let mut write_scope = None;
     let session_id = ctx
         .session_id
         .as_deref()
@@ -939,6 +943,11 @@ fn run_tool_call_with_origin(
     ) {
         Err(result) => result,
         Ok(prepared) => {
+            let writer = (!ctx.preview)
+                .then(|| crate::concurrent_change::new_writer(&prepared.request, app_ctx))
+                .flatten();
+            write_scope = Some(crate::concurrent_change::WriteScope::enter(writer));
+            let read = crate::concurrent_change::begin_read(&prepared.request, app_ctx);
             // Only the shape of the arguments is kept, never their content.
             let arg_shape = phase_trace
                 .is_some()
@@ -980,6 +989,9 @@ fn run_tool_call_with_origin(
                 &mut response,
                 callgraph_pending.as_ref(),
             );
+            if let Some(read) = read {
+                read.finish(&mut response);
+            }
             let outline_after = outline_after_started.map(|at| at.elapsed());
             let url_fetch_times = url_fetch_times.and_then(|scope| scope.finish());
             if let Some(trace) = phase_trace.as_mut() {
@@ -1039,6 +1051,7 @@ fn run_tool_call_with_origin(
         }
     }
 
+    drop(write_scope);
     ToolCallOutcome::Unary(result)
 }
 

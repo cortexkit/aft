@@ -82,6 +82,7 @@ pub(crate) use aft_engine::bash_rewrite;
 pub(crate) use aft_engine::blocking_wait;
 pub(crate) use aft_parse::ast_grep_hints;
 pub(crate) mod bounded_io_command;
+mod concurrent_change;
 pub(crate) use aft_base::clock;
 #[cfg(test)]
 pub(crate) use aft_base::cold_build_limiter;

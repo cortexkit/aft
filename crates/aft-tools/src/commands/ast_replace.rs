@@ -347,6 +347,9 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
     let _file_locks = if dry_run {
         Vec::new()
     } else {
+        crate::concurrent_change::add_write_paths(
+            computed.iter().map(|change| change.file_path.as_path()),
+        );
         for change in &computed {
             crate::edit::mutation::before_check(&change.file_path);
         }

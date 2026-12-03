@@ -11201,10 +11201,10 @@ async fn handle_tool_call_with_capabilities(
                         }
                     }
                 };
-                // Deferred bash watches must use the same durable namespace as
-                // the route that spawned the task, not the last route to
-                // configure this shared root. The handler captures this scope
-                // for its off-executor recovery and wait thread.
+                // Deferred calls use the caller's task identity, even when routes share a root.
+                let _task_identity = crate::bash_background::task_identity_scope(Some(
+                    identity_for_run.task_identity(),
+                ));
                 crate::sandbox_spawn::with_authenticated_principal(
                     identity_for_run.spawn_principal.clone(),
                     || {
