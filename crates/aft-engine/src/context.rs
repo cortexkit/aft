@@ -4398,38 +4398,6 @@ impl AppContext {
         self.watcher_drain_has_work_inner(true)
     }
 
-    fn watcher_drain_has_work_inner(&self, wait_for_metadata: bool) -> bool {
-        let cleanup_pending = watcher_metadata_probe(&self.deleted_root_cleanup, wait_for_metadata, || {
-            #[cfg(any(test, feature = "test-support"))]
-            pending_capture_boundary_for_test(PendingCaptureBoundary::AfterCleanupProbe);
-        }).is_none_or(|cleanup| {
-            matches!(
-                *cleanup,
-                Some(DeletedRootCleanup::Pending(generation) | DeletedRootCleanup::Inconclusive(generation))
-                    if generation == self.configure_generation()
-            )
-        });
-        let receiver_pending = watcher_metadata_probe(&self.watcher_rx, wait_for_metadata, || {
-            #[cfg(any(test, feature = "test-support"))]
-            pending_capture_boundary_for_test(PendingCaptureBoundary::AfterReceiverProbe);
-        })
-        .is_none_or(|slot| slot.as_ref().is_some_and(|rx| !rx.is_empty()));
-        cleanup_pending || receiver_pending || {
-            let slot = watcher_metadata_probe(&self.watcher_drain_slice, wait_for_metadata, || {
-                #[cfg(any(test, feature = "test-support"))]
-                pending_capture_boundary_for_test(PendingCaptureBoundary::AfterContinuationProbe);
-            });
-            slot.is_none_or(|slot| {
-                slot.as_ref().is_some_and(|state| {
-                    state.has_pending_work()
-                        || state.ignore_refresh_due.is_some_and(|due| {
-                            crate::runtime_drain::ignore_rule_refresh_now() >= due
-                        })
-                })
-            })
-        }
-    }
-
     pub fn lsp_drain_has_work(&self) -> bool {
         match self.lsp_manager.try_lock() {
             Some(lsp) => lsp.has_pending_events(),
@@ -7922,24 +7890,6 @@ impl AppContext {
                 }
             }
         });
-    }
-
-    fn take_watcher_runtime(&self) -> Option<WatcherThreadHandle> {
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        let runtime = self.watcher_thread.lock().take();
-        if let Some(runtime) = &runtime {
-            runtime.request_shutdown();
-        }
-        *self.watcher_rx.lock() = None;
-        *self.watcher_drain_slice.lock() = None;
-        *self.watcher.lock() = None;
-        if let Some(identity) = self.watcher_runtime_identity.lock().take() {
-            crate::lsp::manager::invalidate_applicability_walk(
-                &identity.root,
-                crate::lsp::manager::InvalidationCause::WatcherRemoved,
-            );
-        }
-        runtime
     }
 
     /// Stop the watcher runtime without waiting on its OS thread. Shutdown and

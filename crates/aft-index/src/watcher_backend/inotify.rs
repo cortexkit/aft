@@ -517,7 +517,11 @@ impl ProjectWatcher {
                         Ok(Message::Events(Ok(event))) => {
                             if event.need_rescan() {
                                 native_loss_after_request = Some(repair.pending().unwrap_or(0));
-                                repair.note_loss();
+                                repair.note_loss(
+                                    crate::watcher_filter::RescanReason::from_event_info(
+                                        event.info(),
+                                    ),
+                                );
                             }
                             let directory_arrival = is_directory_arrival(&event);
                             if event.paths.iter().any(|path| {
@@ -654,7 +658,7 @@ impl ProjectWatcher {
                             // can undo a replacement watch installed by the repair.
                             retained_before_loss = backend_rx.retained_len();
                             native_loss_after_request = Some(repair.pending().unwrap_or(0));
-                            repair.note_loss();
+                            repair.note_loss(crate::watcher_filter::RescanReason::UserDropped);
                             if tx.send(Ok(mailbox::loss_event())).is_err() {
                                 return;
                             }

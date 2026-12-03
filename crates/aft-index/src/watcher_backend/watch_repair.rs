@@ -4,6 +4,8 @@ use std::sync::{
     Arc, OnceLock, Weak,
 };
 
+use crate::watcher_filter::RescanReason;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RepairStatus {
     Pending,
@@ -49,6 +51,10 @@ impl WatchRepairSlot {
     }
 
     pub fn pending_native_loss(&self) -> Option<u64> {
+        self.pending_native_recovery().map(|(sequence, _)| sequence)
+    }
+
+    pub fn pending_native_recovery(&self) -> Option<(u64, RescanReason)> {
         #[cfg(target_os = "linux")]
         return self
             .target
@@ -97,7 +103,7 @@ impl WatchRepairSlot {
             .get()
             .expect("test attached the native backend")
             .repair
-            .note_loss();
+            .note_loss(RescanReason::KernelDropped);
     }
 }
 
@@ -160,21 +166,50 @@ pub(super) struct BackendWatchRepair {
     requested: AtomicU64,
     acknowledged: AtomicU64,
     stopped: AtomicBool,
+    // The low two bits hold the reason; the remaining bits are the sequence.
     native_loss: AtomicU64,
     repaired_through: AtomicU64,
 }
 
 #[cfg(target_os = "linux")]
 impl BackendWatchRepair {
-    pub(super) fn note_loss(&self) {
+    pub(super) fn note_loss(&self, reason: RescanReason) {
         // The raw inbox may be full. Keep loss information even if it drops
         // the rescan event or the backend exits before the drain receives it.
-        self.native_loss.fetch_add(1, Ordering::Release);
+        let reason = match reason {
+            RescanReason::Unknown => 0,
+            RescanReason::BufferOverflow => 1,
+            RescanReason::KernelDropped => 2,
+            RescanReason::UserDropped => 3,
+        };
+        let mut loss = self.native_loss.load(Ordering::Relaxed);
+        loop {
+            let next = ((loss & !3).saturating_add(4) & !3) | reason;
+            match self.native_loss.compare_exchange_weak(
+                loss,
+                next,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(current) => loss = current,
+            }
+        }
     }
 
-    fn pending_native_loss(&self) -> Option<u64> {
+    fn pending_native_loss(&self) -> Option<(u64, RescanReason)> {
         let loss = self.native_loss.load(Ordering::Acquire);
-        (loss > self.repaired_through.load(Ordering::Acquire)).then_some(loss)
+        let sequence = loss >> 2;
+        if sequence <= self.repaired_through.load(Ordering::Acquire) {
+            return None;
+        }
+        let reason = match loss & 3 {
+            1 => RescanReason::BufferOverflow,
+            2 => RescanReason::KernelDropped,
+            3 => RescanReason::UserDropped,
+            _ => RescanReason::Unknown,
+        };
+        Some((sequence, reason))
     }
 
     pub(super) fn lifetime(self: &Arc<Self>) -> RepairLifetime {

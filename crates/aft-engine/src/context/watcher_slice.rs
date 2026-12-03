@@ -7,7 +7,12 @@ use std::time::Instant;
 use crate::watcher_backend::watch_repair::{WatchRepair, WatchRepairSlot};
 use crate::watcher_filter::{RescanReason, WatcherDispatchEvent, WatcherThreadHandle};
 
-use super::{AppContext, PreparedGitignoreRebuild, WatcherDrainPhase, WatcherRuntimeIdentity};
+#[cfg(any(test, feature = "test-support"))]
+use super::{pending_capture_boundary_for_test, PendingCaptureBoundary};
+use super::{
+    watcher_metadata_probe, AppContext, DeletedRootCleanup, PreparedGitignoreRebuild,
+    WatcherDrainPhase, WatcherRuntimeIdentity,
+};
 
 pub(crate) struct WatcherDrainSource {
     pub(crate) receiver: Option<crossbeam_channel::Receiver<WatcherDispatchEvent>>,
@@ -15,7 +20,74 @@ pub(crate) struct WatcherDrainSource {
     pub(crate) shutdown: Option<Arc<AtomicBool>>,
 }
 
+impl WatcherDrainSource {
+    fn matches(
+        &self,
+        receiver: &Option<crossbeam_channel::Receiver<WatcherDispatchEvent>>,
+    ) -> bool {
+        match (&self.receiver, receiver) {
+            (Some(before), Some(now)) => before.same_channel(now),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 impl AppContext {
+    pub(super) fn watcher_drain_has_work_inner(&self, wait_for_metadata: bool) -> bool {
+        let cleanup_pending = watcher_metadata_probe(&self.deleted_root_cleanup, wait_for_metadata, || {
+            #[cfg(any(test, feature = "test-support"))]
+            pending_capture_boundary_for_test(PendingCaptureBoundary::AfterCleanupProbe);
+        }).is_none_or(|cleanup| {
+            matches!(
+                *cleanup,
+                Some(DeletedRootCleanup::Pending(generation) | DeletedRootCleanup::Inconclusive(generation))
+                    if generation == self.configure_generation()
+            )
+        });
+        let receiver_pending = watcher_metadata_probe(&self.watcher_rx, wait_for_metadata, || {
+            #[cfg(any(test, feature = "test-support"))]
+            pending_capture_boundary_for_test(PendingCaptureBoundary::AfterReceiverProbe);
+        })
+        .is_none_or(|slot| slot.as_ref().is_some_and(|rx| !rx.is_empty()));
+        cleanup_pending
+            || receiver_pending
+            || self.installed_native_loss_pending(wait_for_metadata)
+            || {
+                let slot =
+                    watcher_metadata_probe(&self.watcher_drain_slice, wait_for_metadata, || {
+                        #[cfg(any(test, feature = "test-support"))]
+                        pending_capture_boundary_for_test(
+                            PendingCaptureBoundary::AfterContinuationProbe,
+                        );
+                    });
+                slot.is_none_or(|slot| {
+                    slot.as_ref().is_some_and(|state| {
+                        state.has_pending_work()
+                            || state.ignore_refresh_due.is_some_and(|due| {
+                                crate::runtime_drain::ignore_rule_refresh_now() >= due
+                            })
+                    })
+                })
+            }
+    }
+
+    fn installed_native_loss_pending(&self, wait_for_metadata: bool) -> bool {
+        #[cfg(target_os = "linux")]
+        return watcher_metadata_probe(&self.watcher_thread, wait_for_metadata, || {}).is_some_and(
+            |slot| {
+                slot.as_ref().is_some_and(|runtime| {
+                    runtime.watch_repair_slot().pending_native_loss().is_some()
+                })
+            },
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = wait_for_metadata;
+            false
+        }
+    }
+
     fn watcher_drain_source_locked(&self) -> WatcherDrainSource {
         let runtime = self.watcher_thread.lock();
         WatcherDrainSource {
@@ -43,6 +115,64 @@ impl AppContext {
         )
     }
 
+    pub(crate) fn with_watcher_drain_source<T>(
+        &self,
+        source: &WatcherDrainSource,
+        apply: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _runtime = self.watcher_runtime_lock.lock();
+        let current = source.matches(&self.watcher_rx.lock());
+        current.then(apply)
+    }
+
+    pub(crate) fn park_watcher_drain(
+        &self,
+        source: &WatcherDrainSource,
+        state: WatcherDrainSliceState,
+    ) -> bool {
+        self.with_watcher_drain_source(source, || *self.watcher_drain_slice.lock() = Some(state))
+            .is_some()
+    }
+
+    pub(super) fn take_watcher_runtime(&self) -> Option<WatcherThreadHandle> {
+        let _runtime = self.watcher_runtime_lock.lock();
+        self.take_watcher_runtime_locked()
+    }
+
+    pub(crate) fn stop_watcher_for_failed_drain(&self, source: &WatcherDrainSource) -> bool {
+        let taken = self.with_watcher_drain_source(source, || {
+            if self.watcher_gap_pending() || source.repair.pending_native_loss().is_some() {
+                // A scan started for the retiring backend cannot prove that
+                // edits after it stopped were covered.
+                self.mark_watcher_gap_pending();
+                self.watcher_counters().abandon_rescan_walk();
+            }
+            self.take_watcher_runtime_locked()
+        });
+        let Some(runtime) = taken else { return false };
+        if let Some(runtime) = runtime {
+            Self::spawn_watcher_shutdown(Arc::clone(&self.app), self.watcher_root_path(), runtime);
+        }
+        true
+    }
+
+    fn take_watcher_runtime_locked(&self) -> Option<WatcherThreadHandle> {
+        let runtime = self.watcher_thread.lock().take();
+        if let Some(runtime) = &runtime {
+            runtime.request_shutdown();
+        }
+        *self.watcher_rx.lock() = None;
+        *self.watcher_drain_slice.lock() = None;
+        *self.watcher.lock() = None;
+        if let Some(identity) = self.watcher_runtime_identity.lock().take() {
+            crate::lsp::manager::invalidate_applicability_walk(
+                &identity.root,
+                crate::lsp::manager::InvalidationCause::WatcherRemoved,
+            );
+        }
+        runtime
+    }
+
     pub(super) fn install_watcher_runtime_inner(
         &self,
         rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
@@ -61,6 +191,7 @@ impl AppContext {
         self.app.watcher_started();
         if let Some(runtime) = replaced {
             runtime.request_shutdown();
+            self.watcher_counters().abandon_rescan_walk();
             Self::spawn_watcher_shutdown(Arc::clone(&self.app), root.clone(), runtime);
         }
         *self.watcher_rx.lock() = Some(rx);
@@ -105,6 +236,16 @@ pub(crate) struct WatcherDrainSliceState {
 }
 
 impl WatcherDrainSliceState {
+    pub(crate) fn require_rescan(&mut self, reason: RescanReason) {
+        self.rescan_required = true;
+        self.rescan_ignore_checked = false;
+        self.rescan_reason = reason;
+        self.pending_paths.clear();
+        self.phase = WatcherDrainPhase::Collect;
+        self.semantic_refresh_paths.clear();
+        self.scheduler_changed_path_count = 0;
+    }
+
     pub(crate) fn new(configure_generation: u64, configure_content_generation: u64) -> Self {
         Self {
             configure_generation,
