@@ -1687,6 +1687,12 @@ pub(crate) fn main() -> io::Result<()> {
                 }
                 "aft/syncBarrier" if std::env::var("AFT_FAKE_LSP_REOPEN_BARRIER").as_deref() == Ok("silent") => {}
                 _ => {
+                    if method == "aft/syncBarrier" {
+                        if let Some(path) = std::env::var_os("AFT_FAKE_LSP_REOPEN_BARRIER_LOG") {
+                            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+                            writeln!(log, "{}", open_documents.len())?;
+                        }
+                    }
                     write_json_message(
                         &mut writer,
                         &json!({

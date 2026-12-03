@@ -1807,6 +1807,47 @@ fn review4_probe_held_ordinary_request_replaces_the_barrier() {
 }
 
 #[test]
+fn pull_capable_reopens_do_not_send_a_versionless_barrier() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_lsp(tmp.path()).unwrap();
+    let file = root.join("main.go");
+    let log = root.join("barriers.log");
+    std::fs::write(&file, "package main\n").unwrap();
+    let key = ServerKey {
+        kind: ServerKind::Go,
+        root,
+    };
+    let mut manager = LspManager::new();
+    let client = lifecycle_fake_client_with_env(
+        &manager,
+        &key,
+        [
+            ("AFT_FAKE_LSP_PULL", "1"),
+            ("AFT_FAKE_LSP_REOPEN_BARRIER_LOG", log.to_str().unwrap()),
+        ],
+    );
+    manager.clients.insert(key.clone(), client);
+    manager
+        .open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
+    assert!(manager.server_supports_pull_for_file(&key, &file));
+    reopen_versionless_fixture_document(&mut manager, &key, &file);
+    manager.ensure_document_reopen_barrier(&key, &file);
+    // The hover follows both synchronization points through the same writer.
+    manager
+        .clients
+        .get_mut(&key)
+        .unwrap()
+        .send_request::<lsp_types::request::HoverRequest>(idle_hover_params(&file))
+        .unwrap();
+    assert!(
+        !log.exists(),
+        "a pull server should not receive aft/syncBarrier: {:?}",
+        std::fs::read_to_string(log)
+    );
+}
+
+#[test]
 fn reopened_versionless_file_accepts_first_empty_report_after_method_not_found() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture_with_reopen_mode("publish");
     reopen_versionless_fixture_document(&mut manager, &key, &file);
