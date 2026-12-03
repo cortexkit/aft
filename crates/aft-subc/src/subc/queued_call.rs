@@ -150,44 +150,6 @@ pub(super) fn cancelled_frame(
     )
 }
 
-/// Stops tracking a call and cancels its job. Returns the request's frame
-/// metadata when the caller now owns the call's terminal frame: the call's own
-/// response task will find it gone and send nothing. Returns `None` when the
-/// call is not tracked, or when its response task has already claimed it and
-/// will answer it itself. Delete calls also answer themselves after
-/// cancellation, with the removed counts and remaining tree location.
-pub(super) fn cancel_active_tool_call(
-    active: &ActiveToolCalls,
-    executor: &Executor,
-    route: RouteChannel,
-    corr: u64,
-    reason: &str,
-) -> Option<RequestFrameMeta> {
-    let call = {
-        let mut calls = active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if calls.get(&(route, corr)).is_none_or(|call| call.answering) {
-            return None;
-        }
-        if let Some(call) = calls
-            .get(&(route, corr))
-            .filter(|call| call.tool == "delete")
-        {
-            // Keep both the active call and its deferred response tracked. The
-            // next delete checkpoint returns the detailed cancellation result.
-            executor.cancel_job(&call.root_id, &call.cancellation);
-            return None;
-        }
-        calls.remove(&(route, corr))?
-    };
-    let outcome = executor.cancel_job(&call.root_id, &call.cancellation);
-    log::debug!(
-        "subc attach: cancelled active tool call route={route} corr={corr} reason={reason} outcome={outcome:?}"
-    );
-    Some(call.request)
-}
-
 pub(super) fn released_frame(
     route: RouteChannel,
     corr: u64,
