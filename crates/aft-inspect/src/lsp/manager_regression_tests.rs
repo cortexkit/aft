@@ -1780,6 +1780,33 @@ fn review4_probe_server_publishing_once_on_did_open_stays_unknown() {
 }
 
 #[test]
+fn review4_probe_held_ordinary_request_replaces_the_barrier() {
+    let (_tmp, mut manager, key, file) =
+        versionless_push_fixture_with_env("publish", &[("AFT_FAKE_LSP_HOLD_HOVER", "1")]);
+    reopen_versionless_fixture_document(&mut manager, &key, &file);
+    let version = manager.documents[&key].version(&file).unwrap();
+    let pre = manager.snapshot_pre_edit_state(&file);
+    let _held = manager
+        .clients
+        .get_mut(&key)
+        .unwrap()
+        .start_request::<lsp_types::request::HoverRequest>(idle_hover_params(&file))
+        .unwrap();
+    assert!(manager.clients[&key].has_pending_requests());
+    let outcome = manager.wait_for_post_edit_diagnostics(
+        &file,
+        &Config::default(),
+        &[(key.clone(), version)],
+        &pre,
+        Duration::from_secs(2),
+    );
+    assert!(
+        outcome.complete() && outcome.diagnostics.is_empty(),
+        "the held hover must not prevent the cheap barrier: {outcome:?}"
+    );
+}
+
+#[test]
 fn reopened_versionless_file_accepts_first_empty_report_after_method_not_found() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture_with_reopen_mode("publish");
     reopen_versionless_fixture_document(&mut manager, &key, &file);
