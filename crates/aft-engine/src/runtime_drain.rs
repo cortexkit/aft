@@ -1649,6 +1649,19 @@ fn stop_failed_project_watcher(
     ctx.signal_status_changed();
 }
 
+fn begin_watcher_loss_rescan(ctx: &AppContext, source: &crate::context::WatcherDrainSource) {
+    if source.repair.pending_native_loss().is_none() {
+        ctx.data_rescan();
+    }
+    // Lost paths may include changes to the installed TypeScript or to
+    // artifacts whose freshness was previously verified.
+    crate::lsp::typescript_project::clear_typescript_selection();
+    if let Some(root) = ctx.canonical_cache_root_opt() {
+        crate::cache_freshness::invalidate_verify_memo_strict(&root);
+    }
+    let _ = ctx.with_watcher_drain_source(source, || ctx.watcher_counters().start_rescan());
+}
+
 pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> DrainBatchOutcome {
     let started = watcher_drain_now();
     let configure_generation = ctx.configure_generation();
@@ -1695,6 +1708,10 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
     let mut watcher_failed = None;
     let mut root_deleted = false;
 
+    if std::mem::take(&mut state.rescan_inherited) {
+        begin_watcher_loss_rescan(ctx, &source);
+    }
+
     {
         // The slot protects receiver identity, not event application. Keep it
         // available to pending-change snapshots while this guarded drain does I/O.
@@ -1735,21 +1752,9 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
                     }
                 }
                 Ok(WatcherDispatchEvent::RescanRequired(reason)) => {
-                    if source.repair.pending_native_loss().is_none() {
-                        ctx.data_rescan();
-                    }
+                    begin_watcher_loss_rescan(ctx, &source);
                     dispatch_events_received += 1;
-                    // A rescan means the watcher dropped the individual
-                    // changed paths, so any of them may have changed the
-                    // installed TypeScript.
-                    crate::lsp::typescript_project::clear_typescript_selection();
-                    if let Some(root) = ctx.canonical_cache_root_opt() {
-                        crate::cache_freshness::invalidate_verify_memo_strict(&root);
-                    }
                     state.require_rescan(reason);
-                    let _ = ctx.with_watcher_drain_source(&source, || {
-                        ctx.watcher_counters().start_rescan()
-                    });
                 }
                 Ok(WatcherDispatchEvent::CookieObserved(_)) => {
                     dispatch_events_received += 1;
@@ -3595,7 +3600,6 @@ pub(crate) mod tests {
         slot
     }
 
-    #[cfg(target_os = "linux")]
     fn install_review_watcher_runtime(
         ctx: &AppContext,
         receiver: crossbeam_channel::Receiver<WatcherDispatchEvent>,
@@ -3612,6 +3616,34 @@ pub(crate) mod tests {
         let mut runtime = crate::watcher_filter::WatcherThreadHandle::new(shutdown, join);
         runtime.set_watch_repair_slot(slot);
         ctx.install_watcher_runtime(receiver, runtime);
+    }
+
+    #[test]
+    fn watcher_review3_replacement_recovers_coalesced_downstream_loss() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (ctx, _) = watcher_context(&root);
+        let (_old_tx, old_rx) = crossbeam_channel::unbounded();
+        install_review_watcher_runtime(&ctx, old_rx, Default::default());
+        let counters = ctx.watcher_counters();
+        counters.start_rescan();
+        assert!(counters.note_overflow(RescanReason::UserDropped, Vec::new()));
+
+        let (_new_tx, new_rx) = crossbeam_channel::unbounded();
+        install_review_watcher_runtime(&ctx, new_rx, Default::default());
+        assert!(
+            ctx.watcher_drain_has_work(),
+            "install forgot the replacement's coalesced downstream loss"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while drain_watcher_events_bounded(&ctx, usize::MAX).has_more {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = counters.snapshot();
+        assert_eq!(status.rescans_user_dropped_total, 1);
+        assert!(!status.loss_unrecovered);
+        assert!(!ctx.watcher_gap_pending());
     }
 
     #[cfg(target_os = "linux")]

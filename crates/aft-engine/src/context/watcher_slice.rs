@@ -145,7 +145,7 @@ impl AppContext {
                 // A scan started for the retiring backend cannot prove that
                 // edits after it stopped were covered.
                 self.mark_watcher_gap_pending();
-                self.watcher_counters().abandon_rescan_walk();
+                let _ = self.watcher_counters().abandon_rescan_walk();
             }
             self.take_watcher_runtime_locked()
         });
@@ -189,13 +189,24 @@ impl AppContext {
         let _runtime = self.watcher_runtime_lock.lock();
         let replaced = self.watcher_thread.lock().replace(runtime);
         self.app.watcher_started();
-        if let Some(runtime) = replaced {
+        let continuation = if let Some(runtime) = replaced {
             runtime.request_shutdown();
-            self.watcher_counters().abandon_rescan_walk();
+            let deferred = self.watcher_counters().abandon_rescan_walk();
             Self::spawn_watcher_shutdown(Arc::clone(&self.app), root.clone(), runtime);
-        }
+            deferred.map(|reason| {
+                let mut state = WatcherDrainSliceState::new(
+                    self.configure_generation(),
+                    self.configure_content_generation(),
+                );
+                state.require_rescan(reason);
+                state.rescan_inherited = true;
+                state
+            })
+        } else {
+            None
+        };
         *self.watcher_rx.lock() = Some(rx);
-        *self.watcher_drain_slice.lock() = None;
+        *self.watcher_drain_slice.lock() = continuation;
         *self.watcher_runtime_identity.lock() = Some(WatcherRuntimeIdentity {
             root,
             gitignore_generation,
@@ -224,6 +235,7 @@ pub(crate) struct WatcherDrainSliceState {
     pub(crate) ignore_changed_paths: Vec<PathBuf>,
     pub(crate) ignore_changed_path_count: usize,
     pub(crate) rescan_required: bool,
+    pub(crate) rescan_inherited: bool,
     pub(crate) rescan_ignore_checked: bool,
     pub(crate) ignore_scan: Option<crossbeam_channel::Receiver<PreparedGitignoreRebuild>>,
     pub(crate) rescan_reason: RescanReason,
@@ -258,6 +270,7 @@ impl WatcherDrainSliceState {
             ignore_changed_paths: Vec::new(),
             ignore_changed_path_count: 0,
             rescan_required: false,
+            rescan_inherited: false,
             rescan_ignore_checked: false,
             ignore_scan: None,
             rescan_reason: RescanReason::Unknown,

@@ -549,15 +549,17 @@ impl WatcherCounters {
     }
 
     #[doc(hidden)]
-    pub fn abandon_rescan_walk(&self) {
+    pub fn abandon_rescan_walk(&self) -> Option<crate::watcher_filter::RescanReason> {
         let mut recovery = self
             .loss_recovery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Leave the loss sequence uncovered. The next overflow can admit a new
         // scan instead of deferring behind this abandoned attempt forever.
+        let deferred = recovery.rescan_again_reason.take();
+        let rerun = recovery.rescan_state == WATCHER_RESCAN_RERUN;
         recovery.rescan_state = WATCHER_RESCAN_IDLE;
-        recovery.rescan_again_reason = None;
+        rerun.then_some(deferred.unwrap_or(crate::watcher_filter::RescanReason::Unknown))
     }
 
     #[cfg(any(test, feature = "test-support"))]
