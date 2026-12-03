@@ -2014,6 +2014,7 @@ fn download_release_debug(
         "https://api.github.com/repos/cortexkit/aft/releases/tags/v{}",
         version.trim_start_matches('v')
     );
+    aft_base::platform_tls::install_default_provider();
     let client = reqwest::blocking::Client::builder()
         .user_agent("aft-profile")
         .build()

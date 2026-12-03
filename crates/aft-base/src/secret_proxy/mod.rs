@@ -375,7 +375,7 @@ impl SecretProxy {
         {
             return Err(ProxyError::InvalidRules);
         }
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::platform_tls::install_default_provider();
         let mut params =
             CertificateParams::new(Vec::new()).map_err(|_| ProxyError::Initialization)?;
         params.distinguished_name = rcgen::DistinguishedName::new();

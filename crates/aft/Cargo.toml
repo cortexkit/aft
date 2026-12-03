@@ -171,7 +171,7 @@ bytes = "1"
 futures-util = "0.3"
 async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli"] }
 # Deflate for the call-graph view's per-file JSON payloads. Already in the
-# build through async-compression, image and ureq; listed here to call it
+# build through async-compression and image; listed here to call it
 # synchronously.
 flate2 = "1.1"
 # Shared CortexKit-neutral path-canonicalization primitive (ProjectRootId).
@@ -187,11 +187,12 @@ rayon = "1"
 # Verify fleet-served gh routing manifests with a public-key signature before
 # they can authorise governed routing.
 ring = "0.17"
+rustls.workspace = true
 # We only load tokenizer.json and encode; serde/json support is always-on in
 # tokenizers. The pure-Rust fancy-regex backend satisfies tokenizers
 # compile-time regex selection without pulling in onig's C library.
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
-hf-hub = { version = "0.4", default-features = false, features = ["ureq"] }
+hf-hub = { version = "0.4", default-features = false, features = ["tokio"] }
 cortexkit-role-tool-provider = "=0.15.26"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.16"

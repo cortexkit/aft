@@ -5,6 +5,12 @@ use rustls_platform_verifier::ConfigVerifierExt;
 
 static PLATFORM_VERIFIER_CONFIG: OnceLock<Result<ClientConfig, String>> = OnceLock::new();
 
+pub fn install_default_provider() {
+    // Library callers and test processes may not have run aft's main. Select
+    // AWS-LC explicitly even when another dependency also enables ring.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// Return the process-wide platform-verifier TLS configuration.
 ///
 /// The configuration is initialized only when the first HTTPS-capable client is
@@ -14,9 +20,7 @@ static PLATFORM_VERIFIER_CONFIG: OnceLock<Result<ClientConfig, String>> = OnceLo
 pub fn client_config() -> Result<ClientConfig, String> {
     PLATFORM_VERIFIER_CONFIG
         .get_or_init(|| {
-            // Reqwest enables rustls' ring provider, but does not install a
-            // process default provider for callers that supply their own config.
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            install_default_provider();
             ClientConfig::with_platform_verifier()
                 .map_err(|error| format!("failed to create platform TLS verifier: {error}"))
         })
@@ -38,4 +42,20 @@ pub fn blocking_client() -> Result<reqwest::blocking::Client, String> {
                 .map_err(|error| format!("failed to configure HTTP client: {error}"))
         })
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::NamedGroup;
+
+    #[test]
+    fn outbound_tls_prefers_hybrid_with_x25519_fallback() {
+        let config = client_config().expect("outbound TLS config");
+        let groups = &config.crypto_provider().kx_groups;
+        assert_eq!(groups[0].name(), NamedGroup::X25519MLKEM768);
+        assert!(groups
+            .iter()
+            .any(|group| group.name() == NamedGroup::X25519));
+    }
 }

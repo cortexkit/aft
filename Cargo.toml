@@ -29,6 +29,11 @@ default-members = ["crates/aft", "crates/aft-base", "crates/aft-db", "crates/aft
 [workspace.package]
 rust-version = "1.92"
 
+[workspace.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-webpki-roots-no-provider", "socks"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+
 # What the build server's warm-cache fill builds for this repository, so a new
 # checkout's remote jobs start from the same outputs our gates need. These are
 # the gates' own builds: the test binaries (the integration suites need the

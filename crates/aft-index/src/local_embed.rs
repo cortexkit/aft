@@ -816,30 +816,60 @@ fn scan_local_snapshot(cache_dir: &std::path::Path) -> Option<(PathBuf, PathBuf)
 }
 
 fn download_via_hf_hub(cache_dir: &std::path::Path) -> Result<(PathBuf, PathBuf), String> {
-    use hf_hub::api::sync::ApiBuilder;
+    run_hf_download(async {
+        // hf-hub creates missing folders with a recursive mkdir. Re-prove the
+        // cache root right before the hand-off so a vanished cache volume refuses
+        // the download instead of letting it land on the main disk.
+        aft_db::root_cache::prepare_third_party_cache_dir(cache_dir)?;
+        slog_info!(
+            "downloading all-MiniLM-L6-v2 ({}) to {}",
+            MINILM_REPO,
+            cache_dir.display()
+        );
+        let api = hf_download_builder(cache_dir)
+            .build()
+            .map_err(|e| format!("failed to init hf-hub api: {e}"))?;
+        let repo = api.model(MINILM_REPO.to_string());
+        let model = repo
+            .get(MINILM_MODEL_FILE)
+            .await
+            .map_err(|e| format!("failed to download {MINILM_MODEL_FILE}: {e}"))?;
+        let tokenizer = repo
+            .get(MINILM_TOKENIZER_FILE)
+            .await
+            .map_err(|e| format!("failed to download {MINILM_TOKENIZER_FILE}: {e}"))?;
+        Ok((model, tokenizer))
+    })
+}
 
-    // hf-hub creates missing folders with a recursive mkdir. Re-prove the
-    // cache root right before the hand-off so a vanished cache volume refuses
-    // the download instead of letting it land on the main disk.
-    aft_db::root_cache::prepare_third_party_cache_dir(cache_dir)?;
-    slog_info!(
-        "downloading all-MiniLM-L6-v2 ({}) to {}",
-        MINILM_REPO,
-        cache_dir.display()
-    );
-    let api = ApiBuilder::new()
+pub(crate) fn hf_download_builder(cache_dir: &Path) -> hf_hub::api::tokio::ApiBuilder {
+    crate::platform_tls::install_default_provider();
+    // hf-hub's reqwest client leaves connect timing to the OS. An outer
+    // timeout would also cap the transfer of large models, not just connect.
+    hf_hub::api::tokio::ApiBuilder::new()
         .with_progress(false)
         .with_cache_dir(cache_dir.to_path_buf())
-        .build()
-        .map_err(|e| format!("failed to init hf-hub api: {e}"))?;
-    let repo = api.model(MINILM_REPO.to_string());
-    let model = repo
-        .get(MINILM_MODEL_FILE)
-        .map_err(|e| format!("failed to download {MINILM_MODEL_FILE}: {e}"))?;
-    let tokenizer = repo
-        .get(MINILM_TOKENIZER_FILE)
-        .map_err(|e| format!("failed to download {MINILM_TOKENIZER_FILE}: {e}"))?;
-    Ok((model, tokenizer))
+}
+
+pub(crate) fn run_hf_download<T: Send>(
+    download: impl std::future::Future<Output = Result<T, String>> + Send,
+) -> Result<T, String> {
+    // The synchronous callers may already be on Tokio. Run and drop the
+    // download runtime on a dedicated thread, not on the caller's runtime.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("aft-model-download".into())
+            .spawn_scoped(scope, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| format!("start model download runtime: {error}"))?
+                    .block_on(download)
+            })
+            .map_err(|error| format!("start model download thread: {error}"))?
+            .join()
+            .map_err(|_| "model download thread panicked".to_string())?
+    })
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -869,11 +899,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn model_download_uses_socks_proxy_from_environment() {
+        const CHILD: &str = "AFT_TEST_MODEL_SOCKS_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Give reqwest a clean proxy environment without changing the environment
+            // of other tests in this process.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "local_embed::tests::model_download_uses_socks_proxy_from_environment",
+                ])
+                .env(CHILD, "1")
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("all_proxy")
+                .env("ALL_PROXY", "socks5://127.0.0.1:0")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let cache = tempfile::tempdir().unwrap();
+        let error = super::run_hf_download(async {
+            // Both addresses are loopback with an unusable port. The proxy
+            // error distinguishes the chosen route from a direct connect.
+            let api = super::hf_download_builder(cache.path())
+                .with_endpoint("https://127.0.0.1:0".into())
+                .build()
+                .unwrap();
+            let repo = api.model(super::MINILM_REPO.into());
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                repo.get(super::MINILM_MODEL_FILE),
+            )
+            .await
+            .expect("loopback connection should fail promptly")
+            .expect_err("neither address can serve a model");
+            Ok(error)
+        })
+        .unwrap();
+        use std::error::Error;
+        assert!(
+            std::iter::successors(Some(&error as &dyn Error), |&cause| cause.source()).any(
+                |cause| cause
+                    .to_string()
+                    .contains("error connecting to socks proxy")
+            ),
+            "expected a SOCKS proxy connection error, got {error:?}"
+        );
+    }
+
     /// A cache volume that disappears after configure and leaves a writable
     /// empty folder at its path must not receive the model download: hf-hub
     /// would recreate the missing folders and put the model on the main disk.
-    #[test]
-    fn cache_root_model_download_refuses_a_replaced_cache_root() {
+    #[tokio::test]
+    async fn cache_root_model_download_refuses_a_replaced_cache_root() {
         let temp = tempfile::tempdir().unwrap();
         let storage = temp.path().join("storage");
         let volume = temp.path().join("cache-volume");
@@ -903,6 +995,19 @@ mod tests {
             "the download recreated folders on the replacement volume"
         );
         assert!(!storage.join("semantic").exists());
+
+        // A complete cached snapshot still wins over a fetch:
+        // the download path would reject this cache root, as checked above.
+        let snapshot = models.join("models--Qdrant--all-MiniLM-L6-v2-onnx/snapshots/old-revision");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let model = snapshot.join(super::MINILM_MODEL_FILE);
+        let tokenizer = snapshot.join(super::MINILM_TOKENIZER_FILE);
+        std::fs::write(&model, b"cached model").unwrap();
+        std::fs::write(&tokenizer, b"cached tokenizer").unwrap();
+        assert_eq!(
+            super::resolve_model_files(Some(&models)),
+            Ok((model, tokenizer))
+        );
     }
 
     /// The same refusal on a real second filesystem: the cache folder on the

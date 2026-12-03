@@ -69,11 +69,9 @@ memchr = "2"
 rayon = "1"
 # Use rustls-platform-verifier for per-connection OS trust checks instead of
 # enumerating native roots while every reqwest client is built.
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest.workspace = true
 # Local embedding backend (all-MiniLM-L6-v2) driven directly through ort, so we
-# control intra-op thread count (fastembed hardcoded all-cores). hf-hub fetches
-# the model on fresh installs; ureq feature = sync + rustls (no native-tls, for
-# clean cross-platform builds).
+# control intra-op thread count (fastembed hardcoded all-cores).
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["ndarray", "load-dynamic", "half"] }
 cortexkit-role-tool-provider = "=0.15.26"
 subc-protocol = "=0.39.0"

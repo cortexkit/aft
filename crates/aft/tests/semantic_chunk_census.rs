@@ -1157,17 +1157,22 @@ fn load_tokenizer(home: &Path) -> (Tokenizer, TokenizerInfo) {
         || env::var("AFT_SEMANTIC_CENSUS_TOKENIZER_WAS_DOWNLOADED").as_deref() == Ok("1");
 
     if tokenizer_path.is_none() {
-        use hf_hub::api::sync::ApiBuilder;
-
-        let api = ApiBuilder::new()
-            .with_progress(false)
+        // The census runs on a synchronous test thread, outside Tokio.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
-            .expect("initialize Hugging Face API");
-        tokenizer_path = Some(
+            .expect("start tokenizer download runtime");
+        aft_base::platform_tls::install_default_provider();
+        tokenizer_path = Some(runtime.block_on(async {
+            let api = hf_hub::api::tokio::ApiBuilder::new()
+                .with_progress(false)
+                .build()
+                .expect("initialize Hugging Face API");
             api.model(MODEL_REPO.to_string())
                 .get(TOKENIZER_FILE)
-                .expect("download ModernBERT tokenizer.json"),
-        );
+                .await
+                .expect("download ModernBERT tokenizer.json")
+        }));
     }
 
     let path = tokenizer_path.expect("ModernBERT tokenizer path");

@@ -47,7 +47,7 @@ aft-tokenizer = { path = "../aft-tokenizer", version = "0.68.1" }
 secret-rules = { path = "../secret-rules", version = "0.68.1", package = "aft-secret-rules" }
 zeroize = "1"
 bytes = "1"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
 async-compression = { version = "0.4", features = ["tokio", "gzip", "zlib", "brotli"] }
@@ -57,7 +57,7 @@ url = "2"
 content_inspector = "0.2.4"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls.workspace = true
 # Keep protocol and transport pinned in lockstep: the transport Frame codec and
 # the protocol's control bodies must agree on the wire-v2 epoch envelope. Tokio
 # runs only at the --subc transport edge; AFT's command core stays synchronous.

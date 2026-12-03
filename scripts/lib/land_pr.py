@@ -370,12 +370,11 @@ def submit(args: argparse.Namespace) -> str:
     check_commits(base, head, branch)
     # In the governed gh shim's status, R3 means governance succeeded with no agent GitHub credentials detected.
     verify_governed_gh()
-    coauthor_line = gh("--co-author-line")
-    coauthor = coauthor_line.removeprefix("Co-authored-by: ")
-    if not coauthor_line:
-        coauthor = os.environ.get("AFT_GIT_CO_AUTHOR", "")
+    # AFT's agent shell environment carries the co-author identity it reads
+    # from the session's agent record; the gh shim no longer reports it.
+    coauthor = os.environ.get("AFT_GIT_CO_AUTHOR", "")
     if coauthor != AGENT_ATTRIBUTION_POLICY["coauthor"]:
-        raise ValueError("governed gh shim must provide alfonso-aft co-author identity for PR speech")
+        raise ValueError("AFT_GIT_CO_AUTHOR must name the alfonso-aft co-author identity for PR speech")
     state.update(repo=repo, branch=branch, head=head)
     save(path, state)
     if existing_head is not None and existing_head != head:

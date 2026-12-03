@@ -1843,7 +1843,10 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    timeout-minutes: 20
+    # A shard normally takes 11-13 minutes. On a slow hosted runner the
+    # index-store resume tests alone take 90-120 s each, so 20 minutes cut a
+    # passing shard off mid-run.
+    timeout-minutes: 30
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}

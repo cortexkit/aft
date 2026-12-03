@@ -65,12 +65,12 @@ url = "2"
 content_inspector = "0.2.4"
 memchr = "2"
 rayon = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest.workspace = true
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["ndarray", "load-dynamic", "half"] }
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 ndarray = "0.17.2"
 half = "2"
-hf-hub = { version = "0.4", default-features = false, features = ["ureq"] }
+hf-hub = { version = "0.4", default-features = false, features = ["tokio"] }
 htmd = "0.5.4"
 markup5ever_rcdom = "0.38"
 subc-protocol = "=0.39.0"
@@ -103,7 +103,7 @@ aft-base = { path = "../aft-base", version = "0.68.1", features = ["test-support
 aft-db = { path = "../aft-db", version = "0.68.1", features = ["test-support"] }
 aft-edit = { path = "../aft-edit", version = "0.68.1", features = ["test-support"] }
 aft-parse = { path = "../aft-parse", version = "0.68.1", features = ["test-support"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls.workspace = true
 ring = "0.17"
 rcgen = "0.13"
 tokio = { version = "1", features = ["test-util"] }
