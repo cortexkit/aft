@@ -330,6 +330,7 @@ pub(super) async fn pre_ready_reply(
                     status: HealthStatus::Degraded,
                     detail: Some(WAITING_HEALTH.into()),
                     metrics: Some(json!({"settings": {"ready": false, "reason": reason}})),
+                    summary: None,
                 };
                 (
                     FrameType::Response,

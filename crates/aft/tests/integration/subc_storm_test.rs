@@ -2852,6 +2852,7 @@ fn readiness_fixture() -> (Vec<tempfile::TempDir>, Vec<PathBuf>, HealthReport, V
     let report = HealthReport {
         status: HealthStatus::Ok,
         detail: None,
+        summary: None,
         metrics: Some(json!({
             "root_count": 2,
             "root_details_omitted": 1,

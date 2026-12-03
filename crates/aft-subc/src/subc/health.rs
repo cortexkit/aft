@@ -5295,15 +5295,14 @@ fn assemble_health_report(
     let gap_health = dispatch_path_metrics.watch_delivery.health();
     let (detail, watch_gap_unresolved) =
         contention::report_detail(indexing_detail, &rollup, &gap_health, scheduler_busy);
-    let mut report = HealthReport {
-        status: if scheduler_degraded || watch_gap_unresolved {
-            HealthStatus::Degraded
-        } else {
-            rollup.status.clone()
-        },
-        detail,
-        metrics: Some(Value::Object(metrics)),
+    let mut report = HealthReport::ok();
+    report.status = if scheduler_degraded || watch_gap_unresolved {
+        HealthStatus::Degraded
+    } else {
+        rollup.status.clone()
     };
+    report.detail = detail;
+    report.metrics = Some(Value::Object(metrics));
     cache.dependencies.apply(&mut report);
     report
 }
@@ -6194,6 +6193,7 @@ mod tests {
             status: HealthStatus::Degraded,
             detail: Some("5 roots have failed or are busy".into()),
             metrics: Some(json!(metrics)),
+            summary: None,
         };
         let before = serde_json::to_vec(&report).unwrap().len();
         health_section_sizes(
@@ -6457,6 +6457,7 @@ mod tests {
                     "data_store": {"failure": {"code": "build_failed", "error": "x".repeat(200)}}
                 })).collect::<Vec<_>>() }),
             ),
+            summary: None,
         }
     }
 
@@ -12191,6 +12192,7 @@ mod tests {
                     .is_none()
                     .then(|| EXECUTOR_SCHEDULER_CONTENTION_DETAIL.into()),
                 metrics: None,
+                summary: None,
             }
         });
         let unbudgeted = unbudgeted.expect("standing diagnostic rollup");

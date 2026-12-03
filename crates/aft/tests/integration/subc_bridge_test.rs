@@ -4441,11 +4441,7 @@ async fn drain_connection_goodbye_output<R: tokio::io::AsyncRead + Unpin>(
 }
 
 fn connection_goodbye_health_response() -> Frame {
-    let report = HealthReport {
-        status: subc_protocol::session::HealthStatus::Ok,
-        detail: None,
-        metrics: None,
-    };
+    let report = HealthReport::ok();
     Frame::build(
         FrameType::Response,
         control_flags(),

@@ -64,13 +64,13 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 rustls-platform-verifier = "0.6"
 htmd = "0.5.4"
 markup5ever_rcdom = "0.38"
-cortexkit-role-tool-provider = "=0.15.23"
+cortexkit-role-tool-provider = "=0.15.26"
 schemars = "1"
-subc-protocol = "=0.37.12"
-subc-transport = { version = "=0.18.0", optional = true }
-subc-client-rs = "=0.45.0"
+subc-protocol = "=0.39.0"
+subc-transport = { version = "=0.19.0", optional = true }
+subc-client-rs = ">=0.47.1, <0.48"
 subc-jsonc = "=0.1.4"
-subc-os = { version = "=0.1.58", features = ["tokio"] }
+subc-os = { version = "=0.1.61", features = ["tokio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 vt100 = "0.16"
 jsonc-parser = { version = "0.33", features = ["cst"] }
@@ -107,5 +107,5 @@ crc32fast = "1"
 flate2 = "1.1"
 tempfile = "3"
 filetime = "0.2"
-subc-transport = "=0.18.0"
+subc-transport = "=0.19.0"
 tokio = { version = "1", features = ["test-util"] }

@@ -304,7 +304,10 @@ async fn drive(
             bus = None;
         }
         if bus.is_none() {
-            let options = BusClientOptions::new("aft").expect("static module id");
+            let mut options = BusClientOptions::new("aft").expect("static module id");
+            // This loop already times out and retries connect. Let it see the
+            // first failure instead of hiding it behind that timeout.
+            options.startup_grace = Duration::ZERO;
             match tokio::time::timeout(IO_TIMEOUT, BusClient::connect(consumer.clone(), options))
                 .await
             {
