@@ -282,6 +282,8 @@ mod standalone;
 pub use self::health::SubcTestHealthRollupProbe;
 use aft_engine::bash_background::notice_text as bash_notice_text;
 mod keepalive;
+mod lifecycle_probe;
+pub use lifecycle_probe::run_subc_mode_for_test_with_lifecycle_probe;
 pub(crate) mod manifest;
 mod page_collect;
 mod permissions;
@@ -355,6 +357,10 @@ pub enum SubcLifecycleEvent {
         attempt: u32,
         will_retry: bool,
     },
+    #[cfg(feature = "test-hooks")]
+    SpeechPostingReady,
+    #[cfg(feature = "test-hooks")]
+    SpeechPostingUnavailable,
     RouteDetached {
         route_channel: u16,
         route_epoch: u32,
@@ -411,6 +417,8 @@ pub enum SubcLifecycleEvent {
 #[derive(Clone)]
 pub struct SubcTestLifecycleProbe {
     events_tx: mpsc::UnboundedSender<SubcLifecycleEvent>,
+    #[cfg(feature = "test-hooks")]
+    observe_speech_startup: bool,
     bind_priority: Arc<StdMutex<Option<RouteBindPriorityProbe>>>,
     ack_queue_corr: Option<u64>,
     health_rollup: Option<SubcTestHealthRollupProbe>,
@@ -428,6 +436,8 @@ impl SubcTestLifecycleProbe {
     pub fn new(events_tx: mpsc::UnboundedSender<SubcLifecycleEvent>) -> Self {
         Self {
             events_tx,
+            #[cfg(feature = "test-hooks")]
+            observe_speech_startup: false,
             bind_priority: Arc::new(StdMutex::new(None)),
             ack_queue_corr: None,
             health_rollup: None,
@@ -4187,29 +4197,6 @@ pub fn run_subc_mode_for_test(
     )
 }
 
-/// Test-only entry that observes detach/rebind lifecycle milestones.
-#[doc(hidden)]
-pub fn run_subc_mode_for_test_with_lifecycle_probe(
-    connection_file_path: &Path,
-    ctx: Arc<AppContext>,
-    executor: Arc<Executor>,
-    dispatch: DispatchFn,
-    user_config_path: Option<PathBuf>,
-    lifecycle_probe: SubcTestLifecycleProbe,
-) -> Result<(), SubcError> {
-    run_subc_mode_inner(
-        connection_file_path,
-        ctx,
-        executor,
-        dispatch,
-        user_config_path,
-        true,
-        MAX_FRAME_BODY_LEN as usize,
-        Some(lifecycle_probe),
-        None,
-    )
-}
-
 /// Test-only entry that lowers the effective tool-response body limit without
 /// allocating a 64 MiB fixture. The fixed fallback envelope needs 4 KiB of room.
 #[doc(hidden)]
@@ -4691,6 +4678,10 @@ where
             .as_mut()
             .and_then(|hooks| hooks.before_speech_open.take()),
     );
+    #[cfg(feature = "test-hooks")]
+    if let Some(probe) = &lifecycle_probe {
+        probe.observe_speech_startup(speech.clone());
+    }
     let (run_ready_tx, mut run_ready_rx) = mpsc::unbounded_channel();
     let readiness_task = readiness::spawn(control.clone(), spawn_role, hello_at, session.clone());
 

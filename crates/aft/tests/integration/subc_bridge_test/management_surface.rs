@@ -1,6 +1,23 @@
 use super::*;
 
-pub(super) async fn drive_management_surface_daemon(input: FakeDaemonInput) {
+pub(super) fn run() {
+    run_subc_bridge_test_inner(
+        "subc_bridge_management_surface_is_passive_closed_and_first_party",
+        Duration::from_secs(30),
+        Vec::new,
+        drive_management_surface_daemon,
+        |_, _, _| {},
+        false,
+        None,
+        bridge_dispatch,
+        bridge_executor_config(),
+        Some(SubcTestLifecycleProbe::with_speech_startup),
+        None,
+        None,
+    );
+}
+
+async fn drive_management_surface_daemon(input: FakeDaemonInput) {
     let FakeDaemonSession {
         mut stream,
         root1,
@@ -8,6 +25,7 @@ pub(super) async fn drive_management_surface_daemon(input: FakeDaemonInput) {
         state,
         app,
         executor,
+        lifecycle_events,
         ..
     } = open_fake_daemon_session(input).await;
 
@@ -63,6 +81,18 @@ pub(super) async fn drive_management_surface_daemon(input: FakeDaemonInput) {
     )
     .await;
     expect_route_bind_ack(&mut stream, 321).await;
+    // kill_scope checks the speech database directly. Wait for startup so
+    // the empty-scope fixture tests a readable queue, not a cold database.
+    let mut lifecycle_events = lifecycle_events.expect("lifecycle probe installed");
+    loop {
+        match lifecycle_events.recv().await.expect("speech startup event") {
+            SubcLifecycleEvent::SpeechPostingReady => break,
+            SubcLifecycleEvent::SpeechPostingUnavailable => {
+                panic!("speech posting service failed to start before bash.kill_scope");
+            }
+            _ => {}
+        }
+    }
     send_management_request(
         &mut stream,
         12,
