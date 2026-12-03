@@ -1850,18 +1850,31 @@ fn settled_health_root(root: &Value) -> bool {
         })
 }
 
+// Health consumers read these fields even on reduced rows, where zero is still a valid observation.
+const HEALTH_ROOT_CONTRACT_FIELDS: &[&str] = &[
+    "/project_root",
+    "/state",
+    "/actor_count",
+    "/search_index/status",
+    "/semantic_index/status",
+    "/callgraph_store/status",
+    "/callgraph_refresh",
+    "/tier2/status",
+    "/bash/running",
+    "/bash/pending_completions",
+];
+
 fn reduce_health_root_details(root: &mut Value) -> bool {
     fn retain_abnormal_fields(value: &mut Value, path: &str) {
         let Value::Object(fields) = value else { return };
         let current_loss = fields.get("loss_unrecovered") == Some(&Value::Bool(true));
         fields.retain(|key, value| {
             let field_path = format!("{path}/{key}");
-            if (key == "status" && path.rfind('/') == Some(0))
+            if HEALTH_ROOT_CONTRACT_FIELDS.contains(&field_path.as_str())
+                || (key == "status" && path.rfind('/') == Some(0))
                 || matches!(
                     field_path.as_str(),
-                    "/project_root"
-                        | "/root_id"
-                        | "/state"
+                    "/root_id"
                         | "/abbreviated"
                         | "/standing"
                         | "/standing_entry"
@@ -1880,7 +1893,6 @@ fn reduce_health_root_details(root: &mut Value) -> bool {
                         | "/callgraph_store/since_ms"
                         | "/callgraph_store/last_progress_at_ms"
                         | "/callgraph_store/stalled"
-                        | "/callgraph_refresh"
                         | "/watcher/directory_arrivals_total"
                         | "/watcher/overflows_total"
                 )
@@ -1920,21 +1932,7 @@ fn compact_health_root_fields(value: &mut Value, path: &str) {
     let Value::Object(fields) = value else { return };
     fields.retain(|key, value| {
         let field_path = format!("{path}/{key}");
-        // These scalars are read directly by health consumers. Zero is a
-        // valid observation, not permission to remove their contract fields.
-        if matches!(
-            field_path.as_str(),
-            "/project_root"
-                | "/state"
-                | "/actor_count"
-                | "/search_index/status"
-                | "/semantic_index/status"
-                | "/callgraph_store/status"
-                | "/callgraph_refresh"
-                | "/tier2/status"
-                | "/bash/running"
-                | "/bash/pending_completions"
-        ) {
+        if HEALTH_ROOT_CONTRACT_FIELDS.contains(&field_path.as_str()) {
             return true;
         }
         // A failure record can contain meaningful zero/false values (for
@@ -5743,6 +5741,30 @@ mod tests {
                 Some(0),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn health_budget_reduction_preserves_ready_root_contract() {
+        for actor_count in [json!(1), json!(0), Value::Null] {
+            let required = json!({
+                "project_root": "/project", "state": "ready", "actor_count": actor_count,
+                "search_index": {"status": "off"}, "semantic_index": {"status": "disabled"},
+                "callgraph_store": {"status": "off"}, "tier2": {"status": "disabled"},
+                "callgraph_refresh": {"refreshes": 0, "guard_fallbacks": 0, "precheck_fallbacks": 0},
+                "bash": {"running": 0, "pending_completions": 0},
+            });
+            let mut root = required.clone();
+            root["watcher"]["exclusion_planning"]["effective_prefixes"] = json!((0..40)
+                .map(|i| format!("generated/build-{i}"))
+                .collect::<Vec<_>>());
+            let mut report = json!({"actor_count": 1, "roots": [root]});
+            let metrics = report.as_object_mut().unwrap();
+            // The row fits the project ceiling, but not the space left by the overall budget.
+            budget_health_metrics_with_limits(metrics, 512, HEALTH_REPLY_HARD_LIMIT_BYTES);
+            assert_eq!(metrics["root_details_reduced"], 1);
+            assert_eq!(metrics["actor_count"], 1);
+            assert_eq!(metrics["roots"], json!([required]));
         }
     }
 
