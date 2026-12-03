@@ -103,8 +103,9 @@ fn resolve_search_path_with_homes(
     } else {
         existing
     };
-    match git_toplevel(&git_base) {
-        Ok(root) => {
+    match git_toplevel_impl(&git_base, true) {
+        Ok(Some(root)) => {
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
             let normalized_git_root = crate::path_identity::normalize_path(&root);
             // A nested Git checkout is still a different project. A workspace
             // configured within a larger checkout still owns its subfolders.
@@ -114,7 +115,7 @@ fn resolve_search_path_with_homes(
                 Ok(SearchPath::Root(root))
             }
         }
-        Err(error) if error == "not_a_git_root" => {
+        Ok(None) => {
             let account_home = account_home.or(environment_home);
             // A scan must use the same narrow-root policy as a watcher, even
             // though it never starts a watcher or builds an index. Exact-file
@@ -191,21 +192,28 @@ fn nearest_existing_parent(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn git_toplevel(base_dir: &Path) -> Result<PathBuf, String> {
+/// Return Git's reported top-level path. `None` means no checkout was found;
+/// a failed probe is an error, not evidence that the checkout is absent.
+pub fn git_toplevel(base_dir: &Path) -> Result<Option<PathBuf>, String> {
+    git_toplevel_impl(base_dir, false)
+}
+
+fn git_toplevel_impl(base_dir: &Path, allow_missing_git: bool) -> Result<Option<PathBuf>, String> {
     let stdout = match crate::git_probe::toplevel_in_directory(base_dir) {
         Ok(stdout) => stdout,
         Err(crate::git_probe::ProbeError::Spawn(error))
-            if error.kind() == std::io::ErrorKind::NotFound
+            if allow_missing_git
+                && error.kind() == std::io::ErrorKind::NotFound
                 && !crate::git_probe::repository_marker_or_uncertainty_in_directory(base_dir) =>
         {
-            return Err("not_a_git_root".to_string());
+            return Ok(None);
         }
         Err(crate::git_probe::ProbeError::Spawn(error)) => {
             return Err(format!("failed to run git: {error}"));
         }
         Err(crate::git_probe::ProbeError::Failed { kind, output }) => {
             if kind == crate::git_probe::FailureKind::NotRepository {
-                return Err("not_a_git_root".to_string());
+                return Ok(None);
             }
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(format!("git rev-parse failed: {}", stderr.trim()));
@@ -216,8 +224,7 @@ fn git_toplevel(base_dir: &Path) -> Result<PathBuf, String> {
     if toplevel.is_empty() {
         return Err("git rev-parse returned an empty toplevel".to_string());
     }
-    let toplevel = PathBuf::from(toplevel);
-    Ok(std::fs::canonicalize(&toplevel).unwrap_or(toplevel))
+    Ok(Some(PathBuf::from(toplevel)))
 }
 
 pub fn project_root_is_too_broad(
@@ -260,7 +267,7 @@ mod tests {
             git_toplevel(dir.path())
         })
         .unwrap();
-        assert_eq!(toplevel, PathBuf::from("/stub-toplevel"));
+        assert_eq!(toplevel, Some(PathBuf::from("/stub-toplevel")));
     }
 
     /// A repository with a corrupt HEAD makes Git print its ordinary "not a git
@@ -309,6 +316,15 @@ mod tests {
             root,
             crate::path_identity::canonicalize_normalized(folder.path())
         );
+        // The plain-folder fallback may look for a `.git` entry in parent
+        // folders instead, but a checkout probe must not treat a failed Git
+        // spawn as proof that the folder is not a checkout.
+        let error =
+            crate::git_probe::with_child_env_for_test(&[("PATH", bin.path().as_os_str())], || {
+                git_toplevel(folder.path())
+            })
+            .unwrap_err();
+        assert!(error.starts_with("failed to run git:"), "{error}");
     }
 
     #[cfg(unix)]

@@ -415,10 +415,10 @@ pub(crate) fn format_response_unbounded(
     let data = &response.data;
     if !response.success {
         let text = format_error(bare_name, data, ctx);
-        return if matches!(bare_name, "edit" | "grep" | "glob") {
-            append_ast_skipped_files(text, data.get("skipped_files"))
-        } else {
-            text
+        return match bare_name {
+            "edit" | "grep" | "glob" => append_ast_skipped_files(text, data.get("skipped_files")),
+            "callgraph" => prepend_callgraph_skipped_denied(text, data),
+            _ => text,
         };
     }
 
@@ -474,6 +474,7 @@ pub(crate) fn format_response_unbounded(
     crate::response_finalize::append_watcher_query_notice(&mut text, response);
     if bare_name == "callgraph" {
         crate::response_finalize::append_callgraph_pending_notice(&mut text, response);
+        text = prepend_callgraph_skipped_denied(text, data);
     }
     if let Some(reason) = data.get("backup_skipped_reason").and_then(Value::as_str) {
         let notice = format!(
@@ -2663,10 +2664,27 @@ fn append_ast_skipped_files(output: String, skipped_files: Option<&Value>) -> St
         })
         .collect::<Vec<_>>();
     format!(
-        "{output}\n\nIncomplete: skipped {} file(s)\n{}",
-        skipped_files.len(),
+        "{output}\n\n{}\n{}",
+        skipped_file_summary(skipped_files.len()),
         lines.join("\n")
     )
+}
+
+fn skipped_file_summary(count: impl std::fmt::Display) -> String {
+    format!("Incomplete: skipped {count} file(s)")
+}
+
+fn prepend_callgraph_skipped_denied(text: String, data: &Value) -> String {
+    let Some(count) = data["skipped_denied"].as_u64().filter(|count| *count > 0) else {
+        return text;
+    };
+    let summary = skipped_file_summary(count);
+    if text.is_empty() {
+        summary
+    } else {
+        // Keep a list's "shown N of M" line last.
+        format!("{summary}\n\n{text}")
+    }
 }
 
 fn js_template_string(value: &Value) -> String {

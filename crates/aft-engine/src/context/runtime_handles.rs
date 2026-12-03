@@ -89,6 +89,9 @@ impl AppContext {
         let Some(mut data_external) = self.data_external.try_lock() else {
             return false;
         };
+        let Some(mut side_callgraphs) = self.try_idle_side_callgraphs() else {
+            return false;
+        };
         let Some(data_children) = self.data_children.try_lock_for_idle_release() else {
             return false;
         };
@@ -112,6 +115,8 @@ impl AppContext {
             refresh_worker.take(),
             data_checkout.take(),
             std::mem::take(&mut *data_external),
+            // Release the engine without removing the saved side-copy state.
+            std::mem::take(&mut *side_callgraphs),
             data_children.take(),
         );
         self.semantic_refresh_epoch.fetch_add(1, Ordering::SeqCst);
@@ -124,6 +129,7 @@ impl AppContext {
             refresh_worker,
             data_checkout,
             data_external,
+            side_callgraphs,
         ));
         // Checkout, native session and worker teardown may block the frame loop.
         let _ = std::thread::Builder::new()

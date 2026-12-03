@@ -52,6 +52,15 @@ impl ProjectCache {
 #[derive(Debug, Clone)]
 pub struct Project(Arc<ProjectData>);
 
+impl PartialEq for Project {
+    fn eq(&self, other: &Self) -> bool {
+        // A project holds the shared, lazily resolved Git identity used by its policy.
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Project {}
+
 #[derive(Debug)]
 struct ProjectData {
     root: PathBuf,

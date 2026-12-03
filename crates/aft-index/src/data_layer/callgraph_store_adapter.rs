@@ -386,6 +386,7 @@ enum ForwardCall {
 enum TraceForwardCall {
     Resolved(StoreCallSite),
     Unresolved(StoreUnresolvedCall),
+    Omitted { start: usize, end: usize },
 }
 
 impl TraceForwardCall {
@@ -393,6 +394,7 @@ impl TraceForwardCall {
         match self {
             Self::Resolved(site) => site.byte_start,
             Self::Unresolved(call) => call.byte_start,
+            Self::Omitted { start, .. } => *start,
         }
     }
 
@@ -400,6 +402,7 @@ impl TraceForwardCall {
         match self {
             Self::Resolved(site) => site.byte_end,
             Self::Unresolved(call) => call.byte_end,
+            Self::Omitted { end, .. } => *end,
         }
     }
 
@@ -407,6 +410,8 @@ impl TraceForwardCall {
         match self {
             Self::Resolved(site) => site.line,
             Self::Unresolved(call) => call.line,
+            // An admitted target of the same call site still takes precedence.
+            Self::Omitted { .. } => u32::MAX,
         }
     }
 
@@ -1271,7 +1276,7 @@ fn impact_result_with_budget(
     // callers were fetched is a root when the only ones are itself; one at
     // the depth limit has only a count of its callers, which cannot tell
     // calls to itself apart, so it is a root when that count is zero.
-    let mut roots = Roots::new(store.project_root());
+    let mut roots = Roots::for_read(store);
     let mut root_kinds: HashMap<(String, String), Option<RootKind>> = HashMap::new();
     let mut root_tally = RootTally::default();
     for site in &visible_sites {
@@ -1495,7 +1500,7 @@ fn trace_to_result_with_budget(
 ) -> StoreAdapterResult<(StoreTraceToResult, usize)> {
     let target = resolve_symbol_query(store, file, symbol)?;
     let effective_max = if max_depth == 0 { 10 } else { max_depth };
-    let mut roots = Roots::new(store.project_root());
+    let mut roots = Roots::for_read(store);
     let mut root_tally = RootTally::default();
 
     let initial = vec![TraceElem {
@@ -2457,6 +2462,7 @@ fn check_call_for_data_flow(
         Some(TraceForwardCall::Unresolved(call)) => {
             push_unresolved_parameter_hops(hops, rel_file, &call.symbol, &arg_positions, node);
         }
+        Some(TraceForwardCall::Omitted { .. }) => {}
         None => {
             let (_full_callee, short_callee) = extract_callee_names(node, source);
             if let Some(callee_name) = short_callee {
@@ -2523,6 +2529,12 @@ fn trace_forward_calls_for_nodes(
                 .unresolved_calls_of(node)?
                 .into_iter()
                 .map(TraceForwardCall::Unresolved),
+        );
+        calls.extend(
+            store
+                .omitted_call_spans_of(node)?
+                .into_iter()
+                .map(|(start, end)| TraceForwardCall::Omitted { start, end }),
         );
     }
     calls.sort_by(|left, right| {
@@ -2687,9 +2699,20 @@ pub fn serialized_response_with_view<T: Serialize>(
 
 #[doc(hidden)]
 pub fn response_with_view(
+    response: Response,
+    view: Option<&crate::data_layer::checkout::CheckoutView>,
+    queried_paths: &[&Path],
+) -> Response {
+    response_with_admitted_view(response, view, queried_paths, |_| true)
+}
+
+/// Disclose only parse gaps whose named paths the request may see.
+#[doc(hidden)]
+pub fn response_with_admitted_view(
     mut response: Response,
     view: Option<&crate::data_layer::checkout::CheckoutView>,
     queried_paths: &[&Path],
+    admitted: impl Fn(&Path) -> bool,
 ) -> Response {
     if let Some(view) = view {
         let language = |path: &Path| {
@@ -2721,7 +2744,7 @@ pub fn response_with_view(
                             *queried == label
                                 || (family(label) != 2 && family(label) == family(queried))
                         })
-                    })
+                    }) && admitted(path)
                 },
             );
         }
@@ -2817,7 +2840,17 @@ pub fn not_indexed_response(
     ctx: &dyn CallgraphQueryHost,
     path: &Path,
 ) -> Response {
-    let ignored = ctx.callgraph_path_is_ignored(path);
+    not_indexed_response_with_ignore(req_id, operation, path, ctx.callgraph_path_is_ignored(path))
+}
+
+/// A coverage refusal when the caller already knows whether the path is ignored.
+#[doc(hidden)]
+pub fn not_indexed_response_with_ignore(
+    req_id: &str,
+    operation: &str,
+    path: &Path,
+    ignored: bool,
+) -> Response {
     let (reason, detail) = if ignored {
         ("ignored", "path is ignored by the project's ignore rules")
     } else {
@@ -3011,14 +3044,28 @@ pub fn unavailable_for(req_id: &str, operation: &str, ctx: &dyn CallgraphQueryHo
             observation if observation.unavailable_reason.is_some() => observation,
             _ => IndexObservation::unavailable(cause::RUNTIME_NOT_OBSERVED),
         };
-        return callgraph_index_refusal(
-            req_id,
-            "callgraph_unavailable",
-            format!("{operation}: persisted callgraph store is unavailable in this runtime"),
-            observation,
-        );
+        return runtime_unavailable(req_id, operation, observation);
     }
     unavailable_response(req_id, operation, ctx.is_worktree_bridge())
+}
+
+fn runtime_unavailable(req_id: &str, operation: &str, observation: IndexObservation) -> Response {
+    callgraph_index_refusal(
+        req_id,
+        "callgraph_unavailable",
+        format!("{operation}: persisted callgraph store is unavailable in this runtime"),
+        observation,
+    )
+}
+
+/// Report a graph failure without disclosing details that may name unreadable paths.
+#[doc(hidden)]
+pub fn unavailable_without_details(req_id: &str, operation: &str) -> Response {
+    runtime_unavailable(
+        req_id,
+        operation,
+        IndexObservation::unavailable(cause::RUNTIME_NOT_OBSERVED),
+    )
 }
 
 pub fn unavailable_response(req_id: &str, operation: &str, worktree: bool) -> Response {

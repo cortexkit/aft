@@ -130,6 +130,58 @@ fn until<T>(mut get: impl FnMut() -> Option<T>, why: &str) -> T {
 const SOURCE: &str = "local function source(input)\n return input + 1\nend\n";
 
 isolated!(
+    side_copies_retry_a_ready_grammar_without_an_edit,
+    side_copy_grammar
+);
+fn side_copy_grammar() {
+    use crate::commands::callgraph_side_copies_tests::git;
+
+    let f = fixture(false);
+    write(
+        &f.root,
+        "target.luau",
+        "local function callee() return 1 end\nlocal function caller() return callee() end\nreturn caller()\n",
+    );
+    git(&f.root, &["init", "--quiet"]);
+    git(&f.root, &["add", "target.luau"]);
+    git(&f.root, &["commit", "--quiet", "-m", "grammar fixture"]);
+    git(
+        &f.root,
+        &["worktree", "add", "--quiet", "--detach", "../side"],
+    );
+    let side = f.dir.join("side");
+    let file = side.join("target.luau");
+    let query = || ask(&f.ctx, "callers", json!({"file": file, "symbol": "callee"}));
+    let first = query();
+    assert_eq!(first.data["code"], "grammar_unavailable", "{first:?}");
+    assert!(f.registry.wait_until_settled(Duration::from_secs(30)));
+
+    crate::grammar::test_seams::publish_verified_artifact(
+        &crate::root_cache::cache_root(&f.ctx.config()),
+        crate::grammar::manifest("luau").unwrap(),
+        &f.wasm,
+    )
+    .unwrap();
+    f.registry.stored().unwrap();
+    let checkout = aft_engine::data_layer::bound_checkouts::bound_checkout_roots()
+        .into_iter()
+        .find_map(|(root, checkout)| {
+            (root == crate::path_identity::normalize_path(&side)).then_some(checkout)
+        })
+        .expect("side-copy checkout is open");
+    assert!(!checkout.grammar_driver_running_for_test());
+    assert!(!checkout
+        .view()
+        .unwrap()
+        .current_state()
+        .skipped_parses()
+        .is_empty());
+    let ready = query();
+    assert!(ready.success, "{ready:?}");
+    assert_eq!(ready.data["total_callers"], 1, "{ready:?}");
+}
+
+isolated!(
     luau_s4_direct_refusals_are_partial_for_every_availability_state,
     refusals
 );

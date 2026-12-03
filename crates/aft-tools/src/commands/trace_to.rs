@@ -43,78 +43,48 @@ fn answer_trace_to(req: &RawRequest, ctx: &AppContext) -> Response {
         .unwrap_or(10)
         .min(100) as usize;
 
-    let file_path = match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
-        Ok(path) => path,
+    let target = match crate::commands::data_callgraph::scope::resolve(req, ctx, Path::new(file)) {
+        Ok(target) => target,
         Err(resp) => return resp,
     };
+    let file_path = target.path.as_path();
 
-    let project_root = ctx.config().project_root.clone();
-    if let Some(project_root) = project_root {
-        let canonical_root = std::fs::canonicalize(&project_root).unwrap_or(project_root.clone());
-        let input_for_resolution = if file_path.is_relative() {
-            project_root.join(&file_path)
-        } else {
-            file_path.clone()
+    let graph =
+        match crate::commands::data_callgraph::ops_graph(req, "trace_to", ctx, &target, None) {
+            Ok(graph) => graph,
+            Err(response) => return response,
         };
-        let canonical_input =
-            std::fs::canonicalize(&input_for_resolution).unwrap_or(input_for_resolution);
-        if !canonical_input.starts_with(&canonical_root) {
-            return Response::error(
-                &req.id,
-                "path_outside_project_root",
-                format!(
-                    "Callgraph target is not indexed: path is outside project_root. Got: {} (project_root: {}); use grep or aft_search with pattern to find references",
-                    file_path.display(),
-                    project_root.display(),
-                ),
-            );
+    graph.answer(|| {
+        let outcome = trace_to_result(
+            graph.reader(),
+            file_path,
+            symbol,
+            depth,
+            include_tests_param(req),
+        );
+        if let Some(response) = graph.failed_reads(&req.id, "trace_to") {
+            return response;
         }
-    }
-
-    let (snapshot, data_view) = match crate::commands::data_callgraph::ops_graph(
-        &req.id,
-        "trace_to",
-        ctx,
-        &[file_path.as_path()],
-    ) {
-        Ok(graph) => graph,
-        Err(response) => return response,
-    };
-    let outcome = trace_to_result(
-        &snapshot,
-        &file_path,
-        symbol,
-        depth,
-        include_tests_param(req),
-    );
-    if let Some(response) =
-        crate::commands::data_callgraph::failed_reads(&req.id, "trace_to", data_view.as_ref())
-    {
-        return response;
-    }
-    match outcome {
-        Ok(result) => {
-            note_callgraph_served(ctx, "trace_to", 0, "ok");
-            let envelope = trace::build_trace_to_envelope(
-                result.paths.len(),
-                result.total_paths,
-                result.max_depth_reached,
-                result.total_paths_is_lower_bound,
-            );
-            match serialized_value(&req.id, "trace_to", &result) {
-                Ok(mut value) => {
-                    trace::attach_trace_to_envelope(&mut value, envelope.as_ref());
-                    crate::commands::callgraph_store_adapter::response_with_view(
-                        Response::success(&req.id, value),
-                        data_view.as_ref(),
-                        &[&file_path],
-                    )
+        match outcome {
+            Ok(result) => {
+                note_callgraph_served(ctx, "trace_to", 0, "ok");
+                let envelope = trace::build_trace_to_envelope(
+                    result.paths.len(),
+                    result.total_paths,
+                    result.max_depth_reached,
+                    result.total_paths_is_lower_bound,
+                );
+                match serialized_value(&req.id, "trace_to", &result) {
+                    Ok(mut value) => {
+                        trace::attach_trace_to_envelope(&mut value, envelope.as_ref());
+                        graph.respond(Response::success(&req.id, value), &[file_path])
+                    }
+                    Err(response) => response,
                 }
-                Err(response) => response,
             }
+            Err(error) => store_error_response(&req.id, "trace_to", error),
         }
-        Err(error) => store_error_response(&req.id, "trace_to", error),
-    }
+    })
 }
 
 fn include_tests_param(req: &RawRequest) -> bool {

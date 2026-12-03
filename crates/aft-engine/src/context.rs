@@ -205,6 +205,7 @@ mod cache_recovery;
 mod edit_diagnostics;
 #[path = "context_executor.rs"]
 mod executor_adapter;
+pub mod external_checkouts;
 #[path = "context_index_host.rs"]
 mod index_host;
 
@@ -2584,6 +2585,7 @@ pub struct AppContext {
     /// `data_layer::parent`).
     data_children: crate::data_layer::parent::ChildCheckouts,
     data_external: parking_lot::Mutex<external_checkouts::ExternalCheckouts>,
+    side_callgraphs: parking_lot::Mutex<external_checkouts::SideCallgraphs>,
     callgraph_executor: parking_lot::Mutex<Option<crate::executor::RootMaintenanceExecutor>>,
     /// Checkout view load failures of this project (see [`ViewLoadHealth`]).
     /// Read by the health snapshot; written by every query that loads a view.
@@ -3127,6 +3129,7 @@ impl AppContext {
             data_bind_failure: parking_lot::Mutex::new(None),
             data_children: Default::default(),
             data_external: Default::default(),
+            side_callgraphs: parking_lot::Mutex::default(),
             callgraph_executor: parking_lot::Mutex::new(None),
             view_load_health: parking_lot::Mutex::new(ViewLoadHealth::default()),
             search_exact_memo: Arc::new(crate::search_state::memo::ExactMemoStore::new()),

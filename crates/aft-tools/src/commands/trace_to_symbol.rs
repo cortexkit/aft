@@ -1,10 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use crate::commands::callgraph_store_adapter::{
-    ensure_symbol_resolves, note_callgraph_served, response_with_view,
-    serialized_response_with_view, serialized_value, store_error_response,
+    ensure_symbol_resolves, note_callgraph_served, serialized_value, store_error_response,
     trace_to_symbol_candidates, trace_to_symbol_result,
 };
+use crate::commands::data_callgraph::{ops_graph, scope};
 use crate::context::AppContext;
 use crate::file_kind::is_test_file;
 use crate::protocol::{RawRequest, Response};
@@ -57,145 +57,150 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let project_root = ctx.config().project_root.clone();
 
-    let file_path = match validate_callgraph_path(req, ctx, file) {
-        Ok(path) => path,
+    let target = match scope::resolve(req, ctx, Path::new(file)) {
+        Ok(target) => target,
         Err(resp) => return resp,
     };
+    let file_path = target.path.as_path();
+    let side = target.side.as_ref();
+    let query_root = side.map(|family| family.root()).or(project_root.as_deref());
 
     let to_file_arg = req.params.get("toFile").and_then(|v| v.as_str());
-    if let Some(to_file) = to_file_arg {
-        let requested_path = resolve_request_path(project_root.as_deref(), to_file);
-        if !requested_path.exists() {
-            return Response::error(
+    let to_file_path = if let Some(to_file) = to_file_arg {
+        let requested_path = resolve_request_path(query_root, to_file);
+        let missing = || {
+            Response::error(
                 &req.id,
                 "to_file_not_found",
                 format!("trace_to_symbol: toPath not found: {}", to_file),
-            );
-        }
-    }
-
-    let to_file_path = match to_file_arg {
-        Some(to_file) => match validate_callgraph_path(req, ctx, to_file) {
+            )
+        };
+        let validated = match side {
+            Some(family) => {
+                scope::validate_side_destination(req, ctx, &requested_path, family, missing)
+            }
+            None if !requested_path.exists() => Err(missing()),
+            None => scope::validate_local(req, ctx, Path::new(to_file)),
+        };
+        match validated {
             Ok(path) => Some(path),
             Err(resp) => return resp,
-        },
-        None => None,
+        }
+    } else {
+        None
     };
 
-    let (store, data_view) = match crate::commands::data_callgraph::ops_graph(
-        &req.id,
+    let graph = match ops_graph(
+        req,
         "trace_to_symbol",
         ctx,
-        &std::iter::once(file_path.as_path())
-            .chain(to_file_path.as_deref())
-            .collect::<Vec<_>>(),
+        &target,
+        to_file_path.as_deref(),
     ) {
         Ok(graph) => graph,
         Err(response) => return response,
     };
-    let queried = std::iter::once(file_path.as_path())
-        .chain(to_file_path.as_deref())
-        .collect::<Vec<_>>();
-    let respond = |response| response_with_view(response, data_view.as_ref(), &queried);
-    if let Err(error) = ensure_symbol_resolves(&store, &file_path, symbol) {
-        return respond(store_error_response(&req.id, "trace_to_symbol", error));
-    }
-
-    let include_tests = include_tests_param(req);
-    let target_candidates = match trace_to_symbol_candidates(&store, to_symbol) {
-        Ok(candidates) => candidates,
-        Err(error) => return store_error_response(&req.id, "trace_to_symbol", error),
-    };
-    let target_candidates = if include_tests {
-        target_candidates
-    } else {
-        target_candidates
-            .into_iter()
-            .filter(|candidate| !is_test_file(&candidate.file))
-            .collect::<Vec<_>>()
-    };
-
-    if let Some(to_file_path) = to_file_path.as_deref() {
-        if !target_candidates.iter().any(|candidate| {
-            trace_candidate_matches_file(project_root.as_deref(), &candidate.file, to_file_path)
-        }) {
-            let candidates_json =
-                match serialized_value(&req.id, "trace_to_symbol candidates", &target_candidates) {
-                    Ok(value) => value,
-                    Err(response) => return response,
-                };
-            return respond(Response::error_with_data(
-                &req.id,
-                "target_symbol_not_in_file",
-                format!(
-                    "trace_to_symbol: target symbol '{}' is not defined in toPath: {}",
-                    to_symbol,
-                    to_file_arg.unwrap_or("<unknown>")
-                ),
-                serde_json::json!({ "candidates": candidates_json }),
-            ));
+    graph.answer(|| {
+        let store = graph.reader();
+        let queried = std::iter::once(file_path)
+            .chain(to_file_path.as_deref())
+            .collect::<Vec<_>>();
+        let respond = |response| graph.respond(response, &queried);
+        if let Err(error) = ensure_symbol_resolves(store, file_path, symbol) {
+            return respond(store_error_response(&req.id, "trace_to_symbol", error));
         }
-    } else {
-        match target_candidates.len() {
-            0 => {
-                return respond(Response::error(
-                    &req.id,
-                    "target_symbol_not_found",
-                    format!("trace_to_symbol: target symbol '{}' not found", to_symbol),
-                ));
-            }
-            1 => {}
-            _ => {
-                let candidates_json = match serialized_value(
-                    &req.id,
-                    "trace_to_symbol candidates",
-                    &target_candidates,
-                ) {
-                    Ok(value) => value,
-                    Err(response) => return response,
-                };
+
+        let include_tests = include_tests_param(req);
+        let target_candidates = match trace_to_symbol_candidates(store, to_symbol) {
+            Ok(candidates) => candidates,
+            Err(error) => return store_error_response(&req.id, "trace_to_symbol", error),
+        };
+        let target_candidates = if include_tests {
+            target_candidates
+        } else {
+            target_candidates
+                .into_iter()
+                .filter(|candidate| !is_test_file(&candidate.file))
+                .collect::<Vec<_>>()
+        };
+
+        if let Some(to_file_path) = to_file_path.as_deref() {
+            if !target_candidates.iter().any(|candidate| {
+                trace_candidate_matches_file(query_root, &candidate.file, to_file_path)
+            }) {
+                let candidates_json =
+                    match serialized_value(&req.id, "trace_to_symbol candidates", &target_candidates) {
+                        Ok(value) => value,
+                        Err(response) => return response,
+                    };
                 return respond(Response::error_with_data(
                     &req.id,
-                    "ambiguous_target",
+                    "target_symbol_not_in_file",
                     format!(
-                        "trace_to_symbol: target symbol '{}' exists in multiple files; pass 'toPath' to disambiguate",
-                        to_symbol
+                        "trace_to_symbol: target symbol '{}' is not defined in toPath: {}",
+                        to_symbol,
+                        to_file_arg.unwrap_or("<unknown>")
                     ),
                     serde_json::json!({ "candidates": candidates_json }),
                 ));
             }
+        } else {
+            match target_candidates.len() {
+                0 => {
+                    return respond(Response::error(
+                        &req.id,
+                        "target_symbol_not_found",
+                        format!("trace_to_symbol: target symbol '{}' not found", to_symbol),
+                    ));
+                }
+                1 => {}
+                _ => {
+                    let candidates_json = match serialized_value(
+                        &req.id,
+                        "trace_to_symbol candidates",
+                        &target_candidates,
+                    ) {
+                        Ok(value) => value,
+                        Err(response) => return response,
+                    };
+                    return respond(Response::error_with_data(
+                        &req.id,
+                        "ambiguous_target",
+                        format!(
+                            "trace_to_symbol: target symbol '{}' exists in multiple files; pass 'toPath' to disambiguate",
+                            to_symbol
+                        ),
+                        serde_json::json!({ "candidates": candidates_json }),
+                    ));
+                }
+            }
         }
-    }
 
-    let outcome = trace_to_symbol_result(
-        &store,
-        &file_path,
-        symbol,
-        to_symbol,
-        to_file_path.as_deref(),
-        depth,
-        include_tests,
-    );
-    if let Some(response) = crate::commands::data_callgraph::failed_reads(
-        &req.id,
-        "trace_to_symbol",
-        data_view.as_ref(),
-    ) {
-        return response;
-    }
-    match outcome {
-        Ok(result) => {
-            note_callgraph_served(ctx, "trace_to_symbol", 0, "ok");
-            serialized_response_with_view(
-                &req.id,
-                "trace_to_symbol",
-                &result,
-                data_view.as_ref(),
-                &queried,
-            )
+        let outcome = trace_to_symbol_result(
+            store,
+            file_path,
+            symbol,
+            to_symbol,
+            to_file_path.as_deref(),
+            depth,
+            include_tests,
+        );
+        if let Some(response) = graph.failed_reads(&req.id, "trace_to_symbol") {
+            return response;
         }
-        Err(error) => store_error_response(&req.id, "trace_to_symbol", error),
-    }
+        match outcome {
+            Ok(result) => {
+                note_callgraph_served(ctx, "trace_to_symbol", 0, "ok");
+                graph.serialize(
+                    &req.id,
+                    "trace_to_symbol",
+                    &result,
+                    &queried,
+                )
+            }
+            Err(error) => store_error_response(&req.id, "trace_to_symbol", error),
+        }
+    })
 }
 
 fn include_tests_param(req: &RawRequest) -> bool {
@@ -228,37 +233,4 @@ fn trace_candidate_matches_file(
 
 fn canonicalize_for_compare(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn validate_callgraph_path(
-    req: &RawRequest,
-    ctx: &AppContext,
-    file: &str,
-) -> Result<PathBuf, Response> {
-    let file_path = ctx.validate_read_path(&req.id, req.session(), Path::new(file))?;
-
-    let project_root = ctx.config().project_root.clone();
-    if let Some(project_root) = project_root {
-        let canonical_root = std::fs::canonicalize(&project_root).unwrap_or(project_root.clone());
-        let input_for_resolution = if file_path.is_relative() {
-            project_root.join(&file_path)
-        } else {
-            file_path.clone()
-        };
-        let canonical_input =
-            std::fs::canonicalize(&input_for_resolution).unwrap_or(input_for_resolution);
-        if !canonical_input.starts_with(&canonical_root) {
-            return Err(Response::error(
-                &req.id,
-                "path_outside_project_root",
-                format!(
-                    "Callgraph target is not indexed: path is outside project_root. Got: {} (project_root: {}); use grep or aft_search with pattern to find references",
-                    file_path.display(),
-                    project_root.display(),
-                ),
-            ));
-        }
-    }
-
-    Ok(file_path)
 }

@@ -51,6 +51,17 @@
       "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
     },
     {
+      "path": "crates/aft-tools/src/commands/callgraph_side_copies_tests.rs",
+      "line": 291,
+      "column": 61,
+      "token": "toFile",
+      "text": "let params = json!({\"file\":from,\"symbol\":\"side_caller\",\"toFile\":to,\"toSymbol\":\"callee\"});",
+      "location": "line 291, column 61",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
       "path": "crates/aft/examples/malloc_soak.rs",
       "line": 211,
       "column": 103,
