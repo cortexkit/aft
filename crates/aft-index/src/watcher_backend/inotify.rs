@@ -1030,10 +1030,14 @@ fn reconcile_watch_directories(
         if concurrent.contains(&directory) && watched.contains_key(&directory) {
             continue;
         }
+        // A replaced parent invalidates its children's paths. A changed
+        // entry in the same parent does not invalidate its watch.
         if directory != root
             && !directory.parent().is_some_and(|parent| {
-                watched.contains_key(parent)
-                    && DirectoryIdentity::read(parent).as_ref() == watched.get(parent)
+                watched.get(parent).is_some_and(|installed| {
+                    DirectoryIdentity::read(parent)
+                        .is_some_and(|current| installed.same_inode(&current))
+                })
             })
         {
             continue;
@@ -1665,6 +1669,56 @@ pub(super) mod tests {
         assert!(
             !restarted && walk_in.try_recv().is_err(),
             "slow listing forced the same repair to walk again"
+        );
+    }
+
+    #[test]
+    fn watcher_review3_plan_arms_children_after_parent_entries_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let parent = root.join("re-included");
+        let children = [parent.join("a"), parent.join("b"), parent.join("c")];
+        for child in &children {
+            std::fs::create_dir_all(child).unwrap();
+        }
+        let mut watched = fixture_watches([root.clone()]);
+        let desired = [root.clone(), parent.clone()]
+            .into_iter()
+            .chain(children.clone())
+            .collect();
+        reconcile_watch_directories(
+            &root,
+            &mut watched,
+            desired,
+            &BTreeSet::new(),
+            None,
+            |directory, arm| {
+                if arm && directory == parent {
+                    let before = DirectoryIdentity::read(directory).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let entry = parent.join("new-entry");
+                        std::fs::write(&entry, b"").unwrap();
+                        std::fs::remove_file(entry).unwrap();
+                        let after = DirectoryIdentity::read(directory).unwrap();
+                        assert!(before.same_inode(&after));
+                        if before != after {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "fixture did not advance parent ctime"
+                        );
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                Ok(arm)
+            },
+        )
+        .unwrap();
+        assert!(
+            children.iter().all(|child| watched.contains_key(child)),
+            "a parent entry change skipped the re-included children"
         );
     }
 
