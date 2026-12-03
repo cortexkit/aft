@@ -2076,9 +2076,10 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
             });
         });
         if !state.rescan_required {
-            // Schedule the checkout scan after the project refresh confirms
-            // no event loss was deferred. Keep views withheld until every
-            // bound checkout has compared its publication with disk.
+            // After the project refresh confirms no event loss was deferred,
+            // schedule a scan that compares each bound checkout's published
+            // index with the files on disk. Keep views withheld until every
+            // bound checkout has finished that comparison.
             if let Some((sequence, checkout_gap)) = state.native_watch_loss.take() {
                 source.repair.finish_native_loss(sequence);
                 state.watch_repair = None;

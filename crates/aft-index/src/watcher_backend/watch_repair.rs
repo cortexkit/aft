@@ -15,9 +15,10 @@ pub enum RepairStatus {
 
 /// A repair target for one filter runtime. The native watcher fills the slot
 /// once at attachment; the drain reads the slot carried by the installed
-/// `WatcherThreadHandle`, never a slot from an unpublished watcher. Backend
-/// exit fails its fences, and replacing the dispatch receiver retires the
-/// entire slot together with any recovery for that receiver.
+/// `WatcherThreadHandle`, never a slot from an unpublished watcher. When the
+/// backend exits, every repair the drain is still waiting on (a fence) reports
+/// `Failed`, and replacing the dispatch receiver retires the entire slot
+/// together with any recovery for that receiver.
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)]
 pub struct WatchRepairSlot {
