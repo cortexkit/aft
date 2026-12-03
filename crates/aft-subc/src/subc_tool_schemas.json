@@ -307,6 +307,7 @@
         "type": "string"
       },
       "include": {
+        "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
         "type": "string"
       },
       "path": {
@@ -338,7 +339,7 @@
     "required": [
       "pattern"
     ],
-    "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete."
+    "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete."
   },
   "search": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

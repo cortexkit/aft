@@ -1,0 +1,11 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft-tools/src/commands/grep.rs",
+    "crates/aft-tools/src/commands/glob.rs",
+    "crates/aft-tools/src/commands/parent_query_tests.rs"
+  ],
+  "note": "Grep and glob interpret bang-prefixed path globs as exclusions before counting or capping eligible paths. Existing search retrieval, scoring, and result ordering are unchanged."
+}

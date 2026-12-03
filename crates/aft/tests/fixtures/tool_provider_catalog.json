@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "656b48266a666b3f6ff5678e313dbf65a0a02eff738629b660b79adb69794a15",
-      "catalog_digest": "656b48266a666b3f6ff5678e313dbf65a0a02eff738629b660b79adb69794a15",
+      "generation": "d526646c80f3068d5e9318262922c75965e237cb29a48dfa36193129ca8309cb",
+      "catalog_digest": "d526646c80f3068d5e9318262922c75965e237cb29a48dfa36193129ca8309cb",
       "tools": [
         {
           "remote": true,
@@ -330,6 +330,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -362,7 +363,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1240,8 +1241,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "6ce1a83941dc82045d7ae0f4479f7298ae55938632006e16f1260a2665bb34d3",
-      "catalog_digest": "6ce1a83941dc82045d7ae0f4479f7298ae55938632006e16f1260a2665bb34d3",
+      "generation": "1bf3a62a738239f5420e427da181014e53b0bd458bc183d909560cbde7d4c37c",
+      "catalog_digest": "1bf3a62a738239f5420e427da181014e53b0bd458bc183d909560cbde7d4c37c",
       "tools": [
         {
           "remote": true,
@@ -1554,6 +1555,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -1586,7 +1588,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -2466,8 +2468,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "008138cf1e58e22854cbabc61eb0613143b890f796b9476e313449823c829958",
-      "catalog_digest": "008138cf1e58e22854cbabc61eb0613143b890f796b9476e313449823c829958",
+      "generation": "4aa5711f3f6d6b25662f74986d033c8e0c64c4d93cdd4ed402263008d0e14196",
+      "catalog_digest": "4aa5711f3f6d6b25662f74986d033c8e0c64c4d93cdd4ed402263008d0e14196",
       "tools": [
         {
           "read_only": true,
@@ -2696,6 +2698,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -2728,7 +2731,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -3607,8 +3610,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c70154e708ce0a921ea2ee8c852797cba56a414d62a87c0b877feb512597cd2c",
-      "catalog_digest": "c70154e708ce0a921ea2ee8c852797cba56a414d62a87c0b877feb512597cd2c",
+      "generation": "ae07aa93f5b92eefbce2462fb669fe88e0e46c60611a62a3ee843986a47e83f0",
+      "catalog_digest": "ae07aa93f5b92eefbce2462fb669fe88e0e46c60611a62a3ee843986a47e83f0",
       "tools": [
         {
           "remote": true,
@@ -3921,6 +3924,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -3953,7 +3957,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -4784,8 +4788,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "a558f4ef4c887804ebd89655966541cc597ecbc960fb274b14ac43f9694ffa9b",
-      "catalog_digest": "a558f4ef4c887804ebd89655966541cc597ecbc960fb274b14ac43f9694ffa9b",
+      "generation": "e97357d8d40ab438c06437258f477202f801a80ef69b3a76612ee6db47e51fa1",
+      "catalog_digest": "e97357d8d40ab438c06437258f477202f801a80ef69b3a76612ee6db47e51fa1",
       "tools": [
         {
           "remote": true,
@@ -5098,6 +5102,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -5130,7 +5135,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -5959,8 +5964,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "cc909e2c4f74f840e698d3f32dc064f83fa463ffb45a0957241ecb730b1db583",
-      "catalog_digest": "cc909e2c4f74f840e698d3f32dc064f83fa463ffb45a0957241ecb730b1db583",
+      "generation": "db53526012cbb7971b4cb2531b351cf57e5b27d73bafa0c0fc4394de0df1623b",
+      "catalog_digest": "db53526012cbb7971b4cb2531b351cf57e5b27d73bafa0c0fc4394de0df1623b",
       "tools": [
         {
           "remote": true,
@@ -6273,6 +6278,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -6305,7 +6311,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -7076,8 +7082,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e7ab016bd252f784a11ddd4520478cb3fc88b9b13b8780ce6d4e5da2e490f18b",
-      "catalog_digest": "e7ab016bd252f784a11ddd4520478cb3fc88b9b13b8780ce6d4e5da2e490f18b",
+      "generation": "445e902ef0434d6524e3e70f0b2d63bb3d454daf92a4139489cf581eef52d046",
+      "catalog_digest": "445e902ef0434d6524e3e70f0b2d63bb3d454daf92a4139489cf581eef52d046",
       "tools": [
         {
           "remote": true,
@@ -7390,6 +7396,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -7422,7 +7429,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -8190,8 +8197,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2a7615e4a5ac0ed3d32fd692ee01c1ec5ffa434b80f7f4d581a41e3df24c0cd7",
-      "catalog_digest": "2a7615e4a5ac0ed3d32fd692ee01c1ec5ffa434b80f7f4d581a41e3df24c0cd7",
+      "generation": "99084372c6a8b4f3df020db4742d805c71cbb46efb96b563e28b28a0c597b66e",
+      "catalog_digest": "99084372c6a8b4f3df020db4742d805c71cbb46efb96b563e28b28a0c597b66e",
       "tools": [
         {
           "remote": true,
@@ -8504,6 +8511,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -8536,7 +8544,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -9299,8 +9307,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2f786c4f0bc4630f2e72aca354fe038da282f111def9208b3679c1e741dedd29",
-      "catalog_digest": "2f786c4f0bc4630f2e72aca354fe038da282f111def9208b3679c1e741dedd29",
+      "generation": "1eaafbc9c01e8d093c2d23520a43c8c0f7d4209cea32fe67cd3c457835fafabd",
+      "catalog_digest": "1eaafbc9c01e8d093c2d23520a43c8c0f7d4209cea32fe67cd3c457835fafabd",
       "tools": [
         {
           "remote": true,
@@ -9613,6 +9621,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -9645,7 +9654,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -10402,8 +10411,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "f2f0e67f381201b8574980f328c4997d4c76f1ff81fa7c8496ff30de5f6543aa",
-      "catalog_digest": "f2f0e67f381201b8574980f328c4997d4c76f1ff81fa7c8496ff30de5f6543aa",
+      "generation": "eba51932563d03a75042c64d4fcb1bd1f40c6115e0bc973fc1119e43e6139ac5",
+      "catalog_digest": "eba51932563d03a75042c64d4fcb1bd1f40c6115e0bc973fc1119e43e6139ac5",
       "tools": [
         {
           "remote": true,
@@ -10790,6 +10799,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -10822,7 +10832,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -11701,8 +11711,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "23e9a4ccb970ef9deb6fd66118b4e727808f6e5af4ca1774e67a3a8df2b9539d",
-      "catalog_digest": "23e9a4ccb970ef9deb6fd66118b4e727808f6e5af4ca1774e67a3a8df2b9539d",
+      "generation": "dae3b7a4291c357cdfa079921b9d8f05b6b9c7337080fa5b5e50ee871b273f23",
+      "catalog_digest": "dae3b7a4291c357cdfa079921b9d8f05b6b9c7337080fa5b5e50ee871b273f23",
       "tools": [
         {
           "remote": true,
@@ -12089,6 +12099,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -12121,7 +12132,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -13002,8 +13013,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "e516ce68747a14c2ca471fdf5fceba3a6d705417d19fbbc932818b933e6f53ed",
-      "catalog_digest": "e516ce68747a14c2ca471fdf5fceba3a6d705417d19fbbc932818b933e6f53ed",
+      "generation": "3fc98327a8ce0daac8bdb487b04f0f09b4233008f28892a58564571f1298dd1d",
+      "catalog_digest": "3fc98327a8ce0daac8bdb487b04f0f09b4233008f28892a58564571f1298dd1d",
       "tools": [
         {
           "name": "powershell",
@@ -13306,6 +13317,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -13338,7 +13350,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -14218,8 +14230,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "0367016099bb215a43c0d1c1b440968a3b67a971807277e49923472736dcd12d",
-      "catalog_digest": "0367016099bb215a43c0d1c1b440968a3b67a971807277e49923472736dcd12d",
+      "generation": "5d3330d71229399924ecf4c51a130fae2f41c8e4884d653ba7dd30f8e233008b",
+      "catalog_digest": "5d3330d71229399924ecf4c51a130fae2f41c8e4884d653ba7dd30f8e233008b",
       "tools": [
         {
           "remote": true,
@@ -14606,6 +14618,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -14638,7 +14651,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -15470,8 +15483,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "73592556f5558a60c66466c07a6f912fe417801f0969264955382ed793b92d35",
-      "catalog_digest": "73592556f5558a60c66466c07a6f912fe417801f0969264955382ed793b92d35",
+      "generation": "ef5c6b920df40e792d7be282aeaf2c5a852c0c709842158b37624aa54e1ff96c",
+      "catalog_digest": "ef5c6b920df40e792d7be282aeaf2c5a852c0c709842158b37624aa54e1ff96c",
       "tools": [
         {
           "remote": true,
@@ -15858,6 +15871,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -15890,7 +15904,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -16720,8 +16734,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "fa98f420b8c9d070503c88e990f99acd97b38175a990904a4fbb7a09b308e990",
-      "catalog_digest": "fa98f420b8c9d070503c88e990f99acd97b38175a990904a4fbb7a09b308e990",
+      "generation": "12f69aba5947f01a625d34074f56108767c381a98754468c7432fb781d492de8",
+      "catalog_digest": "12f69aba5947f01a625d34074f56108767c381a98754468c7432fb781d492de8",
       "tools": [
         {
           "remote": true,
@@ -17108,6 +17122,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -17140,7 +17155,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -17912,8 +17927,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "dcf552cc0b1c561f19def23aa1cb870974f28168f8758337ef55992c2be5ed46",
-      "catalog_digest": "dcf552cc0b1c561f19def23aa1cb870974f28168f8758337ef55992c2be5ed46",
+      "generation": "bb696c48899c02f7695a7d3c5a79c093339315de1e4be52ceebdc08a5b89be19",
+      "catalog_digest": "bb696c48899c02f7695a7d3c5a79c093339315de1e4be52ceebdc08a5b89be19",
       "tools": [
         {
           "remote": true,
@@ -18300,6 +18315,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -18332,7 +18348,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -19101,8 +19117,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "109635b06bdb46ab899db279a0d47c47682e178400ea63c87c2fd940640c7160",
-      "catalog_digest": "109635b06bdb46ab899db279a0d47c47682e178400ea63c87c2fd940640c7160",
+      "generation": "27a74ab880433b0403edc5b994537656745464d35482d478d33ca90de6890e94",
+      "catalog_digest": "27a74ab880433b0403edc5b994537656745464d35482d478d33ca90de6890e94",
       "tools": [
         {
           "remote": true,
@@ -19489,6 +19505,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -19521,7 +19538,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -20285,8 +20302,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "1b6eb7ecb31094e269bdd7606ae0faac3609f5e4b0abd2c9f9c46314287b745c",
-      "catalog_digest": "1b6eb7ecb31094e269bdd7606ae0faac3609f5e4b0abd2c9f9c46314287b745c",
+      "generation": "0107ae9597f546cd98f4830c899c9fa388af935ac315bfb8b580ecac514750b0",
+      "catalog_digest": "0107ae9597f546cd98f4830c899c9fa388af935ac315bfb8b580ecac514750b0",
       "tools": [
         {
           "remote": true,
@@ -20673,6 +20690,7 @@
                 "type": "string"
               },
               "include": {
+                "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
                 "type": "string"
               },
               "path": {
@@ -20705,7 +20723,7 @@
           "capabilities": [
             "code.search/v1"
           ],
-          "description": "Find files matching a glob pattern. Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+          "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
