@@ -134,6 +134,8 @@ pub struct DiagnosticEntry {
     pub from_receive_order: bool,
     pub(super) push_settles_at: Option<Instant>,
     pub(super) last_receive_order: Option<u64>,
+    /// A push signalled a change, but cannot replace the last usable pull rows.
+    pub(super) pull_recertification_required: bool,
     notify_on_push_settle: bool,
     /// A certified report preceded this row; repeated unverified reports must
     /// not erase the status bar's knowledge that this file needs a new proof.
@@ -155,7 +157,7 @@ impl DiagnosticEntry {
     fn count_readiness(&self) -> CountReadiness {
         // For example, gopls sends versionless pushes for closed files. The
         // new report replaces the old one but cannot prove a lower count.
-        if self.needs_recertification() {
+        if self.needs_recertification() || self.pull_recertification_required {
             CountReadiness::UncertifiedReplacement
         } else if self.is_provisional() {
             CountReadiness::Provisional
@@ -655,6 +657,7 @@ impl DiagnosticsStore {
             push_settles_at: None,
             notify_on_push_settle: false,
             last_receive_order: None,
+            pull_recertification_required: false,
             replaced_certified: false,
         };
 
@@ -1192,6 +1195,7 @@ impl DiagnosticsStore {
         entry.epoch = self.next_epoch;
         entry.version = Some(version);
         entry.stale = false;
+        entry.pull_recertification_required = false;
         self.touch_existing(&cache_key);
         true
     }
@@ -1208,6 +1212,18 @@ impl DiagnosticsStore {
         if let Some(entry) = self.entries.get_mut(&(key.clone(), file.to_path_buf())) {
             entry.from_document_pull = true;
         }
+    }
+
+    pub(super) fn require_pull_recertification(&mut self, key: &ServerKey, file: &Path) -> bool {
+        let Some(entry) = self.entries.get_mut(&(key.clone(), file.to_path_buf())) else {
+            return false;
+        };
+        if entry.pull_recertification_required {
+            return false;
+        }
+        entry.pull_recertification_required = true;
+        self.generation = self.generation.wrapping_add(1);
+        true
     }
 
     pub(crate) fn invalidate_document_pulls(&mut self, key: &ServerKey) {

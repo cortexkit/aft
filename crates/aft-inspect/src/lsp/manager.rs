@@ -5372,6 +5372,15 @@ impl LspManager {
         file: &Path,
         entry: &DiagnosticEntry,
     ) -> bool {
+        !entry.pull_recertification_required && self.report_describes_current_text(key, file, entry)
+    }
+
+    fn report_describes_current_text(
+        &self,
+        key: &ServerKey,
+        file: &Path,
+        entry: &DiagnosticEntry,
+    ) -> bool {
         !entry.stale
             && entry.push_settled_by(Instant::now())
             && (!entry.from_receive_order || !self.server_supports_pull_for_file(key, file))
@@ -6179,6 +6188,9 @@ impl LspManager {
         }
         if from_receive_order && self.has_current_open_diagnostic_certificate(&key, &file) {
             self.queue_publish_document_pull(&key, &file);
+            if self.server_supports_pull_for_file(&key, &file) {
+                self.diagnostics.require_pull_recertification(&key, &file);
+            }
             return None;
         }
         let (stored, merged_native_pull) = self.merge_push_with_native_pull(&key, &file, stored);

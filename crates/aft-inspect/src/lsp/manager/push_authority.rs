@@ -107,7 +107,7 @@ impl LspManager {
             .is_some_and(|entry| {
                 !entry.provisional
                     && (entry.from_document_pull || !entry.from_receive_order)
-                    && self.report_matches_current_content(key, file, entry)
+                    && self.report_describes_current_text(key, file, entry)
             })
     }
 
