@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import importlib.util
 import json
@@ -905,7 +906,7 @@ class CISpeedWorkflowTests(unittest.TestCase):
             for job in unit["jobs"].values()
             for step in job.get("steps", [])
         ]
-        self.assertEqual(uses.count("./.github/actions/setup-nextest"), 16)
+        self.assertEqual(uses.count("./.github/actions/setup-nextest"), 23)
         shard = workflow_gates.parse_workflow(str(github / "actions/integration-shard/action.yml"))
         self.assertEqual(
             sum(step.get("uses") == "./.github/actions/setup-nextest" for step in shard["runs"]["steps"]),
@@ -1005,6 +1006,7 @@ class RustPRAdvisoryWorkflowTests(unittest.TestCase):
             "unit-macos-nextest-archive", "unit-macos-libtest-archive", "unit-macos-bin-archive",
             "unit-macos-nextest", "unit-macos-nextest-2", "unit-macos-nextest-3",
             "unit-macos-libtest-shard", "unit-windows-nextest-archive", "unit-windows-libtest-shard",
+            "unit-macos-native-checks", "unit-windows-native-inputs", "unit-windows-inventory-proof",
             "unit-windows-cargo", "unit-windows-cargo-2", "unit-windows-cargo-3",
         )
         for job_id in platform_jobs:
@@ -1188,12 +1190,18 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         archive = self.jobs["unit-linux-nextest-archive"]
         commands = "\n".join(step.get("run", "") for step in archive["steps"])
         self.assertIn("(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)", commands)
-        proof = next(step for step in archive["steps"] if step.get("run") == "python3 scripts/rust-test-inventory-proof.py")
+        proofs = self.jobs["unit-linux-inventory-proof"]
+        self.assertEqual(proofs["needs"], ["unit-linux-nextest-archive", "unit-linux-native-inputs"])
+        proof = next(step for step in proofs["steps"] if step.get("run") == "python3 scripts/rust-test-inventory-proof.py")
         self.assertEqual(proof["env"]["AFT_NEXTEST_ARCHIVE_FILE"], "${{ runner.temp }}/linux-nextest.tar.zst")
+        self.assertEqual(proof["env"]["AFT_PROOF_VERIFY_INVENTORY"], "${{ runner.temp }}/linux-source-inventory.json")
+        probes = self.jobs["unit-linux-archive-probes"]
+        self.assertEqual(probes["needs"], "unit-linux-nextest-archive")
         for probe in ("platform_verifier_tls_client_subprocess", "panic_hook_preserves_default_backtrace_behavior_and_persists"):
-            steps = [step for step in archive["steps"] if probe in step.get("run", "")]
+            self.assertNotIn(probe, commands)
+            steps = [step for step in probes["steps"] if probe in step.get("run", "")]
             self.assertEqual(len(steps), 1)
-            self.assertIn('cargo nextest run --archive-file "$LINUX_NEXTEST_ARCHIVE"', steps[0]["run"])
+            self.assertIn('cargo nextest run --archive-file "$RUNNER_TEMP/linux-nextest.tar.zst"', steps[0]["run"])
             self.assertNotIn("--partition", steps[0]["run"])
 
     def test_linux_unit_shards_only_execute_archive_partitions(self) -> None:
@@ -1217,6 +1225,8 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         self.assertEqual(set(summary["needs"]), {
             "unit-linux", "unit-linux-nextest-archive", "unit-linux-libtest-shard",
             "unit-linux-nextest", "unit-linux-nextest-2", "unit-linux-nextest-3",
+            "unit-linux-native-inputs", "unit-linux-default-guards",
+            "unit-linux-archive-probes", "unit-linux-inventory-proof",
         })
         check = next(step for step in summary["steps"] if "needs" in step.get("env", {}).get("NEEDS", ""))
         self.assertIn("result", check["run"])
@@ -1276,6 +1286,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
                     calls.append(name)
         self.assertEqual(set(calls), {
             "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
+            "unit-windows-native-inputs", "unit-windows-inventory-proof",
             "unit-windows-check", "unit-windows-bash", "e2e-windows",
         })
         shared = workflow_gates.parse_workflow(str(root / ".github/actions/integration-shard/action.yml"))
@@ -1292,20 +1303,22 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         build = next(i for i, command in enumerate(commands) if command.startswith("cargo nextest archive "))
         self.assertIn("--workspace", commands[build].split())
         self.assertIn("kind(lib)", commands[build])
-        proof = commands.index("python scripts/rust-test-inventory-proof.py")
+        upload = next(i for i, step in enumerate(archive["steps"]) if step.get("uses") == UPLOAD_RETRY)
 
         for probe in ("tls", "backtrace"):
             command = f'python scripts/ci-windows-probes.py --archive-file "$env:WINDOWS_NEXTEST_ARCHIVE" --probe {probe}'
             matches = [i for i, script in enumerate(commands) if command in script.splitlines()]
             self.assertEqual(len(matches), 1, f"archive must run {probe} exactly once")
             self.assertLess(build, matches[0])
-            self.assertLess(matches[0], proof)
+            self.assertLess(matches[0], upload)
             for job_id in suite["jobs"]:
                 if job_id.startswith("unit-windows-") and job_id != "unit-windows-nextest-archive":
                     self.assertNotIn("ci-windows-probes.py", workflow_job(job_id))
         for command in commands:
             self.assertEqual(cargo_test_execution_lines(command), [], command)
-        audit = next(step for step in archive["steps"] if step.get("name") == "Audit native engine compiler inputs (Windows)")
+        native = suite["jobs"]["unit-windows-native-inputs"]
+        self.assertNotIn("needs", native)
+        audit = next(step for step in native["steps"] if step.get("name") == "Audit native engine compiler inputs (Windows)")
         lines = audit["run"].splitlines()
         self.assertIsNotNone(ENGINE_SOURCE_AUDIT.fullmatch("\n".join(lines[-4:-2])))
         self.assertEqual(lines[-2:], [
@@ -1334,7 +1347,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         gate = next(step for step in shard["steps"] if "./scripts/rust-test-gate.sh" in step.get("run", ""))
         self.assertEqual(gate["env"]["AFT_GATE_PHASES"], "lib-shard")
         self.assertEqual(gate["env"]["AFT_UNIT_TEST_RUNNER"], "nextest")
-        self.assertEqual(gate["env"]["AFT_NEXTEST_PARTITION"], "hash:${{ matrix.shard }}/6")
+        self.assertEqual(gate["env"]["AFT_NEXTEST_PARTITION"], "hash:${{ matrix.shard }}/9")
         self.assertEqual(gate["env"]["AFT_NEXTEST_ARCHIVE_FILE"], "${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst")
         self.assertEqual(shard["needs"], "unit-windows-nextest-archive")
 
@@ -1344,6 +1357,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         jobs = suite["jobs"]
         hosted = {name: jobs[name] for name in (
             "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
+            "unit-windows-native-inputs", "unit-windows-inventory-proof",
             "unit-windows-cargo", "unit-windows-cargo-2", "unit-windows-cargo-3",
             "unit-windows-check", "unit-windows-bash",
         )}
@@ -1361,6 +1375,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
 
         for name in (
             "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
+            "unit-windows-native-inputs",
             "unit-windows-check", "unit-windows-bash", "e2e-windows",
         ):
             with self.subTest(job=name, setting="hosted compiler cache"):
@@ -1369,7 +1384,10 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
                 self.assertEqual(job["env"]["RUSTC_WRAPPER"], "sccache")
                 uses = [step.get("uses", "") for step in job["steps"]]
                 self.assertTrue(any("mozilla-actions/sccache-action" in action for action in uses))
-                self.assertTrue(any("Swatinem/rust-cache" in action for action in uses))
+                if name in ("unit-windows-nextest-archive", "unit-windows-native-inputs"):
+                    self.assertIn("./.github/actions/workspace-cache-restore", uses)
+                elif name != "unit-windows-libtest-shard":
+                    self.assertTrue(any("Swatinem/rust-cache" in action for action in uses))
 
         warning_checks = [
             step for step in hosted["unit-windows-check"]["steps"]
@@ -1438,6 +1456,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
 class WindowsArm64WorkflowTests(unittest.TestCase):
     LANES = {
         "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
+        "unit-windows-native-inputs", "unit-windows-inventory-proof",
         "unit-windows-cargo", "unit-windows-cargo-2", "unit-windows-cargo-3",
         "unit-windows-check", "unit-windows-bash",
     }
@@ -1474,15 +1493,25 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
         outputs = self.suite["on"]["workflow_call"]["outputs"]
         step = aggregate["steps"][0]
         self.assertEqual(step["env"]["ARM64_SUITE"], "${{ needs.unit-windows-arm64.result }}")
-        for lane, output, job in (
-            ("X64_ARCHIVE", "windows_archive_result", "unit-windows-nextest-archive"),
-            ("X64_LIBTEST", "windows_libtest_result", "unit-windows-libtest-shard"),
-            ("X64_WATCHER", "windows_watcher_result", "unit-windows-watcher"),
+        collector = self.suite["jobs"]["unit-windows-results"]
+        self.assertEqual(set(collector["needs"]), {
+            "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
+            "unit-windows-native-inputs", "unit-windows-inventory-proof",
+        })
+        self.assertIn("always()", collector["if"])
+        for lane, output, collected in (
+            ("X64_ARCHIVE", "windows_archive_result", "archive"),
+            ("X64_LIBTEST", "windows_libtest_result", "libtest"),
+            ("X64_WATCHER", "windows_watcher_result", "watcher"),
+            ("X64_ARCHIVE_CHECKS", "windows_archive_checks_result", "checks"),
         ):
-            self.assertEqual(outputs[output]["value"], f"${{{{ jobs.{job}.result }}}}")
+            self.assertEqual(outputs[output]["value"], f"${{{{ jobs.unit-windows-results.outputs.{collected} }}}}")
             self.assertEqual(step["env"][lane], f"${{{{ needs.unit.outputs.{output} }}}}")
+        self.assertEqual(collector["outputs"]["checks"],
+                         "${{ needs.unit-windows-native-inputs.result == 'success' && needs.unit-windows-inventory-proof.result == 'success' && 'success' || 'failure' }}")
         green = dict.fromkeys(step["env"], "success")
-        for overrides, expected in (({}, 0), ({"ARM64_SUITE": "failure"}, 1), ({"X64_LIBTEST": ""}, 1)):
+        for overrides, expected in (({}, 0), ({"ARM64_SUITE": "failure"}, 1), ({"X64_LIBTEST": ""}, 1),
+                                    ({"X64_ARCHIVE_CHECKS": "failure"}, 1)):
             with self.subTest(overrides=overrides):
                 result = subprocess.run(["bash", "-c", step["run"]], env={**os.environ, **green, **overrides},
                                         capture_output=True, text=True)
@@ -1492,6 +1521,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
         jobs = self.suite["jobs"]
         for job_id, action, name in (
             ("unit-windows-nextest-archive", UPLOAD_RETRY, WINDOWS_ARCHIVE_ARTIFACT),
+            ("unit-windows-inventory-proof", DOWNLOAD_RETRY, WINDOWS_ARCHIVE_ARTIFACT),
             ("unit-windows-libtest-shard", DOWNLOAD_RETRY, WINDOWS_ARCHIVE_ARTIFACT),
             ("unit-windows-libtest-shard", UPLOAD_RETRY,
              "${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-libtest-shard-${{ matrix.shard }}-log"),
@@ -1499,12 +1529,14 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
              "${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-watcher-conformance-log"),
         ):
             with self.subTest(job=job_id, action=action):
-                names = [step["with"]["name"] for step in jobs[job_id]["steps"] if step.get("uses") == action]
+                names = [step["with"]["name"] for step in jobs[job_id]["steps"] if step.get("uses") == action
+                         and not step["with"]["name"].endswith("-source-inventory")]
                 self.assertEqual(names, [name])
 
     def test_arm64_mode_runs_every_windows_unit_lane_and_no_other_jobs(self) -> None:
         jobs = self.suite["jobs"]
-        self.assertEqual({name for name, job in jobs.items() if SKIP_ON_ARM64 not in job["if"]}, self.LANES)
+        self.assertEqual({name for name, job in jobs.items() if SKIP_ON_ARM64 not in job["if"]},
+                         self.LANES | {"unit-windows-results"})
         for name in self.LANES:
             with self.subTest(job=name):
                 job = jobs[name]
@@ -1532,9 +1564,16 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
                 self.assertEqual(node["with"]["package-manager-cache"], "false")
                 if any(step.get("uses") == "./.github/actions/integration-shard" for step in steps):
                     continue
-                rust_cache = next(step for step in steps if step.get("uses", "").startswith("Swatinem/rust-cache@"))
-                self.assertEqual(rust_cache["with"]["prefix-key"],
-                                 "${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}")
+                if name == "unit-windows-inventory-proof":
+                    continue
+                if name in ("unit-windows-nextest-archive", "unit-windows-native-inputs"):
+                    rust_cache = next(step for step in steps if step.get("uses") == "./.github/actions/workspace-cache-restore")
+                    self.assertEqual(rust_cache["with"]["lane"],
+                                     "${{ inputs.windows_arm64_only && 'windows-arm64-archive' || 'windows-x64-archive' }}")
+                elif name != "unit-windows-libtest-shard":
+                    rust_cache = next(step for step in steps if step.get("uses", "").startswith("Swatinem/rust-cache@"))
+                    self.assertEqual(rust_cache["with"]["prefix-key"],
+                                     "${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}")
                 sccache = next(step for step in steps if step.get("uses", "").startswith("mozilla-actions/sccache-action@"))
                 self.assertEqual(sccache["with"]["version"], "${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}")
                 self.assertEqual(job["env"]["SCCACHE_GHA_VERSION"],
@@ -1552,9 +1591,11 @@ class UnitShardPartitionCountTests(unittest.TestCase):
 
     # (libtest shard job, job whose step runs the inventory proof)
     LANES = (
-        ("unit-linux-libtest-shard", "unit-linux-nextest-archive"),
+        ("unit-linux-libtest-shard", "unit-linux-native-inputs"),
+        ("unit-linux-libtest-shard", "unit-linux-inventory-proof"),
         ("unit-macos-libtest-shard", "unit-macos-inventory-proof"),
-        ("unit-windows-libtest-shard", "unit-windows-nextest-archive"),
+        ("unit-windows-libtest-shard", "unit-windows-native-inputs"),
+        ("unit-windows-libtest-shard", "unit-windows-inventory-proof"),
     )
 
     def setUp(self) -> None:
@@ -1580,6 +1621,46 @@ class UnitShardPartitionCountTests(unittest.TestCase):
                     if "scripts/rust-test-inventory-proof.py" in step.get("run", "")
                 )
                 self.assertEqual(proof["env"].get("AFT_UNIT_PARTITION_COUNT"), str(count))
+
+    def test_combined_archive_requires_its_source_capture_and_stamp(self) -> None:
+        for platform, python in (("linux", "python3"), ("windows", "python")):
+            with self.subTest(platform=platform):
+                archive_job = f"unit-{platform}-nextest-archive"
+                source_job = f"unit-{platform}-native-inputs"
+                proof = self.jobs[f"unit-{platform}-inventory-proof"]
+                self.assertEqual(proof["needs"], [archive_job, source_job])
+                self.assertNotIn("needs", self.jobs[source_job])
+                capture = next(step for step in self.jobs[source_job]["steps"]
+                               if "AFT_PROOF_CAPTURE_INVENTORY" in step.get("env", {}))
+                stamp = next(step for step in self.jobs[archive_job]["steps"]
+                             if "AFT_PROOF_STAMP_ARCHIVE" in step.get("env", {}))
+                compare = next(step for step in proof["steps"]
+                               if "AFT_PROOF_VERIFY_INVENTORY" in step.get("env", {}))
+                for step in (capture, stamp, compare):
+                    self.assertEqual(step["run"], f"{python} scripts/rust-test-inventory-proof.py")
+                    self.assertNotIn("continue-on-error", step)
+                self.assertEqual(capture["env"]["AFT_PROOF_CAPTURE_INVENTORY"], compare["env"]["AFT_PROOF_VERIFY_INVENTORY"])
+                self.assertEqual(stamp["env"]["AFT_NEXTEST_ARCHIVE_FILE"], compare["env"]["AFT_NEXTEST_ARCHIVE_FILE"])
+
+    def test_combined_archive_refuses_different_provenance_and_test_multiplicity(self) -> None:
+        import ast
+
+        names = {"require_exact_keys", "verify_combined_archive"}
+        nodes: list[ast.stmt] = [node for node in ast.parse(PROOF_TEXT).body
+                                 if isinstance(node, ast.FunctionDef) and node.name in names]
+        stamp = {"commit": "1" * 40, "sha256": "a" * 64}
+        namespace = {"Counter": Counter, "Path": Path, "json": json, "archive_stamp": lambda _: stamp}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "rust-test-inventory-proof.py", "exec"), namespace)
+        compare = namespace["require_exact_keys"]
+        with self.assertRaisesRegex(ValueError, "extra/repeated 1"):
+            compare("archive", ["lib|aft|case"], ["lib|aft|case", "lib|aft|case"])
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "combined.tar.zst"
+            source = Path(tmp) / "source.json"
+            source.write_text(json.dumps({"commit": "2" * 40}), encoding="utf-8")
+            archive.with_suffix(".json").write_text(json.dumps(stamp), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "does not match this checkout"):
+                namespace["verify_combined_archive"](archive, source)
 
     def _proof_partition_functions(self, list_calls: list[list[str]]) -> dict:
         """Load the proof's partition helpers with cargo replaced by a recorder."""
@@ -1829,11 +1910,16 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         self.assertEqual(job["timeout-minutes"], "140")
         cargo_steps = [step["run"] for step in job["steps"] if "run" in step]
         build_steps = [command for command in cargo_steps if re.search(r"\bcargo (nextest|test)\b", command)]
-        self.assertEqual(len(build_steps), 4)
-        for command in build_steps:
+        self.assertEqual(len(build_steps), 2)
+        native = suite["jobs"]["unit-macos-native-checks"]
+        self.assertNotIn("needs", native)
+        self.assertEqual(native["env"]["LIBTEST_CARGO_CONFIG"], job["env"]["LIBTEST_CARGO_CONFIG"])
+        probe_steps = [step["run"] for step in native["steps"] if "cargo test " in step.get("run", "")]
+        self.assertEqual(len(probe_steps), 2)
+        for command in build_steps + probe_steps:
             self.assertIn('--config "$LIBTEST_CARGO_CONFIG"', command)
-        audit = next(step for step in job["steps"] if step.get("name") == "Audit native compiler inputs (macOS)")
-        self.assertIn(audit["run"], build_steps)
+        audit = next(step for step in native["steps"] if step.get("name") == "Audit native compiler inputs (macOS)")
+        self.assertEqual(audit["if"], "matrix.check == 'inputs'")
         lines = audit["run"].splitlines()
         self.assertIsNotNone(ENGINE_SOURCE_AUDIT.fullmatch("\n".join(lines[-4:-2])))
         self.assertEqual(lines[-2:], [
@@ -1879,8 +1965,8 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         producer = jobs["unit-macos-libtest-archive"]
         self.assertEqual(producer["name"], "Cargo libtest archive (macOS)")
         shards = jobs["unit-macos-libtest-shard"]
-        self.assertEqual(shards["name"], "Cargo libtest shard ${{ matrix.shard }}/5 (macOS)")
-        self.assertEqual(shards["strategy"]["matrix"]["shard"], ["1", "2", "3", "4", "5"])
+        self.assertEqual(shards["name"], "Cargo libtest shard ${{ matrix.shard }}/8 (macOS)")
+        self.assertEqual(shards["strategy"]["matrix"]["shard"], [str(shard) for shard in range(1, 9)])
         for job in (producer, shards):
             self.assertIn("github.event_name", job["if"])
             self.assertNotIn("github.ref", job["if"])
@@ -1910,7 +1996,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                     summary = Path(tmp) / "summary.md"
                     result = subprocess.run(
                         ["bash", "-e", "-o", "pipefail", "-c", prelude + f"exit {status}\n"],
-                        env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary), "RUNNER_NAME": "test-runner", "AFT_NEXTEST_PARTITION": "hash:2/5"},
+                        env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary), "RUNNER_NAME": "test-runner", "AFT_NEXTEST_PARTITION": "hash:2/8"},
                         capture_output=True, text=True,
                     )
                     self.assertEqual(result.returncode, status, result.stderr)
@@ -1974,6 +2060,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
             "unit-macos-libtest-archive",
             "unit-macos-bin-archive",
             "unit-macos-inventory-proof",
+            "unit-macos-native-checks",
             "unit-macos-libtest-shard",
             "unit-macos-nextest",
             "unit-macos-nextest-2",
@@ -2032,10 +2119,10 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         self.assertIn("unit-macos-bin-archive", libtest)
         self.assertIn("macos-libtest-archive", libtest)
         self.assertIn("macos-bin-archive", libtest)
-        self.assertIn("max-parallel: 5", libtest)
+        self.assertIn("max-parallel: 8", libtest)
         self.assertIn("AFT_NEXTEST_ARCHIVE_BIN_FILE", libtest)
         self.assertIn("AFT_GATE_PHASES: ${{ matrix.shard == 1 && 'lib,lib-shard' || 'lib-shard' }}", libtest)
-        self.assertIn("AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/5", libtest)
+        self.assertIn("AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/8", libtest)
         self.assertIn("AFT_NEXTEST_EXTRACT_TO: ${{ github.workspace }}", libtest)
 
         integration = workflow_job("unit-macos-nextest")
@@ -2145,12 +2232,15 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                     self.assertNotIn("continue-on-error", download)
                     self.assertLess(steps.index(download), consumer)
 
-    def test_macos_backtrace_probe_runs_once_in_archive_builder_not_shards(self) -> None:
+    def test_macos_backtrace_probe_runs_once_with_local_objects_outside_archive_and_shards(self) -> None:
         probe = "cargo test --features wasm-grammars -p agent-file-tools -p aft-base -p aft-db --features test-hooks --lib panic_hook_preserves_default_backtrace_behavior_and_persists"
         archive = workflow_job("unit-macos-libtest-archive")
         shard = workflow_job("unit-macos-libtest-shard")
 
-        self.assertEqual(archive.count(probe), 1)
+        native = workflow_job("unit-macos-native-checks")
+        self.assertEqual(native.count(probe), 1)
+        self.assertIn("if: matrix.check == 'backtrace'", native)
+        self.assertNotIn(probe, archive)
         self.assertNotIn(probe, shard)
         self.assertIn(probe, GATE_TEXT)
         self.assertIn('"$(uname)" != "Darwin"', GATE_TEXT)
@@ -2356,7 +2446,7 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
 
     def test_hosted_native_jobs_prepare_job_local_state_without_machine_cleanup(self) -> None:
         jobs = self.native_jobs()
-        self.assertEqual(len(jobs), 20)
+        self.assertEqual(len(jobs), 23)
         for name, job in jobs:
             with self.subTest(job=name):
                 steps = job["steps"]
@@ -2508,7 +2598,7 @@ while [[ "$1" != --output ]]; do shift; done
         for name, job in self.native_jobs():
             for step in job["steps"]:
                 for key, value in step.get("env", {}).items():
-                    if "ARCHIVE" in key or "INVENTORY" in key:
+                    if ("ARCHIVE" in key or "INVENTORY" in key) and key != "AFT_PROOF_STAMP_ARCHIVE":
                         self.assertTrue(value.startswith("${{ env.AFT_CI_ARCHIVE_DIR }}/"), (name, key, value))
         action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
         for step in action["runs"]["steps"]:

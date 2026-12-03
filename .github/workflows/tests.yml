@@ -253,12 +253,13 @@ jobs:
         shell: bash
         env:
           X64_ARCHIVE: ${{ needs.unit.outputs.windows_archive_result }}
+          X64_ARCHIVE_CHECKS: ${{ needs.unit.outputs.windows_archive_checks_result }}
           X64_LIBTEST: ${{ needs.unit.outputs.windows_libtest_result }}
           X64_WATCHER: ${{ needs.unit.outputs.windows_watcher_result }}
           ARM64_SUITE: ${{ needs.unit-windows-arm64.result }}
         run: |
           set -euo pipefail
-          for lane in X64_ARCHIVE X64_LIBTEST X64_WATCHER ARM64_SUITE; do
+          for lane in X64_ARCHIVE X64_ARCHIVE_CHECKS X64_LIBTEST X64_WATCHER ARM64_SUITE; do
             result="${!lane}"
             if [[ "$result" != "success" ]]; then
               echo "Windows lane $lane concluded ${result:-without a result}" >&2
@@ -399,11 +400,11 @@ jobs:
           key: ${{ steps.release-binary.outputs.cache-primary-key }}
 
   rust-cache-prune:
-    name: Prune superseded Linux Rust caches
+    name: Prune superseded Rust caches
     # Swatinem saves in post-job steps. Wait for the producers to finish and
     # keep cache deletion permission out of the build jobs.
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
-    needs: [unit, e2e, search-quality-binary]
+    needs: [unit, unit-windows-arm64, e2e, search-quality-binary]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true
@@ -414,7 +415,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Retain two current caches per lane
+      - name: Retain two dependency caches or one workspace cache per lane
         env:
           GH_TOKEN: ${{ github.token }}
           RUST_CACHE_NAMESPACE: aft-rust-v1

@@ -1,0 +1,21 @@
+name: Save CI Cargo target
+description: Save only the verified build's target and only on main
+inputs:
+  key:
+    description: Key produced by workspace-cache-restore
+    required: true
+  hit:
+    description: Exact hit produced by workspace-cache-restore
+    required: true
+runs:
+  using: composite
+  steps:
+    - if: ${{ github.ref == 'refs/heads/main' && inputs.hit != 'true' }}
+      shell: bash
+      run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci-workspace-cache.py stamp --log "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
+
+    - if: ${{ github.ref == 'refs/heads/main' && inputs.hit != 'true' }}
+      uses: actions/cache/save@v4
+      with:
+        path: target
+        key: ${{ inputs.key }}
