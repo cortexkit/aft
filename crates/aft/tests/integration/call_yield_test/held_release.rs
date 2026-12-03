@@ -130,7 +130,7 @@ fn held_release_after_runner_restart_uses_fresh_route() {
         assert!(watch_result.get("held").is_none(), "{watch_result}");
         let watch_text = watch_result["content"][0]["text"].as_str().unwrap();
         assert!(
-            watch_text.contains("still running") && watch_text.contains(task),
+            watch_text.contains(&format!("Task {task}: running")),
             "{watch_text}"
         );
         assert!(alive(pid));

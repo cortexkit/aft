@@ -4525,14 +4525,6 @@ async fn conformance_inventory(subject: Subject) {
         expected("inapplicable_cases"),
     );
     expected_skipped.extend(versions::CASES.map(str::to_owned));
-    // The restart case needs a yield fixture, then checks whether the caller
-    // can end the resulting held call with a result. AFT does not offer that.
-    #[cfg(feature = "test-hooks")]
-    if yield_fixture::supports_call(&subject) {
-        let case = "held_release_after_restart_yield";
-        assert!(expected_inapplicable.remove(case));
-        expected_skipped.insert(case.into());
-    }
     if !cfg!(feature = "test-hooks") || cfg!(windows) {
         let unavailable: Vec<_> = expected_enabled
             .iter()
@@ -4542,10 +4534,6 @@ async fn conformance_inventory(subject: Subject) {
         for name in unavailable {
             expected_enabled.remove(&name);
             expected_inapplicable.insert(name);
-        }
-        // Without a call-yield fixture, the suite cannot reach the restart case's capability check.
-        if expected_skipped.remove("held_release_after_restart_yield") {
-            expected_inapplicable.insert("held_release_after_restart_yield".into());
         }
     }
     if cfg!(windows) {
