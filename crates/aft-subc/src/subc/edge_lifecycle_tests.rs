@@ -78,8 +78,11 @@ impl Daemon {
         write_frame(&mut self.socket, &frame).await.unwrap();
     }
 
+    // Positive waits use the 30 s budget: a route bind on a loaded hosted
+    // Windows arm64 runner took over 10 s to answer. Waits that poll for a
+    // queued state use 20 s, so their own message wins over a frame timeout.
     async fn recv(&mut self) -> Frame {
-        tokio::time::timeout(Duration::from_secs(10), read_frame(&mut self.socket))
+        tokio::time::timeout(Duration::from_secs(30), read_frame(&mut self.socket))
             .await
             .expect("daemon did not receive a frame")
             .unwrap()
@@ -217,7 +220,7 @@ async fn route_close_retires_admission_before_dispatch() {
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch).await;
     daemon.bind(root.as_path(), 1).await;
     daemon.bind(root.as_path(), 2).await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(30))
         .await;
     let db = ctx
         .db()
@@ -228,7 +231,7 @@ async fn route_close_retires_admission_before_dispatch() {
     let executor = daemon.executor.clone();
     tokio::select! {
         early = daemon.reply(1, 10) => panic!("unexpected early admission reply: {:?} {}", early.header.ty, String::from_utf8_lossy(&early.body)),
-        queued = tokio::time::timeout(Duration::from_secs(5), async {
+        queued = tokio::time::timeout(Duration::from_secs(20), async {
             while executor.queued_lane_for_test(&root, "ledger-1-10") != Some(Lane::CallLedger) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -318,7 +321,7 @@ async fn retired_shell_does_not_block_pong_or_unrelated_bind() {
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch).await;
     daemon.bind(root.as_path(), 1).await;
     daemon.bind(root.as_path(), 2).await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(30))
         .await;
     assert!(
         ctx.db().is_some(),
@@ -332,7 +335,7 @@ async fn retired_shell_does_not_block_pong_or_unrelated_bind() {
             "command":format!("printf x > '{}'; for i in $(seq 1 200); do [ -e '{}' ] && break; sleep 0.05; done", started.display(), stop.display()),
         },
     })).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         while !started.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -360,7 +363,7 @@ async fn cancel_of_unrelated_corr_keeps_bg_events_stream_open() {
     let mut daemon = Daemon::start(root.as_path(), &ctx, &[], dispatch).await;
     daemon.bind_with_role(root.as_path(), 1, false).await;
     daemon.bind_with_role(root.as_path(), 2, false).await;
-    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(10))
+    ctx.wait_for_database_settled(Instant::now() + Duration::from_secs(30))
         .await;
     // A second subscribe must end the first. This proves installation rather
     // than treating the lack of a StreamEnd as proof of a working subscription.

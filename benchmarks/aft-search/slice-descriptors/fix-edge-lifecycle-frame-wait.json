@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Daemon-edge lifecycle tests give positive waits the 30 s budget (20 s for queued-state polls); no search code or ranking input changes."
+}
