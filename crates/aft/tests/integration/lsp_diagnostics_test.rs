@@ -2405,10 +2405,12 @@ fn slow_post_edit_wait_does_not_hold_lsp_manager_mutex() {
     let wait_ctx = Arc::clone(&ctx);
     let wait_file = file.clone();
     let wait_thread = thread::spawn(move || {
+        // The fake server delays its reply 1.5 s; a loaded hosted Windows
+        // runner needed more than 5 s in total, so this positive wait gets 30 s.
         wait_ctx.lsp_notify_and_collect_diagnostics(
             &wait_file,
             "fn main() { let changed = true; }\n",
-            Duration::from_secs(5),
+            Duration::from_secs(30),
         )
     });
 
