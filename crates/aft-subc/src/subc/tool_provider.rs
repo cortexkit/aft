@@ -981,9 +981,13 @@ const BARE_TOOL_REFERENCE_FORMS: [(&str, &str); 4] = [
 /// steered to a tool it was not offered, or by a name it cannot call.
 fn render_tool_references(tools: &mut [CatalogTool]) {
     let served: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
-    for tool in tools.iter_mut().filter(|tool| tool.name != "bash") {
+    for tool in tools {
         if let Some(description) = tool.description.as_mut() {
-            *description = resolve_tool_references(description, &served);
+            *description = if tool.name == "bash" {
+                manifest::render_bash_description(description, &served)
+            } else {
+                resolve_tool_references(description, &served)
+            };
         }
     }
 }
@@ -1508,8 +1512,8 @@ fn render_catalog_answer(
     for tool in &mut answer.tools {
         tool.remote = super::remote_calls::catalog_serves_remotely(preset, tool);
     }
-    // Rewrite references against the full preset. Bash's search list also
-    // needs to reflect any narrower selection in the request, made below.
+    // Rewrite references against the full preset so narrowing returns the
+    // same entries as the full catalog.
     render_tool_references(&mut answer.tools);
     declare_result_format(&mut answer.tools, super::result_body::DECLARE_RESULT_FORMAT);
     // Every preset can settle a keyed call after its reply (a held shell
@@ -1546,12 +1550,6 @@ fn render_catalog_answer(
             text_hashline_tags = None;
         }
         answer.tools = selected.into_iter().cloned().collect();
-    }
-    if let Some(index) = answer.tools.iter().position(|tool| tool.name == "bash") {
-        let served: Vec<_> = answer.tools.iter().map(|tool| tool.name.clone()).collect();
-        if let Some(text) = &mut answer.tools[index].description {
-            *text = manifest::render_bash_description(text, &served);
-        }
     }
     let composition = request.composition.as_ref().map(|composition| {
         composition_digest(&Value::Object(composition.clone())).expect("composition is JSON")
@@ -6461,10 +6459,36 @@ mod tests {
         assert!(text.contains("use aft_search (a question, or a pattern ranked by relevance), grep (every matching line), read, aft_outline or aft_zoom."));
         assert!(text.contains("bash_watch is for a short remaining wait;"));
 
-        let mut selected = request;
-        selected["params"]["tools"] = json!(["bash", "aft_search", "aft_zoom"]);
-        let head = catalog(selected, &[], false).unwrap();
-        let text = description(&head, "bash");
+        let kept = ["bash", "aft_search", "aft_zoom"];
+        let mut selected = request.clone();
+        selected["params"]["tools"] = json!(kept);
+        let narrowed = catalog(selected, &[], false).unwrap();
+        let expected: Vec<_> = head["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| kept.contains(&tool["name"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            serde_json::to_vec(&narrowed["tools"]).unwrap(),
+            serde_json::to_vec(&expected).unwrap(),
+        );
+
+        let disabled: Vec<_> = names(&head)
+            .into_iter()
+            .filter(|name| !kept.contains(&name.as_str()))
+            .map(|name| {
+                crate::tool_gate::canonical_tool_name(&name)
+                    .map(str::to_owned)
+                    .unwrap_or(name)
+            })
+            .collect();
+        let restricted = catalog(request, &disabled, false).unwrap();
+        assert_eq!(
+            names(&restricted).into_iter().collect::<BTreeSet<_>>(),
+            kept.map(str::to_owned).into_iter().collect(),
+        );
+        let text = description(&restricted, "bash");
         assert!(text.contains("use aft_search (a question, or a pattern ranked by relevance), aft_zoom. When a list is cut,"));
         assert!(text.contains("pty: true runs interactive programs."));
         assert!(!text.contains("bash_watch"));
