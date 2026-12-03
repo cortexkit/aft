@@ -276,8 +276,8 @@ fn url_outline_deadline_response(id: &str) -> Response {
 }
 
 fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Response {
-    let path = match resolve_file_or_url(req, ctx, file) {
-        Ok(path) => path,
+    let (path, redirect_to) = match resolve_file_or_url(req, ctx, file) {
+        Ok(resolved) => resolved,
         Err(resp) if resp.data["code"] == "path_not_found" => {
             return outline_file_not_found(&req.id, file);
         }
@@ -307,7 +307,7 @@ fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Re
             .as_str()
             .unwrap_or_default()
             .to_string();
-        text = format_url_outline(file, &text);
+        text = format_url_outline(file, redirect_to.as_deref(), &text, false);
         super::url_output::cap_text(
             &mut text,
             super::url_output::URL_OUTPUT_BYTES,
@@ -320,12 +320,18 @@ fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Re
         return response;
     }
 
-    outline_single_file(req, ctx, path, file)
+    outline_single_file(req, ctx, path, file, redirect_to.as_deref())
 }
 
 /// Outline one file already resolved to a readable local `path`; `file` is
 /// the caller's spelling (a URL for a downloaded document).
-fn outline_single_file(req: &RawRequest, ctx: &AppContext, path: PathBuf, file: &str) -> Response {
+fn outline_single_file(
+    req: &RawRequest,
+    ctx: &AppContext,
+    path: PathBuf,
+    file: &str,
+    redirect_to: Option<&str>,
+) -> Response {
     if let Err(error) = crate::data_layer::grammar::prepare(ctx, &path) {
         return crate::data_layer::grammar::error_response_for_path(&req.id, &error, &path);
     }
@@ -391,7 +397,13 @@ fn outline_single_file(req: &RawRequest, ctx: &AppContext, path: PathBuf, file: 
         if notice.is_some() {
             complete = false;
         }
-        text = format_url_outline_with_header(file, &text, notice.as_deref());
+        text = format_url_outline_with_header(
+            file,
+            redirect_to,
+            &text,
+            notice.as_deref(),
+            entries.is_empty(),
+        );
         complete &= text.len() <= super::url_output::URL_OUTPUT_BYTES;
         super::url_output::cap_text(
             &mut text,
@@ -406,13 +418,36 @@ fn outline_single_file(req: &RawRequest, ctx: &AppContext, path: PathBuf, file: 
     )
 }
 
-fn format_url_outline(url: &str, contents: &str) -> String {
-    format!(
-        "{url}\nSections are read with aft_zoom using the same url plus a heading.\n\n{contents}"
-    )
+fn format_url_outline(
+    url: &str,
+    redirect_to: Option<&str>,
+    contents: &str,
+    no_headings: bool,
+) -> String {
+    let mut text = redirect_to
+        .map(|target| format!("Followed the page's redirect to {target}.\n"))
+        .unwrap_or_default();
+    text.push_str(url);
+    text.push('\n');
+    if no_headings {
+        text.push_str("No headings found on this page.");
+    } else {
+        text.push_str("Sections are read with aft_zoom using the same url plus a heading.");
+    }
+    if !no_headings || !contents.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(contents);
+    }
+    text
 }
 
-fn format_url_outline_with_header(url: &str, text: &str, notice: Option<&str>) -> String {
+fn format_url_outline_with_header(
+    url: &str,
+    redirect_to: Option<&str>,
+    text: &str,
+    notice: Option<&str>,
+    no_headings: bool,
+) -> String {
     let body = text
         .strip_prefix(url)
         .and_then(|remainder| remainder.strip_prefix('\n'))
@@ -421,7 +456,7 @@ fn format_url_outline_with_header(url: &str, text: &str, notice: Option<&str>) -
         Some(notice) => format!("{notice}\n\n{body}"),
         None => body.to_string(),
     };
-    format_url_outline(url, &contents)
+    format_url_outline(url, redirect_to, &contents, no_headings)
 }
 
 /// Outline one file as it is at the git revision `reference`. Only a single
@@ -476,7 +511,7 @@ fn handle_revision_outline(req: &RawRequest, ctx: &AppContext, reference: &str) 
         Ok(staged) => staged,
         Err(refusal) => return refusal,
     };
-    let mut response = outline_single_file(req, ctx, staged, file);
+    let mut response = outline_single_file(req, ctx, staged, file, None);
     // Host adapters authorize the files an outline drew from; name the
     // requested path, not the private staged copy.
     if let Some(data) = response.data.as_object_mut() {

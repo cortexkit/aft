@@ -289,13 +289,16 @@ fn resolve_zoom_file(
             ctx.validate_revision_read_path(&req.id, req.session(), Path::new(file))?;
             revision.materialize(req, ctx, Path::new(file), file)?
         }
-        None => resolve_file_or_url(req, ctx, file).map_err(|response| {
-            if response.data["code"] == "path_not_found" {
-                zoom_file_not_found(&req.id, file)
-            } else {
-                response
-            }
-        })?,
+        None => {
+            let (path, _) = resolve_file_or_url(req, ctx, file).map_err(|response| {
+                if response.data["code"] == "path_not_found" {
+                    zoom_file_not_found(&req.id, file)
+                } else {
+                    response
+                }
+            })?;
+            path
+        }
     };
     if !path.exists() {
         return Err(zoom_file_not_found(&req.id, file));
