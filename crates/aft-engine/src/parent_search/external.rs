@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 /// A repository outside the configured root that `aft_search` was given as
 /// its `path`, answered from the repository's own checkout in the data
-/// layer once `aft index` or another AFT has published one. A context binds
-/// it once and releases it with its other idle handles.
+/// layer once `aft index` or another AFT has published one. A context can
+/// reuse it from its cache of recently searched checkouts.
 #[doc(hidden)]
 pub struct ExternalSearch {
     pub(crate) checkout: std::sync::Arc<crate::data_layer::runtime::DataCheckout>,
@@ -112,6 +112,77 @@ impl ExternalSearch {
             just_bound: std::sync::atomic::AtomicBool::new(true),
             dispatch,
         })
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn memory_retention_external_search_evicts_lru_but_keeps_in_flight_arc() {
+        use crate::data_layer::{checkout::Planes, surfaces::index_root};
+
+        let dirs = tempfile::tempdir().unwrap();
+        let storage = dirs.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let ctx = crate::context::AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                storage_dir: Some(storage.clone()),
+                ..Default::default()
+            },
+        );
+        let dispatch: SearchDispatch =
+            |req, _| crate::protocol::Response::success(&req.id, serde_json::Value::Null);
+        let mut roots = Vec::new();
+        let bind = |root: &Path| {
+            ctx.external_data_search(root, || ExternalSearch::bind(&ctx, root, dispatch))
+                .expect("published external search")
+        };
+        for i in 0..=8 {
+            let root = dirs.path().join(format!("external-{i}"));
+            std::fs::create_dir(&root).unwrap();
+            assert!(std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success());
+            std::fs::write(root.join("lib.rs"), format!("pub fn answer_{i}() {{}}\n")).unwrap();
+            let root = root.canonicalize().unwrap();
+            index_root(
+                &root,
+                &storage,
+                Planes {
+                    text: true,
+                    callgraph: false,
+                },
+            )
+            .unwrap();
+            roots.push(root);
+        }
+        let recent = bind(&roots[0]);
+        let in_flight = bind(&roots[1]);
+        for root in &roots[2..8] {
+            bind(root);
+        }
+        assert!(Arc::ptr_eq(&recent, &bind(&roots[0])));
+        bind(&roots[8]);
+
+        assert!(
+            ctx.external_data_search(&roots[1], || None).is_none(),
+            "cold entry stayed cached"
+        );
+        assert!(in_flight.checkout.view().is_some());
+        assert!(Arc::ptr_eq(
+            &recent,
+            &ctx.external_data_search(&roots[0], || None).unwrap()
+        ));
+        let memory = ctx.memory_root_snapshot().data_layer.unwrap();
+        assert_eq!(memory.counts["external_checkouts"], 8);
+        assert!(memory.counts["external_checkout_bytes"] > 0);
     }
 }
 

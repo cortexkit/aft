@@ -2583,12 +2583,7 @@ pub struct AppContext {
     /// checkouts in the data layer; empty otherwise (see
     /// `data_layer::parent`).
     data_children: crate::data_layer::parent::ChildCheckouts,
-    /// Repositories outside this root that `aft_search` was asked about,
-    /// each answered from its own checkout in the data layer, by root (see
-    /// `commands::data_search::ExternalSearch`). Released when idle.
-    data_external: parking_lot::Mutex<
-        std::collections::HashMap<PathBuf, Arc<crate::parent_search::external::ExternalSearch>>,
-    >,
+    data_external: parking_lot::Mutex<external_checkouts::ExternalCheckouts>,
     callgraph_executor: parking_lot::Mutex<Option<crate::executor::RootMaintenanceExecutor>>,
     /// Checkout view load failures of this project (see [`ViewLoadHealth`]).
     /// Read by the health snapshot; written by every query that loads a view.
@@ -2948,6 +2943,8 @@ mod lsp_access;
 mod post_edit_diagnostics;
 mod route_lifetime;
 pub use route_lifetime::MeaningOpenerGuard;
+#[path = "context/external_checkouts.rs"]
+mod external_checkouts;
 #[path = "context/runtime_handles.rs"]
 mod runtime_handles;
 mod watcher_matcher;
@@ -3129,7 +3126,7 @@ impl AppContext {
             data_layer_followed_configure: AtomicU64::new(0),
             data_bind_failure: parking_lot::Mutex::new(None),
             data_children: Default::default(),
-            data_external: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            data_external: Default::default(),
             callgraph_executor: parking_lot::Mutex::new(None),
             view_load_health: parking_lot::Mutex::new(ViewLoadHealth::default()),
             search_exact_memo: Arc::new(crate::search_state::memo::ExactMemoStore::new()),
@@ -6332,24 +6329,6 @@ impl AppContext {
         slot.clone()
     }
 
-    /// The search of the repository at `root`, outside this context's root,
-    /// on the data layer: the one this context holds, or `bind()`'s, kept
-    /// until the context's idle handles are released. A `None` from `bind`
-    /// is not kept, so the next query looks again.
-    pub(crate) fn external_data_search(
-        &self,
-        root: &Path,
-        bind: impl FnOnce() -> Option<crate::parent_search::external::ExternalSearch>,
-    ) -> Option<Arc<crate::parent_search::external::ExternalSearch>> {
-        let mut external = self.data_external.lock();
-        if let Some(search) = external.get(root) {
-            return Some(Arc::clone(search));
-        }
-        let search = Arc::new(bind()?);
-        external.insert(root.to_path_buf(), Arc::clone(&search));
-        Some(search)
-    }
-
     /// Makes `checkout` this context's checkout in the data layer, kept
     /// until another is pinned: for the search engine a parent folder's
     /// session runs for one child repository, which answers from the
@@ -8225,85 +8204,6 @@ impl AppContext {
         root: &crate::path_identity::ProjectRootId,
     ) -> bool {
         self.try_evict_idle_artifacts_for_root(Some(root), false)
-    }
-
-    fn try_evict_idle_artifacts_for_root(
-        &self,
-        deleted_root: Option<&crate::path_identity::ProjectRootId>,
-        allow_standing: bool,
-    ) -> bool {
-        if self
-            .try_artifact_eviction_blocker_for_root(true, deleted_root, allow_standing)
-            .is_some()
-        {
-            return false;
-        }
-        let Some(mut semantic_index) = try_write_unpoisoned(&self.semantic_index) else {
-            return false;
-        };
-        let Some(mut backup) = self.backup.try_lock() else {
-            return false;
-        };
-        let Some(mut embedding_model) = self.semantic_embedding_model.try_lock() else {
-            return false;
-        };
-        let Some(mut refresh_events) = self.semantic_refresh_event_rx.try_lock() else {
-            return false;
-        };
-        let Some(mut refresh_requests) = self.semantic_refresh_tx.try_lock() else {
-            return false;
-        };
-        let Some(mut refresh_worker) = self.semantic_refresh_worker.try_lock() else {
-            return false;
-        };
-        // The checkout rebuilds its in-memory state from disk on the next use.
-        let Some(mut data_checkout) = self.data_checkout.try_lock() else {
-            return false;
-        };
-        let Some(mut data_external) = self.data_external.try_lock() else {
-            return false;
-        };
-        if !self.search_exact_memo.try_clear_idle() {
-            return false;
-        }
-        if !allow_standing
-            && !self.canonical_cache_root.try_lock().is_some_and(|root| {
-                root.as_deref()
-                    .is_none_or(crate::semantic_index::try_retire_root_embedding_state)
-            })
-        {
-            return false;
-        }
-        semantic_index.take();
-        backup.release_memory();
-        let released = (
-            embedding_model.take(),
-            refresh_events.take(),
-            refresh_requests.take(),
-            refresh_worker.take(),
-            data_checkout.take(),
-            std::mem::take(&mut *data_external),
-        );
-        self.semantic_refresh_epoch.fetch_add(1, Ordering::SeqCst);
-        self.semantic_refresh_build_epoch.store(0, Ordering::SeqCst);
-        self.invalidate_semantic_refresh_probe();
-        drop((
-            embedding_model,
-            refresh_events,
-            refresh_requests,
-            refresh_worker,
-            data_checkout,
-            data_external,
-        ));
-        // Native session and worker teardown may block; keep both off the frame loop.
-        let _ = std::thread::Builder::new()
-            .name("aft-embedding-release".into())
-            .spawn(move || drop(released));
-        drop((semantic_index, backup));
-        self.inspect_manager.evict_idle_caches();
-        self.reset_symbol_cache();
-        self.clear_tsconfig_membership_cache();
-        true
     }
 
     /// Test seam for the serialized real-watcher integration suite. Production
@@ -10269,6 +10169,7 @@ impl AppContext {
             &mut estimates,
             crate::data_layer::surfaces::memory_estimate(self),
         );
+        let data_layer = self.with_external_checkout_memory(data_layer, false);
         Self::memory_root_snapshot_from(estimates).with_data_layer(data_layer)
     }
 
@@ -10402,6 +10303,7 @@ impl AppContext {
             &mut estimates,
             crate::data_layer::surfaces::memory_estimate_for_rollup(self),
         );
+        let data_layer = self.with_external_checkout_memory(data_layer, true);
         let measured_age_ms = measured_age_ms.max(
             data_layer
                 .as_ref()
@@ -10690,6 +10592,65 @@ mod health_snapshot_test_support {
 #[cfg(test)]
 mod memory_estimate_tests {
     use super::*;
+
+    #[test]
+    fn memory_retention_parent_idle_release_drops_children_and_keeps_watcher_gap() {
+        use crate::data_layer::{checkout::Planes, parent::search_children, surfaces::index_root};
+
+        let parent = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let child = parent.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+        let child = child.canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&child)
+            .status()
+            .unwrap()
+            .success());
+        index_root(&child, storage.path(), Planes::ALL).unwrap();
+        let parent = parent.path().canonicalize().unwrap();
+        let ctx = AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config {
+                storage_dir: Some(storage.path().to_path_buf()),
+                ..Config::default()
+            },
+        );
+        let open = || {
+            let mut searches = search_children(&ctx, &parent, &[&child], None);
+            let search = searches.pop().unwrap();
+            assert!(matches!(
+                search.text,
+                crate::data_layer::parent_session::Plane::Ready(_)
+            ));
+            search.checkout.unwrap()
+        };
+        let old = Arc::downgrade(&open());
+        assert!(old.upgrade().is_some());
+        ctx.mark_watcher_gap_pending();
+        let gap = ctx.watcher_gap_epoch();
+
+        assert!(ctx.try_evict_idle_artifacts());
+        assert!(
+            ctx.data_children().bound().is_empty(),
+            "child slot survived idle release"
+        );
+        assert_eq!(ctx.watcher_gap_epoch(), gap);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while old.upgrade().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "old checkout survived background teardown"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        ctx.rescan_after_watcher_gap(ctx.configure_generation(), gap);
+        assert!(!ctx.watcher_gap_pending());
+        assert!(!std::ptr::eq(open().as_ref(), old.as_ptr()));
+    }
 
     #[test]
     fn query_cache_memory_is_attributed_and_released_by_idle_eviction() {

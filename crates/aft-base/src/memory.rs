@@ -101,6 +101,7 @@ pub struct RootMemorySnapshot {
     pub compression_filters: MemoryEstimate,
     /// What the root's checkout in the data layer holds that its planes
     /// share: the checkout state lists, its open segments and its snapshot.
+    /// Also includes the root's cache of external search checkouts.
     /// The bytes each plane holds alone are in `trigram` (text), `callgraph`
     /// and `semantic` (meaning search), each as `data_layer_bytes`; the
     /// block cache every checkout shares is counted once per process.
