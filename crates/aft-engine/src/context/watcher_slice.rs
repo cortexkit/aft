@@ -173,20 +173,37 @@ impl AppContext {
         runtime
     }
 
+    #[doc(hidden)]
+    pub fn install_watcher_runtime_with_thread_id(
+        &self,
+        rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
+        runtime: WatcherThreadHandle,
+        thread_id: std::thread::ThreadId,
+        expected_gap_epoch: Option<u64>,
+    ) -> bool {
+        self.install_watcher_runtime_inner(rx, runtime, Some(thread_id), expected_gap_epoch)
+    }
+
     pub(super) fn install_watcher_runtime_inner(
         &self,
         rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
         runtime: WatcherThreadHandle,
         _thread_id: Option<std::thread::ThreadId>,
-    ) {
+        expected_gap_epoch: Option<u64>,
+    ) -> bool {
         let root = self.watcher_root_path();
+        let _runtime = self.watcher_runtime_lock.lock();
+        // The retiring drain records a watcher gap under this lock.
+        // Do not replace its receiver if it just opened a newer gap.
+        if expected_gap_epoch.is_some_and(|epoch| self.watcher_gap_epoch() != epoch) {
+            return false;
+        }
         // Changes made while no watcher was installed were not observable.
         crate::lsp::manager::invalidate_applicability_walk(
             &root,
             crate::lsp::manager::InvalidationCause::WatcherInstalled,
         );
         let gitignore_generation = self.gitignore_generation.load(Ordering::SeqCst);
-        let _runtime = self.watcher_runtime_lock.lock();
         let replaced = self.watcher_thread.lock().replace(runtime);
         self.app.watcher_started();
         let continuation = if let Some(runtime) = replaced {
@@ -213,6 +230,7 @@ impl AppContext {
             #[cfg(any(test, feature = "test-support"))]
             thread_id: _thread_id,
         });
+        true
     }
 }
 

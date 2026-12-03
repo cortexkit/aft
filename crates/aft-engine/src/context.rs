@@ -7807,16 +7807,7 @@ impl AppContext {
         rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
         runtime: WatcherThreadHandle,
     ) {
-        self.install_watcher_runtime_inner(rx, runtime, None);
-    }
-
-    pub fn install_watcher_runtime_with_thread_id(
-        &self,
-        rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
-        runtime: WatcherThreadHandle,
-        thread_id: std::thread::ThreadId,
-    ) {
-        self.install_watcher_runtime_inner(rx, runtime, Some(thread_id));
+        self.install_watcher_runtime_inner(rx, runtime, None, None);
     }
 
     pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {

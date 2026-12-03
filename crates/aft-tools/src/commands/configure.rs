@@ -421,7 +421,7 @@ fn start_project_watcher_with_spawn<W, E, F, S>(
     if let Some(prepared) =
         prepare_project_watcher_runtime(ctx, root_path, extra_watch_paths, attach, spawn, false)
     {
-        prepared.publish(ctx);
+        prepared.publish(ctx, None);
     }
 }
 
@@ -477,12 +477,20 @@ fn watcher_preparation_does_not_hold_admission_or_publish_into_a_closed_generati
 }
 
 impl PreparedWatcher {
-    fn publish(self, ctx: &AppContext) {
+    fn publish(self, ctx: &AppContext, expected_gap_epoch: Option<u64>) -> bool {
+        if !ctx.install_watcher_runtime_with_thread_id(
+            self.dispatch,
+            self.runtime,
+            self.thread_id,
+            expected_gap_epoch,
+        ) {
+            return false;
+        }
         if let Some(sees_config) = self.sees_config {
             ctx.config_live()
                 .set_project_watcher_sees_config(sees_config);
         }
-        ctx.install_watcher_runtime_with_thread_id(self.dispatch, self.runtime, self.thread_id);
+        true
     }
 
     fn publish_if_current(
@@ -492,14 +500,69 @@ impl PreparedWatcher {
         gap_epoch: u64,
         replace: bool,
     ) -> Option<bool> {
+        self.publish_if_current_with(ctx, generation, gap_epoch, replace, || {})
+    }
+
+    fn publish_if_current_with(
+        self,
+        ctx: &AppContext,
+        generation: u64,
+        gap_epoch: u64,
+        replace: bool,
+        before_install: impl FnOnce(),
+    ) -> Option<bool> {
         ctx.run_if_subc_bound_generation(generation, || {
             if ctx.watcher_gap_epoch() != gap_epoch || (!replace && ctx.watcher_runtime_active()) {
                 return false;
             }
-            self.publish(ctx);
-            true
+            before_install();
+            self.publish(ctx, Some(gap_epoch))
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn watcher_review3_gap_change_before_install_refuses_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        Config {
+            project_root: Some(root.path().to_path_buf()),
+            ..Config::default()
+        },
+    );
+    ctx.set_canonical_cache_root(root.path().to_path_buf());
+    ctx.mark_subc_bound();
+    let generation = ctx.configure_generation();
+    let epoch = ctx.watcher_gap_epoch();
+    let prepare = || {
+        prepare_project_watcher_runtime(
+            &ctx,
+            root.path(),
+            Vec::new(),
+            |_, _, tx| Ok::<_, &'static str>(tx),
+            |builder, job| builder.spawn(job),
+            true,
+        )
+        .unwrap()
+    };
+    let initial = prepare();
+    let initial_id = initial.thread_id;
+    assert_eq!(
+        initial.publish_if_current(&ctx, generation, epoch, true),
+        Some(true)
+    );
+    let published = prepare().publish_if_current_with(&ctx, generation, epoch, true, || {
+        ctx.mark_watcher_gap_pending();
+    });
+    assert_eq!(
+        published,
+        Some(false),
+        "a replacement published against a superseded gap epoch"
+    );
+    assert_eq!(ctx.watcher_runtime_thread_id_for_test(), Some(initial_id));
+    assert!(ctx.watcher_gap_pending());
 }
 
 fn prepare_project_watcher_runtime<W, E, F, S>(
