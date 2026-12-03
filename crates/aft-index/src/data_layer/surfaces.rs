@@ -1253,7 +1253,8 @@ pub struct DataLayerMemory {
 }
 
 impl DataLayerMemory {
-    /// The checkout's own bytes across all its planes, excluding process-wide caches.
+    /// The checkout's own bytes across all its index planes (text, call graph,
+    /// meaning), excluding process-wide caches.
     #[doc(hidden)]
     pub fn retained_bytes(&self) -> u64 {
         self.shared
