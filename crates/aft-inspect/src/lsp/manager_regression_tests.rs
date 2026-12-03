@@ -1749,8 +1749,15 @@ fn reopened_file_does_not_certify_two_backlogged_publications() {
 
 #[test]
 fn review4_probe_server_publishing_once_on_did_open_stays_unknown() {
-    let (_tmp, mut manager, key, file) =
-        versionless_push_fixture_with_env("error", &[("AFT_FAKE_LSP_PULL_FROM_CONTENT", "0")]);
+    let wire = tempfile::tempdir().unwrap();
+    let log = wire.path().join("barriers.log");
+    let (_tmp, mut manager, key, file) = versionless_push_fixture_with_env(
+        "error",
+        &[
+            ("AFT_FAKE_LSP_PULL_FROM_CONTENT", "0"),
+            ("AFT_FAKE_LSP_REOPEN_BARRIER_LOG", log.to_str().unwrap()),
+        ],
+    );
     manager.retire_removed_document(&file);
     assert!(!manager.documents[&key].is_open(&file));
     // The fake handles messages in order. A hover reply guarantees that the
@@ -1776,6 +1783,11 @@ fn review4_probe_server_publishing_once_on_did_open_stays_unknown() {
     assert!(
         outcome.complete() && outcome.diagnostics.is_empty(),
         "the only didOpen report must count: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "0\n",
+        "only the close-time barrier should be sent"
     );
 }
 

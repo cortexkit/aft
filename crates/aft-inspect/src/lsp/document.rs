@@ -95,8 +95,46 @@ pub struct DocumentStore {
 
 #[derive(Debug, Default)]
 struct ReopenFence {
-    open_order: Option<u64>,
-    response_order: Option<Arc<AtomicU64>>,
+    close: Option<ReopenFencePoint>,
+    open: Option<ReopenFencePoint>,
+}
+
+#[derive(Debug)]
+struct ReopenFencePoint {
+    sent: u64,
+    response: Arc<AtomicU64>,
+}
+
+impl ReopenFencePoint {
+    fn new(sent: u64) -> Self {
+        Self {
+            sent,
+            response: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn acknowledged_at(&self) -> Option<u64> {
+        let response = self.response.load(Ordering::Acquire);
+        (response > self.sent).then_some(response)
+    }
+}
+
+impl ReopenFence {
+    fn close_acknowledged_before_open(&self, open: &ReopenFencePoint) -> bool {
+        self.close
+            .as_ref()
+            .and_then(ReopenFencePoint::acknowledged_at)
+            .is_some_and(|response| response < open.sent)
+    }
+
+    fn publication_floor(&self) -> Option<u64> {
+        let open = self.open.as_ref()?;
+        if self.close_acknowledged_before_open(open) {
+            Some(open.sent)
+        } else {
+            open.acknowledged_at()
+        }
+    }
 }
 
 impl Default for DocumentStore {
@@ -158,10 +196,7 @@ impl DocumentStore {
     pub fn open_with(&mut self, path: PathBuf, snapshot: &DiskSnapshot) -> i32 {
         let version = self.next_open_version();
         if let Some(fence) = self.removed_uris.get_mut(&path) {
-            *fence = ReopenFence {
-                open_order: snapshot.sync_order,
-                response_order: snapshot.sync_order.map(|_| Arc::new(AtomicU64::new(0))),
-            };
+            fence.open = snapshot.sync_order.map(ReopenFencePoint::new);
         }
         let entry = DocumentEntry {
             version,
@@ -201,9 +236,8 @@ impl DocumentStore {
         let content_hash = snapshot.content_hash(path);
         let entry = self.entries.get_mut(path)?;
         if let Some(fence) = self.removed_uris.get_mut(path) {
-            if fence.open_order.is_none() {
-                fence.open_order = snapshot.sync_order;
-                fence.response_order = snapshot.sync_order.map(|_| Arc::new(AtomicU64::new(0)));
+            if fence.open.is_none() {
+                fence.open = snapshot.sync_order.map(ReopenFencePoint::new);
             }
         }
         entry.version += 1;
@@ -279,19 +313,36 @@ impl DocumentStore {
         self.entries.get(path)
     }
 
-    pub(super) fn note_removed_uri(&mut self, path: &Path) {
+    pub(super) fn note_removed_uri(&mut self, path: &Path, close_order: Option<u64>) {
         if self
             .removed_uris
-            .insert(path.to_path_buf(), ReopenFence::default())
+            .insert(
+                path.to_path_buf(),
+                ReopenFence {
+                    close: close_order.map(ReopenFencePoint::new),
+                    open: None,
+                },
+            )
             .is_none()
         {
             self.entry_bytes = self.entry_bytes.saturating_add(Self::tombstone_bytes(path));
         }
     }
 
+    /// The currently useful response boundary: after didClose while the URI
+    /// is retired, or after didOpen if the close was not acknowledged in time.
     pub(super) fn reopen_barrier(&self, path: &Path) -> Option<(u64, &Arc<AtomicU64>)> {
         let fence = self.removed_uris.get(path)?;
-        Some((fence.open_order?, fence.response_order.as_ref()?))
+        let point = if self.is_open(path) {
+            let open = fence.open.as_ref()?;
+            if fence.close_acknowledged_before_open(open) {
+                return None;
+            }
+            open
+        } else {
+            fence.close.as_ref()?
+        };
+        Some((point.sent, &point.response))
     }
 
     pub(super) fn rejects_push_after_removal(
@@ -302,20 +353,16 @@ impl DocumentStore {
         let Some(fence) = self.removed_uris.get(path) else {
             return false;
         };
-        // A report received after writing didOpen may still have been sent
-        // before the server processed it. Even didClose can publish non-empty
-        // diagnostics. Wait for a response to a request sent after didOpen,
-        // then reject any report the reader received before that response.
-        let response = fence
-            .response_order
-            .as_ref()
-            .map(|order| order.load(Ordering::Acquire));
-        if let (Some(entry), Some((response, received))) =
-            (self.entries.get_mut(path), response.zip(receive_order))
-        {
-            if response != 0 && received > response {
+        // Even didClose can publish non-empty diagnostics. If a request
+        // confirms didClose before didOpen, accept reports received after
+        // that write. Otherwise require a response to a post-open request.
+        if let (Some(entry), Some((floor, received))) = (
+            self.entries.get_mut(path),
+            fence.publication_floor().zip(receive_order),
+        ) {
+            if received > floor {
                 entry.last_diagnostic_receive_order =
-                    entry.last_diagnostic_receive_order.max(Some(response));
+                    entry.last_diagnostic_receive_order.max(Some(floor));
                 self.removed_uris.remove(path);
                 self.entry_bytes = self.entry_bytes.saturating_sub(Self::tombstone_bytes(path));
                 return false;
@@ -500,6 +547,26 @@ pub fn file_metadata(path: &Path) -> io::Result<(SystemTime, u64)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn close_response_must_precede_the_open_write_to_admit_its_first_report() {
+        use super::{ReopenFence, ReopenFencePoint};
+        use std::sync::atomic::Ordering;
+
+        let fence = ReopenFence {
+            close: Some(ReopenFencePoint::new(1)),
+            open: Some(ReopenFencePoint::new(4)),
+        };
+        let close = fence.close.as_ref().unwrap();
+        let open = fence.open.as_ref().unwrap();
+        close.response.store(5, Ordering::Release);
+        assert_eq!(fence.publication_floor(), None);
+        open.response.store(7, Ordering::Release);
+        assert_eq!(fence.publication_floor(), Some(7));
+
+        close.response.store(3, Ordering::Release);
+        assert_eq!(fence.publication_floor(), Some(4));
+    }
+
     use super::*;
     use std::fs;
     use std::io::Write;

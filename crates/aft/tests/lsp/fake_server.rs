@@ -1686,6 +1686,9 @@ pub(crate) fn main() -> io::Result<()> {
                     )?;
                 }
                 "aft/syncBarrier" if std::env::var("AFT_FAKE_LSP_REOPEN_BARRIER").as_deref() == Ok("silent") => {}
+                // In publish mode, hold the close-time request so tests can
+                // exercise the post-open fallback and its first publication.
+                "aft/syncBarrier" if open_documents.is_empty() && std::env::var("AFT_FAKE_LSP_REOPEN_BARRIER").as_deref() == Ok("publish") => {}
                 _ => {
                     if method == "aft/syncBarrier" {
                         if let Some(path) = std::env::var_os("AFT_FAKE_LSP_REOPEN_BARRIER_LOG") {

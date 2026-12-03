@@ -170,12 +170,15 @@ impl LspManager {
                 continue;
             }
 
+            let mut close_order = None;
             if let Some(client) = self.clients.get_mut(key) {
-                if let Err(err) =
-                    client.send_notification::<DidCloseTextDocument>(DidCloseTextDocumentParams {
+                let sent = client.send_notification_ordered::<DidCloseTextDocument>(
+                    DidCloseTextDocumentParams {
                         text_document: TextDocumentIdentifier::new(uri.clone()),
-                    })
-                {
+                    },
+                );
+                close_order = sent.as_ref().ok().copied();
+                if let Err(err) = sent {
                     let was_queued = matches!(err, LspError::Timeout(_));
                     if first_error.is_none() {
                         first_error = Some(err);
@@ -197,10 +200,10 @@ impl LspManager {
             }
 
             if let Some(store) = self.documents.get_mut(key) {
-                if mode == DocumentClose::Deleted {
-                    store.note_removed_uri(canonical_path);
-                }
                 store.close(canonical_path);
+                if mode == DocumentClose::Deleted {
+                    store.note_removed_uri(canonical_path, close_order);
+                }
             }
             if mode != DocumentClose::KeepDiagnostics {
                 self.diagnostics.clear_for_server_file(key, canonical_path);
@@ -210,6 +213,7 @@ impl LspManager {
                     .remove(&(key.clone(), canonical_path.to_path_buf()));
             }
             if mode == DocumentClose::Deleted {
+                self.note_document_sync_for_diagnostics(key, canonical_path);
                 self.end_inspect_close_exception(canonical_path);
                 self.invalidate_diagnostic_content(key, canonical_path);
             }
