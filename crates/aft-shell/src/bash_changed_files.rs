@@ -84,15 +84,35 @@ fn relative_path_text(path: &Path) -> String {
 #[doc(hidden)]
 pub struct Journal {
     state: Mutex<JournalState>,
+    #[cfg(test)]
+    require_file_evidence_for_test: bool,
 }
 #[derive(Default, Debug)]
 struct JournalState {
     sequence: u64,
     gaps: u64,
     unreported_renames: u64,
-    events: VecDeque<(u64, PathBuf, bool, bool)>,
+    events: VecDeque<(u64, PathBuf, bool, ObservedKind)>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ObservedKind {
+    Unknown,
+    File,
+    Directory,
+}
+
 impl Journal {
+    fn require_file_evidence(&self) -> bool {
+        #[cfg(test)]
+        if self.require_file_evidence_for_test {
+            return true;
+        }
+        // Windows reports removals without a file or directory kind. An
+        // absent Windows path is not by itself evidence that a file was deleted.
+        cfg!(windows)
+    }
+
     /// Raw watcher intake precedes batch filtering, so reports must apply the
     /// same exclusions before retaining paths in their own event history.
     #[doc(hidden)]
@@ -134,16 +154,48 @@ impl Journal {
             event.kind,
             notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
         );
+        let require_file_evidence = self.require_file_evidence();
         for path in &event.paths {
-            let directory = path.is_dir();
-            if rename && (directory || !path.exists()) {
+            // Read the Windows path type once: separate type and existence
+            // probes can disagree while the name is moving.
+            let metadata = require_file_evidence
+                .then(|| path.metadata().ok())
+                .flatten();
+            let directory = if require_file_evidence {
+                metadata.as_ref().is_some_and(std::fs::Metadata::is_dir)
+            } else {
+                path.is_dir()
+            };
+            if rename
+                && (directory
+                    || if require_file_evidence {
+                        metadata.is_none()
+                    } else {
+                        !path.exists()
+                    })
+            {
                 // A vanished rename path is not proof of a deleted file. The
                 // watcher may have reported only the directory, not its children.
                 state.unreported_renames += 1;
-                if !directory {
+                if !directory && !require_file_evidence {
                     continue;
                 }
             }
+            let kind = if directory {
+                ObservedKind::Directory
+            } else if !require_file_evidence
+                || metadata.as_ref().is_some_and(std::fs::Metadata::is_file)
+                || matches!(
+                    event.kind,
+                    notify::EventKind::Remove(notify::event::RemoveKind::File)
+                )
+            {
+                ObservedKind::File
+            } else {
+                // Subtree discovery can synthesize Create(File) for a vanished
+                // path, including a directory. Only a file removal is explicit.
+                ObservedKind::Unknown
+            };
             state.sequence += 1;
             let sequence = state.sequence;
             if state.events.len() == MAX_EVENTS {
@@ -151,7 +203,7 @@ impl Journal {
             }
             state
                 .events
-                .push_back((sequence, path.clone(), event.kind.is_create(), directory));
+                .push_back((sequence, path.clone(), event.kind.is_create(), kind));
         }
     }
     #[doc(hidden)]
@@ -495,16 +547,17 @@ impl Capture {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (end_sequence, end_gaps, end_unreported_renames) =
             *self.end.get().expect("capture sealed before rendering");
-        let unreported_rename = end_unreported_renames != self.unreported_renames;
+        let mut unreported_change = end_unreported_renames != self.unreported_renames;
         let overflow = end_gaps != self.gaps
             || state
                 .events
                 .front()
                 .is_some_and(|(sequence, _, _, _)| *sequence > self.sequence + 1);
         let mut paths = BTreeMap::new();
+        let require_file_evidence = self.journal.require_file_evidence();
         let comparison_root = comparison_path(&self.root);
         let mut list_deadline_cut = false;
-        for (sequence, path, created, directory) in &state.events {
+        for (sequence, path, created, kind) in &state.events {
             if *sequence > self.sequence && *sequence <= end_sequence {
                 if Instant::now() >= deadline {
                     list_deadline_cut = true;
@@ -520,19 +573,51 @@ impl Capture {
                             )
                         })
                     {
-                        if !directory {
-                            paths.entry(relative.to_path_buf()).or_insert(*created);
+                        if require_file_evidence || *kind != ObservedKind::Directory {
+                            let entry = paths
+                                .entry(relative.to_path_buf())
+                                .or_insert((*created, *kind));
+                            entry.1 = entry.1.max(*kind);
                         }
                     }
                 }
             }
         }
         drop(state);
+        if require_file_evidence {
+            // Descendants sort immediately after their parent, even if the
+            // watcher delivered the parent's event first.
+            let parents: BTreeSet<_> = paths
+                .keys()
+                .zip(paths.keys().skip(1))
+                .filter_map(|(path, next)| next.starts_with(path).then(|| path.clone()))
+                .collect();
+            paths.retain(|path, (_, kind)| {
+                if *kind == ObservedKind::Directory || parents.contains(path) {
+                    return false;
+                }
+                if *kind == ObservedKind::File {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    list_deadline_cut = true;
+                    return false;
+                }
+                match self.root.join(path).metadata() {
+                    Ok(metadata) if metadata.is_file() => true,
+                    Ok(metadata) if metadata.is_dir() => false,
+                    _ => {
+                        unreported_change = true;
+                        false
+                    }
+                }
+            });
+        }
         let total = paths.len();
         let mut text = HEADER.to_string();
         let mut cut = false;
         let mut pending = Vec::new();
-        for (path, created) in paths {
+        for (path, (created, _)) in paths {
             if pending.len() == MAX_FILES {
                 cut = true;
                 break;
@@ -632,7 +717,8 @@ impl Capture {
         if overflow {
             incomplete.push(OVERFLOW.to_string());
         }
-        if !caught_up || list_deadline_cut || unreported_rename {
+        let not_caught_up = !caught_up || list_deadline_cut || unreported_change;
+        if not_caught_up {
             incomplete.push(NOT_CAUGHT_UP.to_string());
         }
         for reason in &incomplete {
@@ -644,7 +730,7 @@ impl Capture {
                 files.len(),
                 total,
                 false,
-                overflow || !caught_up || list_deadline_cut || unreported_rename,
+                overflow || not_caught_up,
                 list_deadline_cut,
             );
         if cut && list_envelope.reason.is_none() {

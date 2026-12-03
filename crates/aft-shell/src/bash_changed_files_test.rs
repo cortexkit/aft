@@ -13,7 +13,15 @@ fn filesystem_activity_lease() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn capture(root: &Path, mode: BashChangedFiles) -> (Arc<Journal>, Arc<Capture>) {
-    let journal = Arc::new(Journal::default());
+    capture_with_journal(root, mode, Journal::default())
+}
+
+fn capture_with_journal(
+    root: &Path,
+    mode: BashChangedFiles,
+    journal: Journal,
+) -> (Arc<Journal>, Arc<Capture>) {
+    let journal = Arc::new(journal);
     // These tests check what the report says when git answers, not how fast
     // git starts; give the before-image capture an ample budget.
     TEST_GIT_CAPTURE_BUDGET.with(|slot| slot.set(Some(Duration::from_secs(30))));
@@ -39,6 +47,18 @@ fn capture(root: &Path, mode: BashChangedFiles) -> (Arc<Journal>, Arc<Capture>) 
     Arc::get_mut(&mut capture).unwrap().render_time_for_test = Duration::from_secs(30);
     (journal, capture)
 }
+
+fn windows_capture(root: &Path) -> (Arc<Journal>, Arc<Capture>) {
+    capture_with_journal(
+        root,
+        BashChangedFiles::List,
+        Journal {
+            require_file_evidence_for_test: true,
+            ..Journal::default()
+        },
+    )
+}
+
 #[test]
 fn bash_changed_files_list_and_diff_in_real_git_repo() {
     let root = repo();
@@ -1085,7 +1105,7 @@ fn bash_changed_files_kindless_rename_departure_does_not_claim_a_deleted_file() 
     ] {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("src")).unwrap();
-        let (journal, capture) = capture(root.path(), BashChangedFiles::List);
+        let (journal, capture) = windows_capture(root.path());
         std::fs::rename(root.path().join("src"), root.path().join("renamed")).unwrap();
         event(
             &journal,
@@ -1100,6 +1120,67 @@ fn bash_changed_files_kindless_rename_departure_does_not_claim_a_deleted_file() 
         assert_eq!(report.incomplete, vec![NOT_CAUGHT_UP]);
         assert!(report.changed_files_list_envelope.total.is_at_least());
     }
+}
+
+#[test]
+fn bash_changed_files_windows_reports_only_deletions_with_file_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let (journal, capture) = windows_capture(root.path());
+    let remove = notify::EventKind::Remove(RemoveKind::Any);
+    let file_remove = notify::EventKind::Remove(RemoveKind::File);
+
+    std::fs::write(root.path().join("observed.txt"), "contents").unwrap();
+    event(
+        &journal,
+        root.path(),
+        "observed.txt",
+        notify::EventKind::Modify(ModifyKind::Any),
+    );
+    std::fs::remove_file(root.path().join("observed.txt")).unwrap();
+    event(&journal, root.path(), "observed.txt", remove);
+    event(&journal, root.path(), "typed.txt", file_remove);
+    event(&journal, root.path(), "folder", remove);
+    event(
+        &journal,
+        root.path(),
+        "folder/nested/child.txt",
+        file_remove,
+    );
+
+    let report = capture.finish();
+    let files: Vec<_> = report
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.status))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("folder/nested/child.txt", "deleted"),
+            ("observed.txt", "deleted"),
+            ("typed.txt", "deleted")
+        ]
+    );
+    assert!(report.incomplete.is_empty(), "{report:?}");
+}
+
+#[test]
+fn bash_changed_files_windows_kindless_deletion_marks_report_incomplete() {
+    let root = tempfile::tempdir().unwrap();
+    let (journal, capture) = windows_capture(root.path());
+    event(
+        &journal,
+        root.path(),
+        "unknown",
+        notify::EventKind::Remove(RemoveKind::Any),
+    );
+    let report = capture.finish();
+    assert!(report.files.is_empty(), "{report:?}");
+    assert_eq!(report.incomplete, vec![NOT_CAUGHT_UP]);
+    assert_eq!(
+        report.changed_files_list_envelope.total,
+        crate::list_envelope::Total::AtLeast(0)
+    );
 }
 
 #[test]
