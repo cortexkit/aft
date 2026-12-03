@@ -401,6 +401,19 @@ jobs:
 
       # Use gnu target (not musl) so dlopen works for ONNX Runtime loading.
       # musl produces static binaries where dlopen is a stub that always fails.
+      # The x64 fat-LTO link now outgrows the hosted runner's 16 GB too: rustc
+      # was SIGKILLed on the 3 Dec 2026 scheduled rehearsal. Swap lets the link
+      # finish without changing the release profile or the shipped binary, as
+      # on ARM64 above.
+      - name: Add swap for the LTO link
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 24G /mnt/aft-lto-swap
+          sudo chmod 600 /mnt/aft-lto-swap
+          sudo mkswap /mnt/aft-lto-swap
+          sudo swapon /mnt/aft-lto-swap
+          free -h
+
       - name: Build
         run: cross build --release --target x86_64-unknown-linux-gnu --config 'profile.release.strip=false' --config 'profile.release.split-debuginfo="off"' --features wasm-grammars
         env:
