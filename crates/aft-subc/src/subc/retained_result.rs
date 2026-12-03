@@ -223,6 +223,28 @@ pub(super) fn render(
     Ok(output)
 }
 
+pub(super) fn oversized_match_action(source: &[u8]) -> Option<String> {
+    // The reply encoder stops keeping bytes at the limit, so recover match
+    // locations from the complete saved source rather than the partial reply.
+    let snapshot: Snapshot = serde_json::from_slice(source).ok()?;
+    let field = |name| {
+        snapshot
+            .fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, raw)| raw)
+    };
+    let rows = if field("rendered_matches").is_some() {
+        field("matches")?
+    } else if field("semantic_status").is_some() {
+        field("results")?
+    } else {
+        return None;
+    };
+    let rows = serde_json::from_str::<Vec<Value>>(rows.get()).ok()?;
+    super::result_body::oversized_match_rows_action(&rows)
+}
+
 impl Snapshot {
     fn field<'a>(&'a self, key: &str, text: &'a RawValue) -> Option<&'a RawValue> {
         self.fields

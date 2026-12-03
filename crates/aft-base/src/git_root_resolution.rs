@@ -15,6 +15,15 @@ pub enum GitRootResolutionError {
 pub enum SearchPath {
     Root(PathBuf),
     ProjectFolder(PathBuf),
+    File { path: PathBuf, root: PathBuf },
+}
+
+impl SearchPath {
+    fn into_root(self) -> PathBuf {
+        match self {
+            Self::Root(root) | Self::ProjectFolder(root) | Self::File { root, .. } => root,
+        }
+    }
 }
 
 pub fn resolve_git_root_from_user_path(
@@ -22,16 +31,15 @@ pub fn resolve_git_root_from_user_path(
     raw_path: &str,
     scan_root_is_protected: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, GitRootResolutionError> {
-    match resolve_search_path(project_root, raw_path, scan_root_is_protected, false)? {
-        SearchPath::Root(root) | SearchPath::ProjectFolder(root) => Ok(root),
-    }
+    resolve_search_path(project_root, raw_path, scan_root_is_protected, false)
+        .map(SearchPath::into_root)
 }
 
 pub fn resolve_search_path(
     project_root: &Path,
     raw_path: &str,
     scan_root_is_protected: impl Fn(&Path) -> bool,
-    scope_project_folders: bool,
+    narrow_scope: bool,
 ) -> Result<SearchPath, GitRootResolutionError> {
     let account_home = crate::production_storage::resolve_account_home_dir();
     let environment_home = home_dir();
@@ -41,7 +49,7 @@ pub fn resolve_search_path(
         account_home.as_deref(),
         environment_home.as_deref(),
         scan_root_is_protected,
-        scope_project_folders,
+        narrow_scope,
     )
 }
 
@@ -53,16 +61,15 @@ fn resolve_git_root_from_user_path_with_homes(
     environment_home: Option<&Path>,
     scan_root_is_protected: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, GitRootResolutionError> {
-    match resolve_search_path_with_homes(
+    resolve_search_path_with_homes(
         project_root,
         raw_path,
         account_home,
         environment_home,
         scan_root_is_protected,
         false,
-    )? {
-        SearchPath::Root(root) | SearchPath::ProjectFolder(root) => Ok(root),
-    }
+    )
+    .map(SearchPath::into_root)
 }
 
 fn resolve_search_path_with_homes(
@@ -71,7 +78,7 @@ fn resolve_search_path_with_homes(
     account_home: Option<&Path>,
     environment_home: Option<&Path>,
     scan_root_is_protected: impl Fn(&Path) -> bool,
-    scope_project_folders: bool,
+    narrow_scope: bool,
 ) -> Result<SearchPath, GitRootResolutionError> {
     let expanded = expand_tilde_with_home(raw_path, environment_home);
     let requested = if expanded.is_absolute() {
@@ -96,12 +103,13 @@ fn resolve_search_path_with_homes(
         return Ok(SearchPath::Root(project_root.to_path_buf()));
     }
 
-    let project_folder =
-        scope_project_folders && existing.starts_with(&normalized_root) && existing.is_dir();
-    let git_base = if existing.is_file() {
+    let local = existing.starts_with(&normalized_root);
+    let is_file = existing.is_file();
+    let project_folder = narrow_scope && local && existing.is_dir();
+    let git_base = if is_file {
         existing.parent().unwrap_or(&existing).to_path_buf()
     } else {
-        existing
+        existing.clone()
     };
     match git_toplevel_impl(&git_base, true) {
         Ok(Some(root)) => {
@@ -109,7 +117,17 @@ fn resolve_search_path_with_homes(
             let normalized_git_root = crate::path_identity::normalize_path(&root);
             // A nested Git checkout is still a different project. A workspace
             // configured within a larger checkout still owns its subfolders.
-            if project_folder && normalized_root.starts_with(&normalized_git_root) {
+            let local_checkout = local && normalized_root.starts_with(&normalized_git_root);
+            if narrow_scope && is_file {
+                Ok(SearchPath::File {
+                    path: existing,
+                    root: if local_checkout {
+                        project_root.to_path_buf()
+                    } else {
+                        root
+                    },
+                })
+            } else if project_folder && local_checkout {
                 Ok(SearchPath::ProjectFolder(git_base))
             } else {
                 Ok(SearchPath::Root(root))
@@ -129,7 +147,16 @@ fn resolve_search_path_with_homes(
             {
                 return Err(GitRootResolutionError::NotAGitRoot);
             }
-            if project_folder {
+            if narrow_scope && is_file {
+                Ok(SearchPath::File {
+                    path: existing,
+                    root: if local {
+                        project_root.to_path_buf()
+                    } else {
+                        git_base
+                    },
+                })
+            } else if project_folder {
                 Ok(SearchPath::ProjectFolder(git_base))
             } else {
                 Ok(SearchPath::Root(git_base))

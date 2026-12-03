@@ -1777,6 +1777,18 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "incremental implementation of the existing per-line text window, with exactly the same ellipsis and truncation marker; bounds retained characters, not result rows",
     },
     ExclusionEntry {
+        file: "commands/grep.rs",
+        enclosing_item: "match_fields",
+        location_or_primitive: "STRUCTURED_LINE_BYTES",
+        reason: "bounds text inside one structured grep or search match; matching rows and locations are retained, and changed fields carry the original byte count and a truncation flag",
+    },
+    ExclusionEntry {
+        file: "commands/semantic_search/snippet_bounds.rs",
+        enclosing_item: "set_structured_snippet",
+        location_or_primitive: "STRUCTURED_SNIPPET_BYTES",
+        reason: "bounds a snippet inside one structured search result; the result and its location are retained, and a cut snippet carries the original byte count and a truncation flag",
+    },
+    ExclusionEntry {
         file: "data_layer/surfaces.rs",
         enclosing_item: "disclose_index_gaps",
         location_or_primitive: "INDEX_GAP_PREVIEW",

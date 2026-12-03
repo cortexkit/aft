@@ -1881,14 +1881,34 @@ fn index_status_label(status: IndexStatus) -> &'static str {
     }
 }
 
-fn match_to_json(grep_match: &GrepMatch) -> serde_json::Value {
-    serde_json::json!({
-        "file": grep_match.file.display().to_string(),
+pub(super) fn match_fields(grep_match: &GrepMatch) -> serde_json::Value {
+    // Leave room for a full display window, including UTF-8 and its cut marker.
+    const STRUCTURED_LINE_BYTES: usize = 2 * 1024;
+    let mut row = serde_json::json!({
         "line": grep_match.line,
         "column": grep_match.column,
-        "line_text": grep_match.line_text,
-        "match_text": grep_match.match_text,
-    })
+    });
+    crate::tool_output::bounded_record_field(
+        &mut row,
+        "line_text",
+        "line",
+        &grep_match.line_text,
+        STRUCTURED_LINE_BYTES,
+    );
+    crate::tool_output::bounded_record_field(
+        &mut row,
+        "match_text",
+        "match",
+        &grep_match.match_text,
+        STRUCTURED_LINE_BYTES,
+    );
+    row
+}
+
+pub(super) fn match_to_json(grep_match: &GrepMatch) -> serde_json::Value {
+    let mut row = match_fields(grep_match);
+    row["file"] = serde_json::json!(grep_match.file.display().to_string());
+    row
 }
 
 fn string_array_param(params: &serde_json::Value, key: &str) -> Vec<String> {

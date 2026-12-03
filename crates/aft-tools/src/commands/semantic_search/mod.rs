@@ -671,34 +671,10 @@ fn handle_semantic_search_with_disk_fallback(
     };
     let raw_query = RawQuery::new(query);
     let project_root = grep_executor::project_root(ctx);
-    let requested_path = req
-        .params
-        .get("path")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|path| !path.is_empty());
-    use crate::git_root_resolution::SearchPath;
-    let (external_root, folder) = match requested_path
-        .map(|raw| folder_scope::resolve(req, ctx, &project_root, raw))
-        .transpose()
-    {
-        Ok(Some(SearchPath::Root(root))) if root != project_root => (Some(root), None),
-        Ok(Some(SearchPath::ProjectFolder(folder))) => (None, Some(folder)),
-        Ok(_) => (None, None),
-        Err(response) => return response,
+    let (external_root, _folder_scope) = match folder_scope::begin(req, ctx, &project_root) {
+        std::ops::ControlFlow::Continue(scope) => scope,
+        std::ops::ControlFlow::Break(response) => return response,
     };
-    let _folder_scope = folder_scope::enter(folder);
-    crate::bounded_io::name_walk_root(
-        external_root.as_deref().unwrap_or(&project_root),
-        requested_path.map(Path::new).unwrap_or(&project_root),
-    );
-    // With the data layer, a repository whose checkout `aft index` or another
-    // AFT published is answered from that checkout, as its own root would be.
-    if let Some(root) = external_root.as_deref() {
-        if let Some(external) = crate::commands::data_search::ExternalSearch::of(ctx, root) {
-            return external_data_layer_search(req, ctx, root, &external);
-        }
-    }
     // Compose routing, plans, variants and readiness at the command boundary.
     let extensions = crate::commands::semantic_search::planner::install_defaults();
     let import_building = false;
@@ -3064,7 +3040,7 @@ fn regex_route_collection(
     let collection = waits::timed(waits::SearchWait::Rayon, || {
         snapshot.collect_grep_matches_by_file(
             compiled,
-            &PathFilters::default(),
+            &folder_scope::filters(),
             &scope.root,
             grep_path_exclusion(include_tests),
             regex_route::limits(),
@@ -10138,7 +10114,7 @@ fn result_to_json(result: &HybridResult) -> serde_json::Value {
         )
     };
 
-    serde_json::json!({
+    let mut row = serde_json::json!({
         "file": result.file.display().to_string(),
         "name": result.name,
         "kind": result.kind,
@@ -10151,8 +10127,9 @@ fn result_to_json(result: &HybridResult) -> serde_json::Value {
         "lexical_score": result.lexical_score,
         "hybrid_boosted": result.hybrid_boosted,
         "exact": result.exact,
-        "snippet": result.snippet,
-    })
+    });
+    snippet_bounds::set_structured_snippet(&mut row, &result.snippet);
+    row
 }
 
 /// One ranked file as a search result: its first listed line in the
@@ -10165,14 +10142,7 @@ fn ranked_file_to_json(file: &regex_route::RankedFile, source: &'static str) -> 
             serde_json::Value::Array(
                 file.lines
                     .iter()
-                    .map(|line| {
-                        serde_json::json!({
-                            "line": line.line,
-                            "column": line.column,
-                            "line_text": line.line_text,
-                            "match_text": line.match_text,
-                        })
-                    })
+                    .map(crate::commands::grep::match_fields)
                     .collect(),
             ),
         );
@@ -10185,15 +10155,10 @@ fn ranked_file_to_json(file: &regex_route::RankedFile, source: &'static str) -> 
 }
 
 fn grep_match_to_json(grep_match: &GrepMatch, source: &'static str) -> serde_json::Value {
-    serde_json::json!({
-        "kind": "GrepLine",
-        "source": source,
-        "file": grep_match.file.display().to_string(),
-        "line": grep_match.line,
-        "column": grep_match.column,
-        "line_text": grep_match.line_text,
-        "match_text": grep_match.match_text,
-    })
+    let mut row = crate::commands::grep::match_to_json(grep_match);
+    row["kind"] = serde_json::json!("GrepLine");
+    row["source"] = serde_json::json!(source);
+    row
 }
 
 fn display_line_number(line: u32) -> u32 {
@@ -12275,7 +12240,7 @@ mod tests {
         let text = crate::commands::data_search::DataText::ready(&ctx)
             .expect("the checkout's text plane serves");
         let folder = crate::path_identity::normalize_path(&root.join("src/a"));
-        let _scope = folder_scope::enter(Some(folder.clone()));
+        let _scope = folder_scope::enter(Some(folder_scope::Scope::Folder(folder.clone().into())));
         let filename = "after_publication.rs";
         let lookup = |live| {
             with_watcher_live_for_test(live, || {
@@ -12666,6 +12631,49 @@ mod tests {
     }
 
     #[test]
+    fn file_scope_keeps_only_the_requested_file() {
+        for git in [true, false] {
+            let project = tempfile::tempdir().unwrap();
+            let root = subfolder_scope_fixture(project.path(), git);
+            let ctx = test_context(&root);
+            let file = Path::new("scope/one/scope_fixture.rs");
+            for indexed in [false, true] {
+                if indexed {
+                    aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(
+                        &ctx,
+                    );
+                }
+                for mut params in [
+                    serde_json::json!({"pattern": "scope_marker"}),
+                    serde_json::json!({"query": "scope_marker"}),
+                    serde_json::json!({"query": "scope_marker", "pattern": "scope_marker"}),
+                    serde_json::json!({"query": "scope_fixture.rs"}),
+                ] {
+                    // The explicit pattern route has a bounded scan without an index.
+                    if !indexed && params.get("query").is_some() {
+                        continue;
+                    }
+                    params["path"] = serde_json::json!(if indexed {
+                        root.join(file)
+                    } else {
+                        file.into()
+                    });
+                    let reply = subfolder_scope_search(&ctx, params);
+                    let paths = subfolder_scope_paths(&reply);
+                    let expected = crate::path_identity::normalize_path(&root.join(file));
+                    assert!(
+                        !paths.is_empty()
+                            && paths.iter().all(|path| {
+                                crate::path_identity::normalize_path(path) == expected
+                            }),
+                        "git={git}, indexed={indexed}: expected only {expected:?}; got {paths:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn subfolder_scope_plain_workspace_pages_and_empty_results() {
         let project = tempfile::tempdir().unwrap();
         let root = subfolder_scope_fixture(project.path(), false);
@@ -12703,7 +12711,7 @@ mod tests {
     }
 
     #[test]
-    fn subfolder_scope_leaves_project_root_files_and_external_roots_unchanged() {
+    fn subfolder_scope_leaves_project_root_and_external_roots_unchanged() {
         let project = tempfile::tempdir().unwrap();
         let root = subfolder_scope_fixture(project.path(), true);
         let external = tempfile::tempdir().unwrap();
@@ -12713,15 +12721,11 @@ mod tests {
         let baseline = subfolder_scope_search(&ctx, serde_json::json!({"pattern": "scope_marker"}));
         let paths = subfolder_scope_paths(&baseline);
         assert_eq!(paths.len(), 7, "{baseline}");
-        for path in [root.clone(), root.join("scope/one/scope_fixture.rs")] {
-            let reply = subfolder_scope_search(
-                &ctx,
-                serde_json::json!({
-                    "pattern": "scope_marker", "path": path,
-                }),
-            );
-            assert_eq!(subfolder_scope_paths(&reply), paths, "{reply}");
-        }
+        let reply = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({"pattern": "scope_marker", "path": root}),
+        );
+        assert_eq!(subfolder_scope_paths(&reply), paths, "{reply}");
         let external_scope = external.join("scope");
         let reply = subfolder_scope_search(
             &ctx,
@@ -12737,6 +12741,13 @@ mod tests {
             "{reply}"
         );
         assert_eq!(subfolder_scope_paths(&reply).len(), 3, "{reply}");
+        let reply = subfolder_scope_search(
+            &ctx,
+            serde_json::json!({
+                "pattern": "scope_marker", "path": external_scope.join("one/scope_fixture.rs"),
+            }),
+        );
+        assert_eq!(reply["code"], "file_scope_unavailable", "{reply}");
     }
 
     #[test]

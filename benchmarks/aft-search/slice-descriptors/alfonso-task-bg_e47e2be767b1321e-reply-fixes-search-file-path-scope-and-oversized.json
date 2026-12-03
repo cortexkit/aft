@@ -1,0 +1,8 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs"],
+  "slices": ["search-file-scope-and-oversized"],
+  "note": "An explicit file path now scopes search to that file. Only oversized text fields in structured grep and search records are shortened. The gate checks unchanged unscoped ranking and rendered text. No ranking improvement, presentation waiver or count waiver is claimed."
+}
