@@ -504,6 +504,14 @@ pub(super) fn recorded_held_result(
 /// or pattern could have fired while AFT was down, reporting a fresh wait's
 /// result would invent an outcome; retain the existing unknown-outcome result.
 pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>, watches: &WatchYields) {
+    recover_watches_with_fence_observer(ctx, watches, |_| {});
+}
+
+fn recover_watches_with_fence_observer(
+    ctx: Arc<crate::context::AppContext>,
+    watches: &WatchYields,
+    on_fenced: impl Fn(&ledger::Key),
+) {
     use crate::db::call_ledger as ledger;
     let Some(db) = ctx.db() else {
         return;
@@ -626,6 +634,7 @@ pub(super) fn recover_watches(ctx: Arc<crate::context::AppContext>, watches: &Wa
             super::stop_session::key_for_principal(&principal),
             &signal,
         ) {
+            on_fenced(&key);
             if let Ok(conn) = db.lock() {
                 let error = ErrorBody::new("cancelled", "request cancelled");
                 let frame = ledger::RecordedFrame {
@@ -865,7 +874,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_session_ends_a_restart_held_watch_without_killing_the_foreign_task() {
-        stop_recovered_watch(false).await;
+        stop_recovered_watch(false, false).await;
     }
 
     #[cfg(unix)]
@@ -968,11 +977,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_session_fences_a_watch_before_recovery_registers_it() {
-        stop_recovered_watch(true).await;
+        stop_recovered_watch(true, false).await;
     }
 
     #[cfg(unix)]
-    async fn stop_recovered_watch(stop_before_registration: bool) {
+    #[tokio::test]
+    async fn held_release_refuses_watch_fenced_before_recovery() {
+        stop_recovered_watch(true, true).await;
+    }
+
+    #[cfg(unix)]
+    async fn stop_recovered_watch(stop_before_registration: bool, check_held_release: bool) {
         use crate::bash_background::{TaskIdentity, TaskIdentityAuth};
         use crate::db::call_ledger as ledger;
         crate::subc::lower_hooks::register();
@@ -1054,7 +1069,26 @@ mod tests {
         if stop_before_registration {
             assert!(watches.stop_session(&observer).is_empty());
         }
-        recover_watches(ctx.clone(), &watches);
+        if check_held_release {
+            let refused = std::cell::Cell::new(false);
+            recover_watches_with_fence_observer(ctx.clone(), &watches, |fenced_key| {
+                assert_eq!(fenced_key, &key);
+                // The recovered signal still lives, and the ledger still describes
+                // a held watch. A lookup outside the fence could release it here.
+                assert_eq!(
+                    ledger::held_release_target(&db.lock().unwrap(), &key, &scope).unwrap(),
+                    Some(ledger::HeldReleaseTarget::Watch(task.to_owned()))
+                );
+                assert!(matches!(
+                    crate::subc::held_release::held_watch_signal(&watches, fenced_key),
+                    Err(YieldAnswer::NotYieldable(NotYieldable::NotWaiting))
+                ));
+                refused.set(true);
+            });
+            assert!(refused.get(), "recovery must reach the fence");
+        } else {
+            recover_watches(ctx.clone(), &watches);
+        }
         assert!(watches.stop_session(&foreign).is_empty());
         let stops = watches.stop_session(&observer);
         if stop_before_registration {

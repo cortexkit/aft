@@ -131,8 +131,9 @@ fn begin(
             if !metadata.notify_on_completion || metadata.completion_delivered {
                 return Ok(YieldAnswer::NotYieldable(NotYieldable::NoSessionNotice).into());
             }
-            let Some(signal) = metrics.watch_yields.held(&key) else {
-                return Ok(YieldAnswer::NotYieldable(NotYieldable::NotWaiting).into());
+            let signal = match held_watch_signal(&metrics.watch_yields, &key) {
+                Ok(signal) => signal,
+                Err(answer) => return Ok(answer.into()),
             };
             let (tx, rx) = oneshot::channel();
             crate::commands::bash_watch::restart::request_watch_release(
@@ -197,6 +198,15 @@ fn restarted_target(
         },
     }
 }
+pub(super) fn held_watch_signal(
+    watches: &call_yield::WatchYields,
+    key: &ledger::Key,
+) -> Result<Arc<crate::commands::bash_watch::YieldSignal>, YieldAnswer> {
+    watches
+        .held(key)
+        .ok_or(YieldAnswer::NotYieldable(NotYieldable::NotWaiting))
+}
+
 fn answer(released: bool) -> YieldAnswer {
     if released {
         YieldAnswer::Accepted
