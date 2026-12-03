@@ -18,7 +18,9 @@ pub(super) async fn try_release(
         .await
     {
         Ok(Ok(Release::Answer(answer))) => answer,
-        Ok(Ok(Release::Watch(rx))) => rx.await.unwrap_or(YieldAnswer::UnknownCall),
+        Ok(Ok(Release::Watch(rx))) => rx
+            .await
+            .unwrap_or(YieldAnswer::NotYieldable(NotYieldable::NotWaiting)),
         Ok(Err(error)) => unavailable(error),
         Err(error) => unavailable(error),
     }
@@ -136,7 +138,7 @@ fn begin(
                 Err(answer) => return Ok(answer.into()),
             };
             let (tx, rx) = oneshot::channel();
-            crate::commands::bash_watch::restart::request_watch_release(
+            let requested = crate::commands::bash_watch::restart::request_watch_release(
                 &signal,
                 Box::new(move |wait, key, structured, response| {
                     let result = (|| -> Result<bool, String> {
@@ -161,7 +163,11 @@ fn begin(
                     result == YieldAnswer::Accepted
                 }),
             );
-            Ok(Release::Watch(rx))
+            if requested {
+                Ok(Release::Watch(rx))
+            } else {
+                Ok(YieldAnswer::NotYieldable(NotYieldable::NotWaiting).into())
+            }
         }
         HeldReleaseTarget::Unsupported => {
             unreachable!("only a task backed hold can reach this point")
