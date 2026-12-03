@@ -37,7 +37,6 @@ NON_MAIN_REFS = (
     "refs/pull/123/merge",
     "refs/heads/gh-readonly-queue/main/pr-123-0123456789abcdef",
     "refs/heads/ci-speed/release-measurement",
-    "refs/heads/ci/workspace-cache-trial-lookalike",
     "refs/tags/v0.59.0",
     "refs/heads/main-lookalike",
 )
@@ -70,25 +69,16 @@ class CacheWritePolicyTests(unittest.TestCase):
                 self.assertNotIn("github.ref", step.get("if", ""))
         self.assertGreater(found, 0)
 
-    def test_workspace_targets_save_only_after_the_guard_on_main_or_the_exact_trial_branch(self):
+    def test_workspace_targets_save_only_after_the_guard_and_only_on_main(self):
         restore_name = "./.github/actions/workspace-cache-restore"
         save_name = "./.github/actions/workspace-cache-save"
         restore = parser.parse_workflow(str(ROOT / restore_name / "action.yml"))["runs"]["steps"]
-        save_path = ROOT / save_name / "action.yml"
-        save = parser.parse_workflow(str(save_path))["runs"]["steps"]
+        save = parser.parse_workflow(str(ROOT / save_name / "action.yml"))["runs"]["steps"]
         self.assertTrue(restore[1]["uses"].startswith("actions/cache/restore@"))
         self.assertNotIn("if", restore[1])
         self.assertIn("steps.restore.outputs.cache-matched-key", restore[2]["env"]["AFT_WORKSPACE_CACHE_MATCH"])
         self.assertTrue(save[1]["uses"].startswith("actions/cache/save@"))
-        trial_guard = ("${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/workspace-cache-trial')"
-                       " && inputs.hit != 'true' }}")
-        self.assertTrue(all(step["if"] == trial_guard for step in save))
-        self.assertIn("TODO(remove before merge)", save_path.read_text())
-        workflow_path = ROOT / ".github/workflows/tests.yml"
-        self.assertIn("TODO(remove before merge)", workflow_path.read_text())
-        workflow = parser.parse_workflow(str(workflow_path))
-        self.assertIn("ci/workspace-cache-trial", workflow["on"]["push"]["branches"])
-        self.assertFalse(parser.push_matches(workflow, "ci/workspace-cache-trial-lookalike"))
+        self.assertTrue(all(step["if"] == "${{ github.ref == 'refs/heads/main' && inputs.hit != 'true' }}" for step in save))
         self.assertEqual(restore[1]["with"]["path"], save[1]["with"]["path"])
         self.assertEqual(save[1]["with"]["key"], "${{ inputs.key }}")
 
