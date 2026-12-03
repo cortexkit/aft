@@ -675,7 +675,7 @@ impl AnchoredLane {
             search_root,
             &split.retained_runs,
             include_tests,
-            &super::folder_scope::predicate(),
+            &super::folder_scope::candidates(search_root, include_tests),
         )?;
         Ok(verify_anchored_candidates(candidate_files, &split))
     }

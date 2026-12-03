@@ -241,12 +241,9 @@ impl ExactLane {
                 budget,
             )
         };
+        let visible = super::folder_scope::candidates(project_root, include_tests);
         let mut files = walk.files;
-
-        // Filter tests if needed
-        if !include_tests {
-            files.retain(|p| super::path_allowed_by_include_tests(p, project_root, false));
-        }
+        files.retain(|path| visible(path));
 
         // Prefer source over documentation/data; retain byte-wise path order
         // within each group so bounded pages do not depend on directory order.

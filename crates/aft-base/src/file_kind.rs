@@ -169,6 +169,22 @@ const LOCKFILE_NAMES: &[&str] = &[
     "jsonnetfile.lock.json",
 ];
 
+/// A distributable checksum listing, detected by name without reading it.
+pub fn is_checksum_manifest(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    ["SHA256SUMS", "SHA512SUMS", "MD5SUMS"]
+        .iter()
+        .any(|manifest| name.eq_ignore_ascii_case(manifest))
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("sha256") || ext.eq_ignore_ascii_case("sha512")
+            })
+}
+
 const MINIFIED_SUFFIXES: &[&str] = &[".min.js", ".min.mjs", ".min.cjs", ".min.css"];
 
 /// Source maps of compiled output. A bare `*.map` is not enough: the
@@ -724,6 +740,7 @@ pub fn is_test_support_dir_name(segment: &str) -> bool {
             | "__fixtures__"
             | "testdata"
             | "test-data"
+            | "test-vectors"
             | "__mocks__"
             | "__snapshots__"
             | "corpora"
@@ -761,7 +778,9 @@ pub fn is_test_file(relative_path: &str) -> bool {
     }
 
     // Per-language filename suffixes (lowercase conventions).
-    if lower.ends_with("_test.rs")
+    if lower == "tests.rs"
+        || lower.ends_with("_tests.rs")
+        || lower.ends_with("_test.rs")
         || lower.ends_with("_test.go")
         || lower.ends_with("_test.py")
         || lower.ends_with("_test.rb")
@@ -1167,6 +1186,16 @@ mod tests {
 mod test_support_tests {
     use super::is_test_file;
     use super::is_test_support_file;
+
+    #[test]
+    fn reply_quality_rust_test_modules_are_test_files() {
+        for path in ["src/feature/tests.rs", "src/feature_tests.rs"] {
+            assert!(is_test_file(path), "{path} should be a test file");
+        }
+        for path in ["src/feature/tests.ts", "src/feature_tests.py"] {
+            assert!(!is_test_file(path), "{path} is not a Rust test file");
+        }
+    }
 
     #[test]
     fn is_test_file_matches_real_test_files() {
