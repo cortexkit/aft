@@ -593,7 +593,7 @@ struct Live {
     early: BTreeMap<Vec<u8>, u64>,
     /// The call graph with the files resolved since the publication laid
     /// over it; `None` until the first refresh.
-    graph: Option<Arc<dyn SliceSource + Send + Sync>>,
+    graph: Option<Arc<OverlaySlices<Arc<StoredSlices>>>>,
     /// What the last refresh resolved, for readers that need whole
     /// resolutions rather than slices; `None` until a refresh.
     refreshed: Option<Arc<Refreshed>>,
