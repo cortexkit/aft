@@ -257,13 +257,20 @@ describe("bash tool adapter", () => {
     // Tool description mentions compressed and background options, and the
     // background-management mechanism the agent actually uses to wait.
     expect(bashTool!.description).toContain("compressed");
-    expect(bashTool!.description).toContain("Piped commands run verbatim");
+    expect(bashTool!.description).toContain("Don't pipe a test or build runner");
     expect(bashTool!.description).toContain("background");
     expect(bashTool!.description).toContain("wait: true");
     expect(bashTool!.description).toContain("bash_watch");
     const properties = (bashTool!.parameters as { properties?: Record<string, unknown> })
       .properties;
-    expect(properties?.wait).toBeDefined();
+    expect(properties?.wait).toMatchObject({
+      description:
+        "Run in the foreground until the command finishes, at most bash.worker_wait_max_ms (30 minutes by default); after that it keeps running in the background. Use only when you need the result before doing anything else.",
+    });
+    expect(properties?.timeout).toMatchObject({
+      description:
+        "Hard kill limit in milliseconds. A background task without one is stopped after 30 minutes, so pass a longer timeout for long jobs.",
+    });
     expect(properties?.sandbox).toMatchObject({ const: "host" });
   });
 
@@ -313,7 +320,8 @@ describe("bash tool adapter", () => {
     expect(properties?.pty).toBeUndefined();
     expect(properties?.ptyRows).toBeUndefined();
     expect(properties?.ptyCols).toBeUndefined();
-    expect(bashTool!.description).toContain("foreground to completion");
+    expect(bashTool!.description).toContain("Commands run in the foreground and return inline.");
+    expect(properties?.timeout).toMatchObject({ description: "Hard kill timeout in milliseconds" });
     expect(bashTool!.description).not.toContain("bash_status");
     expect(bashTool!.description).not.toContain("bash_kill");
     expect(bashTool!.description).not.toContain("bash_watch");
@@ -385,16 +393,8 @@ describe("bash tool adapter", () => {
       expect(
         (bash.parameters as { properties: Record<string, unknown> }).properties.runon,
       ).toMatchObject({ type: "string" });
-      expect(bash.description).toContain('When remote runs are available, put `runon: "linux"`');
-      expect(bash.description).toContain("including chains and pipes");
-      expect(bash.description).toContain(
-        "A runon job's file changes are not copied back; only output, the exit code and return_paths files return. Edit locally first; name a file in return_paths to regenerate it remotely.",
-      );
-      expect(bash.description).toContain(
-        "Keep git, gh, interactive and file-editing commands local, and keep a line local if it needs this machine's own operating system or hardware (its sandbox, code signing, service manager, permission prompts or GUI frameworks)",
-      );
-      expect(bash.description).toContain(
-        'or runs a binary that already exists on this machine; a build or test that needs only macOS (its sandbox, code signing or file watching) can use runon: "macos" instead; building and testing still go remote, and a remote build leaves no binaries or target/ output in the local worktree.',
+      expect(bash.description.split("\n\n")[2]).toBe(
+        "When remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.",
       );
     },
   );
@@ -3180,17 +3180,14 @@ describe("bash tool description (agent-facing wording)", () => {
   function registeredDescription(
     aftSearchRegistered: boolean,
     configOverride?: Record<string, unknown>,
-  ): {
-    description: string;
-    promptGuidelines: string[];
-  } {
-    let captured: { description: string; promptGuidelines: string[] } | null = null;
+  ): { description: string } {
+    let captured: { description: string } | null = null;
     const api = {
-      registerTool: (def: { name: string; description: string; promptGuidelines: string[] }) => {
+      registerTool: (def: { name: string; description: string }) => {
         // registerBashTool registers bash + bash_status/kill/watch/write —
         // only the bash tool itself carries the code-search prohibition.
         if (def.name !== "bash") return;
-        captured = { description: def.description, promptGuidelines: def.promptGuidelines };
+        captured = { description: def.description };
       },
     } as unknown as ExtensionAPI;
     const ctx = makeMockContext({} as BinaryBridge);
@@ -3201,11 +3198,10 @@ describe("bash tool description (agent-facing wording)", () => {
   }
 
   test("prohibits bash code search and steers to aft_search when registered", () => {
-    const { description, promptGuidelines } = registeredDescription(true);
-    expect(description).toContain("DO NOT use bash for code search");
-    expect(description).toContain("STOP");
-    expect(description).toContain("aft_search");
-    expect(promptGuidelines.join("\n")).toContain("DO NOT use bash for code search");
+    const { description } = registeredDescription(true);
+    expect(description).toContain(
+      "Don't use bash to search or read code: use aft_search (a question, or a pattern ranked by relevance), grep (every matching line), read, aft_outline or aft_zoom.",
+    );
   });
 
   test("replaces zoom steering with read when zoom is disabled", () => {
@@ -3218,8 +3214,9 @@ describe("bash tool description (agent-facing wording)", () => {
 
   test("steers to the grep tool when aft_search is not registered", () => {
     const { description } = registeredDescription(false);
-    expect(description).toContain("DO NOT use bash for code search");
-    expect(description).toContain("`grep` tool");
+    expect(description).toContain(
+      "Don't use bash to search or read code: use grep (every matching line)",
+    );
     expect(description).not.toContain("aft_search");
   });
 
@@ -3232,25 +3229,15 @@ describe("bash tool description (agent-facing wording)", () => {
     }
   });
 
-  test("background on is foreground-first and names the background+bash_watch anti-pattern", () => {
+  test("background on steers long waits to work or the completion reminder", () => {
     const on = registeredDescription(true).description;
     // Lead with foreground-returns-inline and the explicit wait knob for known long commands.
     expect(on).toContain("foreground");
     expect(on).toContain("wait: true");
-    expect(on).toContain("auto-promote can remind you while you work");
-    // Demote background: true to the parallel-work-only case, where any work
-    // that doesn't need the command's result counts as parallel work.
+    expect(on).toContain("Use background: true only when you have other work to do meanwhile.");
     expect(on).toContain(
-      "other work to do while it runs, and any work that doesn't need this command's result counts",
+      "bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you.",
     );
-    // A long command ends the turn only once everything left needs its result.
-    expect(on).toContain(
-      "first do the work that doesn't need this result, end the turn only when everything left needs it",
-    );
-    // Name the exact anti-pattern this description previously caused.
-    expect(on).toContain("never background a command and immediately `bash_watch` it");
-    // Still forbid the bash_status polling loop.
-    expect(on).toContain("never loop `bash_status` to wait");
   });
 
   test("bash_watch and bash_status agent-facing descriptions", () => {
@@ -3298,7 +3285,9 @@ describe("bash tool description (agent-facing wording)", () => {
     const off = registeredDescription(true, {
       bash: { compress: false, background: false },
     }).description;
-    expect(off).toContain("foreground to completion");
+    expect(off.split("\n\n")[1]).toBe(
+      "Commands run in the foreground and return inline. timeout kills the command and its child processes (exit 124).",
+    );
     expect(off).not.toContain("compressed: false");
     expect(off).not.toContain("background: true");
     expect(off).not.toContain("pty: true");

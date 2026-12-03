@@ -115,7 +115,7 @@ describe("OpenCode 2 registered surface", () => {
     expect(offenders).toEqual([]);
     const shell = projected().find((definition) => definition.name === "shell");
     expect(shell?.description).toStartWith("Execute shell commands.");
-    expect(shell?.description).toContain("use shell({wait:true})");
+    expect(shell?.description).toContain("Don't use shell to search or read code");
     const patch = projected().find((definition) => definition.name === "patch");
     expect(patch?.description).toStartWith("Use the `patch` tool to edit files.");
     const status = projected().find((definition) => definition.name === "bash_status");
@@ -162,7 +162,7 @@ describe("OpenCode 2 registered surface", () => {
         ),
       ).toBe(before[name].schema);
     }
-    expect(shared.bash.description).toContain("use bash({wait:true})");
+    expect(shared.bash.description).toContain("Don't use bash to search or read code");
   });
 
   test("the trimmed workflow hints name the registered shell tool once renamed", () => {

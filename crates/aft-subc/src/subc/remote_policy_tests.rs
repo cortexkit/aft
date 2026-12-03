@@ -1830,10 +1830,9 @@ fn enabled_worker_sessions_offer_runon_and_guidance_from_the_persisted_plan() {
                 .contains("When remote runs are available"),
             "{bash}"
         );
-        assert!(bash["description"]
-            .as_str()
-            .unwrap()
-            .contains("including chains and pipes"));
+        assert!(bash["description"].as_str().unwrap().contains(
+            "Only output, the exit code and return_paths files come back, so edit locally first."
+        ));
     }
 }
 

@@ -979,7 +979,7 @@ const BARE_TOOL_REFERENCE_FORMS: [(&str, &str); 4] = [
 /// steered to a tool it was not offered, or by a name it cannot call.
 fn render_tool_references(tools: &mut [CatalogTool]) {
     let served: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
-    for tool in tools.iter_mut() {
+    for tool in tools.iter_mut().filter(|tool| tool.name != "bash") {
         if let Some(description) = tool.description.as_mut() {
             *description = resolve_tool_references(description, &served);
         }
@@ -1506,7 +1506,8 @@ fn render_catalog_answer(
     for tool in &mut answer.tools {
         tool.remote = super::remote_calls::catalog_serves_remotely(preset, tool);
     }
-    // Every description names the tools of this catalog and no other.
+    // Rewrite references against the full preset. Bash's search list also
+    // needs to reflect any narrower selection in the request, made below.
     render_tool_references(&mut answer.tools);
     declare_result_format(&mut answer.tools, super::result_body::DECLARE_RESULT_FORMAT);
     // Every preset can settle a keyed call after its reply (a held shell
@@ -1543,6 +1544,12 @@ fn render_catalog_answer(
             text_hashline_tags = None;
         }
         answer.tools = selected.into_iter().cloned().collect();
+    }
+    if let Some(index) = answer.tools.iter().position(|tool| tool.name == "bash") {
+        let served: Vec<_> = answer.tools.iter().map(|tool| tool.name.clone()).collect();
+        if let Some(text) = &mut answer.tools[index].description {
+            *text = manifest::render_bash_description(text, &served);
+        }
     }
     let composition = request.composition.as_ref().map(|composition| {
         composition_digest(&Value::Object(composition.clone())).expect("composition is JSON")
@@ -6437,6 +6444,38 @@ mod tests {
                 "{disabled}"
             );
         }
+    }
+
+    #[test]
+    fn bash_catalog_descriptions_follow_served_tool_names_and_watch() {
+        let head = catalog(preset_request("head"), &[], false).unwrap();
+        assert!(description(&head, "bash").contains("use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom."));
+        assert!(!description(&head, "bash").contains("bash_watch"));
+
+        let request = model_request("head", "gpt-5.5");
+        let head = catalog(request.clone(), &[], false).unwrap();
+        let text = description(&head, "bash");
+        assert!(text.contains("use aft_search (a question, or a pattern ranked by relevance), grep (every matching line), read, aft_outline or aft_zoom."));
+        assert!(text.contains("bash_watch is for a short remaining wait;"));
+
+        let mut selected = request;
+        selected["params"]["tools"] = json!(["bash", "aft_search", "aft_zoom"]);
+        let head = catalog(selected, &[], false).unwrap();
+        let text = description(&head, "bash");
+        assert!(text.contains("use aft_search (a question, or a pattern ranked by relevance), aft_zoom. When a list is cut,"));
+        assert!(text.contains("pty: true runs interactive programs."));
+        assert!(!text.contains("bash_watch"));
+
+        let worker = catalog(
+            preset_request("worker"),
+            &["bash_status".into(), "aft_search".into(), "aft_zoom".into()],
+            false,
+        )
+        .unwrap();
+        let text = description(&worker, "bash");
+        assert!(text.contains("then wait on it with bash_watch before you report."));
+        assert!(!text.contains("bash_status"));
+        assert!(text.contains("use grep (every matching line), read, outline."));
     }
 
     #[test]
