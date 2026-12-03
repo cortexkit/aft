@@ -3188,8 +3188,12 @@ pub(crate) mod tests {
     fn disk_full_cold_refresh_arms_the_bound_build_retry() {
         for already_paused in [false, true] {
             let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
-            fixture.handle.quiet.use_manual_clock_for_test();
-            fixture.handle.work.settle.use_manual_clock_for_test();
+            fixture.handle.quiet_for_test().use_manual_clock_for_test();
+            fixture
+                .handle
+                .work
+                .settle_for_test()
+                .use_manual_clock_for_test();
             let work = &fixture.handle.work;
             let family = work.checkout.vector_parts().family;
             let before = family.newest_generation().unwrap();
@@ -3224,8 +3228,8 @@ pub(crate) mod tests {
         let settle = Duration::from_secs(3);
         let fixture = PublicationFixture::new(settle, Duration::from_secs(60));
         let work = &fixture.handle.work;
-        work.settle.use_manual_clock_for_test();
-        fixture.handle.quiet.use_manual_clock_for_test();
+        work.settle_for_test().use_manual_clock_for_test();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
         fixture.add("delta", 1);
         fixture.refresh();
         let space = crate::disk_full::free_bytes_for_test(fixture.storage(), Some(100));
@@ -3235,7 +3239,7 @@ pub(crate) mod tests {
         let failure = work.checkout.last_failure().unwrap();
         drop(full);
         for _ in 0..3 {
-            work.settle.advance_for_test(settle);
+            work.settle_for_test().advance_for_test(settle);
             assert!(!work.refreshing.load(Ordering::Acquire));
             assert_eq!(fixture.publications(), 1);
             assert_eq!(work.checkout.last_failure().unwrap().at_ms, failure.at_ms);
@@ -3245,7 +3249,7 @@ pub(crate) mod tests {
             !work.maybe_publish(Publish::Always, true),
             "growth cannot bypass the settle minimum"
         );
-        work.settle.advance_for_test(settle);
+        work.settle_for_test().advance_for_test(settle);
         wait_until(|| work.checkout.changed_paths() == 0);
         assert_eq!(fixture.publications(), 2);
         assert!(!work.checkout.disk_paused(WriteClass::Small));
@@ -3260,8 +3264,8 @@ pub(crate) mod tests {
         let settle = Duration::from_secs(3);
         let fixture = PublicationFixture::new(settle, Duration::from_secs(60));
         let work = &fixture.handle.work;
-        work.settle.use_manual_clock_for_test();
-        fixture.handle.quiet.use_manual_clock_for_test();
+        work.settle_for_test().use_manual_clock_for_test();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
         fixture.add("pending", 1);
         fixture.refresh();
         let space = crate::disk_full::free_bytes_for_test(fixture.storage(), Some(100));
@@ -3301,7 +3305,7 @@ pub(crate) mod tests {
         };
 
         space.set(Some(100 + (1 << 30)));
-        work.settle.advance_for_test(settle);
+        work.settle_for_test().advance_for_test(settle);
         wait_until(|| work.checkout.changed_paths() == 0);
         assert_eq!(
             family.newest_generation().unwrap(),
@@ -3361,8 +3365,8 @@ pub(crate) mod tests {
                 Fresh::Ready(_)
             ));
             wait_until(|| !handle.work.running());
-            handle.quiet.use_manual_clock_for_test();
-            handle.work.settle.use_manual_clock_for_test();
+            handle.quiet_for_test().use_manual_clock_for_test();
+            handle.work.settle_for_test().use_manual_clock_for_test();
             handle
         };
         let busy = open(&busy, "pub fn publisher() {}\n");
@@ -3484,8 +3488,8 @@ pub(crate) mod tests {
                 .work
                 .background_refresh
                 .store(false, Ordering::Release);
-            handle.quiet.use_manual_clock_for_test();
-            handle.work.settle.use_manual_clock_for_test();
+            handle.quiet_for_test().use_manual_clock_for_test();
+            handle.work.settle_for_test().use_manual_clock_for_test();
             handle
         };
         let first = open(&root);
@@ -3801,7 +3805,7 @@ pub(crate) mod tests {
         }
         std::fs::write(&ignore, "keep/\n").unwrap();
         fixture.handle.checkout().build().unwrap();
-        fixture.handle.quiet.use_manual_clock_for_test();
+        fixture.handle.quiet_for_test().use_manual_clock_for_test();
         let CompileResult::Ok(pattern) = compile("zzneedle", CompileOpts::default()) else {
             panic!("needle did not compile");
         };
@@ -3827,7 +3831,7 @@ pub(crate) mod tests {
         fixture.note_paths(&[ignore]);
         fixture
             .handle
-            .quiet
+            .quiet_for_test()
             .advance_for_test(QUIET - Duration::from_secs(1));
         assert_eq!(fixture.publications(), 0);
         let view = fixture.handle.view().unwrap();
