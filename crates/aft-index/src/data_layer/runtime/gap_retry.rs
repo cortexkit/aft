@@ -12,6 +12,11 @@ impl Work {
     pub(super) fn request_gap_scan(self: &Arc<Self>, done: Box<dyn FnOnce(bool) + Send>) {
         {
             let mut gap = self.gap_retry.lock();
+            if self.stopped.load(Ordering::Acquire) {
+                drop(gap);
+                done(true);
+                return;
+            }
             gap.request += 1;
             gap.done = Some(done);
             gap.retry = BuildRetry::default();
@@ -19,12 +24,25 @@ impl Work {
         self.start_gap_scan();
     }
 
+    pub(super) fn complete_stopped_gap(&self) {
+        // A checkout that no longer serves views cannot hold up the root's
+        // gap scan. Take the callback once, then run it outside the lock.
+        let done = std::mem::take(&mut *self.gap_retry.lock()).done;
+        if let Some(done) = done {
+            done(true);
+        }
+    }
+
     fn start_gap_scan(self: &Arc<Self>) {
         let request = {
             let mut gap = self.gap_retry.lock();
+            if self.stopped.load(Ordering::Acquire) {
+                drop(gap);
+                self.complete_stopped_gap();
+                return;
+            }
             if gap.running
                 || gap.done.is_none()
-                || self.stopped.load(Ordering::Acquire)
                 || gap.retry.at.is_some_and(|at| Instant::now() < at)
             {
                 return;
@@ -64,6 +82,8 @@ impl Work {
         let mut gap = self.gap_retry.lock();
         gap.running = false;
         if self.stopped.load(Ordering::Acquire) {
+            drop(gap);
+            self.complete_stopped_gap();
             return;
         }
         if gap.request != request {

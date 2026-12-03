@@ -1803,7 +1803,7 @@ impl Drop for DataCheckout {
     // pool job still holds Work alive.
     fn drop(&mut self) {
         self.work.stopped.store(true, Ordering::Release);
-        *self.work.gap_retry.lock() = Default::default();
+        self.work.complete_stopped_gap();
         self.work.fold_retry.lock().timer.take();
         self.quiet.stop();
         self.work.settle.stop();
@@ -2944,6 +2944,26 @@ pub(crate) mod tests {
     pub(super) static GAP_SCAN_FAILURES: parking_lot::Mutex<
         std::collections::BTreeMap<PathBuf, std::sync::mpsc::Sender<()>>,
     > = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+    #[test]
+    fn watcher_review2_dropped_checkout_completes_pending_gap() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let (failed_out, failed_in) = std::sync::mpsc::channel();
+        GAP_SCAN_FAILURES
+            .lock()
+            .insert(fixture.root().to_path_buf(), failed_out);
+        let (done_out, done_in) = std::sync::mpsc::channel();
+        fixture
+            .handle
+            .rescan_watcher_gap(move |scanned| done_out.send(scanned).unwrap());
+        failed_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(fixture);
+        assert_eq!(
+            done_in.recv_timeout(Duration::from_secs(2)),
+            Ok(true),
+            "the removed checkout still counted toward the open gap"
+        );
+    }
 
     #[test]
     fn watcher_review_failed_checkout_gap_scan_retries_without_new_events() {
