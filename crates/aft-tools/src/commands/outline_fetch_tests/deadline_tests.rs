@@ -215,10 +215,12 @@ fn outline_says_a_repeated_failure_is_cached_and_when_it_is_fetched_again() {
 #[test]
 fn a_fetch_ending_inside_its_deadline_and_a_stalled_read_back_still_reply_before_the_call_budget() {
     let storage = tempfile::tempdir().unwrap();
-    // A 6 s call: the fetch deadline is 3 s, and this server answers at
-    // 2.6 s, so the download ends just inside it.
-    let budget = Duration::from_secs(6);
-    let answer_after = Duration::from_millis(2_600);
+    // A 10 s call: the fetch deadline is the call deadline minus the reply
+    // margin and the read-back reserve (7 s), and this server answers at
+    // 5.5 s, so the download ends late in its window while a slow runner
+    // still has 1.5 s to receive it.
+    let budget = Duration::from_secs(10);
+    let answer_after = Duration::from_millis(5_500);
     let address = serve(move |_, mut stream| {
         thread::sleep(answer_after);
         let body = b"# Late\n\n## Section\n\ntext\n";

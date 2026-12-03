@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Daemon-edge lifecycle tests get the 30 s wait budget, and the bridge's archive-tool runner also completes when Bun drops a finished child's exit events; no search code or ranking input changes."
+}
