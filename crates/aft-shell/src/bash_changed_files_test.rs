@@ -1127,6 +1127,75 @@ fn bash_changed_files_kindless_rename_departure_does_not_claim_a_deleted_file() 
 }
 
 #[test]
+fn bash_changed_files_windows_replacement_reports_file_at_former_directory_path() {
+    for file_event in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("src");
+        std::fs::create_dir(&path).unwrap();
+        let (journal, capture) = windows_capture(root.path());
+        let modify = notify::EventKind::Modify(ModifyKind::Any);
+        let create = notify::EventKind::Create(CreateKind::Any);
+        event(&journal, root.path(), "src", modify);
+        std::fs::write(path.join("child.txt"), "contents").unwrap();
+        event(&journal, root.path(), "src/child.txt", create);
+
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, "replacement").unwrap();
+        if file_event {
+            event(&journal, root.path(), "src", create);
+        }
+
+        let report = capture.finish();
+        let replacement = report.files.iter().find(|file| file.path == "src");
+        assert_eq!(
+            replacement.map(|file| file.status),
+            Some(if file_event { "added" } else { "modified" }),
+            "file event: {file_event}; {report:?}"
+        );
+        assert!(report
+            .files
+            .iter()
+            .any(|file| { file.path == "src/child.txt" && file.status == "deleted" }));
+        assert!(report.incomplete.is_empty(), "{report:?}");
+    }
+}
+
+#[test]
+fn bash_changed_files_windows_replacement_retains_latest_known_kind() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("src");
+    std::fs::create_dir(&path).unwrap();
+    let (journal, capture) = windows_capture(root.path());
+    event(
+        &journal,
+        root.path(),
+        "src",
+        notify::EventKind::Modify(ModifyKind::Any),
+    );
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "replacement").unwrap();
+    event(
+        &journal,
+        root.path(),
+        "src",
+        notify::EventKind::Create(CreateKind::Any),
+    );
+    std::fs::remove_file(&path).unwrap();
+    event(
+        &journal,
+        root.path(),
+        "src",
+        notify::EventKind::Remove(RemoveKind::Any),
+    );
+
+    let report = capture.finish();
+    assert_eq!(report.files.len(), 1, "{report:?}");
+    assert_eq!(report.files[0].path, "src");
+    assert_eq!(report.files[0].status, "deleted");
+    assert!(report.incomplete.is_empty(), "{report:?}");
+}
+
+#[test]
 fn bash_changed_files_windows_reports_only_deletions_with_file_evidence() {
     let root = tempfile::tempdir().unwrap();
     let (journal, capture) = windows_capture(root.path());

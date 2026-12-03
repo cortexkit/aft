@@ -95,11 +95,17 @@ struct JournalState {
     events: VecDeque<(u64, PathBuf, bool, ObservedKind)>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ObservedKind {
     Unknown,
     File,
     Directory,
+}
+
+struct ObservedPath {
+    created: bool,
+    kind: ObservedKind,
+    file_at_seal: bool,
 }
 
 impl Journal {
@@ -574,10 +580,23 @@ impl Capture {
                         })
                     {
                         if require_file_evidence || *kind != ObservedKind::Directory {
-                            let entry = paths
-                                .entry(relative.to_path_buf())
-                                .or_insert((*created, *kind));
-                            entry.1 = entry.1.max(*kind);
+                            let entry =
+                                paths.entry(relative.to_path_buf()).or_insert(ObservedPath {
+                                    created: *created,
+                                    kind: *kind,
+                                    file_at_seal: false,
+                                });
+                            // A kindless event does not contradict a type we
+                            // observed earlier. A known replacement starts a
+                            // new create/modify classification for this name.
+                            if *kind != ObservedKind::Unknown && entry.kind != *kind {
+                                if entry.kind == ObservedKind::Directory
+                                    || *kind == ObservedKind::Directory
+                                {
+                                    entry.created = *created;
+                                }
+                                entry.kind = *kind;
+                            }
                         }
                     }
                 }
@@ -592,11 +611,10 @@ impl Capture {
                 .zip(paths.keys().skip(1))
                 .filter_map(|(path, next)| next.starts_with(path).then(|| path.clone()))
                 .collect();
-            paths.retain(|path, (_, kind)| {
-                if *kind == ObservedKind::Directory || parents.contains(path) {
-                    return false;
-                }
-                if *kind == ObservedKind::File {
+            paths.retain(|path, observed| {
+                let directory_evidence =
+                    observed.kind == ObservedKind::Directory || parents.contains(path);
+                if observed.kind == ObservedKind::File && !directory_evidence {
                     return true;
                 }
                 if Instant::now() >= deadline {
@@ -604,8 +622,14 @@ impl Capture {
                     return false;
                 }
                 match self.root.join(path).metadata() {
-                    Ok(metadata) if metadata.is_file() => true,
+                    // A file at capture end can have replaced the directory
+                    // that produced the earlier events for this name or its children.
+                    Ok(metadata) if metadata.is_file() => {
+                        observed.file_at_seal = true;
+                        true
+                    }
                     Ok(metadata) if metadata.is_dir() => false,
+                    _ if directory_evidence => false,
                     _ => {
                         unreported_change = true;
                         false
@@ -617,7 +641,7 @@ impl Capture {
         let mut text = HEADER.to_string();
         let mut cut = false;
         let mut pending = Vec::new();
-        for (path, (created, _)) in paths {
+        for (path, observed) in paths {
             if pending.len() == MAX_FILES {
                 cut = true;
                 break;
@@ -627,10 +651,11 @@ impl Capture {
                 break;
             }
             let absolute = self.root.join(&path);
-            if absolute.is_dir() {
+            if !observed.file_at_seal && absolute.is_dir() {
                 continue;
             }
-            let exists = absolute.symlink_metadata().is_ok();
+            let exists = observed.file_at_seal || absolute.symlink_metadata().is_ok();
+            let created = observed.created;
             let file = ChangedFile {
                 path: relative_path_text(&path),
                 status: if !exists {
