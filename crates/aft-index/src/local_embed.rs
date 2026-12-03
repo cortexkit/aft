@@ -816,30 +816,60 @@ fn scan_local_snapshot(cache_dir: &std::path::Path) -> Option<(PathBuf, PathBuf)
 }
 
 fn download_via_hf_hub(cache_dir: &std::path::Path) -> Result<(PathBuf, PathBuf), String> {
-    use hf_hub::api::sync::ApiBuilder;
+    run_hf_download(async {
+        // hf-hub creates missing folders with a recursive mkdir. Re-prove the
+        // cache root right before the hand-off so a vanished cache volume refuses
+        // the download instead of letting it land on the main disk.
+        aft_db::root_cache::prepare_third_party_cache_dir(cache_dir)?;
+        slog_info!(
+            "downloading all-MiniLM-L6-v2 ({}) to {}",
+            MINILM_REPO,
+            cache_dir.display()
+        );
+        let api = hf_download_builder(cache_dir)
+            .build()
+            .map_err(|e| format!("failed to init hf-hub api: {e}"))?;
+        let repo = api.model(MINILM_REPO.to_string());
+        let model = repo
+            .get(MINILM_MODEL_FILE)
+            .await
+            .map_err(|e| format!("failed to download {MINILM_MODEL_FILE}: {e}"))?;
+        let tokenizer = repo
+            .get(MINILM_TOKENIZER_FILE)
+            .await
+            .map_err(|e| format!("failed to download {MINILM_TOKENIZER_FILE}: {e}"))?;
+        Ok((model, tokenizer))
+    })
+}
 
-    // hf-hub creates missing folders with a recursive mkdir. Re-prove the
-    // cache root right before the hand-off so a vanished cache volume refuses
-    // the download instead of letting it land on the main disk.
-    aft_db::root_cache::prepare_third_party_cache_dir(cache_dir)?;
-    slog_info!(
-        "downloading all-MiniLM-L6-v2 ({}) to {}",
-        MINILM_REPO,
-        cache_dir.display()
-    );
-    let api = ApiBuilder::new()
+pub(crate) fn hf_download_builder(cache_dir: &Path) -> hf_hub::api::tokio::ApiBuilder {
+    crate::platform_tls::install_default_provider();
+    // hf-hub's reqwest client leaves connect timing to the OS. An outer
+    // timeout would also cap the transfer of large models, not just connect.
+    hf_hub::api::tokio::ApiBuilder::new()
         .with_progress(false)
         .with_cache_dir(cache_dir.to_path_buf())
-        .build()
-        .map_err(|e| format!("failed to init hf-hub api: {e}"))?;
-    let repo = api.model(MINILM_REPO.to_string());
-    let model = repo
-        .get(MINILM_MODEL_FILE)
-        .map_err(|e| format!("failed to download {MINILM_MODEL_FILE}: {e}"))?;
-    let tokenizer = repo
-        .get(MINILM_TOKENIZER_FILE)
-        .map_err(|e| format!("failed to download {MINILM_TOKENIZER_FILE}: {e}"))?;
-    Ok((model, tokenizer))
+}
+
+pub(crate) fn run_hf_download<T: Send>(
+    download: impl std::future::Future<Output = Result<T, String>> + Send,
+) -> Result<T, String> {
+    // The synchronous callers may already be on Tokio. Run and drop the
+    // download runtime on a dedicated thread, not on the caller's runtime.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("aft-model-download".into())
+            .spawn_scoped(scope, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| format!("start model download runtime: {error}"))?
+                    .block_on(download)
+            })
+            .map_err(|error| format!("start model download thread: {error}"))?
+            .join()
+            .map_err(|_| "model download thread panicked".to_string())?
+    })
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -872,8 +902,8 @@ mod tests {
     /// A cache volume that disappears after configure and leaves a writable
     /// empty folder at its path must not receive the model download: hf-hub
     /// would recreate the missing folders and put the model on the main disk.
-    #[test]
-    fn cache_root_model_download_refuses_a_replaced_cache_root() {
+    #[tokio::test]
+    async fn cache_root_model_download_refuses_a_replaced_cache_root() {
         let temp = tempfile::tempdir().unwrap();
         let storage = temp.path().join("storage");
         let volume = temp.path().join("cache-volume");
@@ -903,6 +933,19 @@ mod tests {
             "the download recreated folders on the replacement volume"
         );
         assert!(!storage.join("semantic").exists());
+
+        // A complete cached snapshot still wins over a fetch:
+        // the download path would reject this cache root, as checked above.
+        let snapshot = models.join("models--Qdrant--all-MiniLM-L6-v2-onnx/snapshots/old-revision");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let model = snapshot.join(super::MINILM_MODEL_FILE);
+        let tokenizer = snapshot.join(super::MINILM_TOKENIZER_FILE);
+        std::fs::write(&model, b"cached model").unwrap();
+        std::fs::write(&tokenizer, b"cached tokenizer").unwrap();
+        assert_eq!(
+            super::resolve_model_files(Some(&models)),
+            Ok((model, tokenizer))
+        );
     }
 
     /// The same refusal on a real second filesystem: the cache folder on the

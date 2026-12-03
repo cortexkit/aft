@@ -4343,6 +4343,7 @@ mod tests {
             drop(accepted);
         });
         let url = format!("http://{addr}/v1?key=fetch-secret-key%2F0123456789%2Babc");
+        crate::platform_tls::install_default_provider();
         let error = Client::builder()
             .timeout(Duration::from_millis(300))
             .build()

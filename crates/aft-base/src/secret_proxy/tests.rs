@@ -166,7 +166,7 @@ impl Drop for Server {
 
 impl Server {
     pub async fn new(mode: &'static str) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::platform_tls::install_default_provider();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
@@ -619,6 +619,7 @@ fn client_child() {
     if std::env::var_os("AFT_SECRET_PROXY_CHILD").is_none() {
         return;
     }
+    crate::platform_tls::install_default_provider();
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         enum Sender {
             H1(hyper::client::conn::http1::SendRequest<http_body_util::Full<Bytes>>),

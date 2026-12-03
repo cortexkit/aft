@@ -192,6 +192,7 @@ async fn scope_watch_secret_proxy_arm_and_stop_notify_without_strict_execution()
     lifetime.scope_ref = "secret-bash-run".into();
     let authorization_scope = crate::secret::SecretScope::from_stamp(&authorization);
     let lifetime_scope = crate::secret::SecretScope::from_stamp(&lifetime);
+    aft_base::platform_tls::install_default_provider();
     let runtime = || {
         let proxy = crate::secret_proxy::SecretProxy::start_for_test(
             crate::secret_proxy::ProxyConfig {
@@ -914,7 +915,7 @@ fn native_pipeline() {
     use base64::Engine;
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    aft_base::platform_tls::install_default_provider();
     use rustls::pki_types::pem::PemObject;
     let native = native_roots().unwrap();
     let first_native = rustls::pki_types::CertificateDer::pem_slice_iter(&native)

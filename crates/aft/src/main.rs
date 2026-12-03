@@ -290,6 +290,8 @@ mod db_unit_test_fence {
 }
 
 fn main() {
+    // Both providers can be linked; select AWS-LC before any client is built.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     aft::memory::profile::publish(None);
     #[cfg(feature = "test-hooks")]
     aft::grammar::initialize_test_identity();

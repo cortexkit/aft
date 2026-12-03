@@ -42,7 +42,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        aft_base::platform_tls::install_default_provider();
         let root = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
         let launcher = native_launcher(root.path());

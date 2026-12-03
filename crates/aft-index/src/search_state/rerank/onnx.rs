@@ -577,34 +577,35 @@ pub fn provision_model_files_in(
         }
     }
 
-    use hf_hub::api::sync::ApiBuilder;
-    // The context's cache lease only proves the cache context is alive, not
-    // that `cache_dir` still names its enrolled root. hf-hub creates missing
-    // folders with a recursive mkdir, so re-prove the root right before the
-    // hand-off; a vanished cache volume refuses instead of downloading onto
-    // the main disk.
-    aft_db::root_cache::prepare_third_party_cache_dir(cache_dir)?;
-    crate::slog_info!(
-        "downloading rerank model {} ({}@{}) to {}",
-        model.name,
-        model.repo,
-        model.commit,
-        cache_dir.display()
-    );
-    let api = ApiBuilder::new()
-        .with_progress(false)
-        .with_cache_dir(cache_dir.to_path_buf())
-        .build()
-        .map_err(|error| format!("init model download: {error}"))?;
-    let repo = api.repo(hf_hub::Repo::with_revision(
-        model.repo.to_string(),
-        hf_hub::RepoType::Model,
-        model.commit.to_string(),
-    ));
-    for file in pinned_files(model) {
-        repo.get(file.path)
-            .map_err(|error| format!("download {}: {error}", file.path))?;
-    }
+    crate::local_embed::run_hf_download(async {
+        // The context's cache lease only proves the cache context is alive, not
+        // that `cache_dir` still names its enrolled root. hf-hub creates missing
+        // folders with a recursive mkdir, so re-prove the root right before the
+        // hand-off; a vanished cache volume refuses instead of downloading onto
+        // the main disk.
+        aft_db::root_cache::prepare_third_party_cache_dir(cache_dir)?;
+        crate::slog_info!(
+            "downloading rerank model {} ({}@{}) to {}",
+            model.name,
+            model.repo,
+            model.commit,
+            cache_dir.display()
+        );
+        let api = crate::local_embed::hf_download_builder(cache_dir)
+            .build()
+            .map_err(|error| format!("init model download: {error}"))?;
+        let repo = api.repo(hf_hub::Repo::with_revision(
+            model.repo.to_string(),
+            hf_hub::RepoType::Model,
+            model.commit.to_string(),
+        ));
+        for file in pinned_files(model) {
+            repo.get(file.path)
+                .await
+                .map_err(|error| format!("download {}: {error}", file.path))?;
+        }
+        Ok(())
+    })?;
     verify_pinned_files(&snapshot, model)?;
     Ok(local)
 }

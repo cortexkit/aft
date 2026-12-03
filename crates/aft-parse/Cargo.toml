@@ -72,7 +72,7 @@ toml = { version = "0.8", default-features = false, features = ["parse"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 tempfile = { version = "3", optional = true }
 rayon = { version = "1", optional = true }
-reqwest = { version = "0.12", optional = true, default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest = { workspace = true, optional = true }
 wasmtime = { version = "=36.0.20", optional = true, default-features = false, features = ["pulley", "parallel-compilation"] }
 wasmtime-c-api-impl = { version = "=36.0.20", optional = true, default-features = false }
 
