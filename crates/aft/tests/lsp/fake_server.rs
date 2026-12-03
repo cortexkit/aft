@@ -1685,6 +1685,7 @@ pub(crate) fn main() -> io::Result<()> {
                         ),
                     )?;
                 }
+                "aft/syncBarrier" if std::env::var("AFT_FAKE_LSP_REOPEN_BARRIER").as_deref() == Ok("silent") => {}
                 _ => {
                     write_json_message(
                         &mut writer,
@@ -1697,6 +1698,11 @@ pub(crate) fn main() -> io::Result<()> {
                             }
                         }),
                     )?;
+                    if method == "aft/syncBarrier" && std::env::var("AFT_FAKE_LSP_REOPEN_BARRIER").as_deref() == Ok("publish") {
+                        for uri in open_documents.keys() {
+                            write_publish_diagnostics(&mut writer, json!(uri), json!([]))?;
+                        }
+                    }
                 }
             },
             ServerMessage::Notification { method, params } => match method.as_str() {

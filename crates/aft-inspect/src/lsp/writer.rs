@@ -74,6 +74,10 @@ impl LspWriter {
         self.order.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    pub(super) fn observed_order(&self) -> u64 {
+        self.order.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn mark_unresponsive_if_silent(&self, observed: u64) {
         // Compare epochs rather than clearing a flag: a reply racing this
         // store still makes the server responsive, even if it arrived first.

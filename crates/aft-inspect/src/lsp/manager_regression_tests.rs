@@ -1411,6 +1411,12 @@ fn diagnostic_authority_delayed_older_push_does_not_replace_current_report() {
 }
 
 fn versionless_push_fixture() -> (tempfile::TempDir, LspManager, ServerKey, PathBuf) {
+    versionless_push_fixture_with_reopen_mode("silent")
+}
+
+fn versionless_push_fixture_with_reopen_mode(
+    mode: &str,
+) -> (tempfile::TempDir, LspManager, ServerKey, PathBuf) {
     // Content mode suppresses the fake's automatic empty didOpen and didClose
     // reports. Pull capability stays off, so tests control every publication.
     let (tmp, mut manager, key) = progress_overflow_client_with_env(
@@ -1418,6 +1424,7 @@ fn versionless_push_fixture() -> (tempfile::TempDir, LspManager, ServerKey, Path
         &[
             ("AFT_FAKE_LSP_PULL", "0"),
             ("AFT_FAKE_LSP_PULL_FROM_CONTENT", "1"),
+            ("AFT_FAKE_LSP_REOPEN_BARRIER", mode),
         ],
     );
     let file = key.root.join("main.ts");
@@ -1734,58 +1741,100 @@ fn reopened_file_does_not_certify_two_backlogged_publications() {
 }
 
 #[test]
-fn reopened_versionless_file_accepts_second_empty_report_at_same_version() {
+fn reopened_versionless_file_accepts_first_empty_report_after_method_not_found() {
+    let (_tmp, mut manager, key, file) = versionless_push_fixture_with_reopen_mode("publish");
+    reopen_versionless_fixture_document(&mut manager, &key, &file);
+    let version = manager.documents[&key].version(&file).unwrap();
+    let pre = manager.snapshot_pre_edit_state(&file);
+    let proof = Arc::clone(manager.documents[&key].reopen_barrier(&file).unwrap().1);
+    let outcome = manager.wait_for_post_edit_diagnostics(
+        &file,
+        &Config::default(),
+        &[(key.clone(), version)],
+        &pre,
+        Duration::from_secs(3),
+    );
+    assert!(
+        proof.load(std::sync::atomic::Ordering::Acquire) > 0,
+        "MethodNotFound still acknowledges the post-open request"
+    );
+    assert!(
+        outcome.complete() && outcome.diagnostics.is_empty(),
+        "{outcome:?}"
+    );
+    assert!(manager.documents[&key].reopen_barrier(&file).is_none());
+}
+
+#[test]
+fn reopened_versionless_file_uses_response_to_existing_request() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture();
     reopen_versionless_fixture_document(&mut manager, &key, &file);
     let document = manager.documents[&key].entry(&file).unwrap();
     let version = document.version;
-    let order = document.sync_order.unwrap() + 10;
+    let proof = Arc::clone(manager.documents[&key].reopen_barrier(&file).unwrap().1);
+    manager
+        .clients
+        .get_mut(&key)
+        .unwrap()
+        .send_request::<lsp_types::request::HoverRequest>(idle_hover_params(&file))
+        .unwrap();
+    let response_order = proof.load(std::sync::atomic::Ordering::Acquire);
+    assert!(
+        response_order > 0,
+        "a regular post-open response should disarm the fence"
+    );
+    ordered_versionless_publish(
+        &manager,
+        &key,
+        &file,
+        response_order - 1,
+        new_closed_diagnostics(),
+    );
+    manager.drain_events();
+    assert!(manager
+        .diagnostics
+        .report_for_server_file(&key, &file)
+        .is_none());
 
-    ordered_versionless_publish(&manager, &key, &file, order, json!([]));
-    manager.drain_events();
-    assert!(
-        manager
-            .diagnostics
-            .report_for_server_file(&key, &file)
-            .is_none(),
-        "the delayed empty close reply cannot stand in for the reopened report"
+    ordered_versionless_publish(
+        &manager,
+        &key,
+        &file,
+        response_order + 1,
+        new_closed_diagnostics(),
     );
-    ordered_versionless_publish(&manager, &key, &file, order - 1, json!([]));
-    manager.drain_events();
-    assert!(
-        manager
-            .diagnostics
-            .report_for_server_file(&key, &file)
-            .is_none(),
-        "an older receipt cannot pass the reopen fence"
-    );
-    ordered_versionless_publish(&manager, &key, &file, order + 1, json!([]));
     manager.drain_events();
     let entry = manager
         .diagnostics
         .report_for_server_file(&key, &file)
-        .expect("the second receipt belongs to the reopened lifetime");
+        .expect("a publication after the acknowledged request can be considered for settling");
     assert_eq!(entry.version, Some(version));
+    assert_eq!(entry.diagnostics.len(), 1);
     assert!(manager.push_settles_at(&key, &file).is_some());
 }
 
 #[test]
-fn reopened_versionless_file_accepts_first_nonempty_report() {
+fn silent_reopen_barrier_cannot_certify_any_versionless_report() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture();
     reopen_versionless_fixture_document(&mut manager, &key, &file);
     let document = manager.documents[&key].entry(&file).unwrap();
-    let version = document.version;
-    let order = document.sync_order.unwrap() + 10;
-
-    ordered_versionless_publish(&manager, &key, &file, order, new_closed_diagnostics());
-    manager.drain_events();
-    let entry = manager
-        .diagnostics
-        .report_for_server_file(&key, &file)
-        .expect("a delayed close reply cannot carry diagnostic rows");
-    assert_eq!(entry.version, Some(version));
-    assert_eq!(entry.diagnostics.len(), 1);
-    assert!(manager.push_settles_at(&key, &file).is_some());
+    let (version, order) = (document.version, document.sync_order.unwrap());
+    let proof = Arc::clone(manager.documents[&key].reopen_barrier(&file).unwrap().1);
+    let pre = manager.snapshot_pre_edit_state(&file);
+    manager.ensure_document_reopen_barrier(&key, &file);
+    assert!(manager.clients[&key].has_pending_requests());
+    ordered_versionless_publish(&manager, &key, &file, order + 100, json!([]));
+    ordered_versionless_publish(&manager, &key, &file, order + 101, new_closed_diagnostics());
+    let outcome = manager.wait_for_post_edit_diagnostics(
+        &file,
+        &Config::default(),
+        &[(key.clone(), version)],
+        &pre,
+        Duration::from_millis(450),
+    );
+    assert_eq!(outcome.pending_servers, [key.clone()]);
+    assert_eq!(proof.load(std::sync::atomic::Ordering::Acquire), 0);
+    assert!(!manager.has_authoritative_report_for_file(&file));
 }
 
 #[test]

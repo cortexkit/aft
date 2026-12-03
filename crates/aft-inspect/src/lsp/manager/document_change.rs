@@ -226,6 +226,7 @@ impl LspManager {
                         &disk.clone().with_sync_order(sync_order),
                     );
                 }
+                self.note_document_sync_for_diagnostics(&key, &canonical_path);
                 self.queue_background_document_pull(&key, &canonical_path);
                 versions.push((key, next_version));
                 continue;
@@ -274,6 +275,7 @@ impl LspManager {
                 canonical_path.clone(),
                 &disk.clone().with_sync_order(sync_order),
             );
+            self.note_document_sync_for_diagnostics(&key, &canonical_path);
             self.queue_background_document_pull(&key, &canonical_path);
             versions.push((key, version));
         }

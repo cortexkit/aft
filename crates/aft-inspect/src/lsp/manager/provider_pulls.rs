@@ -209,6 +209,7 @@ impl LspManager {
             .and_then(|c| c.diagnostic_capabilities_for_file(&pull.canonical_path))
             .is_some_and(|caps| caps.pull_diagnostics);
         if !supports_pull {
+            self.ensure_document_reopen_barrier(&pull.key, &pull.canonical_path);
             return pull;
         }
 

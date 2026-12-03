@@ -393,6 +393,9 @@ pub(crate) fn sweep_scoped_files(
                 to_pull.push((file.clone(), key, epoch_before));
                 continue;
             }
+            if !pulls {
+                lsp.ensure_document_reopen_barrier(&key, file);
+            }
             let repull_open = pulls
                 && (matches!(key.kind, ServerKind::Rust | ServerKind::Python)
                     || matches!(&key.kind, ServerKind::Custom(id) if id.as_ref() == "basedpyright"));

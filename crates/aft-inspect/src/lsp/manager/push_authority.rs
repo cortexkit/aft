@@ -3,6 +3,60 @@ use super::*;
 const VERSIONLESS_PUSH_SETTLE: Duration = Duration::from_millis(300);
 
 impl LspManager {
+    pub(super) fn report_matches_current_content(
+        &self,
+        key: &ServerKey,
+        file: &Path,
+        entry: &DiagnosticEntry,
+    ) -> bool {
+        !entry.pull_recertification_required && self.report_describes_current_text(key, file, entry)
+    }
+
+    fn report_describes_current_text(
+        &self,
+        key: &ServerKey,
+        file: &Path,
+        entry: &DiagnosticEntry,
+    ) -> bool {
+        !entry.stale
+            && entry.push_settled_by(Instant::now())
+            && (!entry.from_receive_order || !self.server_supports_pull_for_file(key, file))
+            && entry.content_hash.is_some()
+            && entry.content_hash == self.diagnostics.verified_content_hash(file)
+            && self
+                .documents
+                .get(key)
+                .and_then(|store| store.version(file))
+                .is_none_or(|version| entry.version == Some(version))
+    }
+
+    pub(super) fn track_reopened_document(&self, key: &ServerKey, file: &Path) {
+        if let Some((client, (order, response))) = self.clients.get(key).zip(
+            self.documents
+                .get(key)
+                .and_then(|store| store.reopen_barrier(file)),
+        ) {
+            client.track_reopen_barrier(order, response);
+        }
+    }
+
+    pub(crate) fn ensure_document_reopen_barrier(&self, key: &ServerKey, file: &Path) {
+        if let Some((client, (order, response))) = self.clients.get(key).zip(
+            self.documents
+                .get(key)
+                .and_then(|store| store.reopen_barrier(file)),
+        ) {
+            client.ensure_reopen_barrier(order, response);
+        }
+    }
+
+    pub(super) fn note_document_sync_for_diagnostics(&self, key: &ServerKey, file: &Path) {
+        self.track_reopened_document(key, file);
+        if !self.server_supports_pull_for_file(key, file) {
+            self.ensure_document_reopen_barrier(key, file);
+        }
+    }
+
     pub(super) fn merge_push_with_native_pull(
         &self,
         key: &ServerKey,
@@ -43,14 +97,14 @@ impl LspManager {
             return None;
         }
         let versionless = published.version.is_none();
-        // Distinguish an empty close reply from a publication containing
-        // diagnostics AFT filters out, such as inactive code.
-        let nonempty = !published.diagnostics.is_empty();
         let rows = from_lsp_diagnostics(file.to_path_buf(), published.diagnostics, &key.kind);
         self.record_compiler_push(key, file, &rows, order);
-        if self.documents.get_mut(key).is_some_and(|store| {
-            store.rejects_push_after_removal(file, versionless, nonempty, order)
-        }) {
+        if versionless
+            && self
+                .documents
+                .get_mut(key)
+                .is_some_and(|store| store.rejects_push_after_removal(file, order))
+        {
             return None;
         }
         Some(rows)
@@ -146,8 +200,7 @@ impl LspManager {
         }
         let store = self.documents.get(key)?;
         let document = store.entry(file)?;
-        if store.needs_explicit_diagnostic_proof(file)
-            || document.has_versioned_diagnostics
+        if document.has_versioned_diagnostics
             || receive_order? <= document.sync_order?
             || document.content_hash.is_none()
             || document.content_hash != file_content_hash(file)

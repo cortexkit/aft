@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Instant, SystemTime};
 
 use crate::bounded_io::open_content_file;
@@ -92,7 +96,7 @@ pub struct DocumentStore {
 #[derive(Debug, Default)]
 struct ReopenFence {
     open_order: Option<u64>,
-    first_receipt: Option<u64>,
+    response_order: Option<Arc<AtomicU64>>,
 }
 
 impl Default for DocumentStore {
@@ -156,7 +160,7 @@ impl DocumentStore {
         if let Some(fence) = self.removed_uris.get_mut(&path) {
             *fence = ReopenFence {
                 open_order: snapshot.sync_order,
-                first_receipt: None,
+                response_order: snapshot.sync_order.map(|_| Arc::new(AtomicU64::new(0))),
             };
         }
         let entry = DocumentEntry {
@@ -197,7 +201,10 @@ impl DocumentStore {
         let content_hash = snapshot.content_hash(path);
         let entry = self.entries.get_mut(path)?;
         if let Some(fence) = self.removed_uris.get_mut(path) {
-            fence.open_order = fence.open_order.or(snapshot.sync_order);
+            if fence.open_order.is_none() {
+                fence.open_order = snapshot.sync_order;
+                fence.response_order = snapshot.sync_order.map(|_| Arc::new(AtomicU64::new(0)));
+            }
         }
         entry.version += 1;
         entry.mtime = snapshot.mtime;
@@ -282,36 +289,39 @@ impl DocumentStore {
         }
     }
 
-    pub(super) fn needs_explicit_diagnostic_proof(&self, path: &Path) -> bool {
-        self.removed_uris.contains_key(path)
+    pub(super) fn reopen_barrier(&self, path: &Path) -> Option<(u64, &Arc<AtomicU64>)> {
+        let fence = self.removed_uris.get(path)?;
+        Some((fence.open_order?, fence.response_order.as_ref()?))
     }
 
     pub(super) fn rejects_push_after_removal(
         &mut self,
         path: &Path,
-        versionless: bool,
-        nonempty: bool,
         receive_order: Option<u64>,
     ) -> bool {
-        let Some(fence) = self.removed_uris.get_mut(path) else {
+        let Some(fence) = self.removed_uris.get(path) else {
             return false;
         };
-        let since_reopen =
-            receive_order.filter(|order| fence.open_order.is_some_and(|open| *order > open));
-        if let Some((entry, order)) = self.entries.get_mut(path).zip(since_reopen) {
-            // The server processes didClose before didOpen, so a delayed empty
-            // close reply precedes publications for the reopened lifetime. A
-            // non-empty report cannot be that reply. After the first receipt
-            // since reopen, any later receipt also belongs to the new lifetime.
-            if (versionless && nonempty) || fence.first_receipt.is_some_and(|first| order > first) {
-                entry.last_diagnostic_receive_order = Some(order);
+        // A report received after writing didOpen may still have been sent
+        // before the server processed it. Even didClose can publish non-empty
+        // diagnostics. Wait for a response to a request sent after didOpen,
+        // then reject any report the reader received before that response.
+        let response = fence
+            .response_order
+            .as_ref()
+            .map(|order| order.load(Ordering::Acquire));
+        if let (Some(entry), Some((response, received))) =
+            (self.entries.get_mut(path), response.zip(receive_order))
+        {
+            if response != 0 && received > response {
+                entry.last_diagnostic_receive_order =
+                    entry.last_diagnostic_receive_order.max(Some(response));
                 self.removed_uris.remove(path);
                 self.entry_bytes = self.entry_bytes.saturating_sub(Self::tombstone_bytes(path));
                 return false;
             }
-            fence.first_receipt.get_or_insert(order);
         }
-        versionless
+        true
     }
 
     fn tombstone_bytes(path: &Path) -> u64 {
@@ -323,6 +333,9 @@ impl DocumentStore {
     /// version, or `None` if the document was not open.
     pub fn close(&mut self, path: &Path) -> Option<i32> {
         let (stored_path, entry) = self.entries.remove_entry(path)?;
+        if let Some(fence) = self.removed_uris.get_mut(path) {
+            *fence = ReopenFence::default();
+        }
         self.entry_bytes = self
             .entry_bytes
             .saturating_sub(Self::entry_bytes(&stored_path));

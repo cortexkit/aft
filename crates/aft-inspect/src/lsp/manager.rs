@@ -2712,6 +2712,7 @@ impl LspManager {
                     &DiskSnapshot::for_content(&canonical_path, content, initial_capture)
                         .with_sync_order(sync_order),
                 );
+                self.track_reopened_document(key, &canonical_path);
                 newly_opened.push(key.clone());
                 continue;
             }
@@ -2778,6 +2779,7 @@ impl LspManager {
                             .with_sync_order(sync_order),
                     );
                 }
+                self.track_reopened_document(key, &canonical_path);
             }
         }
 
@@ -3655,6 +3657,7 @@ impl LspManager {
                 &DiskSnapshot::for_content(&canonical_path, &content, captured_at)
                     .with_sync_order(sync_order),
             );
+            self.track_reopened_document(&key, &canonical_path);
             self.reopen_inspect_closed_document(&key, &canonical_path);
             opened.push(key);
         }
@@ -4258,6 +4261,9 @@ impl LspManager {
         // Events sent after didChange may already be queued. Handle them before
         // parking, while freshness checks still reject pre-edit publications.
         let _ = self.drain_events_for_file(&lookup_path);
+        for (key, _) in expected_versions {
+            self.ensure_document_reopen_barrier(key, &lookup_path);
+        }
 
         let waiter_id = self.next_post_edit_waiter_id;
         self.next_post_edit_waiter_id = self.next_post_edit_waiter_id.wrapping_add(1);
@@ -5364,33 +5370,6 @@ impl LspManager {
         self.diagnostics
             .current_reports()
             .filter(|(key, file, entry)| self.report_matches_current_content(key, file, entry))
-    }
-
-    fn report_matches_current_content(
-        &self,
-        key: &ServerKey,
-        file: &Path,
-        entry: &DiagnosticEntry,
-    ) -> bool {
-        !entry.pull_recertification_required && self.report_describes_current_text(key, file, entry)
-    }
-
-    fn report_describes_current_text(
-        &self,
-        key: &ServerKey,
-        file: &Path,
-        entry: &DiagnosticEntry,
-    ) -> bool {
-        !entry.stale
-            && entry.push_settled_by(Instant::now())
-            && (!entry.from_receive_order || !self.server_supports_pull_for_file(key, file))
-            && entry.content_hash.is_some()
-            && entry.content_hash == self.diagnostics.verified_content_hash(file)
-            && self
-                .documents
-                .get(key)
-                .and_then(|store| store.version(file))
-                .is_none_or(|version| entry.version == Some(version))
     }
 
     fn invalidate_diagnostic_content(&mut self, key: &ServerKey, file: &Path) {

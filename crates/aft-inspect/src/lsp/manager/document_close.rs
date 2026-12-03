@@ -126,6 +126,7 @@ impl LspManager {
                         client.record_startup_sync(&uri, document.opened, document.saved);
                     }
                 }
+                self.note_document_sync_for_diagnostics(key, &document.path);
             }
         }
         for path in retired {
