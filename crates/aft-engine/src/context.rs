@@ -32,8 +32,10 @@ pub(crate) use aft_base::test_support::memory_walk::memory_walk_now_for_test;
 pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_test;
 
 mod watcher_changes;
+mod watcher_slice;
 #[doc(hidden)]
 pub use watcher_changes::{BashChanges, WatcherCountersHandle};
+pub(crate) use watcher_slice::{WatcherDrainSliceState, WatcherDrainSource};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{self, BufWriter};
@@ -1077,34 +1079,6 @@ pub(crate) static IGNORE_RESCAN_GATE: std::sync::OnceLock<
     parking_lot::Mutex<Option<IgnoreRescanGate>>,
 > = std::sync::OnceLock::new();
 
-#[derive(Debug)]
-pub(crate) struct WatcherDrainSliceState {
-    pub(crate) configure_generation: u64,
-    /// Content identity of the configuration this continuation was built
-    /// under. A lifecycle-only generation change (route unbind/rebind with an
-    /// equivalent config) preserves the continuation by REBASING it onto the
-    /// new generation; a content change discards it (the new configuration
-    /// rebuilds artifacts wholesale).
-    pub(crate) configure_content_generation: u64,
-    pub(crate) phase: WatcherDrainPhase,
-    /// Distinguishes a failed LSP lock attempt from entering that phase after
-    /// an earlier phase used up the slice budget.
-    pub(crate) lsp_diagnostics_lock_contended: bool,
-    pub(crate) pending_paths: VecDeque<PathBuf>,
-    pub(crate) ignore_changed: bool,
-    pub(crate) ignore_refresh_due: Option<Instant>,
-    pub(crate) ignore_changed_paths: Vec<PathBuf>,
-    pub(crate) ignore_changed_path_count: usize,
-    pub(crate) rescan_required: bool,
-    pub(crate) rescan_ignore_checked: bool,
-    pub(crate) ignore_scan: Option<crossbeam_channel::Receiver<PreparedGitignoreRebuild>>,
-    pub(crate) rescan_reason: crate::watcher_filter::RescanReason,
-    pub(crate) status_changed: bool,
-    pub(crate) scheduler_changed_path_count: usize,
-    pub(crate) semantic_refresh_paths: Vec<PathBuf>,
-    pub(crate) path_slice_count: usize,
-}
-
 /// File changes the call graph has not taken yet, as root-relative paths with
 /// `/` separators. See [`AppContext::pending_changes_for_query`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1313,67 +1287,6 @@ fn wait_on_unbound_teardown_persist_gate_for_test(root: Option<&Path>) {
     if let Some((reached, release)) = gate {
         let _ = reached.send(());
         let _ = release.recv_timeout(Duration::from_secs(30));
-    }
-}
-
-impl WatcherDrainSliceState {
-    pub(crate) fn new(configure_generation: u64, configure_content_generation: u64) -> Self {
-        Self {
-            configure_generation,
-            configure_content_generation,
-            phase: WatcherDrainPhase::Collect,
-            lsp_diagnostics_lock_contended: false,
-            pending_paths: VecDeque::new(),
-            ignore_changed: false,
-            ignore_refresh_due: None,
-            ignore_changed_paths: Vec::new(),
-            ignore_changed_path_count: 0,
-            rescan_required: false,
-            rescan_ignore_checked: false,
-            ignore_scan: None,
-            rescan_reason: crate::watcher_filter::RescanReason::Unknown,
-            status_changed: false,
-            scheduler_changed_path_count: 0,
-            semantic_refresh_paths: Vec::new(),
-            path_slice_count: 0,
-        }
-    }
-
-    pub(crate) fn retire_ignored_paths(&mut self, keep: &impl Fn(&PathBuf) -> bool) -> usize {
-        let mut dropped = 0;
-        let before = self.pending_paths.len();
-        self.pending_paths.retain(keep);
-        dropped += before - self.pending_paths.len();
-        if let WatcherDrainPhase::Apply {
-            paths, remaining, ..
-        } = &mut self.phase
-        {
-            // The deque rotates processed paths behind the unprocessed prefix.
-            // Preserve that boundary when retiring a continuation between slices.
-            let mut position = 0;
-            let mut remaining_kept = 0;
-            let before = paths.len();
-            paths.retain(|path| {
-                let retain = keep(path);
-                if position < *remaining && retain {
-                    remaining_kept += 1;
-                }
-                position += 1;
-                retain
-            });
-            *remaining = remaining_kept;
-            dropped += before - paths.len();
-        }
-        let before = self.semantic_refresh_paths.len();
-        self.semantic_refresh_paths.retain(keep);
-        dropped + before - self.semantic_refresh_paths.len()
-    }
-
-    pub(crate) fn has_pending_work(&self) -> bool {
-        !matches!(self.phase, WatcherDrainPhase::Collect)
-            || !self.pending_paths.is_empty()
-            || self.ignore_changed
-            || self.rescan_required
     }
 }
 
@@ -4483,38 +4396,6 @@ impl AppContext {
     /// The frame-loop scheduler keeps its fully nonblocking probe above.
     pub(crate) fn watcher_drain_has_work_snapshot(&self) -> bool {
         self.watcher_drain_has_work_inner(true)
-    }
-
-    fn watcher_drain_has_work_inner(&self, wait_for_metadata: bool) -> bool {
-        let cleanup_pending = watcher_metadata_probe(&self.deleted_root_cleanup, wait_for_metadata, || {
-            #[cfg(any(test, feature = "test-support"))]
-            pending_capture_boundary_for_test(PendingCaptureBoundary::AfterCleanupProbe);
-        }).is_none_or(|cleanup| {
-            matches!(
-                *cleanup,
-                Some(DeletedRootCleanup::Pending(generation) | DeletedRootCleanup::Inconclusive(generation))
-                    if generation == self.configure_generation()
-            )
-        });
-        let receiver_pending = watcher_metadata_probe(&self.watcher_rx, wait_for_metadata, || {
-            #[cfg(any(test, feature = "test-support"))]
-            pending_capture_boundary_for_test(PendingCaptureBoundary::AfterReceiverProbe);
-        })
-        .is_none_or(|slot| slot.as_ref().is_some_and(|rx| !rx.is_empty()));
-        cleanup_pending || receiver_pending || {
-            let slot = watcher_metadata_probe(&self.watcher_drain_slice, wait_for_metadata, || {
-                #[cfg(any(test, feature = "test-support"))]
-                pending_capture_boundary_for_test(PendingCaptureBoundary::AfterContinuationProbe);
-            });
-            slot.is_none_or(|slot| {
-                slot.as_ref().is_some_and(|state| {
-                    state.has_pending_work()
-                        || state.ignore_refresh_due.is_some_and(|due| {
-                            crate::runtime_drain::ignore_rule_refresh_now() >= due
-                        })
-                })
-            })
-        }
     }
 
     pub fn lsp_drain_has_work(&self) -> bool {
@@ -7926,45 +7807,7 @@ impl AppContext {
         rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
         runtime: WatcherThreadHandle,
     ) {
-        self.install_watcher_runtime_inner(rx, runtime, None);
-    }
-
-    pub fn install_watcher_runtime_with_thread_id(
-        &self,
-        rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
-        runtime: WatcherThreadHandle,
-        thread_id: std::thread::ThreadId,
-    ) {
-        self.install_watcher_runtime_inner(rx, runtime, Some(thread_id));
-    }
-
-    fn install_watcher_runtime_inner(
-        &self,
-        rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
-        runtime: WatcherThreadHandle,
-        _thread_id: Option<std::thread::ThreadId>,
-    ) {
-        let root = self.watcher_root_path();
-        // Changes made while no watcher was installed were not observable.
-        crate::lsp::manager::invalidate_applicability_walk(
-            &root,
-            crate::lsp::manager::InvalidationCause::WatcherInstalled,
-        );
-        let gitignore_generation = self.gitignore_generation.load(Ordering::SeqCst);
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        let replaced = self.watcher_thread.lock().replace(runtime);
-        self.app.watcher_started();
-        if let Some(runtime) = replaced {
-            Self::spawn_watcher_shutdown(Arc::clone(&self.app), root.clone(), runtime);
-        }
-        *self.watcher_rx.lock() = Some(rx);
-        *self.watcher_drain_slice.lock() = None;
-        *self.watcher_runtime_identity.lock() = Some(WatcherRuntimeIdentity {
-            root,
-            gitignore_generation,
-            #[cfg(any(test, feature = "test-support"))]
-            thread_id: _thread_id,
-        });
+        self.install_watcher_runtime_inner(rx, runtime, None, None);
     }
 
     pub fn watcher_runtime_matches(&self, root: &Path, gitignore_generation: u64) -> bool {
@@ -8040,21 +7883,6 @@ impl AppContext {
         });
     }
 
-    fn take_watcher_runtime(&self) -> Option<WatcherThreadHandle> {
-        let _runtime_guard = self.watcher_runtime_lock.lock();
-        let runtime = self.watcher_thread.lock().take();
-        *self.watcher_rx.lock() = None;
-        *self.watcher_drain_slice.lock() = None;
-        *self.watcher.lock() = None;
-        if let Some(identity) = self.watcher_runtime_identity.lock().take() {
-            crate::lsp::manager::invalidate_applicability_walk(
-                &identity.root,
-                crate::lsp::manager::InvalidationCause::WatcherRemoved,
-            );
-        }
-        runtime
-    }
-
     /// Stop the watcher runtime without waiting on its OS thread. Shutdown and
     /// the bounded join run on a detached reaper so configure and transport
     /// loops never wait on FSEvents or inotify teardown.
@@ -8080,7 +7908,11 @@ impl AppContext {
             *rx = None;
             *slice = None;
             *watcher = None;
-            Some((thread.take(), identity.take()))
+            let runtime = thread.take();
+            if let Some(runtime) = &runtime {
+                runtime.request_shutdown();
+            }
+            Some((runtime, identity.take()))
         })();
         let Some((runtime, identity)) = taken else {
             return false;
@@ -8113,6 +7945,9 @@ impl AppContext {
                 return false;
             }
             let runtime = self.watcher_thread.lock().take();
+            if let Some(runtime) = &runtime {
+                runtime.request_shutdown();
+            }
             *self.watcher_rx.lock() = None;
             *self.watcher_drain_slice.lock() = None;
             *self.watcher.lock() = None;

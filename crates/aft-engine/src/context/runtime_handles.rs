@@ -81,8 +81,19 @@ impl AppContext {
         }
         let gap = Arc::clone(&self.watcher_gap);
         let generation = Arc::clone(&self.configure_generation);
+        let notify_status = self.status_completion_notifier();
+        let WatcherDrainSource {
+            repair, shutdown, ..
+        } = self.watcher_drain_source();
+        if repair.pending_native_loss().is_some() {
+            return;
+        }
         let clear = move || {
             if generation.load(Ordering::Acquire) == expected_generation
+                && !shutdown
+                    .as_ref()
+                    .is_some_and(|shutdown| shutdown.load(Ordering::Acquire))
+                && repair.pending_native_loss().is_none()
                 && gap
                     .epoch
                     .compare_exchange(
@@ -95,6 +106,7 @@ impl AppContext {
             {
                 #[cfg(any(test, feature = "test-support"))]
                 gap.cleared.notify_waiters();
+                notify_status();
             }
         };
         let mut checkouts = self.data_children.bound();
@@ -108,8 +120,7 @@ impl AppContext {
         for checkout in checkouts {
             let remaining = remaining.clone();
             let clear = clear.clone();
-            // A failed or refused rescan leaves the gap open, rather than
-            // treating incomplete coverage as a fresh view.
+            // A failed or refused scan retries without clearing the gap.
             checkout.rescan_watcher_gap(move |scanned| {
                 if scanned && remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
                     clear();

@@ -626,6 +626,7 @@ struct Work {
     /// A rescan is queued or running.
     rescanning: Arc<AtomicBool>,
     retry: std::sync::Mutex<BuildRetry>,
+    gap_retry: parking_lot::Mutex<gap_retry::GapRetry>,
     /// Told when a build, refresh or fill round ends (see
     /// [`DataCheckout::on_status_change`]).
     status_listener: std::sync::Mutex<Option<StatusListener>>,
@@ -811,19 +812,32 @@ impl Work {
         if !self.maintains_folds() || retry.timer.is_some() {
             return;
         }
+        retry.timer = self.checkout_retry_timer(at, |work| {
+            work.retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .timer
+                .take();
+            work.start_build(false);
+        });
+    }
+
+    fn checkout_retry_timer(
+        self: &Arc<Self>,
+        at: Instant,
+        fire: impl Fn(&Arc<Self>) + Send + 'static,
+    ) -> Option<crate::shared_timer::Timer> {
         let weak = Arc::downgrade(self);
-        retry.timer = crate::shared_timer::Timer::at(at, move || {
-            if let Some(work) = weak.upgrade() {
-                work.retry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .timer
-                    .take();
-                work.start_build(false);
+        crate::shared_timer::Timer::at(at, move || {
+            if let Some(work) = weak
+                .upgrade()
+                .filter(|work| !work.stopped.load(Ordering::Acquire))
+            {
+                fire(&work);
             }
             None
         })
-        .ok();
+        .ok()
     }
 
     /// Resolves the call graph again until no recorded change is pending,
@@ -1812,6 +1826,7 @@ impl Drop for DataCheckout {
     // pool job still holds Work alive.
     fn drop(&mut self) {
         self.work.stopped.store(true, Ordering::Release);
+        self.work.complete_stopped_gap();
         self.work.fold_retry.lock().timer.take();
         self.quiet.stop();
         self.work.settle.stop();
@@ -1976,6 +1991,7 @@ impl DataCheckout {
             publications_started: std::sync::atomic::AtomicUsize::new(0),
             rescanning: Arc::new(AtomicBool::new(false)),
             retry: std::sync::Mutex::default(),
+            gap_retry: parking_lot::Mutex::default(),
             status_listener: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             status_summary_paused: std::sync::Mutex::new(false),
@@ -2105,22 +2121,7 @@ impl DataCheckout {
     /// lane before telling its caller the unobserved interval is covered.
     #[doc(hidden)]
     pub fn rescan_watcher_gap(&self, done: impl FnOnce(bool) + Send + 'static) {
-        let work = Arc::clone(&self.work);
-        self.work
-            .runner
-            .run("data-watcher-gap-rescan", Pool::Refresh, move || {
-                let scanned = work.checkout.rescan();
-                if scanned.is_ok() {
-                    work.settle.note_change();
-                    work.catch_up(Publish::WhenMany, false);
-                } else if let Err(error) = &scanned {
-                    crate::slog_warn!(
-                        "watcher gap rescan did not cover {}: {error}",
-                        work.checkout.root().display()
-                    );
-                }
-                done(scanned.is_ok());
-            });
+        self.work.request_gap_scan(Box::new(done));
     }
 
     /// Updates automatic maintenance when bound routes change. A non-worker
@@ -2950,6 +2951,8 @@ pub fn memory_figure_walks_for_test() -> usize {
 #[doc(hidden)]
 pub mod publication_fixture;
 
+mod gap_retry;
+
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod composed_checks;
@@ -2960,6 +2963,50 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    pub(super) static GAP_SCAN_FAILURES: parking_lot::Mutex<
+        std::collections::BTreeMap<PathBuf, std::sync::mpsc::Sender<()>>,
+    > = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+    #[test]
+    fn watcher_review2_dropped_checkout_completes_pending_gap() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let (failed_out, failed_in) = std::sync::mpsc::channel();
+        GAP_SCAN_FAILURES
+            .lock()
+            .insert(fixture.root().to_path_buf(), failed_out);
+        let (done_out, done_in) = std::sync::mpsc::channel();
+        fixture
+            .handle
+            .rescan_watcher_gap(move |scanned| done_out.send(scanned).unwrap());
+        failed_in.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(fixture);
+        assert_eq!(
+            done_in.recv_timeout(Duration::from_secs(2)),
+            Ok(true),
+            "the removed checkout still counted toward the open gap"
+        );
+    }
+
+    #[test]
+    fn watcher_review_failed_checkout_gap_scan_retries_without_new_events() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let (failure_tx, failure_rx) = std::sync::mpsc::channel();
+        GAP_SCAN_FAILURES
+            .lock()
+            .insert(fixture.root().to_path_buf(), failure_tx);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        fixture
+            .handle
+            .rescan_watcher_gap(move |scanned| done_tx.send(scanned).unwrap());
+        failure_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("the failed gap scan never retried"),
+            "the gap completed with a failure instead of retrying"
+        );
+    }
 
     #[test]
     fn disk_full_fold_backs_off_and_retries_only_with_a_bound_route() {

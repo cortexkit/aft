@@ -584,7 +584,17 @@ fn report_inner(ctx: &dyn IndexHost, cached_only: bool) -> Option<DataStoreRepor
         DataCheckoutProbe::Withheld(Withheld::IndexesOff) => {
             DataStoreReport::both(PlaneReport::of(OFF))
         }
-        DataCheckoutProbe::Bound(checkout) => report_of_inner(&checkout, cached_only),
+        DataCheckoutProbe::Bound(checkout) => {
+            let mut report = report_of_inner(&checkout, cached_only);
+            if ctx.watcher_gap_pending() {
+                for plane in [&mut report.text, &mut report.callgraph] {
+                    if plane.status == READY {
+                        plane.status = BUILDING;
+                    }
+                }
+            }
+            report
+        }
     })
 }
 

@@ -27,6 +27,9 @@ impl IndexHost for AppContext {
             _ => TextView::Unavailable,
         }
     }
+    fn watcher_gap_pending(&self) -> bool {
+        AppContext::watcher_gap_pending(self)
+    }
     fn data_meaning_config(&self) -> Option<crate::config::SemanticBackendConfig> {
         self.data_meaning_config()
     }
