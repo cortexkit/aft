@@ -868,7 +868,7 @@ pub(super) fn note_route_closed(route: RouteChannel) {
 struct LiveCoverable {
     key: AskKey,
     session: String,
-    scope: crate::db::access_grants::ScopeKey,
+    grant_scope: crate::db::access_grants::ScopeKey,
     operation: AccessOperation,
     path: PathBuf,
     elicitation: Option<String>,
@@ -938,7 +938,7 @@ fn track_live_coverable(call: &HeldCall, prep: &Prepared) -> LiveCoverGuard {
         .or_insert_with(|| LiveCoverable {
             key: prep.key.clone(),
             session: call.identity.session.clone(),
-            scope: prep.key.scope.clone(),
+            grant_scope: access_grants::policy_scope_key(&call.identity),
             operation: grant.operation,
             path: grant.path.clone(),
             elicitation: None,
@@ -968,12 +968,32 @@ fn log_covered_withdrawn(session: &str, withdrawn: &str, covering_ask: &str, gra
     });
 }
 
-/// After an `allow_scope` folder grant is stored, withdraw every other live ask
-/// it truly covers: same scope (owner, ref and epoch), same session, same
-/// operation kind, and a path inside the granted subtree. Each withdraw runs on
-/// AFT's normal route under the covered ask's own scope stamp and session, the
-/// same route its `consent.request` used, so Cingulate sees the same principal
-/// that requested the ask withdrawing its own ask.
+/// Called by the blocking grant application after commit, so dropping the held
+/// call's receipt cannot cancel the sweep for a grant that was already saved.
+fn start_covered_ask_sweep(
+    identity: &RouteIdentity,
+    grant: &AccessGrant,
+    key: &AskKey,
+    elicitation: &str,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if grant.kind != GrantKind::Subtree {
+        return None;
+    }
+    let grant_scope = access_grants::policy_scope_key(identity);
+    let key = key.clone();
+    let covering = CoveringGrant {
+        grant: grant.clone(),
+        elicitation: elicitation.to_owned(),
+    };
+    Some(tokio::spawn(async move {
+        settle_covered_asks(&grant_scope, &key, &covering).await;
+    }))
+}
+
+/// A folder grant covers other live asks with the same asking scope, saved
+/// grant scope and operation kind, and a path inside the granted subtree.
+/// Sessions can share a saved grant, but each withdraw uses the covered ask's
+/// own scope owner, ref, epoch and session so Cingulate sees who filed it.
 ///
 /// When the withdraw reports the ask was already settled (the user answered it
 /// at the same moment), the recorded outcome is left for its own waiting call
@@ -981,28 +1001,20 @@ fn log_covered_withdrawn(session: &str, withdrawn: &str, covering_ask: &str, gra
 /// `elicitation_not_found` or `elicitation_not_owner` refusal likewise leaves
 /// the ask untouched so it stays pending.
 async fn settle_covered_asks(
-    call: &HeldCall,
-    covering: &AccessGrant,
+    grant_scope: &crate::db::access_grants::ScopeKey,
     covering_key: &AskKey,
-    covering_elicitation: &str,
+    covering: &CoveringGrant,
 ) {
-    if covering.kind != GrantKind::Subtree {
-        return;
-    }
-    let covering = CoveringGrant {
-        grant: covering.clone(),
-        elicitation: covering_elicitation.to_owned(),
-    };
     let ready = {
         let mut live = LIVE_COVERABLE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut ready = Vec::new();
         for covered in live.values_mut() {
-            if covered.elicitation.as_deref() == Some(covering_elicitation)
+            if covered.elicitation.as_deref() == Some(covering.elicitation.as_str())
                 || covered.key == *covering_key
-                || covered.scope != covering_key.scope
-                || covered.session != call.identity.session
+                || covered.key.scope != covering_key.scope
+                || covered.grant_scope != *grant_scope
                 || covered.operation != covering.grant.operation
             {
                 continue;
@@ -1023,7 +1035,7 @@ async fn settle_covered_asks(
         ready
     };
     for covered in ready {
-        withdraw_covered_ask(&covered, &covering).await;
+        withdraw_covered_ask(&covered, covering).await;
     }
 }
 
@@ -2922,14 +2934,11 @@ async fn finish(
             });
             let ownership = Arc::clone(&claim);
             let claimant = holder.clone();
-            let covering_key = key.clone();
-            let covering_grant = grant.clone();
             #[cfg(test)]
             let request_id = call.request_id.clone();
-            let applied = tokio::task::spawn_blocking(move || {
+            let (applied, sweep) = tokio::task::spawn_blocking(move || {
                 // Blocking work survives cancellation of the waiting future.
-                // Retain the owner until after the claim has finished committing.
-                let _ownership = ownership;
+                // The captured owner keeps the claim alive through the commit.
                 #[cfg(test)]
                 tests::wait_at_finish(&request_id, false);
                 let applied = apply_allow(
@@ -2946,25 +2955,25 @@ async fn finish(
                 );
                 #[cfg(test)]
                 tests::wait_at_finish(&request_id, true);
-                applied
+                let sweep = grant
+                    .file()
+                    .filter(|_| scope && matches!(&applied, Ok(Applied::Run(_))))
+                    .and_then(|grant| {
+                        start_covered_ask_sweep(&identity, grant, &key, &ownership.elicitation)
+                    });
+                (applied, sweep)
             })
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|applied| applied);
+            .unwrap_or_else(|error| (Err(error.to_string()), None));
+            if let Some(sweep) = sweep {
+                let _ = sweep.await;
+            }
             match applied {
-                Ok(Applied::Run(once)) => {
-                    // Beside the grant insert: withdraw every other live ask this
-                    // folder grant truly covers so its card disappears from the
-                    // phone and its waiting call resumes without a second answer.
-                    if let Some(grant) = covering_grant.file().filter(|_| scope) {
-                        settle_covered_asks(call, grant, &covering_key, elicitation).await;
-                    }
-                    Hold::Run {
-                        once,
-                        claim: Some(claim),
-                        approval_key: prep.call_key.clone(),
-                    }
-                }
+                Ok(Applied::Run(once)) => Hold::Run {
+                    once,
+                    claim: Some(claim),
+                    approval_key: prep.call_key.clone(),
+                },
                 Ok(Applied::HeadNotHeld) => Hold::Answer(refused_answer(
                     call,
                     &prep.grant,
@@ -3220,7 +3229,7 @@ async fn reconcile_scope_answer(
     prep: Prepared,
     mut elicitation: Option<String>,
     resend: bool,
-) -> Option<(String, AccessGrant)> {
+) -> Option<String> {
     if prep.key.scope != access_grants::scope_key(identity) {
         return None;
     }
@@ -3282,7 +3291,7 @@ async fn reconcile_scope_answer(
     );
     let ctx = Arc::clone(ctx);
     let identity = identity.clone();
-    tokio::task::spawn_blocking(move || {
+    let (call_key, sweep) = tokio::task::spawn_blocking(move || {
         let holder = asks::new_holder();
         // Reuse the transactional claim, live-scope checks and current head
         // policy check. Consuming the claim runs no call-bound approvals.
@@ -3302,7 +3311,8 @@ async fn reconcile_scope_answer(
                 if let Ok(conn) = db.lock() {
                     let _ = asks::consume(&conn, &prep.key, &holder);
                 }
-                Some((prep.call_key, grant))
+                let sweep = start_covered_ask_sweep(&identity, &grant, &prep.key, &elicitation);
+                Some((prep.call_key, sweep))
             }
             Ok(_) => None,
             Err(error) => {
@@ -3312,7 +3322,11 @@ async fn reconcile_scope_answer(
         }
     })
     .await
-    .ok()?
+    .ok()??;
+    if let Some(sweep) = sweep {
+        let _ = sweep.await;
+    }
+    Some(call_key)
 }
 
 /// A parked folder ask can settle after its caller has returned pending. Before
@@ -3345,14 +3359,9 @@ async fn reconcile_covering_asks(call: &HeldCall, pending: &AccessGrant) -> Opti
         if !covering.covers_kind(pending.operation, &pending.path, pending.kind) {
             continue;
         }
-        let covering_key = prep.key.clone();
-        let covering_id = elicitation.clone();
-        if let Some((key, grant)) =
+        if let Some(key) =
             reconcile_scope_answer(&ctx, &call.identity, prep, elicitation, false).await
         {
-            if let Some(id) = covering_id {
-                settle_covered_asks(call, &grant, &covering_key, &id).await;
-            }
             return Some(key);
         }
     }
