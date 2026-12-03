@@ -29,6 +29,7 @@ mod admission_close;
 mod attach;
 mod guidance;
 mod ledger_admission;
+mod ledger_stop;
 mod route_order;
 mod shell_detaches;
 pub(super) mod versions;
@@ -3960,63 +3961,6 @@ impl LedgerEdge {
         }
     }
 
-    pub(super) fn stop_waiting_for_owner(
-        &self,
-        owner: &cortexkit_role_tool_provider::stop_session::SessionKey,
-    ) -> Vec<LedgerStop> {
-        self.waiting
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .filter_map(|(&request, wait)| {
-                if wait.admission.stop_owner.as_ref() != Some(owner)
-                    || wait
-                        .terminal_claim
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                    || !wait.cancel.cancel_once()
-                {
-                    return None;
-                }
-                let confirmation = if wait.undispatched.is_some() {
-                    None
-                } else {
-                    let (report, confirmation) = tokio::sync::oneshot::channel();
-                    wait.stop_report = Some(report);
-                    Some(confirmation)
-                };
-                Some(LedgerStop {
-                    request,
-                    confirmation,
-                })
-            })
-            .collect()
-    }
-
-    fn stop_owns_wait(&self, frame: &subc_protocol::Frame) -> bool {
-        let route = super::route_key(frame.header.channel, frame.header.epoch);
-        self.waiting
-            .lock()
-            .unwrap()
-            .get(&(route, frame.header.corr))
-            .is_some_and(|wait| wait.stop_report.is_some())
-    }
-
-    fn report_wait_stop(&self, frame: &subc_protocol::Frame, outcome: LedgerStopOutcome) -> bool {
-        let route = super::route_key(frame.header.channel, frame.header.epoch);
-        let report = self
-            .waiting
-            .lock()
-            .unwrap()
-            .get_mut(&(route, frame.header.corr))
-            .and_then(|wait| wait.stop_report.take());
-        if let Some(report) = report {
-            let _ = report.send(outcome);
-            true
-        } else {
-            false
-        }
-    }
-
     /// The connection is gone, so no request is answered. Admitted calls that
     /// were never dispatched are settled `not_started`, as module drain does,
     /// so they are not later reported as having run with an unknown outcome.
@@ -4098,31 +4042,6 @@ impl LedgerEdge {
         } else {
             Self::replay(request, recorded).map_err(super::SubcError::FrameBuild)
         }
-    }
-
-    fn finish_recorded_result(
-        &self,
-        request: &subc_protocol::Frame,
-        key: &crate::db::call_ledger::Key,
-        recorded: Option<&crate::db::call_ledger::RecordedFrame>,
-    ) -> Result<subc_protocol::Frame, super::SubcError> {
-        let stopped = self.report_wait_stop(request, LedgerStopOutcome::Settled);
-        if self.finish_waiting(request) && !stopped {
-            return Self::cancelled_frame(request);
-        }
-        if let Some(recorded) = recorded {
-            match Self::replay(request, recorded) {
-                Ok(frame) => return Ok(frame),
-                Err(error) => log::warn!("call ledger replay could not rebuild terminal: {error}"),
-            }
-        } else {
-            log::warn!("call ledger settled row has no retained terminal");
-        }
-        Self::replay(
-            request,
-            &crate::db::call_ledger::not_retained(key, "unknown"),
-        )
-        .map_err(super::SubcError::FrameBuild)
     }
 
     pub(super) fn authorize(

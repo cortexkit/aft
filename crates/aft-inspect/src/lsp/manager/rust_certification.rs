@@ -177,13 +177,17 @@ impl LspManager {
                 // delayed compiler push arrives. Its old or absent version is
                 // not document authority, but the completed check's verified
                 // inputs prove which bytes its compiler diagnostics describe.
-                self.diagnostics.latest_push_for_pull_servers
+                self.diagnostics
+                    .latest_push_for_pull_servers
                     .insert((key.clone(), file.clone()), compiler.clone());
                 // The completed check's verified inputs match these rows to
                 // the file's content.
                 self.unproven_rust_compiler_reports
                     .remove(&(key.clone(), file.clone()));
-                let pulled = self.diagnostics.latest_pull_for_rust.get(&(key.clone(), file.clone()));
+                let pulled = self
+                    .diagnostics
+                    .latest_pull_for_rust
+                    .get(&(key.clone(), file.clone()));
                 let has_pull = pulled.is_some();
                 let merged =
                     union_of_diagnostics(pulled.cloned().unwrap_or_default(), compiler.clone());

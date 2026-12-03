@@ -32,12 +32,12 @@ pub(crate) use aft_base::test_support::memory_walk::memory_walk_now_for_test;
 pub(crate) use aft_base::test_support::memory_walk::with_memory_walk_clock_for_test;
 
 mod watcher_changes;
-mod watcher_slice;
 mod watcher_drain_phase;
+mod watcher_slice;
 #[doc(hidden)]
 pub use watcher_changes::{BashChanges, WatcherCountersHandle};
-pub(crate) use watcher_slice::{WatcherDrainSliceState, WatcherDrainSource};
 pub(crate) use watcher_drain_phase::{WatcherDrainApplyPhase, WatcherDrainPhase};
+pub(crate) use watcher_slice::{WatcherDrainSliceState, WatcherDrainSource};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{self, BufWriter};

@@ -2067,11 +2067,10 @@ impl DataCheckout {
                 Arc::new(QuietTimer::new(settle_period, {
                     let work = weak.clone();
                     move || {
-                        if let Some(work) = work.upgrade()
-                            && work.maintains_folds()
-                            && work.publication_retry_ready()
-                        {
-                            work.start_refresh(Publish::Settled, false);
+                        if let Some(work) = work.upgrade() {
+                            if work.maintains_folds() && work.publication_retry_ready() {
+                                work.start_refresh(Publish::Settled, false);
+                            }
                         }
                     }
                 }))

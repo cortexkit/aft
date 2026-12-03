@@ -129,11 +129,13 @@ impl AppContext {
                 .count("external_checkouts", handles.len())
                 .count_u64("external_checkout_bytes", external_bytes),
         )
+    }
+}
 
-use aft_store::ids::FamilyId;
-use parking_lot::{Mutex, MutexGuard};
 use crate::data_layer::checkout::DataError;
 use crate::data_layer::runtime::{DataCheckout, SideCopyFamily};
+use aft_store::ids::FamilyId;
+use parking_lot::{Mutex, MutexGuard};
 
 type SideCheckoutSlot<T> = Arc<Mutex<Option<(FamilyId, Arc<T>)>>>;
 type SideCheckouts<T> = HashMap<PathBuf, SideCheckoutSlot<T>>;
