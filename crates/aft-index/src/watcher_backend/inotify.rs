@@ -1007,7 +1007,7 @@ fn install_watch(
 fn reconcile_watch_directories(
     root: &Path,
     watched: &mut DirectoryWatches,
-    desired: BTreeSet<PathBuf>,
+    mut desired: BTreeSet<PathBuf>,
     concurrent: &BTreeSet<PathBuf>,
     repair: Option<(
         &crate::watcher_filter::WatcherWalkBoundary,
@@ -1024,7 +1024,7 @@ fn reconcile_watch_directories(
             false
         }
     });
-    for directory in desired {
+    while let Some(directory) = desired.pop_first() {
         // A watch installed while the helper was walking already used the
         // arm-then-list order. Do not follow a replacement path to re-arm it.
         if concurrent.contains(&directory) && watched.contains_key(&directory) {
@@ -1047,15 +1047,29 @@ fn reconcile_watch_directories(
             continue;
         };
         let changed = watched.get(&directory) != Some(&identity);
-        let install = |directory: &Path| update(directory, true);
         if let Some((boundary, matcher, exclusions)) = repair.filter(|_| changed) {
             // The helper listed this subtree before its watch was armed. Find
             // late children, but leave all file reporting to the content scan.
             watch_new_tree(
-                &directory, boundary, matcher, exclusions, watched, None, install,
+                &directory,
+                boundary,
+                matcher,
+                exclusions,
+                watched,
+                None,
+                |directory| {
+                    let armed = update(directory, true)?;
+                    if armed {
+                        // The subtree walk has already armed this directory.
+                        desired.remove(directory);
+                    }
+                    Ok(armed)
+                },
             )?;
         } else {
-            install_watch(&directory, identity, watched, install)?;
+            install_watch(&directory, identity, watched, |directory| {
+                update(directory, true)
+            })?;
         }
     }
     Ok(())
@@ -1719,6 +1733,43 @@ pub(super) mod tests {
         assert!(
             children.iter().all(|child| watched.contains_key(child)),
             "a parent entry change skipped the re-included children"
+        );
+    }
+
+    #[test]
+    fn watcher_review3_repair_arms_each_changed_directory_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let parent = root.join("parent");
+        let child = parent.join("child");
+        let leaf = child.join("leaf");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let boundary = crate::watcher_filter::WatcherWalkBoundary::for_root(&root).unwrap();
+        let matcher = Arc::new(RwLock::new(None));
+        let paths = [root.clone(), parent, child, leaf];
+        let mut watched = fixture_watches(paths.clone());
+        for path in &paths[1..] {
+            watched.get_mut(path).unwrap().change_time.0 -= 1;
+        }
+        let mut arm_calls = BTreeMap::<PathBuf, usize>::new();
+        reconcile_watch_directories(
+            &root,
+            &mut watched,
+            paths.iter().cloned().collect(),
+            &BTreeSet::new(),
+            Some((&boundary, &matcher, &[])),
+            |path, arm| {
+                if arm {
+                    *arm_calls.entry(path.to_path_buf()).or_default() += 1;
+                }
+                Ok(arm)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            arm_calls,
+            paths.into_iter().map(|path| (path, 1)).collect(),
+            "the repair armed a directory twice"
         );
     }
 
