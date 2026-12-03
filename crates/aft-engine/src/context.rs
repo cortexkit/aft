@@ -2899,8 +2899,6 @@ mod lsp_access;
 mod post_edit_diagnostics;
 mod route_lifetime;
 pub use route_lifetime::MeaningOpenerGuard;
-#[path = "context/external_checkouts.rs"]
-mod external_checkouts;
 #[path = "context/runtime_handles.rs"]
 mod runtime_handles;
 mod watcher_matcher;
