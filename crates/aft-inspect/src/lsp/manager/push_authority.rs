@@ -41,6 +41,10 @@ impl LspManager {
     }
 
     pub(crate) fn ensure_document_reopen_barrier(&self, key: &ServerKey, file: &Path) {
+        // A versionless push cannot certify a file served by document pull.
+        if self.server_supports_pull_for_file(key, file) {
+            return;
+        }
         if let Some((client, (order, response))) = self.clients.get(key).zip(
             self.documents
                 .get(key)
@@ -52,9 +56,7 @@ impl LspManager {
 
     pub(super) fn note_document_sync_for_diagnostics(&self, key: &ServerKey, file: &Path) {
         self.track_reopened_document(key, file);
-        if !self.server_supports_pull_for_file(key, file) {
-            self.ensure_document_reopen_barrier(key, file);
-        }
+        self.ensure_document_reopen_barrier(key, file);
     }
 
     pub(super) fn merge_push_with_native_pull(
