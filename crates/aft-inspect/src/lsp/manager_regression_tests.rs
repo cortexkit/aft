@@ -1656,6 +1656,32 @@ fn reopen_versionless_fixture_document(manager: &mut LspManager, key: &ServerKey
 }
 
 #[test]
+fn reopened_file_does_not_certify_two_backlogged_publications() {
+    for first in [json!([]), new_closed_diagnostics()] {
+        let (_tmp, mut manager, key, file) = versionless_push_fixture();
+        reopen_versionless_fixture_document(&mut manager, &key, &file);
+        let document = manager.documents[&key].entry(&file).unwrap();
+        let version = document.version;
+        let order = document.sync_order.unwrap() + 1;
+        let pre = manager.snapshot_pre_edit_state(&file);
+        ordered_versionless_publish(&manager, &key, &file, order, first);
+        ordered_versionless_publish(&manager, &key, &file, order + 1, json!([]));
+        let outcome = manager.wait_for_post_edit_diagnostics(
+            &file,
+            &Config::default(),
+            &[(key.clone(), version)],
+            &pre,
+            Duration::from_millis(450),
+        );
+        assert_eq!(
+            outcome.pending_servers,
+            [key],
+            "old publishes and a late close are not proof for the reopened file: {outcome:?}"
+        );
+    }
+}
+
+#[test]
 fn reopened_versionless_file_accepts_second_empty_report_at_same_version() {
     let (_tmp, mut manager, key, file) = versionless_push_fixture();
     reopen_versionless_fixture_document(&mut manager, &key, &file);
