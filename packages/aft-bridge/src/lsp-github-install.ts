@@ -960,12 +960,17 @@ export function createGithubInstaller(services: GithubInstallerHost) {
           { encoding: "utf8", timeout, killSignal: "SIGKILL" },
           (err, output) => settle(err, output),
         );
-        child.stdout?.on("data", (chunk: string | Buffer) => {
-          stdout += chunk.toString();
-        });
-        child.stderr?.on("data", (chunk: string | Buffer) => {
-          stderr += chunk.toString();
-        });
+        // Real children always have readable pipes; some test doubles don't.
+        if (typeof child.stdout?.on === "function") {
+          child.stdout.on("data", (chunk: string | Buffer) => {
+            stdout += chunk.toString();
+          });
+        }
+        if (typeof child.stderr?.on === "function") {
+          child.stderr.on("data", (chunk: string | Buffer) => {
+            stderr += chunk.toString();
+          });
+        }
         // Archive tools use explicit file arguments; none should wait for input.
         child.stdin?.end();
       } catch (error) {
