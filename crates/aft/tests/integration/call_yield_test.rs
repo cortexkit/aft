@@ -9,6 +9,9 @@ use super::*;
 use cortexkit_role_tool_provider::call_yield::{PERSON_MESSAGE, URGENT_NOTICE};
 use std::path::Path;
 
+#[path = "call_yield_test/held_release.rs"]
+mod held_release;
+
 const SESSION: &str = "yield-session";
 const OTHER_SESSION: &str = "yield-other-session";
 
@@ -80,7 +83,7 @@ async fn bind_head(
         stream,
         root,
         channel,
-        session,
+        BindIdentity::new("opencode", session),
         principal,
         consumer,
         head_stamp(),
@@ -92,7 +95,7 @@ async fn bind_scoped(
     stream: &mut tokio::net::TcpStream,
     root: &Path,
     channel: u16,
-    session: &str,
+    identity: BindIdentity,
     principal: Principal,
     consumer: &[&str],
     scope: subc_protocol::scope::ScopeStamp,
@@ -103,7 +106,7 @@ async fn bind_scoped(
         target: RouteTarget::ToolProvider {
             module_id: "aft".into(),
         },
-        identity: BindIdentity::new("opencode", session),
+        identity,
         principal: Some(principal),
         consumer_capabilities: Some(consumer.iter().map(|cap| cap.to_string()).collect()),
         admission_facts: Default::default(),
@@ -990,7 +993,7 @@ fn runner_restart_holds_worker_bash_and_watch_until_their_real_results() {
                 stream,
                 &root,
                 1,
-                SESSION,
+                BindIdentity::new("opencode", SESSION),
                 Principal::Direct,
                 &YIELD_CONSUMER,
                 restart_worker_stamp(),

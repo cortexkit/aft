@@ -1,0 +1,206 @@
+//! Unit tests for releasing a restart-held call through the ledger.
+
+use super::tests::{database, key, scope};
+use super::*;
+
+const TASK: &str = "bash-held";
+
+fn released_frame() -> RecordedFrame {
+    RecordedFrame {
+        ty: FrameType::Response,
+        body: br#"{"content":[{"type":"text","text":"released"}]}"#.to_vec(),
+    }
+}
+
+/// A running bash call whose held reply was retained, as a runner restart leaves it.
+fn held_bash(conn: &Connection, call: &Key, owner: &ScopeIdentity) {
+    admit(conn, call, "digest", Some(owner), State::DispatchStarted).unwrap();
+    link_task(conn, call, TASK).unwrap();
+    let body = json!({
+        "content": [],
+        "held": {"reason": "running", "yielded": true, "detail": {"task_id": TASK}},
+        "_aft_release_watch_available": true,
+    });
+    assert!(hold_running(conn, call, TASK, body.to_string().as_bytes(), true).unwrap());
+}
+
+fn bash_target() -> HeldReleaseTarget {
+    HeldReleaseTarget::Bash {
+        task_id: TASK.into(),
+        watch_available: true,
+        include_structured: true,
+    }
+}
+
+fn set_frame(conn: &Connection, call: &Key, body: &Value) {
+    conn.execute(
+        "UPDATE call_ledger SET frame_type='Response',frame_body=?3 WHERE carrier=?1 AND call_key=?2",
+        params![call.carrier, call.call_key, body.to_string().into_bytes()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn held_release_target_reads_a_running_bash_hold_only_in_its_own_scope() {
+    let conn = database();
+    let call = key("reserved:broca");
+    held_bash(&conn, &call, &scope("reserved:core"));
+
+    assert_eq!(
+        held_release_target(&conn, &call, &scope("reserved:core")).unwrap(),
+        Some(bash_target())
+    );
+    assert_eq!(
+        held_release_target(&conn, &call, &scope("reserved:other")).unwrap(),
+        None,
+        "another scope must not find the hold"
+    );
+    assert_eq!(
+        held_release_target(&conn, &key("reserved:thalamus"), &scope("reserved:core")).unwrap(),
+        None,
+        "another carrier must not find the hold"
+    );
+}
+
+#[test]
+fn held_release_target_classifies_watch_and_unsupported_holds() {
+    let conn = database();
+    let call = key("reserved:broca");
+    let owner = scope("reserved:core");
+    admit(&conn, &call, "digest", Some(&owner), State::DispatchStarted).unwrap();
+    set_frame(
+        &conn,
+        &call,
+        &json!({"held": {"reason": "running"}, "_aft_restart_watch": {"params": {"task_id": TASK}}}),
+    );
+    assert_eq!(
+        held_release_target(&conn, &call, &owner).unwrap(),
+        Some(HeldReleaseTarget::Watch(TASK.into()))
+    );
+
+    set_frame(&conn, &call, &json!({"held": {"reason": "consent"}}));
+    assert_eq!(
+        held_release_target(&conn, &call, &owner).unwrap(),
+        Some(HeldReleaseTarget::Unsupported)
+    );
+}
+
+#[test]
+fn open_release_refuses_closed_withdrawn_and_unheld_rows() {
+    let owner = scope("reserved:core");
+    let call = key("reserved:broca");
+
+    // No held reply at all.
+    let conn = database();
+    admit(&conn, &call, "digest", Some(&owner), State::DispatchStarted).unwrap();
+    assert!(open_release(&conn, &call, &owner).unwrap().is_none());
+
+    // A first reply that was not held.
+    let conn = database();
+    held_bash(&conn, &call, &owner);
+    conn.execute("UPDATE call_ledger SET first_reply_held=0", [])
+        .unwrap();
+    assert!(open_release(&conn, &call, &owner).unwrap().is_none());
+
+    // A recovery notice is not a releasable hold.
+    let conn = database();
+    held_bash(&conn, &call, &owner);
+    set_frame(
+        &conn,
+        &call,
+        &json!({"held": {"reason": "running"}, "_aft_recovery_notice": true}),
+    );
+    assert!(open_release(&conn, &call, &owner).unwrap().is_none());
+
+    // A withdraw marks the hold before the task is killed.
+    let conn = database();
+    held_bash(&conn, &call, &owner);
+    withdraw(&conn, &call, Some(&owner), now_ms(), usize::MAX).unwrap();
+    assert!(open_release(&conn, &call, &owner).unwrap().is_none());
+    assert!(!release_held(
+        &conn,
+        &call,
+        &owner,
+        &bash_target(),
+        &released_frame(),
+        None,
+        |_| panic!("a withdrawn call must not gain a notice obligation"),
+    )
+    .unwrap());
+
+    // A settled call.
+    let conn = database();
+    held_bash(&conn, &call, &owner);
+    settle(&conn, &call, &released_frame(), "ok", None, now_ms()).unwrap();
+    assert!(open_release(&conn, &call, &owner).unwrap().is_none());
+}
+
+#[test]
+fn release_held_settles_once_with_its_notice_obligation_in_one_transaction() {
+    let conn = database();
+    let call = key("reserved:broca");
+    let owner = scope("reserved:core");
+    held_bash(&conn, &call, &owner);
+
+    // The notice obligation fails: nothing commits, the hold stays open.
+    let failed = release_held(
+        &conn,
+        &call,
+        &owner,
+        &bash_target(),
+        &released_frame(),
+        None,
+        |_| Err(rusqlite::Error::QueryReturnedNoRows),
+    );
+    assert!(failed.is_err());
+    let row = get(&conn, &call).unwrap().unwrap();
+    assert_eq!(row.state, State::DispatchStarted);
+    assert_eq!(
+        held_release_target(&conn, &call, &owner).unwrap(),
+        Some(bash_target())
+    );
+
+    // A target that no longer matches the row is refused.
+    assert!(!release_held(
+        &conn,
+        &call,
+        &owner,
+        &HeldReleaseTarget::Watch(TASK.into()),
+        &released_frame(),
+        None,
+        |_| panic!("a mismatched target must not gain a notice obligation"),
+    )
+    .unwrap());
+
+    let mut notices = 0;
+    assert!(release_held(
+        &conn,
+        &call,
+        &owner,
+        &bash_target(),
+        &released_frame(),
+        None,
+        |_| {
+            notices += 1;
+            Ok(())
+        },
+    )
+    .unwrap());
+    assert_eq!(notices, 1);
+    let row = get(&conn, &call).unwrap().unwrap();
+    assert_eq!(row.state, State::Settled);
+    assert_eq!(row.frame.unwrap().body, released_frame().body);
+
+    // The call has its one terminal entry; a second release finds nothing.
+    assert!(!release_held(
+        &conn,
+        &call,
+        &owner,
+        &bash_target(),
+        &released_frame(),
+        None,
+        |_| panic!("a settled call must not gain a second notice obligation"),
+    )
+    .unwrap());
+    assert_eq!(held_release_target(&conn, &call, &owner).unwrap(), None);
+}

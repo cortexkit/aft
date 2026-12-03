@@ -106,6 +106,8 @@ pub(super) enum NotYieldable {
     /// The route never receives a task's completion notice, so a handed-back
     /// command's result would not reach the session.
     NoNotices,
+    /// There is no authorized session notice path for the held task.
+    NoSessionNotice,
     /// The provider does not act on this reason.
     Reason,
 }
@@ -118,6 +120,7 @@ impl NotYieldable {
             Self::NotWaiting => "not_waiting",
             Self::Scope => "scope_not_yieldable",
             Self::NoNotices => "no_completion_notices",
+            Self::NoSessionNotice => "no_session_notice",
             Self::Reason => "reason_not_supported",
         }
     }
@@ -324,6 +327,16 @@ impl WatchYields {
             .and_then(|watch| watch.signal.upgrade())
     }
 
+    pub(super) fn held(
+        &self,
+        key: &ledger::Key,
+    ) -> Option<Arc<crate::commands::bash_watch::YieldSignal>> {
+        self.lock()
+            .watches
+            .get(&WatchId::Recovered(key.clone()))
+            .and_then(|watch| watch.signal.upgrade())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, WatchState> {
         let mut state = self
             .state
@@ -407,6 +420,33 @@ pub(crate) fn settle_watch(
     structured: bool,
     response: crate::protocol::Response,
 ) {
+    let stored = (|| -> Result<(), String> {
+        let (frame, source) = recorded_watch(wait, structured, response)?;
+        let ctx = wait.ctx();
+        let db = ctx.db().ok_or("Call ledger is unavailable")?;
+        let conn = db.lock().map_err(|e| e.to_string())?;
+        crate::db::call_ledger::settle_with_tool_result_source(
+            &conn,
+            key,
+            &frame,
+            &crate::db::call_ledger::outcome(&frame),
+            None,
+            crate::db::call_ledger::now_ms(),
+            source.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(error) = stored {
+        log::warn!("held watch settlement failed: {error}");
+    }
+}
+
+pub(super) fn recorded_watch(
+    wait: &WatchWait,
+    structured: bool,
+    response: crate::protocol::Response,
+) -> Result<(crate::db::call_ledger::RecordedFrame, Option<Vec<u8>>), String> {
     let ctx = wait.ctx();
     let request = wait.request();
     let root = ctx.config().project_root.clone().unwrap_or_default();
@@ -430,42 +470,34 @@ pub(crate) fn settle_watch(
         Some(&finalizer),
         None,
     );
-    let stored = (|| -> Result<(), String> {
-        let mut outgoing = super::build_tool_response_frame(
-            subc_protocol::PROTOCOL_VERSION,
-            super::route_key(1, 1),
-            1,
-            super::control_flags(),
-            &result,
-            super::wire::ToolResponsePolicy::for_retention(),
-        )
+    recorded_held_result(&result, structured)
+}
+
+/// The ledger form of `result` as the terminal entry of a call that already
+/// sent a held reply: retained in full, then projected for its caller.
+pub(super) fn recorded_held_result(
+    result: &super::ToolCallResult,
+    structured: bool,
+) -> Result<(crate::db::call_ledger::RecordedFrame, Option<Vec<u8>>), String> {
+    let mut outgoing = super::build_tool_response_frame(
+        subc_protocol::PROTOCOL_VERSION,
+        super::route_key(1, 1),
+        1,
+        super::control_flags(),
+        result,
+        super::wire::ToolResponsePolicy::for_retention(),
+    )
+    .map_err(|e| e.to_string())?;
+    let source = outgoing
+        .tool_result_source_for_retention()
         .map_err(|e| e.to_string())?;
-        let source = outgoing
-            .tool_result_source_for_retention()
-            .map_err(|e| e.to_string())?;
-        outgoing.project_tool_result().map_err(|e| e.to_string())?;
-        let frame = crate::db::call_ledger::RecordedFrame {
-            ty: outgoing.header.ty,
-            body: outgoing.frame.body,
-        };
-        let frame = super::project_held_ledger_result(&frame, source.as_deref(), structured)?;
-        let db = ctx.db().ok_or("Call ledger is unavailable")?;
-        let conn = db.lock().map_err(|e| e.to_string())?;
-        crate::db::call_ledger::settle_with_tool_result_source(
-            &conn,
-            key,
-            &frame,
-            &crate::db::call_ledger::outcome(&frame),
-            None,
-            crate::db::call_ledger::now_ms(),
-            source.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    })();
-    if let Err(error) = stored {
-        log::warn!("held watch settlement failed: {error}");
-    }
+    outgoing.project_tool_result().map_err(|e| e.to_string())?;
+    let frame = crate::db::call_ledger::RecordedFrame {
+        ty: outgoing.header.ty,
+        body: outgoing.frame.body,
+    };
+    let frame = super::project_held_ledger_result(&frame, source.as_deref(), structured)?;
+    Ok((frame, source))
 }
 
 /// Recreate only waits whose original deadline is still knowable. If a timer

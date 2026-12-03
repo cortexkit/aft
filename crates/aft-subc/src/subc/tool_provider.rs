@@ -236,6 +236,7 @@ pub(super) fn describe() -> Value {
             SESSION_NOTICES.into(),
             super::call_yield::CALL_YIELD.into(),
             cortexkit_role_tool_provider::STOP_SESSION_V1.into(),
+            cortexkit_role_tool_provider::HELD_RELEASE_V1.into(),
         ]),
     )
     .expect("the commons role declaration is JSON")
@@ -2818,7 +2819,7 @@ impl LedgerEdge {
             }
             if body.get("name").and_then(Value::as_str) == Some(super::call_yield::TOOL_YIELD) {
                 let body = body.clone();
-                self.call_yield(decoded, &body, &identity, writer, metrics);
+                self.call_yield(decoded, &body, &identity, executor, writer, metrics);
                 return Ok(());
             }
         }
@@ -3582,6 +3583,7 @@ impl LedgerEdge {
         decoded: super::DecodedFrame,
         body: &Value,
         identity: &super::RouteIdentity,
+        executor: &std::sync::Arc<crate::context::Executor>,
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
     ) {
@@ -3594,12 +3596,13 @@ impl LedgerEdge {
                 )
             });
         let Some(mut pending) = pending else {
-            self.call_yield_ready(decoded, body, identity, writer, metrics, false);
+            self.call_yield_ready(decoded, body, identity, executor, writer, metrics, false);
             return;
         };
         let edge = self.clone();
         let body = body.clone();
         let identity = identity.clone();
+        let executor = executor.clone();
         let writer = writer.clone();
         let metrics = metrics.clone();
         let admission_deadline = tokio::time::Instant::now() + self.yield_admission_wait;
@@ -3611,7 +3614,9 @@ impl LedgerEdge {
             if !live {
                 let _ = tokio::time::timeout_at(admission_deadline, pending.changed()).await;
             }
-            edge.call_yield_ready(decoded, &body, &identity, &writer, &metrics, true);
+            edge.call_yield_ready(
+                decoded, &body, &identity, &executor, &writer, &metrics, true,
+            );
         });
     }
 
@@ -3641,11 +3646,13 @@ impl LedgerEdge {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call_yield_ready(
         self: &std::sync::Arc<Self>,
         decoded: super::DecodedFrame,
         body: &Value,
         identity: &super::RouteIdentity,
+        executor: &std::sync::Arc<crate::context::Executor>,
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
         received_during_admission: bool,
@@ -3686,7 +3693,7 @@ impl LedgerEdge {
                     YieldAnswer::NotYieldable(NotYieldable::NotWaiting)
                 }
                 None => YieldAnswer::UnknownCall,
-                // The contract never accepts a yield twice.
+                // A restart-held call can only be released through the ledger.
                 Some((_, call)) if call.yielded => YieldAnswer::UnknownCall,
                 Some((&(_, corr), call)) => {
                     let refusal = if identity.call_yield && !restart && !handoff {
@@ -3730,20 +3737,24 @@ impl LedgerEdge {
                 }
             }
         };
-        log::info!(
-            "subc attach: tool.yield on route {route} corr={} for call key {:?} (reason {}): {}",
-            request.header.corr,
-            yielded.call_key,
-            yielded.reason,
-            answer.body()
-        );
         let identity = identity.clone();
+        let executor = executor.clone();
         tokio::spawn(async move {
             let mut answer = answer;
+            if answer == YieldAnswer::UnknownCall && identity.held_release && !restart {
+                answer = super::held_release::try_release(
+                    executor,
+                    identity.clone(),
+                    metrics.clone(),
+                    key.clone(),
+                    handoff,
+                )
+                .await;
+            }
             if let Some((corr, signal)) = held_watch {
                 match super::call_yield::hold_watch(
-                    signal,
-                    key,
+                    signal.clone(),
+                    key.clone(),
                     &identity,
                     route,
                     corr,
@@ -3753,6 +3764,7 @@ impl LedgerEdge {
                 .await
                 {
                     Ok(frame) => {
+                        metrics.watch_yields.remember_held(key, &signal);
                         let _ = super::send_reliable_writer_frame(
                             &writer,
                             &metrics,
@@ -3776,6 +3788,13 @@ impl LedgerEdge {
                     log::warn!("subc attach: handed-back bash call could not be answered: {error}");
                 }
             }
+            log::info!(
+                "subc attach: tool.yield on route {route} corr={} for call key {:?} (reason {}): {}",
+                request.header.corr,
+                yielded.call_key,
+                yielded.reason,
+                answer.body()
+            );
             let body = serde_json::to_vec(&answer.body()).expect("yield answers are JSON");
             match subc_protocol::Frame::build_with_version(
                 request.header.ver,
@@ -4408,12 +4427,16 @@ impl LedgerEdge {
                                             .ok()
                                             .flatten()
                                             .is_some_and(|row| {
-                                                row.tool_result_source.as_deref()
-                                                    == tool_body_for_job.as_deref()
-                                                    && row.frame.is_some_and(|frame| {
-                                                        frame.ty == record_for_job.ty
-                                                            && frame.body == record_for_job.body
-                                                    })
+                                                // The original route already got a held reply.
+                                                // If the ledger has settled, that late result wins
+                                                // and the frame from the old wait is obsolete.
+                                                (detached && row.state == State::Settled)
+                                                    || (row.tool_result_source.as_deref()
+                                                        == tool_body_for_job.as_deref()
+                                                        && row.frame.is_some_and(|frame| {
+                                                            frame.ty == record_for_job.ty
+                                                                && frame.body == record_for_job.body
+                                                        }))
                                             }) => {}
                                     result => return Response::error(
                                         "ledger-settle",
@@ -8266,6 +8289,7 @@ pub(in crate::subc) mod route_tests {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::new(disabled),
             scope,
@@ -8610,6 +8634,7 @@ pub(in crate::subc) mod route_tests {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::new(Vec::new()),
             scope: None,
@@ -9787,6 +9812,7 @@ pub(in crate::subc) mod route_tests {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::default(),
             scope: None,
@@ -10025,6 +10051,7 @@ pub(in crate::subc) mod route_tests {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::new(vec![]),
             scope: Some(scope),
@@ -11122,6 +11149,7 @@ pub(in crate::subc) mod route_tests {
             held_update: false,
             call_keepalive: false,
             call_yield: false,
+            held_release: false,
             tool_result_body: false,
             disabled_tools: Arc::new(vec![]),
             scope: Some(stamp("worker")),
@@ -12834,11 +12862,13 @@ mod ledger_terminal_tests {
             let metrics = std::sync::Arc::new(DispatchPathMetrics::new());
             let (writer, mut receiver) = tokio::sync::mpsc::channel(10);
             let body = json!({"name":"tool.yield", "arguments":{"call_key":key.call_key, "reason":"runner_restart"}});
+            let executor = std::sync::Arc::new(crate::context::Executor::new());
             let sent = Instant::now();
             edge.call_yield(
                 yield_admission_request(8, body.clone()),
                 &body,
                 &identity,
+                &executor,
                 &writer,
                 &metrics,
             );
@@ -12877,6 +12907,7 @@ mod ledger_terminal_tests {
                 yield_admission_request(9, unknown.clone()),
                 &unknown,
                 &identity,
+                &executor,
                 &writer,
                 &metrics,
             );

@@ -603,6 +603,114 @@ fn has_held_reply(row: &Row) -> bool {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum HeldReleaseTarget {
+    Bash {
+        task_id: String,
+        watch_available: bool,
+        /// The held caller may receive the result's structured data.
+        include_structured: bool,
+    },
+    Watch(String),
+    Unsupported,
+}
+
+/// A held reply belongs to a carrier and scope, not to the route that delivered it.
+pub fn held_release_target(
+    conn: &Connection,
+    key: &Key,
+    scope: &ScopeIdentity,
+) -> rusqlite::Result<Option<HeldReleaseTarget>> {
+    open_release(conn, key, scope).map(|hold| hold.map(|(_, target)| target))
+}
+
+fn open_release(
+    conn: &Connection,
+    key: &Key,
+    scope: &ScopeIdentity,
+) -> rusqlite::Result<Option<(Row, HeldReleaseTarget)>> {
+    let Some(row) = get(conn, key)? else {
+        return Ok(None);
+    };
+    if row.state == State::Settled
+        || row.scope.as_ref() != Some(scope)
+        || row.withdraw_answer.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(body) = row
+        .frame
+        .as_ref()
+        .and_then(|frame| serde_json::from_slice::<Value>(&frame.body).ok())
+    else {
+        return Ok(None);
+    };
+    if body.get("held").is_none()
+        || body["_aft_withdrawn"] == true
+        || body["_aft_recovery_notice"] == true
+    {
+        return Ok(None);
+    }
+    let first_reply_held = conn.query_row(
+        "SELECT first_reply_held FROM call_ledger WHERE carrier=?1 AND call_key=?2",
+        params![key.carrier, key.call_key],
+        |r| r.get::<_, Option<bool>>(0),
+    )?;
+    if first_reply_held == Some(false) {
+        return Ok(None);
+    }
+    // Any running hold with a task qualifies here, whether or not it is marked
+    // held.yielded. AFT sets held.yielded only for a runner_restart hold; live
+    // person and urgent yields finish with a plain result and leave no hold.
+    // AFT's own drain hold is not yielded but still passes this check. That is
+    // fine: AFT makes drain holds only for code-mode runs and ephemeral scopes,
+    // and the release route check (`call_yield::route_refusal`) accepts only a
+    // head route with no run owner or run scope, so such a release is refused.
+    let target = if row.state == State::DispatchStarted && body["held"]["reason"] == "running" {
+        if let Some(task) = &row.task_id {
+            HeldReleaseTarget::Bash {
+                task_id: task.clone(),
+                watch_available: body["_aft_release_watch_available"] == true,
+                include_structured: body["_aft_include_structured"] == true,
+            }
+        } else if let Some(task) = body["_aft_restart_watch"]["params"]["task_id"].as_str() {
+            HeldReleaseTarget::Watch(task.to_owned())
+        } else {
+            HeldReleaseTarget::Unsupported
+        }
+    } else {
+        HeldReleaseTarget::Unsupported
+    };
+    Ok(Some((row, target)))
+}
+
+/// Release a still-open hold. The task's notice obligation, if newly created,
+/// is written in the same transaction so neither delivery lane can win alone.
+pub fn release_held(
+    conn: &Connection,
+    key: &Key,
+    scope: &ScopeIdentity,
+    target: &HeldReleaseTarget,
+    frame: &RecordedFrame,
+    source: Option<&[u8]>,
+    enable_notice: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+) -> rusqlite::Result<bool> {
+    validate_tool_result_source(frame, source)?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let Some((row, current)) = open_release(&tx, key, scope)? else {
+        return Ok(false);
+    };
+    if &current != target || current == HeldReleaseTarget::Unsupported {
+        return Ok(false);
+    }
+    enable_notice(&tx)?;
+    settle_row(&tx, &row, frame, &outcome(frame), None, now_ms(), source)?;
+    tx.commit()?;
+    settled();
+    aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
+    Ok(true)
+}
+
 pub fn hold_watch(conn: &Connection, key: &Key, body: &[u8]) -> rusqlite::Result<()> {
     write_watch_hold(conn, key, body, true)
 }
@@ -3954,3 +4062,7 @@ pub mod tests {
             );
     }
 }
+
+#[cfg(test)]
+#[path = "call_ledger_held_release_tests.rs"]
+mod held_release_tests;

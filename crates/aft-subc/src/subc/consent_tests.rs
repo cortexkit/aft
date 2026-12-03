@@ -879,6 +879,7 @@ fn identity(root: &Path, scope: Option<subc_protocol::scope::ScopeStamp>) -> Rou
         held_update: false,
         call_keepalive: false,
         call_yield: false,
+        held_release: false,
         tool_result_body: false,
         disabled_tools: Arc::new(vec![]),
         scope,
@@ -888,7 +889,6 @@ fn identity(root: &Path, scope: Option<subc_protocol::scope::ScopeStamp>) -> Rou
         run_owner: None,
     }))
 }
-
 struct Fixture {
     dir: tempfile::TempDir,
     head_root: PathBuf,

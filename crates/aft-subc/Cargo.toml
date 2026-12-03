@@ -63,7 +63,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
 cortexkit-persona = "=0.3.0"
 cortexkit-role-tool-provider = "=0.15.26"
-cortexkit-role-llm-runner = "=0.8.53"
+cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.16"
 cortexkit-role-agent-data = "=0.4.2"
 cortexkit-role-agent-orchestrator = "=0.2.0"

@@ -664,15 +664,39 @@ pub fn handle_deferred_yieldable(
                 if let (Some(signal), Some(wait)) = (&watch.yield_signal, restart_wait) {
                     restart::watch_waiting(signal, wait);
                 }
-                let Some(waited) = watch.wait_with_timing(&worker_cancellation, &mut timing) else {
-                    // Cancelled: the transport already answered the call.
-                    return;
+                let (waited, snapshot) = loop {
+                    let Some(waited) = watch.wait_with_timing(&worker_cancellation, &mut timing)
+                    else {
+                        // Cancelled: the transport already answered the call.
+                        return;
+                    };
+                    // The task was already resolved under this route's identity. Do not
+                    // re-adopt another session's task through status's relaxed fallback if
+                    // the record disappears while the watch is waiting.
+                    let snapshot =
+                        measure(&mut timing.preview, || watch.observed_status(PREVIEW_BYTES));
+                    // A person's message released this held watch: its current state
+                    // becomes the call's result. If that release does not commit, the
+                    // watch keeps waiting as if it had never been asked.
+                    let release = watch
+                        .yield_signal
+                        .as_ref()
+                        .filter(|signal| restart::release_observed(signal));
+                    match (release, snapshot) {
+                        (Some(signal), Some(snapshot))
+                            if snapshot.info.status != BgTaskStatus::FateUnknown =>
+                        {
+                            let response = measure(&mut timing.format, || {
+                                watch.reply(&thread_id, snapshot, &waited)
+                            });
+                            if restart::offer_release(signal, &response) {
+                                let _ = tx.send(response);
+                                return;
+                            }
+                        }
+                        (_, snapshot) => break (waited, snapshot),
+                    }
                 };
-                // The task was already resolved under this route's identity. Do not
-                // re-adopt another session's task through status's relaxed fallback if
-                // the record disappears while the watch is waiting.
-                let snapshot =
-                    measure(&mut timing.preview, || watch.observed_status(PREVIEW_BYTES));
                 let response = match snapshot {
                     Some(snapshot)
                         if snapshot.info.status == BgTaskStatus::FateUnknown
@@ -882,6 +906,11 @@ impl WatchJob {
                     .as_ref()
                     .is_some_and(|signal| signal.requested())
             {
+                if !terminal && now < deadline {
+                    if let Some(signal) = &self.yield_signal {
+                        restart::observe_watch_release(signal);
+                    }
+                }
                 let mut result = waited(
                     if terminal {
                         WaitReason::Exited

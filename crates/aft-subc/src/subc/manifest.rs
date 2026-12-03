@@ -256,6 +256,17 @@ pub(super) fn build_manifest() -> ModuleManifest {
     build_manifest_for_host(crate::bash_background::powershell_available())
 }
 
+/// The capabilities AFT's manifest declares in `capabilities.provides`.
+/// It exists for conformance harnesses, which must state what the module
+/// promises before launching it.
+#[doc(hidden)]
+pub fn provided_capabilities() -> Vec<String> {
+    build_manifest()
+        .capabilities
+        .map(|declared| declared.provides)
+        .unwrap_or_default()
+}
+
 /// [`build_manifest`] minus every tool whose canonical name is in `disabled`,
 /// so a consumer that builds its tool surface from the catalog never offers
 /// them. The list
@@ -385,6 +396,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 super::scope_background_tasks::CAPABILITY.to_string(),
                 super::call_yield::CALL_YIELD.to_string(),
                 cortexkit_role_tool_provider::STOP_SESSION_V1.to_string(),
+                cortexkit_role_tool_provider::HELD_RELEASE_V1.to_string(),
                 subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
                 subc_protocol::scope::WORKER_RUNS_CAPABILITY.to_string(),
                 subc_protocol::scope::SCOPE_ON_BEHALF_OF_CAPABILITY.to_string(),
@@ -862,6 +874,7 @@ mod tests {
                 "scope-background-tasks/v1".to_string(),
                 "call-yield/v1".to_string(),
                 "stop-session/v1".to_string(),
+                "held-release/v1".to_string(),
                 "flow-scopes/v1".to_string(),
                 "worker-runs/v1".to_string(),
                 "scope-on-behalf-of/v1".to_string(),
@@ -887,6 +900,7 @@ mod tests {
                 "scope-background-tasks/v1",
                 "call-yield/v1",
                 "stop-session/v1",
+                "held-release/v1",
                 "flow-scopes/v1",
                 "worker-runs/v1",
                 "scope-on-behalf-of/v1",
@@ -1235,7 +1249,7 @@ mod tests {
         assert_eq!(
             top.insert(
                 "capabilities".to_string(),
-                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "user-commands/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
+                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "user-commands/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
             ),
             None
         );

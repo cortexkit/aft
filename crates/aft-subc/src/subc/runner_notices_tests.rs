@@ -1441,7 +1441,7 @@ impl Completion {
     }
 
     fn new_runner(task: &str, offers: usize, principal: &str, raw: &str) -> Self {
-        Self::with_state(task, offers, principal, raw, false)
+        Self::with_state(task, offers, principal, Some(raw), false)
     }
 
     fn running(task: &str) -> Self {
@@ -1449,21 +1449,28 @@ impl Completion {
     }
 
     fn running_runner(task: &str, principal: &str, raw: &str) -> Self {
-        Self::with_state(task, 0, principal, raw, true)
+        Self::with_state(task, 0, principal, Some(raw), true)
     }
 
-    fn with_state(task: &str, offers: usize, principal: &str, raw: &str, running: bool) -> Self {
+    fn with_state(
+        task: &str,
+        offers: usize,
+        principal: &str,
+        raw: Option<&str>,
+        running: bool,
+    ) -> Self {
         use crate::bash_background::persistence::{
             create_task_layout, write_task_at, PersistedTask,
         };
         use crate::bash_background::BgTaskStatus;
         let (root_dir, root) = super::super::test_support::test_root("runner-notices");
         let storage = tempfile::tempdir().unwrap();
+        let route_harness = raw.unwrap_or("runner");
         let mut route = super::super::test_support::route_identity_with_harness(
             &root,
             task,
             BindTrust::FirstParty,
-            raw,
+            route_harness,
         );
         if let AuthenticatedPrincipal::RouteBind {
             principal_id,
@@ -1472,7 +1479,7 @@ impl Completion {
         } = &mut Arc::get_mut(&mut route.0).unwrap().spawn_principal
         {
             *principal_id = Some(principal.into());
-            *harness = raw.into();
+            *harness = route_harness.into();
         }
         let _scope = crate::bash_background::task_identity_scope(Some(route.task_identity()));
         let paths = create_task_layout(storage.path(), task, task).unwrap();
@@ -1491,7 +1498,7 @@ impl Completion {
         } else {
             metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
         }
-        metadata.launching_raw_harness = Some(raw.into());
+        metadata.launching_raw_harness = raw.map(str::to_owned);
         metadata.runner_completion_offers = offers;
         let finished = metadata.finished_at.unwrap_or_default();
         write_task_at(&paths, &metadata).unwrap();
@@ -3416,6 +3423,62 @@ fn runner_notices_address_never_uses_runner_alias() {
             raw
         );
     }
+}
+
+#[test]
+fn runner_notices_legacy_completion_requires_the_launch_harness() {
+    let task = Completion::with_state(
+        "bash-00000000000b0011",
+        0,
+        "reserved:thalamus-harness",
+        None,
+        false,
+    );
+    let bind = |raw: &str| {
+        let mut route = super::super::test_support::route_identity_with_harness(
+            &task.route.root,
+            &task.task,
+            BindTrust::FirstParty,
+            raw,
+        );
+        let AuthenticatedPrincipal::RouteBind {
+            principal_id,
+            harness,
+            ..
+        } = &mut Arc::get_mut(&mut route.0).unwrap().spawn_principal
+        else {
+            panic!("expected a route bind");
+        };
+        *principal_id = Some("reserved:thalamus-harness".into());
+        *harness = raw.into();
+        route_bound(task.registry.clone(), &route);
+        route
+    };
+
+    let capture = test_endpoint::capture(&task.task, false);
+    let pi = bind("pi");
+    {
+        let scheduler = Scheduler::default();
+        task.offer(&scheduler, Arc::new(AtomicU64::new(task.finished)));
+        let outcome = step(&scheduler, std::time::Instant::now());
+        assert!(
+            capture.receiver.try_recv().is_err(),
+            "a different task harness must not receive the notice"
+        );
+        assert!(matches!(outcome, Next::Retry(_)));
+        assert!(!task.delivered());
+    }
+
+    let owner = bind("opencode2");
+    let received = capture
+        .receiver
+        .recv_timeout(Duration::from_secs(30))
+        .unwrap();
+    wait_for(scheduler().unwrap(), &task.task, true);
+    assert_eq!(received.harness, "opencode2");
+    assert!(task.delivered());
+    route_unbound(&owner);
+    route_unbound(&pi);
 }
 
 #[test]

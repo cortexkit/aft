@@ -996,6 +996,7 @@ pub struct ScopeKillReport {
 
 mod cancelled_notices;
 mod completion_listener;
+mod promotion;
 pub use completion_listener::BgCompletion;
 #[path = "scratch_retention.rs"]
 mod scratch_retention;
@@ -1336,7 +1337,7 @@ pub struct BashDrainReplyCache(Arc<Mutex<BashDrainReplyState>>);
 
 #[derive(Clone, Default)]
 pub struct BashDrainReplyState {
-    pub(crate) completion_finished_at: Option<u64>,
+    pub completion_finished_at: Option<u64>,
     pub completion_delivered: bool,
     pub(crate) runner_completion_offers: usize,
     pub execution_note: Option<String>,
@@ -7328,11 +7329,11 @@ impl BgTaskRegistry {
             if let Some((harness, pool)) =
                 self.db_harness_and_pool_for_session(&metadata.session_id)
             {
-                let harness = metadata.harness.as_deref().unwrap_or(&harness);
+                let harness = metadata.harness.clone().unwrap_or(harness);
                 let lookup = match pool.lock() {
                     Ok(conn) => crate::db::bash_tasks::get_bash_task(
                         &conn,
-                        harness,
+                        &harness,
                         &metadata.session_id,
                         &metadata.task_id,
                     )
@@ -7341,16 +7342,7 @@ impl BgTaskRegistry {
                 };
                 match lookup {
                     Ok(Some(row)) => {
-                        let checkpoint_ack = row.completion_delivered
-                            && serde_json::from_str::<serde_json::Value>(&row.metadata)
-                                .ok()
-                                .is_some_and(|snapshot| {
-                                    snapshot
-                                        .get("completion_delivered")
-                                        .and_then(serde_json::Value::as_bool)
-                                        == Some(false)
-                                });
-                        metadata.completion_delivered |= row.completion_delivered;
+                        let checkpoint_ack = promotion::reconcile_completion(&mut metadata, &row);
                         if checkpoint_ack {
                             // Checkpoint only the authoritative acknowledgement,
                             // not this potentially older recovery snapshot. The
@@ -7361,7 +7353,7 @@ impl BgTaskRegistry {
                                         pool.lock().map_err(|_| "db mutex poisoned".to_string())?;
                                     crate::db::bash_tasks::checkpoint_bash_task_acknowledgement(
                                         &conn,
-                                        harness,
+                                        &harness,
                                         &metadata.session_id,
                                         &metadata.task_id,
                                     )
@@ -9981,77 +9973,6 @@ impl BgTaskRegistry {
             }
         }
         killed
-    }
-
-    pub fn promote(&self, task_id: &str, session_id: &str) -> Result<bool, String> {
-        self.promote_typed(task_id, session_id)
-            .map_err(|error| error.to_string())
-    }
-
-    pub fn promote_typed(&self, task_id: &str, session_id: &str) -> Result<bool, RegistryError> {
-        let task = self
-            .task_for_session(task_id, session_id)
-            .ok_or_else(|| RegistryError::TaskNotFound(task_id.into()))?;
-        // A promoted foreground command now runs in the background, so it
-        // holds a slot from here on, even when every slot was already taken:
-        // it is already running, and refusing or killing it would lose its
-        // work (see `TaskSlot::Foreground`).
-        let before_promote = {
-            // Order the slot claim with background admission. A launch that
-            // checks capacity after promotion must count this task, even if
-            // persisting the promotion temporarily stalls.
-            let _admission = self
-                .inner
-                .background_admission
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            #[cfg(test)]
-            if let Some((arrived, release)) =
-                self.inner.before_promotion_commit.lock().unwrap().take()
-            {
-                arrived.send(()).unwrap();
-                release
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("promotion commit test controller");
-            }
-            let mut db = DeferredDbWrites::new(self, &task);
-            with_task_db_fence(session_id, task_id, || {
-                // Foreground tasks start delivered because their reply carries
-                // the result. Promotion creates a new notification obligation;
-                // only this explicit transition may lower the durable bit.
-                if let Some((harness, pool)) = self.db_harness_and_pool_for_task(&task) {
-                    let conn = pool.lock().map_err(|_| "db mutex poisoned".to_string())?;
-                    crate::db::bash_tasks::record_store_write(conn.execute(
-                        "UPDATE bash_tasks SET completion_delivered = 0
-                         WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3",
-                        rusqlite::params![harness, session_id, task_id],
-                    ))
-                    .map_err(|e| format!("failed to reset promoted task delivery: {e}"))?;
-                }
-                // SQLite is unlocked before taking task state. Keep the fence
-                // through persistence of the promoted state so an older
-                // foreground snapshot queued in the meantime cannot overwrite it.
-                let mut state = task
-                    .lock_state()
-                    .map_err(|_| "background task lock poisoned".to_string())?;
-                let mut updated = state.metadata.clone();
-                updated.notify_on_completion = true;
-                updated.completion_delivered = false;
-                self.persist_task_locked(&task, &updated, &mut db)
-                    .map_err(|e| format!("failed to promote background task: {e}"))?;
-                let before = std::mem::replace(&mut state.metadata, updated);
-                task.holds_background_slot.store(true, Ordering::SeqCst);
-                #[cfg(unix)]
-                task.finish_local_capture_command();
-                Ok::<_, String>(before)
-            })?
-        };
-        if before_promote.status.is_terminal() {
-            self.publish_promoted_terminal(&task, &before_promote)?;
-        } else {
-            crate::gh_shim_ticket::promote_speech_task(session_id, task_id);
-        }
-        Ok(true)
     }
 
     /// Records that the call waiting on this still-running task was cancelled

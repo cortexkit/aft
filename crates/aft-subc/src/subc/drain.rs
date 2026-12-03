@@ -351,6 +351,10 @@ impl Drop for ProgressLifetimeGuard {
 pub(super) struct HeldBashCalls {
     calls: StdMutex<HashMap<(RouteChannel, u64), HeldBashCall>>,
     approvals: StdMutex<HashMap<(RouteChannel, u64), std::sync::Weak<ProgramBashApproval>>>,
+    /// Calls held across a runner restart, by task ID. A person's message can
+    /// release one later, and its late entry must be the reply a live handoff
+    /// of the same call would have sent.
+    restart_holds: StdMutex<HashMap<String, BashDetachTarget>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -420,6 +424,34 @@ impl ProgramBashApproval {
 }
 
 impl HeldBashCalls {
+    /// Keeps the detach target of a call that a runner restart left held.
+    /// Entries for tasks that have since finished are dropped here: their
+    /// holds end with the real result and can no longer be released.
+    pub(super) fn remember_restart_hold(&self, target: BashDetachTarget) {
+        let mut holds = self
+            .restart_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        holds.retain(|_, held| held.reply_cache.snapshot().completion_finished_at.is_none());
+        holds.insert(target.task_id.clone(), target);
+    }
+
+    /// The detach target kept for the restart-held call running `task_id`.
+    pub(super) fn restart_hold(&self, task_id: &str) -> Option<BashDetachTarget> {
+        self.restart_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(task_id)
+            .cloned()
+    }
+
+    pub(super) fn forget_restart_hold(&self, task_id: &str) {
+        self.restart_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(task_id);
+    }
+
     /// Starts tracking a call and returns the claim its wait task must honour.
     pub(super) fn insert(&self, route: RouteChannel, corr: u64) -> Arc<BashCallClaim> {
         let claim = Arc::new(BashCallClaim::default());
