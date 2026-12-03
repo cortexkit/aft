@@ -139,7 +139,7 @@ impl AppContext {
         }
         // Prefer a checkout correction for missing paths when one is available.
         if read.is_none() || target == AskTarget::Missing {
-            if let Some(suggestion) = self.checkout_path_suggestion(original, operation) {
+            if let Some(suggestion) = self.checkout_path_suggestion(req_id, original, operation) {
                 return Err(Response::error(
                     req_id,
                     "path_not_found_did_you_mean",

@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+#![doc(hidden)]
+
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -128,8 +130,6 @@ impl AppContext {
                 .count_u64("external_checkout_bytes", external_bytes),
         )
 
-#![doc(hidden)]
-
 use aft_store::ids::FamilyId;
 use parking_lot::{Mutex, MutexGuard};
 use crate::data_layer::checkout::DataError;
@@ -139,108 +139,168 @@ type SideCheckoutSlot<T> = Arc<Mutex<Option<(FamilyId, Arc<T>)>>>;
 type SideCheckouts<T> = HashMap<PathBuf, SideCheckoutSlot<T>>;
 pub(super) type SideCallgraphs = SideCheckouts<SideCallgraph>;
 
-pub struct SideReadCounts {
-    /// Remember these members only to tell whether a later refusal is new.
-    denied_members: HashSet<Vec<u8>>,
-    pub admitted_graph_members: usize,
-}
-
-impl SideReadCounts {
-    pub fn new(denied_members: HashSet<Vec<u8>>, admitted_graph_members: usize) -> Self {
-        Self {
-            denied_members,
-            admitted_graph_members,
-        }
-    }
-
-    pub fn denied_members(&self) -> usize {
-        self.denied_members.len()
-    }
-
-    /// Used only to detect stale totals after a live read check.
-    pub fn counted_as_denied(&self, relative: &[u8]) -> bool {
-        self.denied_members.contains(relative)
-    }
+/// The context's call-graph state beyond its own checkout: the side copies'
+/// graphs it opened, and the session checkout's cached read counts.
+#[derive(Default)]
+pub(super) struct Callgraphs {
+    sides: Mutex<SideCallgraphs>,
+    session_counts: Arc<ReadCountCache>,
 }
 
 pub struct SideCallgraph {
     pub checkout: Arc<DataCheckout>,
-    read_counts: Mutex<Option<(ReadCountKey, Arc<SideReadCounts>)>>,
+    pub read_counts: Arc<ReadCountCache>,
+}
+
+/// What one checkout view's members mean for one read policy. Static members
+/// are regular files inside the checkout with a single name and no linked
+/// folder above them: their verdict follows from their path alone, so it is
+/// computed once and reused. Every other member is dynamic and is checked
+/// live on every request.
+pub struct ViewAdmission {
+    /// Each static member's verdict, by path: whether the request may read
+    /// it. Kept as the policy's known verdicts for the next view.
+    pub statics: Arc<StaticDecisions>,
+    /// Members to check live on every request.
+    pub dynamic: Vec<Vec<u8>>,
+    /// How many static members the policy refuses.
+    pub static_denied: usize,
+    /// How many of those are call-graph members.
+    pub static_denied_graph: usize,
+    /// Members whose path cannot be checked at all (not UTF-8).
+    pub uncheckable: usize,
+}
+
+/// Per member path: a fingerprint of its record, and whether it was a
+/// regular file with one name when that record was seen.
+pub type MemberIdentities = HashMap<Vec<u8>, (u64, bool)>;
+
+/// Static members' verdicts by path, valid for one read policy.
+pub type StaticDecisions = HashMap<Vec<u8>, bool>;
+
+/// One checkout's admission state, kept across requests: member identities
+/// (independent of policy), static verdicts for the last policy, and the
+/// last view's summary. A new view re-examines only the members whose record
+/// changed, and a member's static verdict is reused while its path and the
+/// policy are the same. The session's own checkout keeps one in the context;
+/// each side copy keeps its own.
+#[derive(Default)]
+pub struct ReadCountCache {
+    identities: Mutex<MemberIdentities>,
+    decisions: Mutex<Option<(PolicyKey, Arc<StaticDecisions>)>>,
+    views: Mutex<Option<(ReadCountKey, Arc<ViewAdmission>)>>,
 }
 
 #[derive(PartialEq, Eq)]
 struct ReadCountKey {
     view: String,
+    policy: PolicyKey,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PolicyKey {
     policy: crate::access_policy::AccessPolicy,
     route: crate::access_policy::AskRoute,
     scope: Option<crate::db::access_grants::ScopeKey>,
     unrestored: Vec<super::launch_grants::UnrestoredGrant>,
     session: String,
     force_restrict: bool,
+    confined: bool,
     missing_plugin_route: bool,
+    /// Saved tool results are refused by their location under this folder.
+    results: PathBuf,
 }
 
-impl SideCallgraph {
-    /// Cache counts for the checkout view and the request's read policy. Each
-    /// request still checks whether it may show the individual files it finds.
-    pub fn read_counts(
+impl ReadCountCache {
+    /// The admission summary of the view named `view` under the request's
+    /// read policy, cached until either changes. `compute` updates, in
+    /// place, the member identities and the policy's static verdicts (fresh
+    /// when the policy changed) for this view, and returns the summary; its
+    /// `statics` is filled in here from the verdicts.
+    pub fn view_admission(
         &self,
         ctx: &AppContext,
         req_id: &str,
         session: &str,
         view: String,
-        compute: impl FnOnce() -> (SideReadCounts, bool),
-    ) -> Arc<SideReadCounts> {
+        compute: impl FnOnce(&mut MemberIdentities, &mut StaticDecisions) -> ViewAdmission,
+    ) -> Arc<ViewAdmission> {
         let (Ok(policy), Ok(unrestored)) = (
             ctx.access_policy(req_id),
             ctx.unrestored_launch_grants(req_id),
         ) else {
-            return Arc::new(compute().0);
+            let mut statics = StaticDecisions::new();
+            let mut admission = compute(&mut MemberIdentities::new(), &mut statics);
+            admission.statics = Arc::new(statics);
+            return Arc::new(admission);
         };
-        let key = ReadCountKey {
-            view,
+        let policy = PolicyKey {
             policy,
             route: crate::access_policy::current_ask_route(),
             scope: crate::access_policy::current_scope(),
             unrestored,
             session: session.to_owned(),
             force_restrict: ctx.request_force_restrict(req_id),
+            confined: super::confinement::for_request(req_id),
             missing_plugin_route: ctx.missing_plugin_route(),
+            results: crate::bash_background::task_storage_dir(ctx),
         };
-        let mut cached = self.read_counts.lock();
-        if let Some((cached_key, counts)) = &*cached {
-            if *cached_key == key {
-                return Arc::clone(counts);
+        let key = ReadCountKey { view, policy };
+        let mut views = self.views.lock();
+        if let Some((cached, admission)) = &*views {
+            if *cached == key {
+                return Arc::clone(admission);
             }
         }
-        let (counts, stable) = compute();
-        let counts = Arc::new(counts);
-        *cached = stable.then(|| (key, Arc::clone(&counts)));
-        counts
-    }
-
-    /// Refresh the reply from its live observations, without replacing an
-    /// entry another request already installed for a different snapshot.
-    pub fn recount(
-        &self,
-        previous: &Arc<SideReadCounts>,
-        compute: impl FnOnce() -> (SideReadCounts, bool),
-    ) -> Arc<SideReadCounts> {
-        let mut cached = self.read_counts.lock();
-        let key = if cached
+        // Release the previous summary's hold on the verdicts, so they are
+        // updated in place rather than copied.
+        views.take();
+        let mut identities = self.identities.lock();
+        let mut decisions = self.decisions.lock();
+        if decisions
             .as_ref()
-            .is_some_and(|(_, counts)| Arc::ptr_eq(counts, previous))
+            .is_none_or(|(policy, _)| *policy != key.policy)
         {
-            cached.take().map(|(key, _)| key)
-        } else {
-            None
-        };
-        let (counts, stable) = compute();
-        let counts = Arc::new(counts);
-        if let Some(key) = key.filter(|_| stable) {
-            *cached = Some((key, Arc::clone(&counts)));
+            *decisions = Some((key.policy.clone(), Arc::default()));
         }
-        counts
+        let (_, statics) = decisions.as_mut().expect("set above");
+        let mut admission = compute(&mut identities, Arc::make_mut(statics));
+        admission.statics = Arc::clone(statics);
+        let admission = Arc::new(admission);
+        *views = Some((key, Arc::clone(&admission)));
+        admission
+    }
+}
+
+impl AppContext {
+    /// The read verdict for a static member at `identity`, its resolved
+    /// location, judged by name alone with no disk access: `Some(true)` when
+    /// the request may read it, `Some(false)` when the policy refuses it, and
+    /// `None` when only a live check can tell. It follows the read check's
+    /// steps for a regular in-root file with one name. A saved tool result is
+    /// refused even when this session owns it, which can only hide a file.
+    /// The existence probe that follows an allowed check is not repeated: a
+    /// file that went away has nothing to show.
+    #[doc(hidden)]
+    pub fn static_read_decision(
+        &self,
+        req_id: &str,
+        policy: &crate::access_policy::AccessPolicy,
+        identity: &Path,
+    ) -> Option<bool> {
+        use crate::access_policy::AccessDecision;
+        if self.output_files.result_path_for_policy(self, identity) {
+            return Some(false);
+        }
+        let in_roots = policy.roots.iter().any(|root| identity.starts_with(root));
+        if !in_roots && (self.missing_plugin_route() || super::confinement::for_request(req_id)) {
+            return None;
+        }
+        match policy.decide_read_by_path(identity)? {
+            AccessDecision::Allow => Some(true),
+            AccessDecision::Deny(_) => Some(false),
+            AccessDecision::Ask => None,
+        }
     }
 }
 
@@ -283,19 +343,32 @@ impl AppContext {
         &self,
         family: &SideCopyFamily,
     ) -> Result<(Arc<SideCallgraph>, bool), DataError> {
-        open_in_slot(&self.side_callgraphs, family.root(), family.id(), || {
-            let executor = self.callgraph_executor.lock().clone();
-            let checkout =
-                DataCheckout::open_callgraph_side_copy(&self.storage_dir(), executor, family)?;
-            Ok(Arc::new(SideCallgraph {
-                checkout,
-                read_counts: Mutex::default(),
-            }))
-        })
+        open_in_slot(
+            &self.side_callgraphs.sides,
+            family.root(),
+            family.id(),
+            || {
+                let executor = self.callgraph_executor.lock().clone();
+                let checkout =
+                    DataCheckout::open_callgraph_side_copy(&self.storage_dir(), executor, family)?;
+                Ok(Arc::new(SideCallgraph {
+                    checkout,
+                    read_counts: Arc::default(),
+                }))
+            },
+        )
+    }
+
+    /// The read counts cached for this context's own checkout. A cached entry
+    /// names the checkout's root in its view key, so a rebound root never
+    /// reuses another checkout's counts.
+    #[doc(hidden)]
+    pub fn session_callgraph_read_counts(&self) -> Arc<ReadCountCache> {
+        Arc::clone(&self.side_callgraphs.session_counts)
     }
 
     pub(super) fn try_idle_side_callgraphs(&self) -> Option<MutexGuard<'_, SideCallgraphs>> {
-        try_idle_slots(&self.side_callgraphs)
+        try_idle_slots(&self.side_callgraphs.sides)
     }
 }
 

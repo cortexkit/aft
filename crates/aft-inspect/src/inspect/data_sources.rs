@@ -159,7 +159,7 @@ impl DeadCodeSources {
                     "tier2 dead_code: data layer call graph failed for {}: {reason}",
                     project_root.display()
                 );
-                return DeadCodeSnapshot::Failed(reason);
+                return DeadCodeSnapshot::Failed(reason.error);
             }
         };
         let started = Instant::now();

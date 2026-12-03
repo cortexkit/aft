@@ -2076,6 +2076,7 @@ pub(crate) mod tests {
             error: format!("{stage} broke"),
             refusal: None,
             busy,
+            names_no_member: busy,
             at_ms: 7,
         })
     }

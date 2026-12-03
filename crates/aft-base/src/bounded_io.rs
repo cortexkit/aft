@@ -452,7 +452,8 @@ fn missing_probe_target(error: &io::Error, path: &Path, windows: bool) -> bool {
             }))
 }
 
-fn access_error(req_id: &str, path: &Path, error: io::Error) -> Response {
+#[doc(hidden)]
+pub fn access_error(req_id: &str, path: &Path, error: io::Error) -> Response {
     let code = if cfg!(target_os = "macos") && error.raw_os_error() == Some(1) {
         let folder = current()
             .and_then(|budget| {

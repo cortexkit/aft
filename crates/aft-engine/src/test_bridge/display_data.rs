@@ -420,6 +420,11 @@ pub mod data_layer {
                 _hold: crate::data_layer::checkout::hold_call_graph_for_test(root),
             }
         }
+
+        /// See `graph_store::inject_read_failures_for_test`.
+        pub fn inject_read_failures_for_test(failures: Vec<String>) -> impl Drop {
+            crate::data_layer::graph_store::inject_read_failures_for_test(failures)
+        }
     }
 
     pub mod surfaces {

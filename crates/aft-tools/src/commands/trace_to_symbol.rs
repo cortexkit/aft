@@ -79,8 +79,16 @@ fn answer_trace_to_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             Some(family) => {
                 scope::validate_side_destination(req, ctx, &requested_path, family, missing)
             }
-            None if !requested_path.exists() => Err(missing()),
-            None => scope::validate_local(req, ctx, Path::new(to_file)),
+            // Check the read policy before existence, for every spelling, so
+            // a missing path in a denied folder is refused the same way as a
+            // present one. A missing path the policy allows keeps this
+            // command's own error code.
+            None => match scope::validate_local(req, ctx, Path::new(to_file)) {
+                Ok(path) if requested_path.exists() => Ok(path),
+                Ok(_) => Err(missing()),
+                Err(refused) if refused.data["code"] == "path_not_found" => Err(missing()),
+                Err(refused) => Err(refused),
+            },
         };
         match validated {
             Ok(path) => Some(path),

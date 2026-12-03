@@ -282,7 +282,7 @@ pub fn callgraph_plane(ctx: &impl IndexHost, parent: &Path, child: &Path) -> Pla
     match checkout.fresh_view(wait) {
         Fresh::Ready(view) => Plane::Ready(Arc::new(view)),
         Fresh::Building => Plane::Loading,
-        Fresh::Failed(reason) => Plane::Gap(reason),
+        Fresh::Failed(failure) => Plane::Gap(failure.error),
     }
 }
 

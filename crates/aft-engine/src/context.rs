@@ -1805,7 +1805,8 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 mod checkout_suggestion;
-use checkout_suggestion::checkout_counterpart;
+mod path_access;
+use path_access::resolve_with_existing_ancestors;
 #[doc(hidden)]
 pub mod path_approval;
 use path_approval::ReadAsk;
@@ -1843,31 +1844,6 @@ fn relative_components_under_root(path: &Path) -> Option<PathBuf> {
         relative.push(component.as_os_str());
     }
     Some(relative)
-}
-
-fn resolve_with_existing_ancestors(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut tail_segments = Vec::new();
-
-    while !existing.exists() {
-        if let Some(name) = existing.file_name() {
-            tail_segments.push(name.to_owned());
-        } else {
-            break;
-        }
-
-        existing = match existing.parent() {
-            Some(parent) => parent.to_path_buf(),
-            None => break,
-        };
-    }
-
-    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
-    for segment in tail_segments.into_iter().rev() {
-        resolved.push(segment);
-    }
-
-    resolved
 }
 
 fn path_error_response(
@@ -2585,7 +2561,7 @@ pub struct AppContext {
     /// `data_layer::parent`).
     data_children: crate::data_layer::parent::ChildCheckouts,
     data_external: parking_lot::Mutex<external_checkouts::ExternalCheckouts>,
-    side_callgraphs: parking_lot::Mutex<external_checkouts::SideCallgraphs>,
+    side_callgraphs: external_checkouts::Callgraphs,
     callgraph_executor: parking_lot::Mutex<Option<crate::executor::RootMaintenanceExecutor>>,
     /// Checkout view load failures of this project (see [`ViewLoadHealth`]).
     /// Read by the health snapshot; written by every query that loads a view.
@@ -3129,7 +3105,7 @@ impl AppContext {
             data_bind_failure: parking_lot::Mutex::new(None),
             data_children: Default::default(),
             data_external: Default::default(),
-            side_callgraphs: parking_lot::Mutex::default(),
+            side_callgraphs: Default::default(),
             callgraph_executor: parking_lot::Mutex::new(None),
             view_load_health: parking_lot::Mutex::new(ViewLoadHealth::default()),
             search_exact_memo: Arc::new(crate::search_state::memo::ExactMemoStore::new()),
@@ -8975,6 +8951,7 @@ impl AppContext {
                 ReadPathPurpose::File,
                 true,
                 true,
+                None,
             )?;
             return Ok((rooted, identity));
         };
@@ -9014,6 +8991,7 @@ impl AppContext {
             ReadPathPurpose::File,
             true,
             true,
+            None,
         )?;
         Ok((resolved, identity))
     }
@@ -9189,6 +9167,7 @@ impl AppContext {
                         purpose,
                         false,
                         allow_approval,
+                        Some(path_access::checked_read_path(req_id, path, &rooted)?),
                     )?;
                     return Ok(resolved);
                 }
@@ -9201,43 +9180,18 @@ impl AppContext {
                 purpose,
                 false,
                 allow_approval,
+                None,
             )?;
             return Ok(rooted);
         };
 
-        // Resolve the path (follow symlinks, normalize ..). If canonicalization
-        // fails, inspect existing components without following symlinks first.
-        // Then resolve the nearest existing ancestor without letting a broken
-        // symlink escape the project root.
-        let resolve = |req_id: &str, path: &Path, resolved_root: &Path, raw_root: &Path| {
-            match std::fs::canonicalize(path) {
-                Ok(resolved) => Ok(resolved),
-                Err(_) => {
-                    reject_escaping_symlink(req_id, path, path, resolved_root, raw_root)?;
-                    Ok(resolve_with_existing_ancestors(path))
-                }
-            }
-        };
-        let resolved = if crate::bounded_io::current().is_some() {
-            // Even authorization's symlink/ancestor probes can block on a
-            // remote volume. Keep the work owned and fail closed on timeout;
-            // never fall back to a lexical authorization after a timed-out stat.
-            let id = req_id.to_string();
-            let owned_resolved_root = resolved_root.clone();
-            let owned_raw_root = raw_root.clone();
-            crate::bounded_io::run(&path_for_resolution, None, move |path| {
-                Ok(resolve(&id, &path, &owned_resolved_root, &owned_raw_root))
-            })
-            .map_err(|error| {
-                crate::protocol::Response::error(
-                    req_id,
-                    crate::bounded_io::timeout_code(&error),
-                    error.to_string(),
-                )
-            })??
-        } else {
-            resolve(req_id, &path_for_resolution, &resolved_root, &raw_root)?
-        };
+        let (resolved, read_resolution) = path_access::resolve_restricted(
+            req_id,
+            &path_for_resolution,
+            resolved_root,
+            raw_root,
+            artifact_session_id.is_some(),
+        )?;
 
         self.check_path_access(
             req_id,
@@ -9247,6 +9201,7 @@ impl AppContext {
             purpose,
             false,
             allow_approval,
+            read_resolution,
         )?;
         Ok(resolved)
     }
@@ -9577,29 +9532,6 @@ impl AppContext {
         ))
     }
 
-    fn checkout_path_suggestion(
-        &self,
-        original: &Path,
-        operation: crate::access_policy::AccessOperation,
-    ) -> Option<PathBuf> {
-        if !original.has_root() || !self.current_call_is_worker() {
-            return None;
-        }
-        let checkout = self.checkout_root_for_message()?;
-        let indexed = (operation == crate::access_policy::AccessOperation::Read)
-            .then(|| self.data_checkout.lock().clone())
-            .flatten();
-        if crate::bounded_io::current().is_some() {
-            crate::bounded_io::run(original, None, move |path| {
-                Ok(checkout_counterpart(&path, &checkout, indexed.as_deref()))
-            })
-            .ok()
-            .flatten()
-        } else {
-            checkout_counterpart(original, &checkout, indexed.as_deref())
-        }
-    }
-
     /// Authorize the repository location of a historical read without resolving
     /// today's symlinks. The current target's permission cannot authorize the
     /// different content stored under the original name in a commit.
@@ -9680,6 +9612,7 @@ impl AppContext {
         purpose: ReadPathPurpose,
         preserve_final: bool,
         allow_approval: bool,
+        read_resolution: Option<crate::policy_path::ReadPathResolution>,
     ) -> Result<PathBuf, crate::protocol::Response> {
         use crate::access_policy::{AccessDecision, AccessDenial, AccessOperation};
         use crate::policy_path::policy_path;
@@ -9691,9 +9624,7 @@ impl AppContext {
             return Err(response);
         }
         // A relative path names a file under the project root, which is where
-        // the tools resolve it. Judge that location, not one under the
-        // daemon's working directory: when root restriction is off the path
-        // arrives here exactly as the caller spelled it.
+        // the tools resolve it. Judge that location, not the daemon's cwd.
         let rooted;
         let resolved = if resolved.is_relative() {
             rooted = self.resolve_relative_path(resolved);
@@ -9710,31 +9641,14 @@ impl AppContext {
         if operation == AccessOperation::Read {
             policy_load_probe::read_path(req_id);
         }
-        let identify = move |resolved: PathBuf| {
-            if preserve_final {
-                // Resolve the parent before removing dot components: link/.. can
-                // name the target's parent, not the link's containing directory.
-                match (resolved.parent(), resolved.file_name()) {
-                    (Some(parent), Some(name)) => policy_path(parent).join(name),
-                    _ => policy_path(&resolved),
-                }
-            } else {
-                policy_path(&resolved)
-            }
-        };
-        let identity = if crate::bounded_io::current().is_some() {
-            crate::bounded_io::run(resolved, None, move |path| Ok(identify(path))).map_err(
-                |error| {
-                    crate::protocol::Response::error(
-                        req_id,
-                        crate::bounded_io::timeout_code(&error),
-                        error.to_string(),
-                    )
-                },
-            )?
-        } else {
-            identify(resolved.to_path_buf())
-        };
+        let (identity, links) = path_access::checked_access_paths(
+            req_id,
+            original,
+            resolved,
+            preserve_final,
+            operation,
+            read_resolution,
+        )?;
         let owned_tool_output = artifact_session.is_some_and(|session| {
             self.output_files.owner_for_policy(&identity).as_deref() == Some(session)
         });
@@ -9779,6 +9693,7 @@ impl AppContext {
         }
         self.check_unrestored_path(req_id, &identity, artifact_session, preserve_final)?;
         let mut policy = self.shared_access_policy(req_id)?;
+        path_access::check_read_link_floor(self, req_id, original, &links, &policy)?;
         // A lost thread-local route must not turn a known plugin host into the
         // legacy CLI allow path, even if that root's config has no harness yet.
         // It is reported after the policy decision so a path the policy denies
@@ -9861,21 +9776,13 @@ impl AppContext {
                 scope.log_retry_refusal(operation, &identity, reason);
             }
         }
-        // Preserve the existing path_outside_root response when root restriction
-        // already denied this path. The protected path is still rejected; changing
-        // the error spelling must never turn a floor denial into a consent request.
         if decision == AccessDecision::Deny(AccessDenial::Floor)
-            && self.request_outside_roots(req_id) == crate::access_policy::OutsideRoots::Deny
-            && !policy.roots.iter().any(|root| identity.starts_with(root))
             && !(operation == AccessOperation::Read && owned_artifact)
         {
-            let root = self
-                .config()
-                .project_root
-                .as_ref()
-                .map(|root| self.resolved_path_restriction_root(root));
-            if let Some(root) = root {
-                return Err(path_error_response(req_id, original, &root));
+            if let Some(response) =
+                path_access::floor_outside_root(self, req_id, original, &identity, &policy)
+            {
+                return Err(response);
             }
         }
         match decision {

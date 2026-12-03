@@ -1,7 +1,18 @@
 //! Reading the published checkout and the status of its index planes.
 
-use super::{Checkout, CheckoutStatus, CheckoutView, Failure, Live, PlaneStatus, SliceSource};
+use super::{Checkout, CheckoutStatus, CheckoutView, DataError, Live, PlaneStatus, SliceSource};
 use std::sync::Arc;
+
+impl CheckoutView {
+    /// The records the graph was last resolved against. Unlike current_state,
+    /// they do not include edits the graph still has to resolve.
+    #[doc(hidden)]
+    pub fn callgraph_state(&self) -> &aft_store::checkout::CheckoutState {
+        self.refreshed
+            .as_deref()
+            .map_or(&self.published.state, |refreshed| &refreshed.state)
+    }
+}
 
 impl Checkout {
     /// The checkout's data as queries see it now: the last publication with
@@ -150,5 +161,46 @@ impl Checkout {
 
     pub(crate) fn try_last_failure(&self) -> Option<Failure> {
         self.effective_failure(self.live.try_read().ok()?.failure.clone())
+    }
+}
+
+/// Why the last build or call-graph refresh of a checkout failed, kept until
+/// a later one succeeds, so status and health can say why a plane is not
+/// ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// `build` or `refresh`.
+    pub stage: &'static str,
+    pub error: String,
+    /// The family-store file a newer build wrote, when that made it fail;
+    /// `error` is then its refusal message.
+    pub refusal: Option<aft_store::family::NewerFormat>,
+    /// Another process held the family store's writer past the wait; the
+    /// next attempt may succeed without any change.
+    pub busy: bool,
+    /// `error` names no file of the checkout: another process held the
+    /// store, the store's disk is below AFT's free-disk floor, the repository
+    /// could not be identified, or a newer build wrote a store file.
+    pub names_no_member: bool,
+    /// When it failed, in milliseconds since the Unix epoch.
+    pub at_ms: u64,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
+}
+
+impl DataError {
+    /// Whether the error's message names no file of the checkout: another
+    /// process held the store, the store's disk is below AFT's free-disk
+    /// floor, the repository could not be identified, or a newer build wrote
+    /// a store file.
+    pub(super) fn names_no_member(&self) -> bool {
+        matches!(
+            self,
+            Self::Busy(_) | Self::DiskFloor(_) | Self::Identity(_) | Self::NewerFormat(_)
+        )
     }
 }

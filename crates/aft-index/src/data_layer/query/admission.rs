@@ -36,11 +36,19 @@ impl<S, F> SliceReader<AdmittedSlices<S, F>> {
     }
 }
 
-impl<S: SliceSource, F: Fn(&str) -> bool> SliceReader<AdmittedSlices<S, F>> {
-    /// Count files against the current read policy, not the cached total.
+impl<S: SliceSource, F> SliceReader<AdmittedSlices<S, F>> {
+    /// How many files the graph holds, before the request's admission.
     #[doc(hidden)]
-    pub fn count_admitted_files(&self) -> usize {
-        self.source.files().len()
+    pub fn unadmitted_file_count(&self) -> usize {
+        self.source.inner.indexed_file_count()
+    }
+}
+
+impl<S: SliceSource> SliceReader<S> {
+    /// Every file the graph holds, in path order.
+    #[doc(hidden)]
+    pub fn member_files(&self) -> Vec<String> {
+        self.source.files()
     }
 }
 

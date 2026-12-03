@@ -110,6 +110,13 @@ pub(crate) fn metadata_with_link_count(path: &Path) -> io::Result<(Metadata, Fil
     stat(path, true)
 }
 
+/// Like [`symlink_metadata`], plus how many names the file has. A reader
+/// that judges a file by its path alone needs both: a link or a second name
+/// can lead to a file the path does not describe.
+pub fn symlink_metadata_with_link_count(path: &Path) -> io::Result<(Metadata, u64)> {
+    stat(path, false).map(|(metadata, _, links)| (metadata, links))
+}
+
 #[cfg(unix)]
 fn stat(path: &Path, follow_symlinks: bool) -> io::Result<(Metadata, FileIdentity, u64)> {
     use std::os::unix::fs::MetadataExt;

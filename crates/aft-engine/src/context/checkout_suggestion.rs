@@ -8,6 +8,7 @@ pub(super) fn checkout_counterpart(
     original: &Path,
     checkout: &Path,
     indexed: Option<&crate::data_layer::runtime::DataCheckout>,
+    may_suggest: impl Fn(&Path, &Path) -> bool,
 ) -> Option<PathBuf> {
     let relative = relative_components_under_root(original)?;
     if relative.as_os_str().is_empty() {
@@ -29,9 +30,9 @@ pub(super) fn checkout_counterpart(
     }
 
     if let Ok(canonical_candidate) = std::fs::canonicalize(&candidate) {
-        return canonical_candidate
-            .starts_with(&checkout)
-            .then_some(canonical_candidate);
+        return (canonical_candidate.starts_with(&checkout)
+            && may_suggest(&candidate, &canonical_candidate))
+        .then_some(canonical_candidate);
     }
 
     // Suffix recovery must not turn a traversal or an escaping symlink into
@@ -50,14 +51,70 @@ pub(super) fn checkout_counterpart(
         return None;
     }
     let view = indexed.view()?;
-    let relative = unique_indexed_checkout_suffix(original, view.current_state().paths())?;
-    let candidate = std::fs::canonicalize(checkout.join(relative)).ok()?;
-    (candidate.starts_with(&checkout) && candidate.is_file()).then_some(candidate)
+    unique_indexed_checkout_suffix(original, view.current_state().paths(), |relative| {
+        let spelled = checkout.join(relative);
+        let candidate = std::fs::canonicalize(&spelled).ok()?;
+        (candidate.starts_with(&checkout)
+            && candidate.is_file()
+            && may_suggest(&spelled, &candidate))
+        .then_some(candidate)
+    })
+}
+
+impl super::AppContext {
+    /// For a worker's missing absolute path, the checkout file it most
+    /// likely meant: the same path under the checkout, or a unique indexed
+    /// suffix match. `None` unless the request may read that file.
+    pub(super) fn checkout_path_suggestion(
+        &self,
+        req_id: &str,
+        original: &Path,
+        operation: crate::access_policy::AccessOperation,
+    ) -> Option<PathBuf> {
+        use crate::access_policy::{AccessDecision, AccessOperation};
+
+        if !original.has_root() || !self.current_call_is_worker() {
+            return None;
+        }
+        let checkout = self.checkout_root_for_message()?;
+        let indexed = (operation == AccessOperation::Read)
+            .then(|| self.data_checkout.lock().clone())
+            .flatten();
+        let policy = self.shared_access_policy(req_id).ok()?;
+        let suggest = move |original: &Path| {
+            checkout_counterpart(
+                original,
+                &checkout,
+                indexed.as_deref(),
+                |spelled, candidate| {
+                    // Naming a file the policy refuses, or letting it change
+                    // whether a match is unique, would tell whether it exists.
+                    let identity = normalize_path(candidate);
+                    policy.decide_resolved(operation, &identity, false) == AccessDecision::Allow
+                        && (operation != AccessOperation::Read
+                            || crate::policy_path::canonical_link_locations(spelled, candidate)
+                                .is_ok_and(|links| {
+                                    links.iter().all(|location| {
+                                        !policy.read_link_location_is_blocked(location)
+                                    })
+                                }))
+                },
+            )
+        };
+        if crate::bounded_io::current().is_some() {
+            crate::bounded_io::run(original, None, move |path| Ok(suggest(&path)))
+                .ok()
+                .flatten()
+        } else {
+            suggest(original)
+        }
+    }
 }
 
 fn unique_indexed_checkout_suffix(
     original: &Path,
     paths: &[aft_store::checkout::PathRecord],
+    readable_candidate: impl Fn(&str) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     // Refuse recovery outside these work budgets rather than claim uniqueness
     // from an incomplete inventory. Without a suggestion the path takes the
@@ -84,14 +141,20 @@ fn unique_indexed_checkout_suffix(
                 && (record.path.len() == suffix.len()
                     || record.path[record.path.len() - suffix.len() - 1] == b'/')
             {
+                let Some(candidate) = std::str::from_utf8(&record.path)
+                    .ok()
+                    .and_then(&readable_candidate)
+                else {
+                    continue;
+                };
                 if found.is_some() {
                     return None;
                 }
-                found = Some(record.path.as_slice());
+                found = Some(candidate);
             }
         }
-        if let Some(path) = found {
-            return Some(PathBuf::from(std::str::from_utf8(path).ok()?));
+        if found.is_some() {
+            return found;
         }
     }
     None
@@ -125,7 +188,7 @@ mod tests {
         assert_eq!(indexed.root(), ordinary);
         let missing = dir.path().join("project/src/lib.rs");
         assert_eq!(
-            super::checkout_counterpart(&missing, &verbatim, Some(&indexed)),
+            super::checkout_counterpart(&missing, &verbatim, Some(&indexed), |_, _| true),
             Some(std::fs::canonicalize(&file).unwrap())
         );
         assert_eq!(

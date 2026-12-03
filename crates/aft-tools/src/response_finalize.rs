@@ -1329,13 +1329,51 @@ pub fn attach_callgraph_pending_gaps(
     response: &mut Response,
     pending: Option<&crate::context::CallgraphUnappliedChanges>,
 ) {
+    attach_admitted_callgraph_pending_gaps(response, pending, &|_| true);
+}
+
+/// [`attach_callgraph_pending_gaps`] for a request's answer: a pending file
+/// the request may not read is neither named nor counted. A group with more
+/// readable files than can be named is reported by its kind alone.
+pub fn attach_request_callgraph_pending_gaps(
+    response: &mut Response,
+    pending: Option<&crate::context::CallgraphUnappliedChanges>,
+    ctx: &AppContext,
+    req_id: &str,
+    session: &str,
+) {
+    attach_admitted_callgraph_pending_gaps(response, pending, &|path| {
+        crate::commands::data_callgraph::pending_path_admits(ctx, req_id, session, path)
+    });
+}
+
+fn attach_admitted_callgraph_pending_gaps(
+    response: &mut Response,
+    pending: Option<&crate::context::CallgraphUnappliedChanges>,
+    admits: &dyn Fn(&str) -> bool,
+) {
     let Some(pending) = pending else {
         return;
     };
     if !response.success || response.notices.side_copy_callgraph {
         return;
     }
-    let pending = pending.clone();
+    let mut pending = pending.clone();
+    // Filter before choosing names or the kind alone, so that choice depends
+    // only on files the request may read. Stop once the group is too large
+    // to name: the rest is not needed.
+    for paths in [&mut pending.view_paths, &mut pending.store_paths] {
+        let mut kept = std::collections::BTreeSet::new();
+        for path in std::mem::take(paths) {
+            if admits(&path) {
+                kept.insert(path);
+                if kept.len() > NAMED_PENDING_FILE_LIMIT {
+                    break;
+                }
+            }
+        }
+        *paths = kept;
+    }
     if pending.is_empty() {
         return;
     }
@@ -1353,7 +1391,10 @@ pub fn attach_callgraph_pending_gaps(
         ),
     ] {
         if paths.len() > NAMED_PENDING_FILE_LIMIT {
-            added.push(serde_json::json!({"kind": kind, "files": paths.len(), "reason": reason}));
+            // No size: the group may hold files the request may not read,
+            // and its size, watched across answers, would show how many of
+            // those changed and when.
+            added.push(serde_json::json!({"kind": kind, "reason": reason}));
         } else {
             added.extend(
                 paths
@@ -1512,7 +1553,7 @@ mod callgraph_pending_tests {
     }
 
     #[test]
-    fn many_pending_files_are_counted_in_one_gap() {
+    fn many_pending_files_are_reported_in_one_gap_without_a_count() {
         let paths = (0..=NAMED_PENDING_FILE_LIMIT)
             .map(|index| format!("src/file{index}.rs"))
             .collect::<Vec<_>>();
@@ -1521,16 +1562,71 @@ mod callgraph_pending_tests {
         attach_callgraph_pending_gaps(&mut response, Some(&pending(&paths, &[], false)));
         assert_eq!(
             response.data["gaps"],
-            serde_json::json!([{
-                "kind": "view_pending",
-                "files": NAMED_PENDING_FILE_LIMIT + 1,
-                "reason": VIEW_PENDING_REASON,
-            }])
+            serde_json::json!([{"kind": "view_pending", "reason": VIEW_PENDING_REASON}])
         );
-        assert!(rendered(&response).contains(&format!(
-            "pending for {} files:",
-            NAMED_PENDING_FILE_LIMIT + 1
-        )));
+        assert!(rendered(&response).contains("pending for this checkout:"));
+    }
+
+    fn files(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| format!("src/file{index}.rs"))
+            .collect()
+    }
+
+    /// The gaps a request gets for `readable` pending files plus `denied`
+    /// ones it may not read.
+    fn request_gaps(readable: &[String], denied: usize) -> Response {
+        let denied = (0..denied)
+            .map(|index| format!("src/denied{index}.rs"))
+            .collect::<Vec<_>>();
+        let paths = readable
+            .iter()
+            .chain(&denied)
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let mut response = Response::success("cg", serde_json::json!({}));
+        attach_admitted_callgraph_pending_gaps(
+            &mut response,
+            Some(&pending(&[], &paths, false)),
+            &|path| !path.starts_with("src/denied"),
+        );
+        response
+    }
+
+    #[test]
+    fn a_request_names_twenty_readable_pending_files_whatever_denied_files_are_pending() {
+        // Whether the group is named or reported by kind must not depend on
+        // how many denied files are pending.
+        let readable = files(NAMED_PENDING_FILE_LIMIT);
+        let alone = request_gaps(&readable, 0);
+        assert_eq!(
+            alone.data["gaps"].as_array().map(Vec::len),
+            Some(NAMED_PENDING_FILE_LIMIT)
+        );
+        for denied in [1, NAMED_PENDING_FILE_LIMIT + 5] {
+            assert_eq!(
+                request_gaps(&readable, denied).data,
+                alone.data,
+                "{denied} denied"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_with_only_denied_pending_files_adds_no_gap() {
+        let response = request_gaps(&[], NAMED_PENDING_FILE_LIMIT + 1);
+        assert_eq!(response.data, serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_request_reports_a_large_readable_pending_group_by_its_kind() {
+        let response = request_gaps(&files(NAMED_PENDING_FILE_LIMIT + 1), 1);
+        assert_eq!(response.data["complete"], false);
+        assert_eq!(
+            response.data["gaps"],
+            serde_json::json!([{"kind": "callgraph_pending", "reason": STORE_PENDING_REASON}])
+        );
+        assert!(rendered(&response).contains("pending for this checkout:"));
     }
 
     #[test]

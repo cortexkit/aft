@@ -1,6 +1,9 @@
 //! Filesystem identity used only for policy comparisons.
 
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use crate::path_identity::normalize_path;
 
 /// Canonicalize a path that may no longer exist (pending callgraph paths
 /// legitimately include deleted files): canonicalize the nearest existing
@@ -92,7 +95,7 @@ pub fn policy_path(path: &Path) -> PathBuf {
     if let Some(state) = bounded {
         if state.error.borrow().is_none() {
             *state.progress.lock().unwrap_or_else(|e| e.into_inner()) = path.to_path_buf();
-            match crate::bounded_io::run(path, None, |path| Ok(resolve_policy_path(&path))) {
+            match crate::bounded_io::run(path, None, |path| try_policy_path(&path)) {
                 Ok(path) => return path,
                 Err(error) => *state.error.borrow_mut() = Some(error),
             }
@@ -101,7 +104,7 @@ pub fn policy_path(path: &Path) -> PathBuf {
         // more filesystem work after its first failure.
         return crate::path_identity::normalize_path(path);
     }
-    resolve_policy_path(path)
+    try_policy_path(path).unwrap_or_else(|_| normalize_path(&absolute_policy_path(path)))
 }
 
 struct BoundedPolicyPaths {
@@ -138,34 +141,159 @@ pub fn with_bounded_policy_paths<T>(
     }
 }
 
-fn resolve_policy_path(path: &Path) -> PathBuf {
+const MAX_LINK_HOPS: usize = 40;
+
+#[cfg(unix)]
+const LINK_LOOP_ERROR: i32 = libc::ELOOP;
+#[cfg(windows)]
+const LINK_LOOP_ERROR: i32 = windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME as i32;
+
+/// A native link loop and an exhausted policy hop budget get the same refusal.
+#[doc(hidden)]
+pub fn is_link_loop(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(LINK_LOOP_ERROR)
+}
+
+/// Canonicalize an existing path without letting the platform follow more
+/// links than the policy allows for a missing path.
+#[doc(hidden)]
+pub fn canonicalize_with_link_budget(path: &Path) -> io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    check_canonical_links(path, &canonical, &mut |_| {})?;
+    Ok(canonical)
+}
+
+fn check_canonical_links(
+    path: &Path,
+    canonical: &Path,
+    visit: &mut impl FnMut(&Path),
+) -> io::Result<()> {
+    if canonical == path
+        || (cfg!(windows)
+            && normalize_path(canonical) == normalize_path(path)
+            && !path.components().any(|part| part == Component::ParentDir))
+    {
+        return Ok(());
+    }
+    walk_link_path(path, visit).map(|_| ())
+}
+
+/// `path` as a read would reach it, even when a link points at a missing
+/// target. Do not return an identity for a loop or a chain past the hop budget.
+fn resolve_through_links(
+    path: &Path,
+    visit: &mut impl FnMut(&Path),
+) -> io::Result<(PathBuf, bool)> {
+    match path.canonicalize() {
+        Ok(canonical) => {
+            check_canonical_links(path, &canonical, visit)?;
+            Ok((canonical, true))
+        }
+        Err(error) if is_link_loop(&error) => Err(error),
+        Err(_) => walk_link_path(path, visit).map(|resolved| (resolved, false)),
+    }
+}
+
+fn walk_link_path(path: &Path, visit: &mut impl FnMut(&Path)) -> io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    let mut hops = MAX_LINK_HOPS;
+    resolve_link_components(path, &mut resolved, &mut hops, visit)?;
+    Ok(resolved)
+}
+
+fn resolve_link_components(
+    path: &Path,
+    resolved: &mut PathBuf,
+    hops: &mut usize,
+    visit: &mut impl FnMut(&Path),
+) -> io::Result<()> {
+    // Resolve links before processing `..`: it names the parent of the
+    // target, not the directory holding the link.
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if let Ok(target) = std::fs::read_link(&resolved) {
+                    *hops = hops
+                        .checked_sub(1)
+                        .ok_or_else(|| io::Error::from_raw_os_error(LINK_LOOP_ERROR))?;
+                    visit(resolved);
+                    resolved.pop();
+                    resolve_link_components(&target, resolved, hops, visit)?;
+                } else {
+                    match resolved.canonicalize() {
+                        Ok(canonical) => *resolved = canonical,
+                        Err(error) if is_link_loop(&error) => return Err(error),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the identity for an access check that must refuse a link loop.
+#[doc(hidden)]
+pub fn try_policy_path(path: &Path) -> io::Result<PathBuf> {
+    record_resolution(path);
+    resolve_through_links(&absolute_policy_path(path), &mut |_| {})
+        .map(|(target, _)| normalize_path(&target))
+}
+
+fn record_resolution(_path: &Path) {
     #[cfg(any(test, feature = "test-support"))]
-    path_probe::record(path_probe::Kind::Resolve, path);
+    path_probe::record(path_probe::Kind::Resolve, _path);
     #[cfg(all(any(test, feature = "test-support"), unix))]
-    crate::bounded_io::stall_running_helper_if_requested(path);
-    let path = if path.is_absolute() {
+    crate::bounded_io::stall_running_helper_if_requested(_path);
+}
+
+/// A read's target (keeping any Windows verbatim prefix) and the links it traverses.
+/// Each link location has its parent resolved, but not the entry itself.
+#[doc(hidden)]
+pub struct ReadPathResolution {
+    pub target: PathBuf,
+    pub canonical: bool,
+    pub links: Vec<PathBuf>,
+}
+
+#[doc(hidden)]
+pub fn resolve_read_path(path: &Path) -> io::Result<ReadPathResolution> {
+    record_resolution(path);
+    let mut links = Vec::new();
+    let (target, canonical) =
+        resolve_through_links(&absolute_policy_path(path), &mut |location| {
+            links.push(normalize_path(location));
+        })?;
+    Ok(ReadPathResolution {
+        target,
+        canonical,
+        links,
+    })
+}
+
+/// Collect link locations when the caller already has the result of `fs::canonicalize`.
+#[doc(hidden)]
+pub fn canonical_link_locations(path: &Path, canonical: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut links = Vec::new();
+    check_canonical_links(path, canonical, &mut |location| {
+        links.push(normalize_path(location));
+    })?;
+    Ok(links)
+}
+
+fn absolute_policy_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(path)
-    };
-    let mut ancestor = path.clone();
-    let mut tail = Vec::new();
-    loop {
-        if let Ok(mut canonical) = ancestor.canonicalize() {
-            for component in tail.iter().rev() {
-                canonical.push(component);
-            }
-            return crate::path_identity::normalize_path(&canonical);
-        }
-        let Some(name) = ancestor.file_name().map(ToOwned::to_owned) else {
-            return crate::path_identity::normalize_path(&path);
-        };
-        tail.push(name);
-        if !ancestor.pop() {
-            return crate::path_identity::normalize_path(&path);
-        }
     }
 }
 
@@ -217,6 +345,33 @@ mod tests {
         // `\\?\` prefix), so compare against the normalized ancestor.
         let ancestor = crate::path_identity::normalize_path(&dir.path().canonicalize().unwrap());
         assert_eq!(policy_path(&missing), ancestor.join("missing").join("leaf"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_resolution_records_each_link_before_following_it() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("public.rs"), "").unwrap();
+        symlink("sub/middle", root.join("first")).unwrap();
+        symlink("..", root.join("sub/middle")).unwrap();
+
+        assert!(resolve_read_path(&root.join("public.rs"))
+            .unwrap()
+            .links
+            .is_empty());
+        for (name, exists) in [("public.rs", true), ("absent.rs", false)] {
+            let resolution = resolve_read_path(&root.join("first").join(name)).unwrap();
+            assert_eq!(resolution.canonical, exists);
+            assert_eq!(resolution.target, root.join(name));
+            assert_eq!(
+                resolution.links,
+                [root.join("first"), root.join("sub/middle")]
+            );
+        }
     }
 
     #[test]

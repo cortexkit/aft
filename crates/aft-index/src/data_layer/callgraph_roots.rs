@@ -237,21 +237,33 @@ impl<'a> Roots<'a> {
                 continue;
             }
             let manifest = directory.join("Cargo.toml");
-            let text = reader
-                .admits_auxiliary_path(&manifest)
-                .then(|| {
-                    aft_base::bounded_io::with_private_read_diagnostics(|| {
-                        aft_base::bounded_io::read_to_string(&manifest).ok()
-                    })
-                })
-                .flatten();
             // A denied manifest is treated as absent, including when a
             // readable enclosing package has its own manifest.
+            if !reader.admits_auxiliary_path(&manifest) {
+                self.absent_manifests.insert(directory.to_path_buf());
+                continue;
+            }
+            // As without a policy, the nearest manifest that is a file owns
+            // `file`, even when its text cannot be read.
+            let text = aft_base::bounded_io::with_private_read_diagnostics(|| {
+                match aft_base::bounded_io::read_to_string(&manifest) {
+                    Ok(text) => Some(Some(text)),
+                    Err(_)
+                        if aft_base::bounded_io::metadata(&manifest)
+                            .is_ok_and(|metadata| metadata.is_file()) =>
+                    {
+                        Some(None)
+                    }
+                    Err(_) => None,
+                }
+            });
             let Some(text) = text else {
                 self.absent_manifests.insert(directory.to_path_buf());
                 continue;
             };
-            let roots = rust_program_roots_from_text(directory, &text);
+            let roots = text
+                .map(|text| rust_program_roots_from_text(directory, &text))
+                .unwrap_or_default();
             let contains = roots.contains(file);
             self.rust_programs.insert(directory.to_path_buf(), roots);
             return contains;
