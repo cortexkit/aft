@@ -183,6 +183,22 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
 
         let register_snapshot = binding.registers().clone();
         let (snapshots, registers) = binding.stores_mut();
+        let paths = inputs.iter().flat_map(|input| {
+            std::iter::once(input.canonical_path).chain(
+                input
+                    .mv_destination
+                    .as_ref()
+                    .map(|dest| dest.canonical_path),
+            )
+        });
+        // Other edit tools acquire file locks before accessing the backup store.
+        let _admission = (!preview).then(|| {
+            let paths: Vec<_> = paths.clone().collect();
+            for path in &paths {
+                crate::edit::mutation::before_check(path);
+            }
+            crate::edit::mutation::lock_files(&paths)
+        });
         let mut backups = ctx.backup().lock();
         let backups_enabled = backups.policy().enabled;
         let mut execute = ExecuteContext {
@@ -193,19 +209,8 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
             backups_enabled,
             fault: None,
         };
-        let _mutation = (!preview).then(|| {
-            crate::runtime_drain::record_leaf_file_mutation(
-                ctx,
-                inputs.iter().flat_map(|input| {
-                    std::iter::once(input.canonical_path).chain(
-                        input
-                            .mv_destination
-                            .as_ref()
-                            .map(|dest| dest.canonical_path),
-                    )
-                }),
-            )
-        });
+        let _mutation =
+            (!preview).then(|| crate::runtime_drain::record_leaf_file_mutation(ctx, paths));
         let envelope = run_transaction(&inputs, &register_snapshot, &mut execute, preview)?;
         let display_files = display_files_from_envelope(&envelope, &display_baselines);
         Ok((envelope, display_files))
@@ -784,6 +789,33 @@ mod tests {
             .contains("also edited by another patch section"));
         assert_eq!(std::fs::read(&source).unwrap(), b"source\n");
         assert_eq!(std::fs::read(&destination).unwrap(), b"destination\n");
+    }
+
+    #[test]
+    fn mv_duplicate_destinations_reject_before_mutation() {
+        let (_temp, root, source, ctx, source_tag) = registered_fixture("source\n");
+        let other = root.join("other.txt");
+        let destination = root.join("destination.txt");
+        fs::write(&other, "other\n").unwrap();
+        let mut read = request("read", json!({ "file": other }));
+        read.params["_hashline_requested_path"] = json!("other.txt");
+        let other_read = crate::commands::read::handle_read(&read, &ctx);
+        let other_tag = other_read.data["hashline_tag"].as_str().unwrap();
+        let patch = format!(
+            "[sample.txt#{source_tag}]\nMV destination.txt\n[other.txt#{other_tag}]\nMV destination.txt"
+        );
+
+        let rejection = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
+        assert!(!rejection.success, "{}", rejection.data);
+        // The duplicate-destination refusal names the destination as the agent
+        // wrote it and points at the second move when sections are ordered by canonical source path.
+        assert_eq!(
+            rejection.data["message"].as_str().unwrap_or_default(),
+            "MV at patch line 2 moves a file to destination.txt, and another MV section moves a file there too; give each move its own destination."
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"source\n");
+        assert_eq!(fs::read(&other).unwrap(), b"other\n");
+        assert!(!destination.exists());
     }
 
     #[cfg(unix)]

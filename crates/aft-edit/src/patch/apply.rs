@@ -5,7 +5,7 @@
 
 use crate::edit::LineEnding;
 use crate::patch::matcher::{
-    find_nearest_miss, seek_sequence_tiered, seek_sequence_tiered_checked, NearestMiss,
+    find_nearest_miss, seek_sequence_tiered, seek_sequence_tiered_checked, MatchTier, NearestMiss,
     NearestMissSearch, SequenceMatch, NEAREST_MISS_MAX_FILE_BYTES,
 };
 use crate::patch::parser::UpdateFileChunk;
@@ -176,13 +176,39 @@ pub fn apply_update_chunks(
 
         let mut pattern = chunk.old_lines.clone();
         let mut new_slice = chunk.new_lines.clone();
+        let trailing_blank = pattern.last().is_some_and(String::is_empty);
+        let keeps_trailing_blank = new_slice.last().is_some_and(String::is_empty);
         let mut matched =
             seek_sequence_tiered_strings(&line_refs, &pattern, line_index, chunk.is_end_of_file)
                 .map_err(ambiguous)?;
 
-        if matched.is_none() && pattern.last().is_some_and(String::is_empty) {
+        if trailing_blank && !keeps_trailing_blank && !chunk.is_end_of_file {
+            // Reflow spans end at the last nonblank line. A blank deletion
+            // must match and consume the lines immediately after that span.
+            matched = matched.and_then(|mut span| {
+                if span.tier == MatchTier::Reflow {
+                    let blanks = pattern
+                        .iter()
+                        .rev()
+                        .take_while(|line| line.is_empty())
+                        .count();
+                    let end = span.found + span.line_count;
+                    if !line_refs
+                        .get(end..end + blanks)?
+                        .iter()
+                        .all(|line| line.trim().is_empty())
+                    {
+                        return None;
+                    }
+                    span.line_count += blanks;
+                }
+                Some(span)
+            });
+        }
+
+        if matched.is_none() && trailing_blank && (chunk.is_end_of_file || keeps_trailing_blank) {
             pattern.pop();
-            if new_slice.last().is_some_and(String::is_empty) {
+            if keeps_trailing_blank {
                 new_slice.pop();
             }
             matched = seek_sequence_tiered_strings(
@@ -575,6 +601,20 @@ mod tests {
             apply_update_chunks("alpha\n", "src/trailing.ts", &chunks).unwrap(),
             "beta\n\n"
         );
+    }
+
+    #[test]
+    fn non_eof_hunk_rejects_unmatched_blank_deletion() {
+        let chunks = [chunk(&["target", ""], &["updated"])];
+        let error = apply_update_chunks("target\nkeep\n", "sample.txt", &chunks).unwrap_err();
+        assert!(error.to_string().contains("Failed to find expected lines"));
+    }
+
+    #[test]
+    fn reflowed_hunk_consumes_matching_trailing_blank_deletion() {
+        let chunks = [chunk(&["target word", ""], &["updated"])];
+        let patched = apply_update_chunks("target\nword\n\nkeep\n", "sample.txt", &chunks).unwrap();
+        assert_eq!(patched, "updated\nkeep\n");
     }
 
     #[test]
