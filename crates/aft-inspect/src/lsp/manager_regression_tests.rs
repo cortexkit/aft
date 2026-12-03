@@ -2212,12 +2212,16 @@ fn progress_overflow_client_with_env(
     };
     let mut manager = LspManager::new();
     let mut client = lifecycle_fake_client_with_env(&manager, &key, env.iter().copied());
-    // The fake server sends its startup traffic before answering hover. Wait
-    // for that reply so the reader cannot add a second overflow while the
-    // test fills the queue with its own receive sequence.
+    // Wait for the fake server's startup traffic before filling the queue.
+    // Use definition because some callers need the server to hold a hover.
+    let position = idle_hover_params(&key.root.join("main.py")).text_document_position_params;
     client
-        .send_request_with_timeout::<lsp_types::request::HoverRequest>(
-            idle_hover_params(&key.root.join("main.py")),
+        .send_request_with_timeout::<lsp_types::request::GotoDefinition>(
+            lsp_types::GotoDefinitionParams {
+                text_document_position_params: position,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
             Duration::from_secs(30),
         )
         .expect("fake LSP did not finish its startup traffic");
