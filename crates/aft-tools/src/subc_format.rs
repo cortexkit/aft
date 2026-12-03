@@ -3035,6 +3035,9 @@ fn format_zoom(data: &Value, ctx: &FormatContext) -> String {
 }
 
 fn format_zoom_multi_target_result(entries: &[Value]) -> String {
+    let has_ambiguity = entries
+        .iter()
+        .any(|entry| is_zoom_ambiguity(&entry["response"]));
     let rendered = entries
         .iter()
         .map(|entry| {
@@ -3061,7 +3064,10 @@ fn format_zoom_multi_target_result(entries: &[Value]) -> String {
                 );
             }
             match response {
-                Some(response) => (true, format_zoom_text(target_label, response)),
+                Some(response) => (
+                    !is_zoom_ambiguity(response),
+                    format_zoom_text(target_label, response),
+                ),
                 None => (
                     false,
                     format!("Symbol \"{name}\" not found in {target_label}: missing zoom response"),
@@ -3070,13 +3076,7 @@ fn format_zoom_multi_target_result(entries: &[Value]) -> String {
         })
         .collect::<Vec<_>>();
 
-    let complete = rendered.iter().all(|(success, _)| *success);
-    let mut sections = Vec::new();
-    if !complete {
-        sections.push("Incomplete zoom results: one or more symbols failed.".to_string());
-    }
-    sections.extend(rendered.into_iter().map(|(_, content)| content));
-    sections.join("\n\n")
+    format_zoom_batch_sections(rendered, has_ambiguity)
 }
 
 fn unwrap_rust_zoom_batch_envelope(data: &Value) -> Option<(Vec<String>, Vec<Value>)> {
@@ -3119,7 +3119,10 @@ fn format_zoom_batch_result(target_label: &str, symbols: &[String], responses: &
                 return (false, format!("Symbol \"{name}\" not found: {message}"));
             }
             match response {
-                Some(response) => (true, format_zoom_text(target_label, response)),
+                Some(response) => (
+                    !is_zoom_ambiguity(response),
+                    format_zoom_text(target_label, response),
+                ),
                 None => (
                     false,
                     format!("Symbol \"{name}\" not found: missing zoom response"),
@@ -3128,9 +3131,22 @@ fn format_zoom_batch_result(target_label: &str, symbols: &[String], responses: &
         })
         .collect::<Vec<_>>();
 
-    let complete = entries.iter().all(|(success, _)| *success);
+    format_zoom_batch_sections(entries, responses.iter().any(is_zoom_ambiguity))
+}
+
+fn is_zoom_ambiguity(response: &Value) -> bool {
+    response["kind"] == crate::commands::zoom::AMBIGUOUS_SYMBOL_KIND
+}
+
+fn format_zoom_batch_sections(entries: Vec<(bool, String)>, has_ambiguity: bool) -> String {
+    let unresolved = entries.iter().filter(|(resolved, _)| !resolved).count();
     let mut sections = Vec::new();
-    if !complete {
+    if has_ambiguity {
+        sections.push(format!(
+            "Incomplete zoom results: {unresolved} of {} symbols unresolved.",
+            entries.len()
+        ));
+    } else if unresolved != 0 {
         sections.push("Incomplete zoom results: one or more symbols failed.".to_string());
     }
     sections.extend(entries.into_iter().map(|(_, content)| content));
@@ -3158,6 +3174,9 @@ fn format_zoom_text(target_label: &str, response: &Value) -> String {
         .get("content")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if is_zoom_ambiguity(response) {
+        return format!("{target_label}\n\n{content_text}");
+    }
     let context_before = string_array(response.get("context_before"));
     let context_after = string_array(response.get("context_after"));
 

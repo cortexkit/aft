@@ -6616,6 +6616,45 @@ pub fn other() { callee(); }
     }
 
     #[test]
+    fn swift_outline_revision_reextracts_only_swift_records_on_restart() {
+        use super::super::content::EXTRACTOR_VERSION;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        write(root.path(), "item.swift", "struct Item { init() {} }\n");
+        write(root.path(), "lib.rs", "pub fn keep() {}\n");
+        let old = Checkout::bind(
+            Arc::new(DataLayer::new(8 << 20, 2)),
+            store.path(),
+            family(),
+            root.path(),
+        )
+        .unwrap();
+        publish_legacy_graph(&old, EXTRACTOR_VERSION, Some(EXTRACTOR_VERSION));
+        drop(old);
+
+        let checkout = Checkout::bind(
+            Arc::new(DataLayer::new(8 << 20, 2)),
+            store.path(),
+            family(),
+            root.path(),
+        )
+        .unwrap();
+        assert!(checkout.needs_build());
+        let before = checkout.view().unwrap();
+        assert!(before.outline_symbols(b"lib.rs").unwrap().is_some());
+        assert!(before.outline_symbols(b"item.swift").unwrap().is_none());
+        drop(before);
+
+        let report = checkout.build().unwrap();
+        assert_eq!(report.parsed_files, 2, "two files participate in the graph");
+        assert_eq!(report.stored_records, 1, "reuse just the old Rust record");
+        let view = checkout.view().unwrap();
+        let outline = view.outline_symbols(b"item.swift").unwrap().unwrap();
+        assert!(outline.symbols.iter().any(|symbol| symbol.name == "init"));
+    }
+
+    #[test]
     fn a_legacy_publication_with_current_sibling_records_rebuilds_before_refresh() {
         legacy_restart(None);
     }
