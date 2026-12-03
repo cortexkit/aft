@@ -1246,7 +1246,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "commands/glob.rs",
-        enclosing_item: "glob_root_files_for_test, review_search_glob_lower_bound_only_counts_checked_files, review_search_indexed_glob_retains_only_the_page_and_refill_window",
+        enclosing_item: "glob_root_files_for_test, review_search_glob_lower_bound_only_counts_checked_files, review_search_indexed_glob_retains_only_the_page_and_refill_window, glob_path_exclusions_apply_before_the_page_cap",
         location_or_primitive: "DEFAULT_MAX_RESULTS",
         reason: "test-only fixtures and assertions reuse the production page size; they do not cut a reply list",
     },
