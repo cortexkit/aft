@@ -332,7 +332,7 @@ where
         None,
         yield_dispatch,
         bridge_executor_config(),
-        false,
+        None,
         None,
         None,
     );

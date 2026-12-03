@@ -4134,7 +4134,7 @@ async fn regenerate_pre_flip_legacy_replies() {
 #[tokio::test]
 #[ignore = "capture optional PowerShell replies from the pre-flip binary"]
 async fn regenerate_pre_flip_powershell_legacy_replies() {
-    legacy_probe_arguments_match_pinned_catalogs();
+    legacy_catalog::legacy_probe_arguments_match_pinned_catalogs();
     let mut fixtures = legacy_fixtures();
     assert_eq!(
         fixtures["source_commit"],

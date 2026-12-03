@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn legacy_probe_arguments_match_pinned_catalogs() {
+pub(super) fn legacy_probe_arguments_match_pinned_catalogs() {
     let head: Value =
         serde_json::from_str(include_str!("../fixtures/tool_provider_catalog.json")).unwrap();
     let presets: Value = serde_json::from_str(include_str!(
