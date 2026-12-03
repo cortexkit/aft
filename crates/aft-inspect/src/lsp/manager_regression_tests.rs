@@ -1130,7 +1130,7 @@ fn versionless_push_requires_scoped_repull_for_a_non_progress_server() {
         root,
     };
     let mut lsp = LspManager::new();
-    let client = lifecycle_fake_client_with_env(&lsp, &key, &[("AFT_FAKE_LSP_PULL", "1")]);
+    let client = lifecycle_fake_client_with_env(&lsp, &key, [("AFT_FAKE_LSP_PULL", "1")]);
     assert!(!client.uses_analysis_progress());
     lsp.clients.insert(key.clone(), client);
     lsp.open_document_for_servers(&file, std::slice::from_ref(&key))
