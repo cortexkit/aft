@@ -30,7 +30,7 @@ runs:
       if: inputs.platform == 'linux'
       with:
         node-version: "24"
-        package-manager-cache: ${{ runner.environment == 'github-hosted' }}
+        package-manager-cache: ${{ runner.environment == 'github-hosted' && env.AFT_CI_CACHE_READ_ONLY != 'true' }}
     - name: Install Pyright integration dependency
       if: inputs.platform == 'linux'
       shell: bash
@@ -40,7 +40,7 @@ runs:
       with:
         bun-version-file: .bun-version
         token: ${{ github.token }}
-        no-cache: ${{ runner.environment == 'self-hosted' }}
+        no-cache: ${{ runner.environment == 'self-hosted' || env.AFT_CI_CACHE_READ_ONLY == 'true' }}
 
     # Install TypeScript 7's native server and the TypeScript 5 fallback server;
     # without these pinned binaries, the TypeScript LSP integration tests skip.
@@ -104,7 +104,7 @@ runs:
         AFT_GATE_SKIP_RELEASE_STORM: "1"
 
     - name: Save TypeScript test servers on main
-      if: ${{ inputs.platform != 'windows' && github.ref == 'refs/heads/main' && steps.typescript-servers.outputs.cache-hit != 'true' && runner.environment == 'github-hosted' }}
+      if: ${{ inputs.platform != 'windows' && github.ref == 'refs/heads/main' && env.AFT_CI_CACHE_READ_ONLY != 'true' && steps.typescript-servers.outputs.cache-hit != 'true' && runner.environment == 'github-hosted' }}
       uses: actions/cache/save@v4
       with:
         path: ${{ runner.temp }}/typescript-test-servers
