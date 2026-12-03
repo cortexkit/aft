@@ -538,6 +538,7 @@ fn verify_final_root_stats(
 
 mod entry;
 mod lsp_start;
+mod reply;
 pub use entry::handle_inspect;
 use lsp_start::start_applicable_servers_concurrently;
 
@@ -690,9 +691,7 @@ fn handle_inspect_tool_call_with_deadline(
     let snapshot = match inspect_preflight(req, ctx) {
         Ok(snapshot) => snapshot,
         Err(response) => {
-            // An access ask goes back unchanged so the host or the consent
-            // flow can ask and retry; a phase failure would end the call.
-            if crate::access_policy::is_access_request(&response)
+            if is_inspect_request_error(&response)
                 || matches!(
                     response.data.get("code").and_then(Value::as_str),
                     Some("path_not_found" | "path_outside_root" | "root_too_broad")
@@ -700,20 +699,7 @@ fn handle_inspect_tool_call_with_deadline(
             {
                 return response;
             }
-            let detail = response
-                .data
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            return build_inspect_terminal(
-                &req.id,
-                &phase_log,
-                InspectTerminal::PhaseFailed {
-                    failed_phase: None,
-                    failure_reason: "root_resolution_failed",
-                    failure_detail: detail,
-                },
-            );
+            return root_resolution_failure(&req.id, &phase_log, &response);
         }
     };
     let scope = parse_scope(req, ctx, &snapshot.project_root)
@@ -1412,28 +1398,13 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     }
     let snapshot = match inspect_preflight(req, &ctx) {
         Ok(snapshot) => snapshot,
-        // An access ask goes back unchanged so the host or the consent flow
-        // can ask and retry; a phase failure would end the call.
-        Err(response) if crate::access_policy::is_access_request(&response) => {
+        Err(response) if is_inspect_request_error(&response) => {
             return deferred_response(request_id, response);
         }
         Err(response) => {
-            let detail = response
-                .data
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
             return deferred_response(
                 request_id,
-                build_inspect_terminal(
-                    &req.id,
-                    &phase_log,
-                    InspectTerminal::PhaseFailed {
-                        failed_phase: None,
-                        failure_reason: "root_resolution_failed",
-                        failure_detail: detail,
-                    },
-                ),
+                root_resolution_failure(&req.id, &phase_log, &response),
             );
         }
     };
@@ -1604,6 +1575,24 @@ fn inspect_preflight(req: &RawRequest, ctx: &AppContext) -> Result<InspectSnapsh
     let snapshot = build_snapshot(ctx).map_err(|response| response.with_id(&req.id))?;
     parse_scope(req, ctx, &snapshot.project_root)?;
     Ok(snapshot)
+}
+
+// Argument errors need a corrected request, not an analysis retry. Hosts also
+// need the original access request to prompt for consent.
+fn is_inspect_request_error(response: &Response) -> bool {
+    response.data["code"] == "invalid_request" || crate::access_policy::is_access_request(response)
+}
+
+fn root_resolution_failure(id: &str, phase_log: &InspectPhaseLog, response: &Response) -> Response {
+    build_inspect_terminal(
+        id,
+        phase_log,
+        InspectTerminal::PhaseFailed {
+            failed_phase: None,
+            failure_reason: "root_resolution_failed",
+            failure_detail: response.data["message"].as_str().map(str::to_owned),
+        },
+    )
 }
 
 fn deferred_response(request_id: String, response: Response) -> DispatchOutcome {
@@ -1801,21 +1790,7 @@ fn run_blocking_inspect_body(
     }
     let project_root = match build_snapshot(ctx) {
         Ok(snapshot) => snapshot.project_root,
-        Err(response) => {
-            return build_inspect_terminal(
-                &req.id,
-                &phase_log,
-                InspectTerminal::PhaseFailed {
-                    failed_phase: None,
-                    failure_reason: "root_resolution_failed",
-                    failure_detail: response
-                        .data
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                },
-            );
-        }
+        Err(response) => return root_resolution_failure(&req.id, &phase_log, &response),
     };
     catch_up_index_store_with_disk(ctx, &project_root, deadline);
     if inspect_cancellation_requested() {
@@ -3168,9 +3143,15 @@ fn add_section(section: &str, categories: &mut BTreeSet<InspectCategory>) -> Res
         categories.extend(InspectCategory::active().iter().copied());
         return Ok(());
     }
-    let category = section
-        .parse::<InspectCategory>()
-        .map_err(|error| format!("inspect: {error}"))?;
+    let category = section.parse::<InspectCategory>().map_err(|error| {
+        let accepted = InspectCategory::active()
+            .iter()
+            .map(|category| category.as_str())
+            .chain(std::iter::once("all"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("inspect: {error}. Accepted sections: {accepted}. Omit sections for a summary.")
+    })?;
     if !category.is_active() {
         return Err(format!(
             "inspect: category '{category}' is registered but disabled"
@@ -3199,6 +3180,16 @@ fn parse_scope(
     }
 
     let raw_scopes = match value {
+        // Reject encoded arrays before joining them to the project root.
+        Value::String(scope)
+            if crate::subc_translate::inspect_scope_is_stringified_array(scope) =>
+        {
+            return Err(Response::error(
+                &req.id,
+                "invalid_request",
+                "inspect: scope accepts one path string or a JSON array of paths; pass the array without quotes",
+            ));
+        }
         Value::String(scope) => vec![scope.clone()],
         Value::Array(scopes) => {
             let mut values = Vec::new();
@@ -3438,6 +3429,16 @@ fn build_inspect_payload_with_offset(
                 top_k,
                 offset,
             );
+            reply::attach_diagnostics_page(
+                payload,
+                &mut category_summary,
+                &mut details,
+                sections.includes(*category),
+                top_k,
+                offset,
+            );
+            summary.insert(category.as_str().to_string(), category_summary);
+            continue;
         }
         summary.insert(category.as_str().to_string(), category_summary);
         if dead_code_unavailable {
@@ -3511,25 +3512,6 @@ fn build_inspect_payload_with_offset(
                         offset,
                     );
                 }
-            }
-        } else if *category == InspectCategory::Diagnostics {
-            // Diagnostics detail is actionable even without an explicit section.
-            // `top_k` limits rows only; summaries are always computed in full.
-            let detail = details_for(*category, payload, top_k, offset);
-            let diag_total = payload
-                .get("items")
-                .and_then(Value::as_array)
-                .map_or(0, |a| a.len());
-            let diag_shown = detail.as_array().map_or(0, |a| a.len());
-            if diag_total > 0 {
-                details.insert(category.as_str().to_string(), detail);
-                crate::list_surfaces::inspect::attach_inspect_page_envelope(
-                    &mut details,
-                    category.as_str(),
-                    diag_shown,
-                    diag_total,
-                    offset,
-                );
             }
         }
     }
@@ -3631,39 +3613,7 @@ fn render_inspect_text(
         ));
     }
 
-    let skipped = summary
-        .iter()
-        .filter(|(_, value)| value["not_computed"] == true)
-        .collect::<Vec<_>>();
-    if !skipped.is_empty() {
-        let labels = skipped
-            .iter()
-            .map(|(category, _)| category.replace('_', " "))
-            .collect::<Vec<_>>();
-        let mut line = format!(
-            "{}: not computed for scoped inspects; run aft_inspect without scope",
-            labels.join(", ")
-        );
-        let background = skipped
-            .iter()
-            .filter_map(|(category, value)| {
-                value["background_reason"].as_str().map(|reason| {
-                    format!(
-                        "{}: {}",
-                        category.replace('_', " "),
-                        compact_inspect_reason(reason)
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        if !background.is_empty() {
-            line.push_str(&format!(
-                " (background analysis: {})",
-                background.join("; ")
-            ));
-        }
-        lines.push(line);
-    }
+    reply::render_skipped_categories(&mut lines, summary, sections);
 
     // Counts are emitted only from verified producer results. A failed producer
     // is rendered separately so the remaining findings cannot read as all-clear.
@@ -3676,8 +3626,6 @@ fn render_inspect_text(
             ));
         }
     }
-    // Uncomputed categories have no counts, so the incomplete-category notice
-    // is their only output.
     let available_summary = summary
         .iter()
         .filter(|(_, value)| {
@@ -3717,7 +3665,7 @@ fn render_inspect_text(
         "unused_exports",
     );
     render_todos(&mut lines, summary, details);
-    render_diagnostics_category(&mut lines, summary, details);
+    reply::render_diagnostics_category(&mut lines, summary, details);
 
     lines.join("\n")
 }
@@ -4687,109 +4635,6 @@ fn render_todos(
     }
     if let Some(trailer) = crate::list_surfaces::inspect::trailer_from_details(details, "todos") {
         lines.push(trailer);
-    }
-}
-
-fn render_diagnostics_category(
-    lines: &mut Vec<String>,
-    summary: &Map<String, Value>,
-    details: &Map<String, Value>,
-) {
-    // Unknown totals belong only in the status header. Counts from producers
-    // that answered remain useful and must not imply an all-clear total.
-    if let Some(producers) = summary
-        .get("diagnostics")
-        .filter(|section| section["complete"] == false)
-        .and_then(|section| section["by_producer"].as_object())
-    {
-        for (producer, counts) in producers {
-            if let (Some(e), Some(w), Some(i), Some(h)) = (
-                counts["errors"].as_u64(),
-                counts["warnings"].as_u64(),
-                counts["info"].as_u64(),
-                counts["hints"].as_u64(),
-            ) {
-                lines.push(format!(
-                    "diagnostics: {e} errors, {w} warnings, {i} info, {h} hints from {producer}"
-                ));
-            }
-        }
-    } else if !summary
-        .get("diagnostics")
-        .is_some_and(|section| section["complete"] == false)
-    {
-        if let Some(line) = crate::subc_format::format_diagnostics_summary_with(
-            Some(&Value::Object(summary.clone())),
-            true,
-        ) {
-            lines.push(line);
-        }
-    }
-    let trailer = crate::list_surfaces::inspect::trailer_from_details(details, "diagnostics");
-    if trailer.is_none()
-        && details
-            .get("diagnostics")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty)
-    {
-        return;
-    }
-
-    if !lines.is_empty() {
-        lines.push(String::new());
-    }
-
-    let provisional = summary.get("diagnostics").is_some_and(|section| {
-        section.get("status").and_then(Value::as_str) == Some("pending")
-            || section.get("status").and_then(Value::as_str) == Some("incomplete")
-            || section.get("provisional_counts").is_some()
-    });
-    lines.push(if provisional {
-        "diagnostics details (provisional — analyzer not ready; counts excluded from E/W):"
-            .to_string()
-    } else {
-        "diagnostics details:".to_string()
-    });
-
-    if let Some(items) = details.get("diagnostics").and_then(Value::as_array) {
-        for item in items {
-            if let Some(d) = item.as_object() {
-                let severity = d
-                    .get("severity")
-                    .and_then(Value::as_str)
-                    .unwrap_or("information");
-                let message = d
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("(no message)");
-                let source = d.get("source").and_then(Value::as_str);
-                let suffix = source.map(|s| format!(" [{s}]")).unwrap_or_default();
-                lines.push(format!(
-                    "- {} {} {}{}",
-                    format_diagnostic_location(d),
-                    severity,
-                    message,
-                    suffix
-                ));
-            }
-        }
-    }
-    if let Some(trailer) = trailer {
-        lines.push(trailer);
-    }
-}
-
-fn format_diagnostic_location(d: &Map<String, Value>) -> String {
-    let file = d
-        .get("file")
-        .and_then(Value::as_str)
-        .unwrap_or("(unknown file)");
-    let line = d.get("line").and_then(Value::as_u64);
-    let column = d.get("column").and_then(Value::as_u64);
-    match (line, column) {
-        (None, _) => file.to_string(),
-        (Some(line), None) => format!("{file}:{line}"),
-        (Some(line), Some(col)) => format!("{file}:{line}:{col}"),
     }
 }
 
@@ -6282,6 +6127,104 @@ mod fresh_payload_tests {
     use super::*;
     use crate::config::Config;
     use crate::parser::SymbolCache;
+
+    #[test]
+    fn inspect_reply_skips_only_selected_categories_in_drilldowns() {
+        let summary = serde_json::json!({
+            "dead_code": {"not_computed": true},
+            "unused_exports": {"not_computed": true},
+            "diagnostics": {"complete": true, "errors": 0, "warnings": 0, "info": 0, "hints": 0}
+        });
+        let sections = [
+            (serde_json::json!("diagnostics"), None),
+            (serde_json::json!(["diagnostics"]), None),
+            (
+                serde_json::json!(["diagnostics", "dead_code"]),
+                Some("dead code"),
+            ),
+            (serde_json::json!("all"), Some("dead code, unused exports")),
+            (Value::Null, Some("dead code, unused exports")),
+        ];
+        for (requested, expected) in sections {
+            let sections = parse_sections(Some(&requested)).unwrap();
+            let text =
+                render_inspect_text(summary.as_object().unwrap(), &Map::new(), None, &sections);
+            assert_eq!(
+                text.lines()
+                    .find(|line| line.contains("not computed for scoped inspects")),
+                expected
+                    .map(|labels| format!(
+                        "{labels}: not computed for scoped inspects; run aft_inspect without scope"
+                    ))
+                    .as_deref(),
+                "{text}"
+            );
+            assert!(text.contains("diagnostics: 0 errors"), "{text}");
+        }
+    }
+
+    #[test]
+    fn inspect_reply_macro_hints_do_not_take_diagnostic_slots() {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config::default(),
+        );
+        let mut payloads = fresh_payloads_for_all_categories();
+        payloads.insert(
+            InspectCategory::Diagnostics,
+            serde_json::json!({"errors": 1, "warnings": 0, "info": 0, "hints": 2, "items": [
+                {"file": "src/main.rs", "line": 1, "column": 1, "severity": "hint",
+                 "message": "proc-macro expansion is disabled", "source": "rust-analyzer", "complete": true},
+                {"file": "src/main.rs", "line": 1, "column": 1, "severity": "hint",
+                 "message": "async_trait: proc-macro expansion is disabled", "source": "rust-analyzer", "complete": true},
+                {"file": "src/main.rs", "line": 2, "column": 1, "severity": "hint",
+                 "message": "tokio::test: proc-macro expansion is disabled (analyzer warming)", "source": "rust-analyzer", "complete": false},
+                {"file": "src/main.rs", "line": 3, "column": 1, "severity": "error",
+                 "message": "missing field", "source": "rust-analyzer", "complete": true},
+                {"file": "src/main.rs", "line": 4, "column": 1, "severity": "hint",
+                 "message": "proc-macro expansion is disabled", "source": "other", "complete": true}
+            ]}),
+        );
+        for sections in [Sections::summary_only(), Sections::all()] {
+            let first = build_inspect_payload(&snapshot(), &payloads, &sections, 1, &ctx, None);
+            let text = first["text"].as_str().unwrap();
+            assert!(
+                text.contains("proc-macro expansion is disabled at 2 locations"),
+                "{text}"
+            );
+            assert!(text.contains("1 from a warming analyzer"), "{text}");
+            assert_eq!(text.matches("proc-macro expansion is disabled").count(), 1);
+            assert!(
+                text.contains("src/main.rs:3:1 error missing field"),
+                "{text}"
+            );
+            assert!(text.contains("shown 1 of 2 items (cap)"), "{text}");
+            assert_eq!(
+                first["details"]["diagnostics_list_envelope"]["next_offset"],
+                1
+            );
+            assert_eq!(first["summary"]["diagnostics"]["hints"], 2);
+            assert_eq!(
+                first["summary"]["diagnostics"]["proc_macro_disabled"],
+                serde_json::json!({"locations": 2, "warming_locations": 1})
+            );
+            let second = build_inspect_payload_with_offset(
+                &snapshot(),
+                &payloads,
+                &sections,
+                1,
+                1,
+                &ctx,
+                None,
+                None,
+            );
+            assert_eq!(second["details"]["diagnostics"][0]["source"], "other");
+            assert_eq!(
+                second["details"]["diagnostics_list_envelope"]["next_offset"],
+                Value::Null
+            );
+        }
+    }
 
     #[test]
     fn worker_cargo_policy_keeps_other_same_root_gaps_retryable() {
@@ -8755,6 +8698,52 @@ mod deferred_terminal_tests {
             (deferred.poll)(&ctx).is_none(),
             "terminal response must be emitted once"
         );
+    }
+
+    #[test]
+    fn inspect_reply_unknown_category_is_an_argument_error() {
+        for sections in [
+            serde_json::json!("summary"),
+            serde_json::json!(["file_size"]),
+        ] {
+            check_inspect_argument_reply(
+                serde_json::json!({"sections": sections}),
+                "Accepted sections: diagnostics, metrics, todos, dead_code, unused_exports, duplicates, cycles, complexity, all",
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_reply_stringified_scope_array_is_an_argument_error() {
+        let params = serde_json::json!({"scope": " [\"src/lib.rs\", \"src/main.rs\"] "});
+        let expected =
+            "scope accepts one path string or a JSON array of paths; pass the array without quotes";
+        let dir = tempfile::tempdir().unwrap();
+        let translated = crate::subc_translate::subc_translate("inspect", &params, dir.path())
+            .expect("translate inspect arguments");
+        check_inspect_argument_reply(params, expected);
+        check_inspect_argument_reply(Value::Object(translated.args), expected);
+    }
+
+    fn check_inspect_argument_reply(mut params: Value, expected: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = deferred_test_context(dir.path());
+        params["id"] = serde_json::json!("inspect-arguments");
+        params["command"] = serde_json::json!("inspect");
+        let req: RawRequest = serde_json::from_value(params).unwrap();
+        let blocking = handle_inspect_tool_call(&req, &ctx);
+        let deferred = match handle_inspect_deferred(&req, Arc::clone(&ctx)) {
+            DispatchOutcome::Deferred(mut pending) => (pending.poll)(&ctx).unwrap(),
+            DispatchOutcome::Immediate(response) => response,
+        };
+        for response in [blocking, deferred] {
+            let text = crate::subc_format::format_inspect_for_test(&response);
+            assert!(!response.success, "{text}");
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("Retry aft_inspect"), "{text}");
+            assert_eq!(response.data["code"], "invalid_request");
+            assert!(response.data.get("inspect_terminal").is_none());
+        }
     }
 
     fn deferred_test_context(root: &Path) -> Arc<AppContext> {

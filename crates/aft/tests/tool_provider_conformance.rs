@@ -4405,7 +4405,20 @@ async fn assert_legacy_probe_wire_bytes_at(subject: Subject, root: &Path) {
             expected["wire_body"].as_str().unwrap(),
             "pinned legacy JSON and bytes must describe the same reply"
         );
-        let expected_reply = expand_legacy_project_paths(expected["reply"].clone(), &project);
+        // Inspect now lists valid sections for an unknown section instead of
+        // telling the caller to retry the same invalid request.
+        let expected_reply = if name == "inspect"
+            && arguments == json!({"sections": "__invalid_probe_section__"})
+        {
+            let message = "inspect: unknown inspect category '__invalid_probe_section__'. Accepted sections: diagnostics, metrics, todos, dead_code, unused_exports, duplicates, cycles, complexity, all. Omit sections for a summary.";
+            json!({
+                "content": [{"type": "text", "text": message}], "isError": true,
+                "structuredContent": {"id": "conformance-result-probe", "success": false,
+                    "code": "invalid_request", "message": message, "text": message}
+            })
+        } else {
+            expand_legacy_project_paths(expected["reply"].clone(), &project)
+        };
         let expected_wire_body = serde_json::to_string(&expected_reply).unwrap();
         let diagnostic = serde_json::from_str::<Value>(&actual)
             .ok()
@@ -4413,11 +4426,11 @@ async fn assert_legacy_probe_wire_bytes_at(subject: Subject, root: &Path) {
             .unwrap_or_else(|| "JSON values match; serialized bytes differ".to_owned());
         assert_eq!(
             actual, expected_wire_body,
-            "pre-flip wire bytes: {preset}/{name}; {diagnostic}"
+            "probe wire bytes: {preset}/{name}; {diagnostic}"
         );
     }
     eprintln!(
-        "legacy wire {preset}: powershell={}, {} exact pre-flip replies",
+        "legacy wire {preset}: powershell={}, {} exact probe replies",
         tools.contains("powershell"),
         rows.len()
     );

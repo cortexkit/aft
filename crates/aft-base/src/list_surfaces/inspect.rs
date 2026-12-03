@@ -7,7 +7,8 @@
 //! - `payload.details.<category>`
 //! - `payload.details.<category>_test_only`
 //! - `payload.details.<category>_generated`
-//! - `payload.details.diagnostics` (auto-emitted or selected)
+//! - `payload.details.diagnostics` (auto-emitted or selected; macro coverage hints
+//!   are counted separately before applying the page limit)
 //! - `payload.details.diagnostics_uncovered_files` (auto-emitted when scoped files have no
 //!   authoritative diagnostics; the per-file rows in `gaps` stay complete)
 //! - `payload.details.complexity_skipped_files` (auto-emitted under the skipped-file
