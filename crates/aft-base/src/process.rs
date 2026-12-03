@@ -1140,17 +1140,22 @@ fn termination_group_exited(pgid: i32) -> bool {
 
 #[cfg(windows)]
 pub fn terminate_process(child: &mut Child) {
-    terminate_pid(child.id());
+    let _ = terminate_pid(child.id());
 }
 
+/// Run `taskkill /T /F` on `pid` and its process tree. Returns whether
+/// taskkill reported success; it fails when it could not be run or could not
+/// end the process (for example, access denied), so the caller must not
+/// assume the process is gone.
 #[cfg(windows)]
-pub fn terminate_pid(pid: u32) {
+pub fn terminate_pid(pid: u32) -> bool {
     let pid = pid.to_string();
-    let _ = Command::new("taskkill")
+    Command::new("taskkill")
         .args(["/PID", &pid, "/T", "/F"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 pub use crate::process_identity::is_process_alive;

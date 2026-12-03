@@ -1680,13 +1680,7 @@ impl Drop for DeferredDbWrites<'_> {
     }
 }
 
-pub const ARTIFACT_PAGE_BYTES: usize = 64 * 1024;
-
-pub struct ArtifactPage {
-    pub bytes: Vec<u8>,
-    pub next_offset: u64,
-    pub has_more: bool,
-}
+pub use super::capture_cut::{ArtifactPage, ARTIFACT_PAGE_BYTES};
 
 fn completion_matches_session(completion: &BgCompletion, session_id: Option<&str>) -> bool {
     session_id
@@ -2099,32 +2093,19 @@ impl BgTaskRegistry {
         let task = self
             .task_for_session(task_id, session_id)
             .ok_or_else(|| "task_not_found".to_string())?;
-        let (mut file, len) = super::persistence::sample_task_artifact(&task.paths, artifact)
-            .map_err(|error| format!("artifact_refused: {error}"))?;
-        #[cfg(test)]
-        ARTIFACT_RANGE_AFTER_STAT.with(|hook| {
-            if let Some(run) = hook.borrow_mut().take() {
-                run(&task.paths);
+        super::capture_cut::read_page_with(&task.paths, artifact, offset, || {
+            #[cfg(test)]
+            ARTIFACT_RANGE_AFTER_STAT.with(|hook| {
+                if let Some(run) = hook.borrow_mut().take() {
+                    run(&task.paths);
+                }
+            });
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(delay) = ARTIFACT_PAGE_DELAY.with(std::cell::Cell::get) {
+                std::thread::sleep(delay);
             }
-        });
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(delay) = ARTIFACT_PAGE_DELAY.with(std::cell::Cell::get) {
-            std::thread::sleep(delay);
-        }
-        let start = offset.min(len);
-        let requested = len.saturating_sub(start).min(ARTIFACT_PAGE_BYTES as u64);
-        let bytes = file
-            .read_range(start, requested)
-            .map_err(|error| format!("artifact_refused: {error}"))?;
-        let next_offset = start + bytes.len() as u64;
-        // A short/empty read reached the handle's current EOF, even if its
-        // length shrank after the sample. Do not spin on a stale sampled end.
-        let has_more = bytes.len() as u64 == requested && !bytes.is_empty() && next_offset < len;
-        Ok(ArtifactPage {
-            bytes,
-            next_offset,
-            has_more,
         })
+        .map_err(|error| format!("artifact_refused: {error}"))
     }
 
     pub fn read_artifact(
@@ -8704,18 +8685,7 @@ impl BgTaskRegistry {
     ) -> std::io::Result<ArtifactPage> {
         let dir = paths.dir.clone();
         crate::bounded_io::run(&dir, Some(deadline), move |_| {
-            let (mut file, len) = super::persistence::sample_task_artifact(&paths, artifact)?;
-            let start = offset.min(len);
-            let requested = len.saturating_sub(start).min(ARTIFACT_PAGE_BYTES as u64);
-            let bytes = file.read_range(start, requested)?;
-            let next_offset = start + bytes.len() as u64;
-            let has_more =
-                bytes.len() as u64 == requested && !bytes.is_empty() && next_offset < len;
-            Ok(ArtifactPage {
-                bytes,
-                next_offset,
-                has_more,
-            })
+            super::capture_cut::read_page_with(&paths, artifact, offset, || {})
         })
     }
 
@@ -10052,7 +10022,7 @@ impl BgTaskRegistry {
         // holds a slot from here on, even when every slot was already taken:
         // it is already running, and refusing or killing it would lose its
         // work (see `TaskSlot::Foreground`).
-        let terminal_after_promote = {
+        let before_promote = {
             // Order the slot claim with background admission. A launch that
             // checks capacity after promotion must count this task, even if
             // persisting the promotion temporarily stalls.
@@ -10095,15 +10065,15 @@ impl BgTaskRegistry {
                 updated.completion_delivered = false;
                 self.persist_task_locked(&task, &updated, &mut db)
                     .map_err(|e| format!("failed to promote background task: {e}"))?;
-                state.metadata = updated;
+                let before = std::mem::replace(&mut state.metadata, updated);
                 task.holds_background_slot.store(true, Ordering::SeqCst);
                 #[cfg(unix)]
                 task.finish_local_capture_command();
-                Ok::<_, String>(state.metadata.status.is_terminal())
+                Ok::<_, String>(before)
             })?
         };
-        if terminal_after_promote {
-            self.post_terminal_transition(&task, true)?;
+        if before_promote.status.is_terminal() {
+            self.publish_promoted_terminal(&task, &before_promote)?;
         } else {
             crate::gh_shim_ticket::promote_speech_task(session_id, task_id);
         }
@@ -17924,6 +17894,92 @@ mod tests {
         let metadata = read_task(&task.paths.json).unwrap();
         assert!(metadata.notify_on_completion);
         assert!(!metadata.completion_delivered);
+    }
+
+    fn completed_frame_count(frames: &Mutex<Vec<PushFrame>>) -> usize {
+        frames
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|frame| matches!(frame, PushFrame::BashCompleted(_)))
+            .count()
+    }
+
+    #[test]
+    fn promotion_after_routed_foreground_exit_queues_one_completion() {
+        let storage = tempfile::tempdir().unwrap();
+        let (registry, _db, frames) = registry_with_db_and_frames(storage.path());
+        let task = lifecycle_running_fixture(&registry, &storage);
+        {
+            let mut state = task.lock_state().unwrap();
+            state
+                .metadata
+                .mark_terminal(BgTaskStatus::Completed, Some(0), None);
+            assert!(
+                state.metadata.completion_delivered,
+                "a foreground exit starts out delivered"
+            );
+        }
+        // The exit is routed while the call is still a foreground call, so
+        // its notice is suppressed.
+        registry.post_terminal_transition(&task, true).unwrap();
+        assert!(registry
+            .drain_completions_for_session(Some("session"))
+            .is_empty());
+        assert_eq!(completed_frame_count(&frames), 0);
+
+        registry.promote(&task.task_id, "session").unwrap();
+        assert_eq!(
+            registry
+                .drain_completions_for_session(Some("session"))
+                .len(),
+            1,
+            "promoting a finished foreground task must queue its completion"
+        );
+        assert_eq!(completed_frame_count(&frames), 1);
+
+        // A second promotion of the same finished task adds nothing.
+        registry.promote(&task.task_id, "session").unwrap();
+        assert_eq!(
+            registry
+                .drain_completions_for_session(Some("session"))
+                .len(),
+            1
+        );
+        assert_eq!(completed_frame_count(&frames), 1);
+    }
+
+    #[test]
+    fn promotion_while_running_delivers_exactly_one_completion() {
+        let storage = tempfile::tempdir().unwrap();
+        let (registry, _db, frames) = registry_with_db_and_frames(storage.path());
+        let task = lifecycle_running_fixture(&registry, &storage);
+        registry.promote(&task.task_id, "session").unwrap();
+        task.lock_state()
+            .unwrap()
+            .metadata
+            .mark_terminal(BgTaskStatus::Completed, Some(0), None);
+        registry.post_terminal_transition(&task, true).unwrap();
+        registry.post_terminal_transition(&task, true).unwrap();
+        assert_eq!(
+            registry
+                .drain_completions_for_session(Some("session"))
+                .len(),
+            1
+        );
+        assert_eq!(completed_frame_count(&frames), 1);
+
+        // Once the session has acknowledged that notice, promoting the task
+        // again must not send it a second time.
+        registry.ack_completions_for_session(Some("session"), &[task.task_id.clone()]);
+        assert!(registry
+            .drain_completions_for_session(Some("session"))
+            .is_empty());
+        registry.promote(&task.task_id, "session").unwrap();
+        assert!(registry
+            .drain_completions_for_session(Some("session"))
+            .is_empty());
+        assert_eq!(completed_frame_count(&frames), 1);
     }
 
     #[test]

@@ -282,13 +282,25 @@ impl BgBuffer {
     }
 
     pub fn read_tail(&self, max_bytes: usize) -> (String, bool) {
+        let (mut text, truncated, gaps) = self.read_tail_with_gaps(max_bytes);
+        let incomplete = push_read_gaps(&mut text, &gaps);
+        (text, truncated || incomplete)
+    }
+
+    /// The last `max_bytes` of the output, whether that cut anything, and one
+    /// line per capture that could not be read (see [`BoundedRead::read_gaps`]).
+    pub(crate) fn read_tail_with_gaps(&self, max_bytes: usize) -> (String, bool, Vec<String>) {
         #[cfg(test)]
         bump_tail_read_count(self);
         match self {
             Self::Pipes { stdout, stderr } => read_two_file_tails(stdout, stderr, max_bytes),
             Self::Pty { combined } => match read_source_tail(combined, max_bytes) {
-                Ok((bytes, truncated)) => (String::from_utf8_lossy(&bytes).into_owned(), truncated),
-                Err(_) => (String::new(), false),
+                Ok((bytes, truncated)) => (
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                    truncated,
+                    Vec::new(),
+                ),
+                Err(error) => (String::new(), false, vec![read_gap("pty", &error)]),
             },
         }
     }
@@ -677,10 +689,7 @@ fn read_two_file_head_tail(
     // renders as an empty stream, but is named in `read_gaps`.
     let mut gaps: [Option<String>; 2] = [None, None];
     let mut note = |index: usize, error: &io::Error| {
-        gaps[index].get_or_insert_with(|| {
-            let stream = ["stdout", "stderr"][index];
-            format!("[{stream} could not be read ({error}); the output above may be incomplete]")
-        });
+        gaps[index].get_or_insert_with(|| read_gap(["stdout", "stderr"][index], error));
     };
     let (mut first_file, first_len) = match first.sampled() {
         Ok((file, len)) => (Some(file), len),
@@ -764,52 +773,88 @@ fn read_two_file_head_tail(
     )
 }
 
+/// The line that names a capture that could not be read, so a failed read is
+/// never mistaken for a command that printed nothing.
+fn read_gap(stream: &str, error: &io::Error) -> String {
+    format!("[{stream} could not be read ({error}); the output above may be incomplete]")
+}
+
+/// Append one line per capture that could not be read after `text`. Returns
+/// whether any was, which makes the output incomplete.
+pub(crate) fn push_read_gaps(text: &mut String, gaps: &[String]) -> bool {
+    for gap in gaps {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(gap);
+    }
+    !gaps.is_empty()
+}
+
+/// The tails of stdout (`first`) and stderr (`second`) within `max_bytes`,
+/// whether that cut anything, and a line naming each capture that could not
+/// be read. An unreadable capture contributes no text.
 fn read_two_file_tails(
     first: &ArtifactSource,
     second: &ArtifactSource,
     max_bytes: usize,
-) -> (String, bool) {
-    let (mut first_file, first_len) = first
-        .sampled()
-        .map(|(file, len)| (Some(file), len))
-        .unwrap_or((None, 0));
-    let (mut second_file, second_len) = second
-        .sampled()
-        .map(|(file, len)| (Some(file), len))
-        .unwrap_or((None, 0));
+) -> (String, bool, Vec<String>) {
+    let mut gaps: [Option<String>; 2] = [None, None];
+    let mut note = |index: usize, error: &io::Error| {
+        gaps[index].get_or_insert_with(|| read_gap(["stdout", "stderr"][index], error));
+    };
+    let mut sample = |index: usize, source: &ArtifactSource| match source.sampled() {
+        Ok((file, len)) => (Some(file), len),
+        Err(error) => {
+            note(index, &error);
+            (None, 0)
+        }
+    };
+    let (mut first_file, first_len) = sample(0, first);
+    let (mut second_file, second_len) = sample(1, second);
     let total_bytes = first_len.saturating_add(second_len);
     if total_bytes <= max_bytes as u64 {
-        let first_bytes = first_file
-            .as_mut()
-            .map(|file| first.read_range(file, 0, first_len))
-            .transpose()
-            .map(Option::unwrap_or_default)
-            .unwrap_or_default();
-        let second_bytes = second_file
-            .as_mut()
-            .map(|file| second.read_range(file, 0, second_len))
-            .transpose()
-            .map(Option::unwrap_or_default)
-            .unwrap_or_default();
+        let mut read_all = |index: usize,
+                            source: &ArtifactSource,
+                            file: Option<&mut ValidatedArtifact>,
+                            len: u64| {
+            file.map(|file| source.read_range(file, 0, len))
+                .transpose()
+                .unwrap_or_else(|error| {
+                    note(index, &error);
+                    None
+                })
+                .unwrap_or_default()
+        };
+        let first_bytes = read_all(0, first, first_file.as_mut(), first_len);
+        let second_bytes = read_all(1, second, second_file.as_mut(), second_len);
         return (
             combine_streams(
                 String::from_utf8_lossy(&first_bytes).as_ref(),
                 String::from_utf8_lossy(&second_bytes).as_ref(),
             ),
             false,
+            gaps.into_iter().flatten().collect(),
         );
     }
     let (first_budget, second_budget) = split_stream_budget(first_len, second_len, max_bytes);
-    let (first_bytes, first_truncated) = read_source_tail(first, first_budget)
-        .unwrap_or_else(|_| (Vec::new(), first_len > first_budget as u64));
-    let (second_bytes, second_truncated) = read_source_tail(second, second_budget)
-        .unwrap_or_else(|_| (Vec::new(), second_len > second_budget as u64));
+    let (first_bytes, first_truncated) =
+        read_source_tail(first, first_budget).unwrap_or_else(|error| {
+            note(0, &error);
+            (Vec::new(), first_len > first_budget as u64)
+        });
+    let (second_bytes, second_truncated) =
+        read_source_tail(second, second_budget).unwrap_or_else(|error| {
+            note(1, &error);
+            (Vec::new(), second_len > second_budget as u64)
+        });
     (
         combine_streams(
             String::from_utf8_lossy(&first_bytes).as_ref(),
             String::from_utf8_lossy(&second_bytes).as_ref(),
         ),
         first_truncated || second_truncated || total_bytes > max_bytes as u64,
+        gaps.into_iter().flatten().collect(),
     )
 }
 
@@ -1087,6 +1132,50 @@ mod tests {
     // in the combined output, regardless of temporal write order.
     // It does not assert correct interleaving (that would require a redesign)
     // but verifies the current behavior is what we expect.
+
+    #[test]
+    fn read_tail_names_an_unreadable_capture_instead_of_an_empty_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let stdout_path = dir.path().join("stdout");
+        let stderr_path = dir.path().join("stderr");
+        // stdout is missing, so it cannot be opened.
+        std::fs::write(&stderr_path, b"warning: kept\n").unwrap();
+        let buffer = BgBuffer::new(stdout_path.clone(), stderr_path.clone());
+        // Both the whole-output and the over-budget tail reads.
+        for budget in [1024, 8] {
+            let (text, truncated) = buffer.read_tail(budget);
+            assert!(
+                text.contains("[stdout could not be read (")
+                    && text.ends_with("); the output above may be incomplete]"),
+                "budget {budget}: {text:?}"
+            );
+            assert!(
+                truncated,
+                "budget {budget}: a gap makes the preview incomplete"
+            );
+        }
+        assert!(buffer.read_tail(1024).0.starts_with("warning: kept\n"));
+
+        std::fs::write(&stdout_path, b"").unwrap();
+        let (text, truncated) = buffer.read_tail(1024);
+        assert_eq!(text, "warning: kept\n", "an empty capture is not a gap");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn read_tail_names_an_unreadable_pty_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let buffer = BgBuffer::Pty {
+            combined: ArtifactSource::Exact(dir.path().join("pty")),
+        };
+        let (text, truncated) = buffer.read_tail(1024);
+        assert!(
+            text.starts_with("[pty could not be read (")
+                && text.ends_with("); the output above may be incomplete]"),
+            "{text:?}"
+        );
+        assert!(truncated);
+    }
 
     #[test]
     fn read_tail_puts_stdout_before_stderr() {

@@ -467,6 +467,13 @@ pub fn mark_fixture_terminal(task: &BgTask) {
     std::fs::write(&task.paths.stderr, "").unwrap();
 }
 
+/// Route a fixture's terminal transition the way the exit observer does, so a
+/// test can promote a task whose exit has already been routed.
+#[doc(hidden)]
+pub fn publish_fixture_terminal(registry: &BgTaskRegistry, task: &Arc<BgTask>) {
+    registry.post_terminal_transition(task, true).unwrap();
+}
+
 #[cfg(test)]
 pub(super) fn terminal_fixture() -> (tempfile::TempDir, BgTaskRegistry, Arc<BgTask>) {
     let dir = tempfile::tempdir().unwrap();
