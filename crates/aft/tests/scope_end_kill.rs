@@ -40,7 +40,10 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         self.reader.abort();
         let _ = self.child.kill();
-        if let Err(reason) = wait_for_child_exit(&mut self.child, Duration::from_secs(2)) {
+        // A positive wait: a killed process is reaped quickly on Linux and
+        // macOS, but hosted Windows runners can take several seconds to tear
+        // one down. Only a daemon that never exits fails here.
+        if let Err(reason) = wait_for_child_exit(&mut self.child, Duration::from_secs(30)) {
             if std::thread::panicking() {
                 eprintln!("scope daemon cleanup failed: {reason}");
             } else {
