@@ -30,8 +30,8 @@ parking_lot = "0.12"
 globset = "0.4"
 ignore = "0.4"
 sha2 = { version = "0.10", features = ["compress"] }
-subc-protocol = "=0.37.12"
-cortexkit-role-tool-provider = "=0.15.23"
+subc-protocol = "=0.39.0"
+cortexkit-role-tool-provider = "=0.15.26"
 tempfile = { version = "3", optional = true }
 
 [target.'cfg(windows)'.dependencies]

@@ -4544,6 +4544,10 @@ async fn conformance_inventory(subject: Subject) {
             expected_enabled.remove(&name);
             expected_inapplicable.insert(name);
         }
+        // Without a call-yield fixture, the suite cannot reach the restart case's capability check.
+        if expected_skipped.remove("held_release_after_restart_yield") {
+            expected_inapplicable.insert("held_release_after_restart_yield".into());
+        }
     }
     // Case IDs are pinned from the conformance crate: the inventory names
     // every case the crate runs, each exactly once.
