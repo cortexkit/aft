@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Changed-files notes on Windows report a deleted path only with file evidence, and a pinned-executable cleanup test releases its lease explicitly; no search code or ranking input changes."
+}
