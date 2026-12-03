@@ -28,7 +28,7 @@ pub(in crate::subc) fn route_call(
     if carrier_read_only::restricted(identity) {
         call.name = carrier_read_only::internal_name(&call.name).to_owned();
     }
-    let sent_pin = route_head_call_name(call, identity.scope.is_some());
+    let sent_pin = route_head_call_name(call, identity.scope.as_ref().map(|stamp| stamp.kind));
     admit_confined_call_name(executor, identity, &mut call.name, confinement)?;
     let Some(wire_name) = wire_name.filter(|name| name != &call.name) else {
         return Ok(sent_pin);
@@ -58,7 +58,7 @@ pub(in crate::subc) fn admit_routed_call(
 ) -> Result<CallerRole, ErrorBody> {
     admit_on_route(
         call,
-        identity.scope.is_some(),
+        identity.scope.as_ref().map(|stamp| stamp.kind),
         &identity.disabled_tools,
         crate::bash_background::powershell_available(),
         &identity.session,

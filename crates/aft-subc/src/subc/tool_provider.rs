@@ -20,6 +20,7 @@ use cortexkit_role_tool_provider::{
     errors, SystemTextFacts,
 };
 use serde_json::{json, Value};
+use subc_protocol::scope::ScopeKind;
 use subc_protocol::ErrorBody;
 
 use super::manifest;
@@ -1679,7 +1680,7 @@ pub(super) fn admit_pinned_mode(
 #[cfg(test)]
 pub(super) fn admit(
     call: &cortexkit_role_tool_provider::call::ToolCallRequest,
-    scoped_route: bool,
+    route_scope: Option<ScopeKind>,
     disabled: &[String],
     powershell_available: bool,
     session: &str,
@@ -1687,7 +1688,7 @@ pub(super) fn admit(
 ) -> Result<CallerRole, ErrorBody> {
     admit_for_session(
         call,
-        scoped_route,
+        route_scope,
         disabled,
         powershell_available,
         session,
@@ -1702,7 +1703,7 @@ pub(super) fn admit(
 /// against the arm its arguments take (see [`admit_arguments_for`]).
 pub(super) fn admit_for_session(
     call: &cortexkit_role_tool_provider::call::ToolCallRequest,
-    scoped_route: bool,
+    route_scope: Option<ScopeKind>,
     disabled: &[String],
     powershell_available: bool,
     session: &str,
@@ -1710,11 +1711,10 @@ pub(super) fn admit_for_session(
     hashline_route: bool,
 ) -> Result<CallerRole, ErrorBody> {
     check_versioned_call(call)?;
-    let role = resolve_caller_role(
-        call.preset.as_deref(),
-        scoped_route && !native_completion_ack(&call.name),
-        false,
-    )?;
+    // A native completion ack is plumbing, not a model call, so it runs as
+    // on an unscoped route whatever the route's scope.
+    let route_scope = route_scope.filter(|_| !native_completion_ack(&call.name));
+    let role = resolve_caller_role(call.preset.as_deref(), route_scope, false)?;
     admit_as(
         call,
         disabled,
@@ -1745,7 +1745,7 @@ static SCOPED_PRESET_REFUSAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// Admit a provider call with the route identity available for refusal diagnostics.
 pub(super) fn admit_on_route(
     call: &cortexkit_role_tool_provider::call::ToolCallRequest,
-    scoped_route: bool,
+    route_scope: Option<ScopeKind>,
     disabled: &[String],
     powershell_available: bool,
     session: &str,
@@ -1756,7 +1756,7 @@ pub(super) fn admit_on_route(
 ) -> Result<CallerRole, ErrorBody> {
     admit_on_route_at(
         call,
-        scoped_route,
+        route_scope,
         disabled,
         powershell_available,
         session,
@@ -1770,7 +1770,7 @@ pub(super) fn admit_on_route(
 
 fn admit_on_route_at(
     call: &cortexkit_role_tool_provider::call::ToolCallRequest,
-    scoped_route: bool,
+    route_scope: Option<ScopeKind>,
     disabled: &[String],
     powershell_available: bool,
     session: &str,
@@ -1782,14 +1782,14 @@ fn admit_on_route_at(
 ) -> Result<CallerRole, ErrorBody> {
     let result = admit_for_session(
         call,
-        scoped_route,
+        route_scope,
         disabled,
         powershell_available,
         session,
         trusted,
         hashline_route,
     );
-    if scoped_route
+    if route_scope.is_some()
         && call.preset.is_none()
         && result
             .as_ref()
@@ -2685,7 +2685,7 @@ impl LedgerEdge {
         >(copy_call_json(body, 0)) else {
             return Err(decoded);
         };
-        route_head_call_name(&mut call, identity.scope.is_some());
+        route_head_call_name(&mut call, identity.scope.as_ref().map(|stamp| stamp.kind));
         let Some(call_key) = call.call_key.as_deref() else {
             return Err(decoded);
         };
@@ -2700,7 +2700,7 @@ impl LedgerEdge {
         } else {
             admit_for_session(
                 &call,
-                identity.scope.is_some(),
+                identity.scope.as_ref().map(|stamp| stamp.kind),
                 &identity.disabled_tools,
                 crate::bash_background::powershell_available(),
                 &identity.session,
@@ -4458,7 +4458,7 @@ impl CallerRole {
 /// capable preset. Every caller today sends no preset on an unscoped route:
 /// the OpenCode and Pi plugins, Broca's legacy tool routes, and `direct`
 /// callers. `head` keeps every one of them on exactly the behaviour they had
-/// before presets existed. A scoped route has no default at all (see
+/// before presets existed. A scoped route takes its scope's kind instead (see
 /// [`resolve_caller_role`]).
 pub(crate) const UNSCOPED_DEFAULT_PRESET: CatalogPreset = CatalogPreset::Head;
 
@@ -4466,24 +4466,35 @@ pub(crate) const UNSCOPED_DEFAULT_PRESET: CatalogPreset = CatalogPreset::Head;
 ///
 /// `preset` is the call's `ToolCallRequest.preset` (subc-protocol 0.29), the
 /// same preset the runner fetched its catalog with. A known preset applies,
-/// and an unknown one is refused by name. A call that names none is refused
-/// on a route the daemon stamped with a scope, because a scoped session always
-/// has a plan that names a preset. On an unscoped route it gets the AFT
-/// plugins' `worker_session` role when the call carries that flag, and
+/// and an unknown one is refused by name.
+///
+/// `route_scope` is the kind of the scope the daemon stamped on the route, or
+/// `None` for an unscoped route. A call that names no preset on a `head` or
+/// `worker` scope runs as that kind: its owner declared the role when it
+/// registered the scope, so the call has nothing to add. The MCP gateway
+/// (`subc-mcp`) is such an owner: it registers each host session as a `head`
+/// scope and, inventing no identity for the host, sends no preset. Any other
+/// scope kind has no preset of its own, so the call must name one. On an
+/// unscoped route a call that names none gets the AFT plugins'
+/// `worker_session` role when it carries that flag, and
 /// [`UNSCOPED_DEFAULT_PRESET`] otherwise.
 pub(super) fn resolve_caller_role(
     preset: Option<&str>,
-    scoped_route: bool,
+    route_scope: Option<ScopeKind>,
     plugin_worker_flag: bool,
 ) -> Result<CallerRole, ErrorBody> {
-    match preset {
-        Some(name) => CatalogPreset::parse("preset", Some(name)).map(CallerRole::from_preset),
-        None if scoped_route => Err(errors::invalid_request(
+    match (preset, route_scope) {
+        (Some(name), _) => {
+            CatalogPreset::parse("preset", Some(name)).map(CallerRole::from_preset)
+        }
+        (None, Some(ScopeKind::Head)) => Ok(CallerRole::Head),
+        (None, Some(ScopeKind::Worker)) => Ok(CallerRole::Worker),
+        (None, Some(_)) => Err(errors::invalid_request(
             "preset",
-            "a tool call on a route bound under a scope must name its catalog preset (\"head\", \"worker\" or \"reader\")",
+            "a tool call on a route bound under a scope other than \"head\" or \"worker\" must name its catalog preset (\"head\", \"worker\" or \"reader\")",
         )),
-        None if plugin_worker_flag => Ok(CallerRole::Worker),
-        None => Ok(CallerRole::from_preset(UNSCOPED_DEFAULT_PRESET)),
+        (None, None) if plugin_worker_flag => Ok(CallerRole::Worker),
+        (None, None) => Ok(CallerRole::from_preset(UNSCOPED_DEFAULT_PRESET)),
     }
 }
 
@@ -4503,12 +4514,12 @@ fn head_catalog_name(name: &str) -> Option<&'static str> {
 /// spelling from a pinned catalog. A matching schema pin is renamed with it.
 pub(super) fn route_head_call_name(
     call: &mut cortexkit_role_tool_provider::call::ToolCallRequest,
-    scoped_route: bool,
+    route_scope: Option<ScopeKind>,
 ) -> Option<String> {
     let catalog_name = if call.name == "apply_patch" {
         "patch"
     } else if matches!(
-        resolve_caller_role(call.preset.as_deref(), scoped_route, false),
+        resolve_caller_role(call.preset.as_deref(), route_scope, false),
         Ok(CallerRole::Head)
     ) {
         head_catalog_name(&call.name)?
@@ -4702,14 +4713,7 @@ mod tests {
         session: &str,
         trusted: bool,
     ) -> Result<CallerRole, ErrorBody> {
-        admit(
-            call,
-            false,
-            disabled,
-            powershell_available,
-            session,
-            trusted,
-        )
+        admit(call, None, disabled, powershell_available, session, trusted)
     }
 
     fn call(name: &str, arguments: Value) -> cortexkit_role_tool_provider::call::ToolCallRequest {
@@ -4739,11 +4743,11 @@ mod tests {
     #[test]
     fn warm_admission_does_not_rebuild_catalog_or_validator() {
         let request = call("read", json!({"filePath": "src/main.rs", "limit": 200}));
-        admit(&request, false, &[], true, "session", true).unwrap();
+        admit(&request, None, &[], true, "session", true).unwrap();
         let compiled = VALIDATORS_COMPILED.load(std::sync::atomic::Ordering::SeqCst);
         ADMISSION_WORK.with(|count| count.set((0, 0)));
         for _ in 0..12 {
-            admit(&request, false, &[], true, "session", true).unwrap();
+            admit(&request, None, &[], true, "session", true).unwrap();
         }
         let work = ADMISSION_WORK.with(std::cell::Cell::get);
         assert_eq!(
@@ -5147,7 +5151,7 @@ mod tests {
         }
         arguments.insert("ref".into(), json!("main"));
         let request = call("read", Value::Object(arguments));
-        assert!(admit(&request, false, &[], true, "session", true).is_ok());
+        assert!(admit(&request, None, &[], true, "session", true).is_ok());
     }
 
     #[test]
@@ -5178,7 +5182,7 @@ mod tests {
                 .encode()
                 .unwrap(),
             );
-            let refusal = admit(&request, false, &[], true, "session", true).unwrap_err();
+            let refusal = admit(&request, None, &[], true, "session", true).unwrap_err();
             if name == "bash" {
                 assert_eq!(refusal.code, "tool_major_changed");
             } else {
@@ -5194,12 +5198,12 @@ mod tests {
                     .unwrap(),
             );
             assert_eq!(
-                admit(&request, false, &[], true, "session", true).unwrap(),
+                admit(&request, None, &[], true, "session", true).unwrap(),
                 CallerRole::Worker
             );
             request.schema_pin = None;
             assert_eq!(
-                admit(&request, false, &[], true, "session", true).unwrap(),
+                admit(&request, None, &[], true, "session", true).unwrap(),
                 CallerRole::Worker
             );
         }
@@ -6818,7 +6822,7 @@ mod tests {
                     .encode()
                     .unwrap(),
             );
-            admit(&request, true, &[], true, "session", true)
+            admit(&request, Some(ScopeKind::Head), &[], true, "session", true)
         };
         assert!(pinned("head", &head.schema_digest, head.semantics).is_ok());
         let worker = served_tools(CatalogPreset::Worker)
@@ -7027,28 +7031,35 @@ mod tests {
 
     #[test]
     fn call_presets_resolve_by_route_kind() {
-        // A named preset applies on every route kind.
-        for scoped in [false, true] {
+        let route_scopes = [
+            None,
+            Some(ScopeKind::Head),
+            Some(ScopeKind::Worker),
+            Some(ScopeKind::Ephemeral),
+            Some(ScopeKind::Federated),
+        ];
+        // A named preset applies on every route kind, whatever the scope says.
+        for route_scope in route_scopes {
             for preset in CatalogPreset::ALL {
                 assert_eq!(
-                    resolve_caller_role(Some(preset.name()), scoped, false).unwrap(),
+                    resolve_caller_role(Some(preset.name()), route_scope, false).unwrap(),
                     CallerRole::from_preset(preset),
-                    "scoped={scoped}"
+                    "route_scope={route_scope:?}"
                 );
                 assert_eq!(
                     CallerRole::from_preset(preset).has_bash_watch(),
                     preset == CatalogPreset::Worker,
-                    "scoped={scoped} preset={preset:?}"
+                    "route_scope={route_scope:?} preset={preset:?}"
                 );
                 // A named preset outranks the plugins' worker flag.
                 assert_eq!(
-                    resolve_caller_role(Some(preset.name()), scoped, true).unwrap(),
+                    resolve_caller_role(Some(preset.name()), route_scope, true).unwrap(),
                     CallerRole::from_preset(preset)
                 );
             }
-            // An unknown preset is refused by name on both route kinds.
+            // An unknown preset is refused by name on every route kind.
             for unknown in ["main", "Worker", ""] {
-                let error = resolve_caller_role(Some(unknown), scoped, false).unwrap_err();
+                let error = resolve_caller_role(Some(unknown), route_scope, false).unwrap_err();
                 assert_eq!(errors::invalid_request_field(&error), Some("preset"));
                 assert!(
                     error.message.contains(&format!("{unknown:?}")),
@@ -7061,24 +7072,42 @@ mod tests {
         // worker flag, exactly as before presets existed.
         assert_eq!(UNSCOPED_DEFAULT_PRESET, CatalogPreset::Head);
         assert_eq!(
-            resolve_caller_role(None, false, false).unwrap(),
+            resolve_caller_role(None, None, false).unwrap(),
             CallerRole::Head
         );
         assert_eq!(
-            resolve_caller_role(None, false, true).unwrap(),
+            resolve_caller_role(None, None, true).unwrap(),
             CallerRole::Worker
         );
         assert!(
-            resolve_caller_role(None, false, true)
+            resolve_caller_role(None, None, true)
                 .unwrap()
                 .has_bash_watch(),
             "legacy plugin workers have their own bash_watch tool"
         );
-        // No preset on a scoped route: refused by name, whatever the flag.
+        // No preset on a head or worker scope: the role the scope's owner
+        // declared when it registered the scope, whatever the plugins' flag.
+        // This is the MCP gateway's case: it registers each host session as a
+        // head scope and sends no preset.
         for flag in [false, true] {
-            let error = resolve_caller_role(None, true, flag).unwrap_err();
-            assert_eq!(error.code, errors::INVALID_REQUEST);
-            assert_eq!(errors::invalid_request_field(&error), Some("preset"));
+            assert_eq!(
+                resolve_caller_role(None, Some(ScopeKind::Head), flag).unwrap(),
+                CallerRole::Head,
+                "flag={flag}"
+            );
+            assert_eq!(
+                resolve_caller_role(None, Some(ScopeKind::Worker), flag).unwrap(),
+                CallerRole::Worker,
+                "flag={flag}"
+            );
+        }
+        // Any other scope kind declares no role, so the call must name one.
+        for route_scope in [ScopeKind::Ephemeral, ScopeKind::Federated] {
+            for flag in [false, true] {
+                let error = resolve_caller_role(None, Some(route_scope), flag).unwrap_err();
+                assert_eq!(error.code, errors::INVALID_REQUEST);
+                assert_eq!(errors::invalid_request_field(&error), Some("preset"));
+            }
         }
         // Arguments never carry the role: admission refuses them as unserved.
         assert_eq!(
@@ -7101,13 +7130,13 @@ mod tests {
             request
         };
         assert_eq!(
-            admit(&with_preset(None), false, &[], true, "session", true).unwrap(),
+            admit(&with_preset(None), None, &[], true, "session", true).unwrap(),
             CallerRole::Head
         );
         assert_eq!(
             admit(
                 &with_preset(Some("worker")),
-                true,
+                Some(ScopeKind::Head),
                 &[],
                 true,
                 "session",
@@ -7117,16 +7146,22 @@ mod tests {
             CallerRole::Worker
         );
         assert_eq!(
-            errors::invalid_request_field(
-                &admit(&with_preset(None), true, &[], true, "session", true).unwrap_err()
-            ),
-            Some("preset")
+            admit(
+                &with_preset(None),
+                Some(ScopeKind::Head),
+                &[],
+                true,
+                "session",
+                true
+            )
+            .unwrap(),
+            CallerRole::Head
         );
         assert_eq!(
             errors::invalid_request_field(
                 &admit(
-                    &with_preset(Some("main")),
-                    false,
+                    &with_preset(None),
+                    Some(ScopeKind::Ephemeral),
                     &[],
                     true,
                     "session",
@@ -7136,9 +7171,15 @@ mod tests {
             ),
             Some("preset")
         );
+        assert_eq!(
+            errors::invalid_request_field(
+                &admit(&with_preset(Some("main")), None, &[], true, "session", true).unwrap_err()
+            ),
+            Some("preset")
+        );
         let error = admit(
             &with_preset(Some("reader")),
-            false,
+            None,
             &[],
             true,
             "session",
@@ -7165,7 +7206,7 @@ mod tests {
             for second in 0..5 {
                 let error = admit_on_route_at(
                     &call,
-                    true,
+                    Some(ScopeKind::Ephemeral),
                     &[],
                     true,
                     &session,
@@ -7180,7 +7221,7 @@ mod tests {
             }
             let error = admit_on_route_at(
                 &call,
-                true,
+                Some(ScopeKind::Ephemeral),
                 &[],
                 true,
                 &session,
@@ -9642,7 +9683,7 @@ pub(in crate::subc) mod route_tests {
                     .unwrap(),
             );
             let mut worker_call = call.clone();
-            route_head_call_name(&mut call, true);
+            route_head_call_name(&mut call, Some(ScopeKind::Head));
             assert_eq!(call.name, bare);
             assert_eq!(
                 SchemaPin::parse(call.schema_pin.as_deref().unwrap())
@@ -9650,7 +9691,7 @@ pub(in crate::subc) mod route_tests {
                     .tool,
                 bare
             );
-            admit(&call, true, &[], true, "session", true)
+            admit(&call, Some(ScopeKind::Head), &[], true, "session", true)
                 .unwrap_or_else(|error| panic!("{plugin}: {error:?}"));
             assert_eq!(
                 command(&call.name, &arguments),
@@ -9659,12 +9700,19 @@ pub(in crate::subc) mod route_tests {
             );
             assert!(command(&call.name, &arguments).is_ok(), "{plugin}");
             worker_call.preset = Some("worker".into());
-            route_head_call_name(&mut worker_call, true);
+            route_head_call_name(&mut worker_call, Some(ScopeKind::Head));
             assert_eq!(worker_call.name, plugin);
             assert_eq!(
-                admit(&worker_call, true, &[], true, "session", true)
-                    .unwrap_err()
-                    .code,
+                admit(
+                    &worker_call,
+                    Some(ScopeKind::Head),
+                    &[],
+                    true,
+                    "session",
+                    true
+                )
+                .unwrap_err()
+                .code,
                 errors::UNKNOWN_TOOL,
                 "{plugin}"
             );
@@ -9830,7 +9878,7 @@ pub(in crate::subc) mod route_tests {
                     json!({"name":"bash_ack_completions", "arguments":{"task_ids":[]}})
                 )
                 .unwrap(),
-                false,
+                None,
                 &[],
                 true,
                 "ack-session",
@@ -11061,27 +11109,39 @@ pub(in crate::subc) mod route_tests {
         metrics.snapshot(&HashMap::new())["tool_call_presets"].clone()
     }
 
-    /// Both route kinds, with and without a preset, through the real tool-call
-    /// handler: a missing preset gets `head` on an unscoped route and is
-    /// refused by name before dispatch on a scoped one, on legacy and v1
-    /// routes alike.
+    /// Every route kind, with and without a preset, through the real tool-call
+    /// handler on legacy and v1 routes alike. A missing preset gets `head` on
+    /// an unscoped route and the scope's own kind on a `head` or `worker`
+    /// scope, which is how the MCP gateway's sessions run. On any other scope
+    /// kind it is refused by name before dispatch.
     #[tokio::test]
-    async fn missing_preset_is_head_unscoped_and_refused_scoped() {
+    async fn missing_preset_takes_the_route_scope_kind() {
         let _guard = EXCHANGE_LOCK.lock().await;
         for role in [RouteRole::Legacy, RouteRole::ToolProviderV1] {
             for preset in [None, Some("head"), Some("worker")] {
-                for scope in [None, Some(stamp("worker")), Some(stamp("head"))] {
+                for scope in [
+                    None,
+                    Some(stamp("worker")),
+                    Some(stamp("head")),
+                    Some(stamp("ephemeral")),
+                ] {
                     ACTIONS.store(0, Ordering::SeqCst);
                     let scoped = scope.is_some();
+                    let declares_no_role = scope.as_ref().is_some_and(|stamp| {
+                        !matches!(stamp.kind, ScopeKind::Head | ScopeKind::Worker)
+                    });
                     let mut body = json!({"name": "grep", "arguments": {"pattern":"x"}});
                     if let Some(preset) = preset {
                         body["preset"] = json!(preset);
                     }
                     let metrics = Arc::new(DispatchPathMetrics::new());
+                    let label = format!(
+                        "{role:?} preset={preset:?} scope={:?}",
+                        scope.as_ref().map(|stamp| stamp.kind)
+                    );
                     let reply =
                         exchange_with_metrics(body, role, "session", vec![], scope, &metrics).await;
-                    let label = format!("{role:?} preset={preset:?} scoped={scoped}");
-                    if scoped && preset.is_none() {
+                    if declares_no_role && preset.is_none() {
                         let error = error_body(&reply);
                         assert_eq!(error.code, "invalid_request", "{label}");
                         assert_eq!(error.detail.unwrap()["field"], "preset", "{label}");
@@ -11114,7 +11174,8 @@ pub(in crate::subc) mod route_tests {
 
     /// The AFT plugins name `head` or `worker` on every call (the bridge's
     /// `callPresetFor`), so a plugin route that the daemon stamped with a
-    /// scope keeps serving them; only a call that names no preset is refused.
+    /// scope keeps serving them, and the named preset outranks the scope's
+    /// kind.
     #[tokio::test]
     async fn scoped_plugin_style_calls_naming_a_preset_are_served() {
         let _guard = EXCHANGE_LOCK.lock().await;
@@ -13130,7 +13191,7 @@ mod metadata_lane_tests {
         assert!(super::VALIDATORS_COMPILED.load(Ordering::SeqCst) > 0);
         let invalid =
             serde_json::from_value(json!({"name":"read", "arguments":{"path":42}})).unwrap();
-        let error = super::admit(&invalid, false, &[], false, "cold-preflight", true).unwrap_err();
+        let error = super::admit(&invalid, None, &[], false, "cold-preflight", true).unwrap_err();
         assert_eq!(error.code, "invalid_request");
         assert_eq!(
             cortexkit_role_tool_provider::errors::invalid_request_field(&error),
