@@ -51,11 +51,15 @@ impl Drop for ReleaseGuard<'_> {
     }
 }
 
-pub(super) fn call(subject: &Subject, tagged: bool) -> Option<CallSpec> {
+pub(super) fn supports_call(subject: &Subject) -> bool {
     // A call returned while it is still running needs a session for its
     // completion notice. Worker calls have no session to wake, and reader
     // routes do not offer a shell tool.
-    if subject.preset == Some("worker") || !subject.serves_shell() || cfg!(windows) {
+    subject.preset != Some("worker") && subject.serves_shell() && !cfg!(windows)
+}
+
+pub(super) fn call(subject: &Subject, tagged: bool) -> Option<CallSpec> {
+    if !supports_call(subject) {
         return None;
     }
     let project = subject.project.lock().unwrap().clone()?;

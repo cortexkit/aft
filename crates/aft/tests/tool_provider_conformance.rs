@@ -1019,9 +1019,13 @@ impl Harness for Subject {
         if self.catalog_powershell {
             advertise_catalog_powershell(&mut command, root)?;
         }
+        // The kit compares the complete quick-call terminal replies. Freeze
+        // their request IDs just as for the exact tool-result probes.
+        let mut response_id_probes = result_probes();
+        response_id_probes.push(self.quick_call());
         command.env(
             "AFT_TEST_CONFORMANCE_RESPONSE_ID",
-            serde_json::to_string(&result_probes()).unwrap(),
+            serde_json::to_string(&response_id_probes).unwrap(),
         );
         command.env(
             "AFT_TEST_CONFORMANCE_TOOL_VERSIONS",
@@ -4534,6 +4538,14 @@ async fn conformance_inventory(subject: Subject) {
         expected("inapplicable_cases"),
     );
     expected_skipped.extend(versions::CASES.map(str::to_owned));
+    // The restart case needs a yield fixture, then checks whether the caller
+    // can end the resulting held call with a result. AFT does not offer that.
+    #[cfg(feature = "test-hooks")]
+    if yield_fixture::supports_call(&subject) {
+        let case = "held_release_after_restart_yield";
+        assert!(expected_inapplicable.remove(case));
+        expected_skipped.insert(case.into());
+    }
     if !cfg!(feature = "test-hooks") || cfg!(windows) {
         let unavailable: Vec<_> = expected_enabled
             .iter()

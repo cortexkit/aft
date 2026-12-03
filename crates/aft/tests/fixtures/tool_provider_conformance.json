@@ -225,7 +225,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",
@@ -338,7 +346,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",
@@ -452,7 +468,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",
@@ -565,7 +589,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",
@@ -679,7 +711,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",
@@ -786,7 +826,15 @@
             "stop_session_other_principal_isolated",
             "stop_session_other_session_isolated",
             "stop_session_label_bounded",
-            "stop_session_items_bounded"
+            "stop_session_items_bounded",
+            "held_release_accepted_single_result",
+            "held_release_after_restart_yield",
+            "held_release_other_scope_unknown_call",
+            "held_release_repeat_unknown_call",
+            "held_release_runner_restart_unknown_call",
+            "held_release_settled_first_unknown_call",
+            "held_release_undeclared_route_unknown_call",
+            "held_release_withdraw_completed"
           ],
           "capabilities": [
             "disable_tool",

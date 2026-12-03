@@ -17,14 +17,7 @@ const THALAMUS: &str = "reserved:thalamus-harness";
 const HEAD_OWNER: &str = "reserved:prefrontal-core";
 const HEAD_SESSION: &str = "head-session";
 
-async fn exchange(
-    executor: &Arc<Executor>,
-    root: &ProjectRootId,
-    channel: u16,
-    carrier: &str,
-    name: &str,
-    arguments: Value,
-) -> (FrameType, Value) {
+fn head_identity(root: &ProjectRootId, carrier: &str) -> super::super::RouteIdentity {
     let mut identity = test_support::route_identity(root, HEAD_SESSION);
     let data = Arc::get_mut(&mut identity.0).unwrap();
     data.role = RouteRole::ToolProviderV1;
@@ -41,7 +34,18 @@ async fn exchange(
         unreachable!()
     };
     *principal_id = Some(carrier.into());
-    let routes = [(route_key(channel, 1), identity)].into();
+    identity
+}
+
+async fn exchange(
+    executor: &Arc<Executor>,
+    root: &ProjectRootId,
+    channel: u16,
+    carrier: &str,
+    name: &str,
+    arguments: Value,
+) -> (FrameType, Value) {
+    let routes = [(route_key(channel, 1), head_identity(root, carrier))].into();
     let (edge, _ready) = LedgerEdge::new();
     let (writer, mut replies) = mpsc::channel(8);
     edge.defer(
@@ -78,6 +82,121 @@ async fn exchange(
         reply.header.ty,
         serde_json::from_slice(&reply.body).unwrap(),
     )
+}
+
+#[tokio::test]
+async fn step_order_live_replay_cannot_follow_an_acknowledged_and_reused_key() {
+    use super::super::step_order::Resume;
+    use cortexkit_role_tool_provider::call::{step_body, CallStep};
+
+    let (dir, root) = test_support::test_root("step-order-reused-ledger-key");
+    let db = Arc::new(Mutex::new(
+        crate::db::open(&dir.path().join("aft.db")).unwrap(),
+    ));
+    let scope = ScopeIdentity {
+        owner: HEAD_OWNER.into(),
+        scope_ref: HEAD_SESSION.into(),
+        scope_epoch: 1,
+    };
+    let key = Key {
+        carrier: THALAMUS.into(),
+        call_key: "reused-call".into(),
+    };
+    let args = json!({"pattern":"needle"});
+    let digest =
+        super::composition_digest(&json!({"name":"grep","schema_pin":null,"arguments":args}))
+            .unwrap();
+    let recorded = |text| RecordedFrame {
+        ty: FrameType::Response,
+        body: serde_json::to_vec(&json!({"content":[{"type":"text","text":text}],"isError":false}))
+            .unwrap(),
+    };
+    let saved_probe = {
+        let conn = db.lock().unwrap();
+        ledger::admit(&conn, &key, &digest, Some(&scope), State::DispatchStarted).unwrap();
+        let (saved, _) = ledger::admit_or_probe(&conn, &key, &digest, Some(&scope), None, false)
+            .unwrap()
+            .unwrap();
+        let ledger::Admission::Repeat(first) = &saved else {
+            panic!("expected a live repeat")
+        };
+        assert_eq!(first.state, State::DispatchStarted);
+        let now = ledger::now_ms();
+        assert!(ledger::settle(&conn, &key, &recorded("first result"), "ok", None, now).unwrap());
+        let settled = ledger::get(&conn, &key).unwrap().unwrap();
+        assert_eq!(
+            ledger::ack(&conn, THALAMUS, settled.seq.unwrap()).unwrap(),
+            1
+        );
+        assert!(!ledger::contains_key(&conn, &key).unwrap());
+        // Even identical arguments and scope do not make a replacement row the original execution.
+        ledger::admit(&conn, &key, &digest, Some(&scope), State::DispatchStarted).unwrap();
+        assert!(ledger::settle(
+            &conn,
+            &key,
+            &recorded("replacement result"),
+            "ok",
+            None,
+            now
+        )
+        .unwrap());
+        assert_ne!(
+            ledger::get(&conn, &key).unwrap().unwrap().event_id,
+            first.event_id
+        );
+        saved
+    };
+    let ctx = test_support::test_ctx();
+    ctx.set_db(db);
+    let executor = Arc::new(Executor::new());
+    assert!(executor.register_actor(root.clone(), ctx));
+    let route = route_key(41, 1);
+    let routes = [(route, head_identity(&root, THALAMUS))].into();
+    let body = step_body(
+        json!({"name":"grep","preset":"head","call_key":key.call_key,"arguments":args}),
+        &CallStep::new("msg", 1, vec![0], vec![]),
+    )
+    .unwrap();
+    let (edge, _ready) = LedgerEdge::new();
+    let (writer, mut replies) = mpsc::channel(8);
+    assert!(edge
+        .defer_after_step(
+            DecodedFrame {
+                parsed_body: Default::default(),
+                confinement: None,
+                launch_restore: None,
+                codemode_policies: None,
+                frame: Frame::build(
+                    FrameType::Request,
+                    control_flags(),
+                    route.channel,
+                    route.epoch,
+                    7,
+                    serde_json::to_vec(&body).unwrap()
+                )
+                .unwrap(),
+                phase_trace: PhaseTrace::new(Instant::now()),
+            },
+            &routes,
+            &executor,
+            &writer,
+            &Arc::new(DispatchPathMetrics::new()),
+            Some(Resume::Replay(Box::new(Ok(saved_probe)))),
+        )
+        .is_ok());
+    let reply = tokio::time::timeout(Duration::from_secs(5), replies.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.header.corr, 7);
+    assert_eq!(
+        reply.header.ty,
+        FrameType::Error,
+        "the attachment must not deliver the replacement result: {}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["code"], "database_unavailable");
 }
 
 #[tokio::test]

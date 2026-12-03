@@ -91,6 +91,15 @@ pub(in crate::subc) fn bash_watch_warning_wait_ms(
 }
 
 impl DispatchPathMetrics {
+    pub(in crate::subc) fn in_flight_route_requests(&self) -> Vec<(RouteChannel, u64)> {
+        self.unanswered_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
+
     #[cfg(test)]
     pub(super) fn tool_received(&self, frame: &Frame, received_at: Instant) {
         let body = serde_json::from_slice::<Value>(&frame.body).ok();

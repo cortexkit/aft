@@ -1,4 +1,5 @@
 //! Track overlapping file calls without ordering them or retaining finished calls.
+//! Shell commands do not publish paths here: AFT cannot know which files they will change.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -31,7 +32,8 @@ struct Session {
 
 struct Reader {
     paths: Vec<PathBuf>,
-    overlapped: bool,
+    writers: HashSet<u64>,
+    finished_overlap: bool,
 }
 
 struct Call {
@@ -77,13 +79,19 @@ pub(crate) fn begin_read(req: &RawRequest, ctx: &AppContext) -> Option<ReadCall>
     let call = Call::new(req, ctx);
     let mut sessions = SESSIONS.lock();
     let session = sessions.entry(call.session.clone()).or_default();
-    let overlapped = session
+    let writers = session
         .writers
-        .values()
-        .any(|files| intersects(files, &paths));
-    session
-        .readers
-        .insert(call.id, Reader { paths, overlapped });
+        .iter()
+        .filter_map(|(&id, files)| intersects(files, &paths).then_some(id))
+        .collect();
+    session.readers.insert(
+        call.id,
+        Reader {
+            paths,
+            writers,
+            finished_overlap: false,
+        },
+    );
     Some(ReadCall(Some(call)))
 }
 
@@ -99,7 +107,7 @@ impl ReadCall {
             .take()
             .and_then(|call| call.remove(|session, id| session.readers.remove(&id)))
             .flatten()
-            .is_some_and(|reader| reader.overlapped)
+            .is_some_and(|reader| reader.finished_overlap || !reader.writers.is_empty())
     }
 }
 
@@ -118,21 +126,31 @@ impl WriteCall {
         }
         let mut sessions = SESSIONS.lock();
         let session = sessions.entry(self.0.session.clone()).or_default();
-        // A writer that both starts and finishes during a read still overlaps it.
-        for reader in session
-            .readers
-            .values_mut()
-            .filter(|reader| !reader.overlapped)
-        {
-            reader.overlapped = intersects(&paths, &reader.paths);
+        for reader in session.readers.values_mut() {
+            if !reader.finished_overlap && intersects(&paths, &reader.paths) {
+                reader.writers.insert(self.0.id);
+            }
         }
         session.writers.entry(self.0.id).or_default().extend(paths);
+    }
+
+    fn remove_paths(&self, preserve_overlap: bool) {
+        self.0.remove(|session, id| {
+            if session.writers.remove(&id).is_some() {
+                for reader in session.readers.values_mut() {
+                    // A writer that starts and finishes inside a read still overlaps it.
+                    if reader.writers.remove(&id) && preserve_overlap {
+                        reader.finished_overlap = true;
+                    }
+                }
+            }
+        });
     }
 }
 
 impl Drop for WriteCall {
     fn drop(&mut self) {
-        self.0.remove(|session, id| session.writers.remove(&id));
+        self.remove_paths(true);
     }
 }
 
@@ -149,6 +167,58 @@ pub(crate) struct WriteScope(Option<WriteCall>);
 impl WriteScope {
     pub(crate) fn enter(call: Option<WriteCall>) -> Self {
         Self(CURRENT_WRITE.with(|slot| slot.replace(call)))
+    }
+
+    pub(crate) fn handler_result(&self, response: &Response) {
+        if refused_before_write(response) {
+            CURRENT_WRITE.with(|slot| {
+                if let Some(writer) = slot.borrow_mut().take() {
+                    writer.remove_paths(false);
+                }
+            });
+        }
+    }
+}
+
+fn refused_before_write(response: &Response) -> bool {
+    // Permission asks normally precede mutation, but a batch can ask again
+    // after an earlier member changed a file. Any reported effects win over
+    // the refusal code. An unknown failure may also have changed the file.
+    !response.success
+        && matches!(
+            response.data["code"].as_str(),
+            Some(
+                "invalid_request"
+                    | "invalid_argument"
+                    | "match_not_found"
+                    | "batch_edit_failed"
+                    | "overlapping_edits"
+                    | crate::protocol::ERROR_PERMISSION_REQUIRED
+            )
+        )
+        && !reports_possible_write(&response.data)
+}
+
+fn reports_possible_write(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().any(reports_possible_write),
+        Value::Object(fields) => fields.iter().any(|(name, child)| {
+            matches!(
+                name.as_str(),
+                "partial" | "bytes_written" | "rolled_back" | "rollback" | "changed_files"
+            ) || name.starts_with("rollback_")
+                || ["deleted", "applied", "moved"].iter().any(|&effect| {
+                    name == effect
+                        || name
+                            .strip_prefix(effect)
+                            .is_some_and(|rest| rest.starts_with('_'))
+                        || name
+                            .strip_suffix(effect)
+                            .is_some_and(|rest| rest.ends_with('_'))
+                })
+                || reports_possible_write(child)
+        }),
+        _ => false,
     }
 }
 

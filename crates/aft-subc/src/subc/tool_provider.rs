@@ -27,6 +27,7 @@ use crate::hashline::integration::RegistrationRequest;
 
 mod admission_close;
 mod guidance;
+mod ledger_admission;
 mod shell_detaches;
 pub(super) mod versions;
 pub(super) use shell_detaches::ShellDetaches;
@@ -2058,6 +2059,7 @@ enum Custody {
         /// The scope's owner named no carrier and is treated as the carrier;
         /// finding no record of its own is then a refusal, not `unknown_call`.
         owner_as_carrier: bool,
+        waiter_digest: Option<String>,
     },
     Late(LateCustody),
 }
@@ -2118,6 +2120,7 @@ fn custody_request(
                     call_key: arguments.call_key,
                 },
                 owner_as_carrier,
+                waiter_digest: None,
             })
         }
         _ => late_custody_request(op, arguments()).map(Custody::Late),
@@ -2346,6 +2349,7 @@ fn run_custody(
     stamp: Option<&crate::db::call_ledger::ScopeIdentity>,
     request_id: &str,
     held_updates: bool,
+    new_step_record: &mut bool,
 ) -> Result<CustodyReply, ErrorBody> {
     use crate::db::call_ledger::{self as ledger, Withdrawal};
     use cortexkit_role_tool_provider::withdraw::{CallerProblem, WithdrawAnswer};
@@ -2371,13 +2375,23 @@ fn run_custody(
         Custody::Withdraw {
             key,
             owner_as_carrier,
+            waiter_digest,
         } => {
             let found = {
                 let conn = db
                     .lock()
                     .map_err(|_| unavailable("call ledger database mutex is poisoned".into()))?;
-                ledger::withdraw(&conn, &key, stamp, now, ROLE_REPLY_BODY_LIMIT)
-                    .map_err(|error| unavailable(error.to_string()))?
+                let (withdrawal, inserted) = ledger::withdraw_with_waiter(
+                    &conn,
+                    &key,
+                    stamp,
+                    now,
+                    ROLE_REPLY_BODY_LIMIT,
+                    waiter_digest.as_deref(),
+                )
+                .map_err(|error| unavailable(error.to_string()))?;
+                *new_step_record = inserted;
+                withdrawal
             };
             match found {
                 Withdrawal::UnknownCall if owner_as_carrier => {
@@ -2537,6 +2551,7 @@ impl LedgerEdge {
         Self::with_yield_admission_wait(yield_admission_wait)
     }
 
+    // Checking a stepped call's key and later admitting it share this per-root 250 ms throttle.
     fn sweep_due(
         &self,
         root: &crate::path_identity::ProjectRootId,
@@ -2629,8 +2644,33 @@ impl LedgerEdge {
             });
     }
 
+    fn has_live_key(
+        &self,
+        key: &crate::db::call_ledger::Key,
+        except: Option<(super::RouteChannel, u64)>,
+        step: &super::step_order::StepOrder,
+    ) -> bool {
+        if self
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(&request, call)| {
+                Some(request) != except && &call.key == key && !step.owns(request)
+            })
+        {
+            return true;
+        }
+        self.calls
+            .lock()
+            .unwrap()
+            .values()
+            .any(|call| &call.key == key)
+    }
+
     /// Returns the frame unchanged for keyless, legacy and refused calls.
     /// A refused admission never consumes a key or writes a row.
+    #[cfg(test)]
     pub(super) fn defer(
         self: &std::sync::Arc<Self>,
         decoded: super::DecodedFrame,
@@ -2638,6 +2678,18 @@ impl LedgerEdge {
         executor: &std::sync::Arc<crate::context::Executor>,
         writer: &super::WriterSender,
         metrics: &std::sync::Arc<super::DispatchPathMetrics>,
+    ) -> Result<(), super::DecodedFrame> {
+        self.defer_after_step(decoded, routes, executor, writer, metrics, None)
+    }
+
+    pub(super) fn defer_after_step(
+        self: &std::sync::Arc<Self>,
+        decoded: super::DecodedFrame,
+        routes: &std::collections::HashMap<super::RouteChannel, super::RouteIdentity>,
+        executor: &std::sync::Arc<crate::context::Executor>,
+        writer: &super::WriterSender,
+        metrics: &std::sync::Arc<super::DispatchPathMetrics>,
+        resume: Option<super::step_order::Resume>,
     ) -> Result<(), super::DecodedFrame> {
         use super::*;
         use crate::db::call_ledger::{self as ledger, Admission, State};
@@ -2778,13 +2830,65 @@ impl LedgerEdge {
             &json!({"name":call.name,"schema_pin":call.schema_pin,"arguments":call.arguments}),
         )
         .expect("admitted JSON has canonical bytes");
+        let include_tool_result_body = identity.tool_result_body && !carrier;
+        let candidate = step_order::LedgerCall {
+            key: key.clone(),
+            digest,
+            scope,
+        };
+        let gate_checked = matches!(&resume, Some(step_order::Resume::Allowed));
+        let replay = match resume {
+            Some(step_order::Resume::Replay(result)) => Some(*result),
+            _ => None,
+        };
+        let decoded = if !gate_checked && replay.is_none() && body.get("step").is_some() {
+            let id = format!("step-key-{}-{}", route.channel, decoded.frame.header.corr);
+            self.note_received(&decoded, routes);
+            match metrics
+                .step_order
+                .begin_key_check(decoded, &identity, candidate.clone())
+            {
+                Ok(check) => {
+                    let sweep_due = self.sweep_due(&identity.root, Instant::now());
+                    let (result_tx, result_rx) = oneshot::channel();
+                    let rx = executor.submit_async(
+                        identity.root.clone(),
+                        Lane::CallLedger,
+                        id.clone(),
+                        Box::new(move |ctx| {
+                            let result = ledger_admission::run(
+                                ctx,
+                                &id,
+                                candidate,
+                                None,
+                                include_tool_result_body,
+                                sweep_due,
+                            )
+                            .map(|result| result.map(|(admission, _)| admission));
+                            let _ = result_tx.send(result);
+                            Response::success(id, json!({}))
+                        }),
+                    );
+                    let metrics = metrics.clone();
+                    tokio::spawn(async move {
+                        let response = await_executor_response(rx, "ledger-admission".into()).await;
+                        metrics
+                            .step_order
+                            .key_checked(&check, result_rx.await.unwrap_or(Err(response)));
+                    });
+                    return Ok(());
+                }
+                Err(decoded) => decoded,
+            }
+        } else {
+            decoded
+        };
         let edge = self.clone();
         let repeat_executor = executor.clone();
         let writer = writer.clone();
         let metrics = metrics.clone();
         let root = identity.root.clone();
         let request_id = format!("ledger-{}-{}", route.channel, decoded.frame.header.corr);
-        let include_tool_result_body = identity.tool_result_body && !carrier;
         let response_key = key.clone();
         let cancel = PersistentCancelSignal::new();
         let terminal_claim = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2800,87 +2904,46 @@ impl LedgerEdge {
             },
         );
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        let sweep_due = self.sweep_due(&root, std::time::Instant::now());
-        // Admission only writes the ledger row, so it runs on the call-ledger
-        // lane rather than waiting for the root's reads to drain.
-        let rx = executor.submit_async(
-            root.clone(),
-            crate::executor::Lane::CallLedger,
-            request_id.clone(),
-            Box::new(move |ctx| {
-                let result = (|| {
-                    // Use the database-dependent gate for every keyed tool, even a
-                    // read. Keyless reads continue through their existing gate.
-                    if let Some(refusal) = ctx.database_runtime_refusal(&request_id, "bash") {
-                        return Err(refusal);
-                    }
-                    let Some(db) = ctx.db() else {
-                        return Err(crate::protocol::Response::error_with_data(
-                            &request_id,
-                            "database_unavailable",
-                            "Call ledger is unavailable; no tool operation was performed.",
-                            json!({"retryable":false}),
-                        ));
+        let rx = if let Some(replay) = replay {
+            // A probe that found a row already selected the replay under the
+            // durable admission transaction. Do not retry it as a new call.
+            let _ = result_tx.send(replay.map(|admission| (admission, None)));
+            None
+        } else {
+            let sweep_due = self.sweep_due(&root, Instant::now());
+            // The ledger lane cannot wait behind the tool's dependency wait.
+            Some(executor.submit_async(
+                root.clone(),
+                Lane::CallLedger,
+                request_id.clone(),
+                Box::new(move |ctx| {
+                    let state = if held {
+                        State::Prepared
+                    } else {
+                        State::DispatchStarted
                     };
-                    let conn = db.lock().map_err(|_| {
-                        crate::protocol::Response::error(
-                            &request_id,
-                            "database_unavailable",
-                            "Call ledger database mutex is poisoned",
-                        )
-                    })?;
-                    let now = ledger::now_ms();
-                    if sweep_due {
-                        ledger::sweep(&conn, now).map_err(|error| {
-                            Response::error_with_data(
-                                &request_id,
-                                "database_unavailable",
-                                error.to_string(),
-                                json!({"retryable":false}),
-                            )
-                        })?;
-                    }
-                    ledger::reduce_expired(&conn, &key, now)
-                        .and_then(|_| {
-                            ledger::admit_with_event_id(
-                                &conn,
-                                &key,
-                                &digest,
-                                scope.as_ref(),
-                                if held {
-                                    State::Prepared
-                                } else {
-                                    State::DispatchStarted
-                                },
-                                include_tool_result_body,
-                            )
-                        })
-                        .map(|(admission, event_id)| {
-                            (
-                                admission,
-                                event_id.map(|event_id| admission_close::Undispatched {
-                                    db: db.clone(),
-                                    key,
-                                    event_id,
-                                }),
-                            )
-                        })
-                        .map_err(|error| {
-                            crate::protocol::Response::error_with_data(
-                                &request_id,
-                                "database_unavailable",
-                                error.to_string(),
-                                json!({"retryable":false}),
-                            )
-                        })
-                })();
-                let _ = result_tx.send(result);
-                crate::protocol::Response::success(request_id, json!({}))
-            }),
-        );
+                    let result = ledger_admission::run(
+                        ctx,
+                        &request_id,
+                        candidate,
+                        Some(state),
+                        include_tool_result_body,
+                        sweep_due,
+                    )
+                    .map(|result| result.expect("fresh admission permits creating a row"));
+                    let _ = result_tx.send(result);
+                    Response::success(request_id, json!({}))
+                }),
+            ))
+        };
         tokio::spawn(async move {
-            let response = await_executor_response(rx, "ledger-admission".into()).await;
-            let result = result_rx.await.unwrap_or(Err(response));
+            let response = match rx {
+                Some(rx) => Some(await_executor_response(rx, "ledger-admission".into()).await),
+                None => None,
+            };
+            let result = result_rx
+                .await
+                .unwrap_or_else(|_| Err(response.expect("probe already sent its result")));
             match result {
                 Ok((Admission::New, mut undispatched)) => {
                     let admitted = {
@@ -2932,7 +2995,9 @@ impl LedgerEdge {
                 }
                 Ok((Admission::Repeat(row), _)) if row.state != State::Settled => {
                     // Repeats observe the same durable execution, including a
-                    // shell recovered after restart. They never dispatch again.
+                    // shell recovered after restart. An ack can retire that
+                    // execution and free its key, even for identical arguments.
+                    let event_id = row.event_id;
                     loop {
                         if terminal_claim.load(Ordering::SeqCst) {
                             break;
@@ -2953,6 +3018,7 @@ impl LedgerEdge {
                             break;
                         }
                         let key = response_key.clone();
+                        let event_id = event_id.clone();
                         let (row_tx, row_rx) = oneshot::channel();
                         let rx = repeat_executor.submit_async(
                             root.clone(),
@@ -2968,6 +3034,7 @@ impl LedgerEdge {
                                         }
                                         .ok()
                                         .flatten()
+                                        .filter(|row| row.event_id == event_id)
                                     })
                                 });
                                 let _ = row_tx.send(row);
@@ -3149,7 +3216,7 @@ impl LedgerEdge {
         let request = decoded.frame;
         let writer = writer.clone();
         let metrics = metrics.clone();
-        let custody = match custody_request(op, body, &identity) {
+        let mut custody = match custody_request(op, body, &identity) {
             Ok(custody) => custody,
             Err(error) => {
                 tokio::spawn(async move {
@@ -3160,22 +3227,55 @@ impl LedgerEdge {
         };
         let custodian = route_principal(&identity);
         let stamp = identity.scope.as_ref().map(ledger_scope);
+        let claims = match &mut custody {
+            Custody::Withdraw {
+                key, waiter_digest, ..
+            } if !self.has_live_key(key, None, &metrics.step_order) => {
+                let pending = metrics
+                    .step_order
+                    .withdraw(key, &identity.root, stamp.as_ref());
+                *waiter_digest = pending.first().map(|call| call.digest.clone());
+                pending
+            }
+            _ => Vec::new(),
+        };
+        let effect = match &custody {
+            Custody::Withdraw {
+                key,
+                waiter_digest: Some(digest),
+                ..
+            } => Some((key.clone(), digest.clone())),
+            _ => None,
+        };
+        // A retransmission of the withdrawal must queue behind the durable
+        // claim, on the same ledger lane as a retransmission of the tool.
+        let ledger_lane = match &custody {
+            Custody::Withdraw { key, .. } => metrics.step_order.withdrawing(&identity.root, key),
+            _ => false,
+        };
         let request_id = format!("{op}-{}-{}", request.header.channel, request.header.corr);
         let held_updates = identity.held_update;
         let (result_tx, result_rx) = oneshot::channel();
         let rx = executor.submit_async(
             identity.root.clone(),
-            Lane::Mutating,
+            if ledger_lane {
+                Lane::CallLedger
+            } else {
+                Lane::Mutating
+            },
             request_id.clone(),
             Box::new(move |ctx| {
-                let _ = result_tx.send(run_custody(
+                let mut new_step_record = false;
+                let result = run_custody(
                     ctx,
                     custody,
                     &custodian,
                     stamp.as_ref(),
                     &request_id,
                     held_updates,
-                ));
+                    &mut new_step_record,
+                );
+                let _ = result_tx.send((result, new_step_record));
                 Response::success(request_id, json!({}))
             }),
         );
@@ -3183,12 +3283,20 @@ impl LedgerEdge {
         let op = op.to_owned();
         let executor = executor.clone();
         let custody_root = identity.root.clone();
+        // Keep the frame charges until this task has answered custody. Any
+        // attachments that need replay keep their charge in the ready queue.
+        let mut completion = effect
+            .as_ref()
+            .map(|(key, _)| metrics.step_order.custody_completion(&custody_root, key));
         tokio::spawn(async move {
             let response = await_executor_response(rx, op.clone()).await;
-            let result = result_rx.await.unwrap_or_else(|_| {
-                Err(
-                    ErrorBody::new("executor_failure", format!("{op} did not complete"))
-                        .with_detail(response.data),
+            let (result, new_step_record) = result_rx.await.unwrap_or_else(|_| {
+                (
+                    Err(
+                        ErrorBody::new("executor_failure", format!("{op} did not complete"))
+                            .with_detail(response.data),
+                    ),
+                    false,
                 )
             });
             let result = match result {
@@ -3207,6 +3315,28 @@ impl LedgerEdge {
             };
             match result {
                 Ok(reply) => {
+                    if let Some((key, digest)) = effect {
+                        for claim in claims {
+                            if new_step_record && claim.digest == digest {
+                                let frame =
+                                    step_order::not_started(&claim.request, &key, "withdrawn");
+                                let _ = send_reliable_writer_frame(
+                                    &writer,
+                                    &metrics,
+                                    frame,
+                                    "withdrawn step call",
+                                )
+                                .await;
+                            } else {
+                                // A row won admission before the withdrawal transaction.
+                                // Replay that row normally, including digest and scope checks.
+                                completion
+                                    .as_mut()
+                                    .expect("step custody completion")
+                                    .replay(claim);
+                            }
+                        }
+                    }
                     if let Some(key) = reply.withdrawn_key {
                         edge.end_withdrawn_held_calls(&key, "withdrawn");
                     }
@@ -3241,6 +3371,15 @@ impl LedgerEdge {
                     }
                 }
                 Err(error) => {
+                    for claim in claims {
+                        let _ = send_provider_error(
+                            &writer,
+                            &metrics,
+                            &claim.request.frame,
+                            error.clone(),
+                        )
+                        .await;
+                    }
                     let _ = send_provider_error(&writer, &metrics, &request, error).await;
                 }
             }
@@ -3813,7 +3952,7 @@ impl LedgerEdge {
         self: &std::sync::Arc<Self>,
         actual: super::WriterSender,
         executor: std::sync::Arc<crate::context::Executor>,
-        _metrics: std::sync::Arc<super::DispatchPathMetrics>,
+        metrics: std::sync::Arc<super::DispatchPathMetrics>,
     ) -> (super::WriterSender, tokio::task::JoinHandle<()>) {
         use super::*;
         use crate::db::call_ledger::{self as ledger, RecordedFrame, State};
@@ -3836,6 +3975,11 @@ impl LedgerEdge {
                     && serde_json::from_slice::<Value>(&outgoing.body).is_ok_and(|body| {
                         body.get("held").is_some() && body.get("isError").is_none()
                     });
+                if terminal && !permission_hold && !outgoing.held_reply {
+                    metrics
+                        .step_order
+                        .terminal_reply(route, outgoing.header.corr);
+                }
                 if permission_hold {
                     outgoing.held_reply = true;
                     if let Some(call) = edge
@@ -12484,15 +12628,10 @@ mod ledger_terminal_tests {
         assert!(edge.sweep_due(&root, now));
         assert!(!edge.sweep_due(&root, now));
         assert!(edge.sweep_due(&root, now + crate::subc::DRAIN_TICK_PERIOD));
-        let source = include_str!("tool_provider.rs");
-        let admission = source
-            .split("let now = ledger::now_ms();")
-            .nth(1)
-            .unwrap()
-            .split("let _ = result_tx.send")
-            .next()
-            .unwrap();
-        assert!(admission.contains("ledger::reduce_expired"));
+        let admission = include_str!("tool_provider/ledger_admission.rs");
+        let targeted_expiry = admission.find("ledger::reduce_expired").unwrap();
+        let decide = admission.find("ledger::admit_or_probe").unwrap();
+        assert!(targeted_expiry < decide);
     }
 
     #[test]

@@ -55,7 +55,9 @@ use subc_protocol::{
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Principal, Priority,
     RouteTarget, MAX_FRAME_BODY_LEN, PROTOCOL_VERSION,
 };
-use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
+#[cfg(test)]
+use subc_transport::read_frame;
+use subc_transport::{authenticate_client, connection_file, write_frame};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -293,6 +295,7 @@ mod persistence;
 mod prepared_bind_tests;
 mod push;
 mod queued_call;
+use self::queued_call::cancel_active_tool_call;
 use queued_call::AdmissionWait;
 mod readiness;
 mod remote_policy;
@@ -327,13 +330,16 @@ mod user_commands;
 pub(crate) mod watch_delivery;
 #[cfg(all(test, unix))]
 pub(crate) use scope_describe::confirm_secret_rebind_for_test;
+mod reader;
 #[cfg(test)]
 mod scope_workdir_tests;
 mod stall_watchdog;
 mod standing;
+mod step_order;
 mod tool_provider;
 mod wire;
 mod work_step;
+use self::reader::spawn_reader_task;
 
 use self::health::{
     build_health_report, route_bind_deadline_refusal, warn_slow_pending_binds,
@@ -1119,44 +1125,6 @@ fn active_tool_call_is_registered(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains_key(&(route, corr))
-}
-
-/// Stops tracking a call and cancels its job. Returns the request's frame
-/// metadata when the caller now owns the call's terminal frame: the call's own
-/// response task will find it gone and send nothing. Returns `None` when the
-/// call is not tracked, or when its response task has already claimed it and
-/// will answer it itself. Incremental deletes also answer themselves after
-/// cancellation, with the removed counts and remaining tree location.
-fn cancel_active_tool_call(
-    active: &ActiveToolCalls,
-    executor: &Executor,
-    route: RouteChannel,
-    corr: u64,
-    reason: &str,
-) -> Option<RequestFrameMeta> {
-    let call = {
-        let mut calls = active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if calls.get(&(route, corr)).is_none_or(|call| call.answering) {
-            return None;
-        }
-        if let Some(call) = calls
-            .get(&(route, corr))
-            .filter(|call| call.tool == "delete")
-        {
-            // Keep both the active call and its deferred response tracked. The
-            // next delete checkpoint returns the detailed cancellation result.
-            executor.cancel_job(&call.root_id, &call.cancellation);
-            return None;
-        }
-        calls.remove(&(route, corr))?
-    };
-    let outcome = executor.cancel_job(&call.root_id, &call.cancellation);
-    log::debug!(
-        "subc attach: cancelled active tool call route={route} corr={corr} reason={reason} outcome={outcome:?}"
-    );
-    Some(call.request)
 }
 
 /// Stops tracking every call on a route whose project root is being reclaimed,
@@ -4555,6 +4523,7 @@ where
         .map(|hooks| Arc::clone(&hooks.metrics))
         .unwrap_or(dispatch_path_metrics);
     let _progress_lifetime = drain::ProgressLifetimeGuard::new(Arc::clone(&dispatch_path_metrics));
+    let step_order = &dispatch_path_metrics.step_order;
     // Lives until this function returns, i.e. for the whole attached session,
     // including teardown. Dropping it stops the thread.
     #[cfg(test)]
@@ -5145,6 +5114,11 @@ where
                 run_scopes.revoke(&ended.stamp);
                 session_identity.end_scope(&ended.stamp, &mut push_buffer, &dispatch_path_metrics);
                 ledger_edge.scope_ended(&ended.keys);
+                for frame in step_order.end_scope(&ended.stamp) {
+                    if let Err(error) = send_reliable_writer_frame(&writer_tx, &dispatch_path_metrics, frame, "scope-ended step call").await {
+                        break 'module_loop Err(error);
+                    }
+                }
                 let keys: Vec<_> = pending_bash_asks.iter().filter(|(_, pending)| {
                     pending.cancel.scope.as_ref().is_some_and(|stamp| scope_describe::stamp_key(stamp) == scope_describe::stamp_key(&ended.stamp))
                         && pending.call_key.as_ref().is_some_and(|key| ended.keys.iter().any(|ended| &ended.call_key == key))
@@ -5205,16 +5179,17 @@ where
                 log::warn!("subc attach: fatal executor response requested teardown");
                 break Ok(ModuleLoopExit::SkipSearchFlush);
             }
-            (maybe_frame, database_waited, ledger_waited, project_view) = async {
+            (maybe_frame, database_waited, ledger_waited, project_view, step_resume) = async {
                 if let Some(frame) = candidate_requests.next_ready() {
-                    return (Some(Ok(frame)), false, false, None);
+                    return (Some(Ok(frame)), false, false, None, None);
                 }
                 tokio::select! {
-                    frame = reader_rx.recv() => (frame, false, false, None),
-                    frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None),
-                    frame = database_waits.next(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None),
-                    frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None),
-                    (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view)),
+                    frame = reader_rx.recv() => (frame, false, false, None, None),
+                    frame = run_scopes.next_ready(&mut run_ready_rx) => (frame.map(Ok), false, false, None, None),
+                    frame = database_waits.next(), if !database_waits.is_empty() => (Some(Ok(frame)), true, false, None, None),
+                    frame = ledger_ready_rx.recv() => (frame.map(Ok), true, true, None, None),
+                    (frame, view) = settings_waits.next(), if settings_waits.waiting() => (Some(Ok(frame)), false, false, Some(view), None),
+                    ready = step_order.next_dispatch() => (Some(Ok(ready.frame)), false, false, None, Some(ready.resume)),
                 }
             } => {
                 let frame = match maybe_frame {
@@ -5271,7 +5246,7 @@ where
                     continue;
                 }
 
-                if !database_waited && !ledger_waited && frame.frame.header.ty == FrameType::Request && frame.frame.header.channel != 0 {
+                if step_resume.is_none() && !database_waited && !ledger_waited && frame.frame.header.ty == FrameType::Request && frame.frame.header.channel != 0 {
                     dispatch_path_metrics.tool_received_decoded(&frame);
                 }
                 let DecodedFrame { frame, phase_trace, parsed_body, confinement, launch_restore, codemode_policies } = frame;
@@ -5432,6 +5407,20 @@ where
                     FrameType::Request => {
                         let route = route_key(frame.header.channel, frame.header.epoch);
                         let decoded = DecodedFrame { frame, phase_trace, parsed_body, confinement, launch_restore, codemode_policies };
+                        let decoded = if step_resume.is_some() || ledger_waited || database_waited {
+                            decoded
+                        } else {
+                            match step_order.admit(decoded, routes.get(&route)) {
+                                step_order::Admission::Ready(decoded) => decoded,
+                                step_order::Admission::Wait => continue,
+                                step_order::Admission::Invalid(decoded, error) => {
+                                    if let Err(error) = send_provider_error(&writer_tx, &dispatch_path_metrics, &decoded.frame, error).await {
+                                        break Err(error);
+                                    }
+                                    continue;
+                                }
+                            }
+                        };
                         // Exact-read carriers cannot use the request handlers below that bypass tool dispatch.
                         if let Some(identity) = routes.get(&route).filter(|identity| flow_read::is_head_read_route(identity)) {
                             if let Err(error) = flow_read::dispatch_head_read_route(&writer_tx, &dispatch_path_metrics, &decoded, identity, &routes, &executor, &active_tool_calls, Some(&control)).await {
@@ -5617,7 +5606,7 @@ where
                         // Path checks refuse grant-dependent access; shells disclose
                         // the missing grants and use only currently effective authority.
                         let decoded = if !ledger_waited && !management_routes.contains_key(&route) {
-                            match ledger_edge.defer(decoded, routes_for_call, &executor, &writer_tx, &dispatch_path_metrics) {
+                            match ledger_edge.defer_after_step(decoded, routes_for_call, &executor, &writer_tx, &dispatch_path_metrics, step_resume) {
                                 Ok(()) => continue,
                                 Err(decoded) => decoded,
                             }
@@ -5777,13 +5766,15 @@ where
                         // module's terminal frame, never on the client's Cancel.
                         // A call this Cancel stops tracking will never answer
                         // on its own, so it is answered here.
-                        let cancelled_call = cancel_active_tool_call(
+                        let cancelled_native = cancel_active_tool_call(
                             &active_tool_calls,
                             executor.as_ref(),
                             channel,
                             corr,
                             "Cancel frame",
-                        ).or_else(|| database_waits.cancel(channel, corr)).or_else(|| run_scopes.cancel(channel, corr));
+                        );
+                        if cancelled_native.is_some() { step_order.handoff(channel, corr); }
+                        let cancelled_call = cancelled_native.or_else(|| step_order.cancel(channel, corr)).or_else(|| database_waits.cancel(channel, corr)).or_else(|| run_scopes.cancel(channel, corr));
                         let cancelled_deferred = pending_responses.cancel_request(channel, corr);
                         if cancelled_call.is_some() || cancelled_deferred {
                             let request = cancelled_call.unwrap_or(RequestFrameMeta {
@@ -5895,7 +5886,8 @@ where
                                  let admission_frames = match database_waits.drain_for_module_drain()
                                      .and_then(|mut frames| {
                                          frames.extend(ledger_edge.drain_for_module_drain()?);
-                                         frames.extend(run_scopes.drain()?);
+                                          frames.extend(run_scopes.drain()?);
+                                          frames.extend(step_order.drain()?);
                                          Ok(frames)
                                      }) {
                                      Ok(frames) => frames,
@@ -6413,6 +6405,7 @@ where
 
     connection_cancel.cancel();
     ledger_edge.close();
+    step_order.clear();
     cancel_all_active_tool_calls(&active_tool_calls, executor.as_ref(), "connection teardown");
     let setup_drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while pending_deferred_setups.count.load(Ordering::SeqCst) != 0
@@ -6759,91 +6752,6 @@ where
         write_finished: write_finished.expect("measured write has a finish timestamp"),
         frame_bytes,
     }))
-}
-
-fn spawn_reader_task<R>(
-    mut read: R,
-    tx: mpsc::Sender<Result<DecodedFrame, SubcError>>,
-) -> JoinHandle<()>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        loop {
-            match read_frame(&mut read).await {
-                Ok(Some(frame)) => {
-                    let received_at = Instant::now();
-                    #[cfg(any(test, feature = "test-timing-hooks"))]
-                    let delay_after_ping =
-                        frame.header.ty == FrameType::Ping && frame.header.corr == 124;
-                    let decoded = DecodedFrame {
-                        parsed_body: Default::default(),
-                        confinement: None,
-                        launch_restore: None,
-                        codemode_policies: None,
-                        frame,
-                        phase_trace: PhaseTrace::new(received_at),
-                    };
-                    if tx.send(Ok(decoded)).await.is_err() {
-                        // The loop is done with the connection. Keep consuming
-                        // input until the daemon closes its side, so the
-                        // socket is not closed over unread bytes (teardown
-                        // bounds this wait; see `close_daemon_connection`).
-                        discard_input_until_eof(&mut read).await;
-                        return;
-                    }
-                    #[cfg(any(test, feature = "test-timing-hooks"))]
-                    if delay_after_ping {
-                        let delay = std::env::var("AFT_TEST_TIMING_DELAY_MS")
-                            .ok()
-                            .and_then(|value| value.parse().ok())
-                            .unwrap_or(0);
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
-                    }
-                }
-                Ok(None) => {
-                    // EOF: let the loop observe channel close as "daemon closed".
-                    return;
-                }
-                Err(error) => {
-                    // A killed daemon surfaces as ConnectionReset (RST) on
-                    // Windows where Unix delivers a clean EOF (FIN); a
-                    // mid-teardown daemon can also abort the socket. Both mean
-                    // "daemon went away", not a wire fault — normalize them to
-                    // the clean-close path so module exit behavior matches
-                    // across platforms (same class subc-core fixed in d33d9a71).
-                    if let subc_transport::FrameIoError::Io(io_error) = &error {
-                        if matches!(
-                            io_error.kind(),
-                            std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::ConnectionAborted
-                        ) {
-                            log::info!(
-                                "subc attach: connection reset by daemon; treating as close"
-                            );
-                            return;
-                        }
-                    }
-                    let _ = tx.send(Err(SubcError::FrameIo(error))).await;
-                    return;
-                }
-            }
-        }
-    })
-}
-
-/// Reads and drops connection input until EOF or a read error.
-async fn discard_input_until_eof<R>(read: &mut R)
-where
-    R: AsyncRead + Unpin,
-{
-    let mut scratch = vec![0u8; 16 * 1024];
-    loop {
-        match tokio::io::AsyncReadExt::read(read, &mut scratch).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-    }
 }
 
 async fn finish_writer_task(
@@ -11334,6 +11242,9 @@ async fn handle_tool_call_with_capabilities(
                         None => (response, text, phase_trace),
                     };
                     if !claim_active_tool_call(&active_tool_calls, route, corr) {
+                        completion_metrics
+                            .step_order
+                            .stopped_after_handoff(route, corr);
                         return;
                     }
                     let result = ToolCallResult { text, response };
@@ -11391,6 +11302,9 @@ async fn handle_tool_call_with_capabilities(
                 }
                 Err(_) => {
                     if !claim_active_tool_call(&active_tool_calls, route, corr) {
+                        completion_metrics
+                            .step_order
+                            .stopped_after_handoff(route, corr);
                         return;
                     }
                     let text = crate::subc_format::format_response_with_context(
@@ -11520,6 +11434,9 @@ async fn handle_tool_call_with_capabilities(
         // Claim, not finish: the call stays tracked (and counted by the drain
         // census) until its response is in the writer queue.
         if !claim_active_tool_call(&active_tool_calls, route, corr) {
+            completion_metrics
+                .step_order
+                .stopped_after_handoff(route, corr);
             return;
         }
         let result = ToolCallResult { text, response };
@@ -22371,13 +22288,7 @@ mod writer_setup_tests {
     #[test]
     fn unanswered_metrics_only_track_ingress_admitted_requests() {
         let source = include_str!("mod.rs");
-        let reader = source
-            .split("fn spawn_reader_task<R>(")
-            .nth(1)
-            .unwrap()
-            .split("async fn finish_writer_task")
-            .next()
-            .unwrap();
+        let reader = include_str!("reader.rs");
         assert!(!reader.contains("tool_received"));
         let loop_source = source
             .split("async fn run_module_loop_with_task_scopes<")
@@ -22392,7 +22303,7 @@ mod writer_setup_tests {
                 .unwrap()
                 < loop_source.find("tool_received").unwrap()
         );
-        assert!(loop_source.contains("!database_waited && !ledger_waited"));
+        assert!(loop_source.contains("step_resume.is_none() && !database_waited && !ledger_waited"));
     }
 }
 

@@ -328,6 +328,14 @@ pub fn get(conn: &Connection, key: &Key) -> rusqlite::Result<Option<Row>> {
     get_impl(conn, key, false)
 }
 
+pub fn contains_key(conn: &Connection, key: &Key) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM call_ledger WHERE carrier=?1 AND call_key=?2)",
+        params![key.carrier, key.call_key],
+        |r| r.get(0),
+    )
+}
+
 fn get_impl(conn: &Connection, key: &Key, include_source: bool) -> rusqlite::Result<Option<Row>> {
     let sql = if include_source {
         "SELECT digest,state,owner,scope_ref,scope_epoch,task_id,withdraw_answer,frame_type,frame_body,outcome,event_id,settled_at,seq,late_entry,custodian,tool_result_source FROM call_ledger WHERE carrier=?1 AND call_key=?2"
@@ -438,27 +446,55 @@ pub fn admit_with_event_id(
     state: State,
     include_body: bool,
 ) -> rusqlite::Result<(Admission, Option<String>)> {
+    admit_or_probe(conn, key, digest, scope, Some(state), include_body)
+        .map(|result| result.expect("admission permits creating an absent key"))
+}
+
+/// With no initial state, check the exact replay or conflict under the same
+/// transaction as admission, but leave an absent key unclaimed.
+pub fn admit_or_probe(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    state: Option<State>,
+    include_body: bool,
+) -> rusqlite::Result<Option<(Admission, Option<String>)>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if let Some(mut row) = get(&tx, key)? {
-        return Ok(if row.digest == digest && row.scope.as_ref() == scope {
-            if include_body && row.state == State::Settled {
-                row.tool_result_source = load_tool_result_source(&tx, key)?;
-            }
-            (Admission::Repeat(row), None)
-        } else {
-            (Admission::Conflict, None)
-        });
+        return Ok(Some(
+            if row.digest == digest && row.scope.as_ref() == scope {
+                if include_body && row.state == State::Settled {
+                    row.tool_result_source = load_tool_result_source(&tx, key)?;
+                }
+                (Admission::Repeat(row), None)
+            } else {
+                (Admission::Conflict, None)
+            },
+        ));
     }
+    let Some(state) = state else { return Ok(None) };
     #[cfg(any(test, feature = "test-support"))]
     run_after_ledger_read(&tx);
-    let event_id = new_event_id();
-    tx.execute("INSERT INTO call_ledger (carrier,call_key,digest,state,owner,scope_ref,scope_epoch,custodian,event_id)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?5 IS NULL THEN NULL ELSE ?1 END,?8)",
-        params![key.carrier,key.call_key,digest,state.as_str(),scope.map(|s| &s.owner),scope.map(|s| &s.scope_ref),scope.map(|s| bind_u64(s.scope_epoch)).transpose()?,event_id])?;
+    let event_id = insert_call(&tx, key, digest, scope, state)?;
     tx.commit()?;
     crash_point(state);
     aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Held);
-    Ok((Admission::New, Some(event_id)))
+    Ok(Some((Admission::New, Some(event_id))))
+}
+
+fn insert_call(
+    conn: &Connection,
+    key: &Key,
+    digest: &str,
+    scope: Option<&ScopeIdentity>,
+    state: State,
+) -> rusqlite::Result<String> {
+    let event_id = new_event_id();
+    conn.execute("INSERT INTO call_ledger (carrier,call_key,digest,state,owner,scope_ref,scope_epoch,custodian,event_id)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?5 IS NULL THEN NULL ELSE ?1 END,?8)",
+        params![key.carrier,key.call_key,digest,state.as_str(),scope.map(|s| &s.owner),scope.map(|s| &s.scope_ref),scope.map(|s| bind_u64(s.scope_epoch)).transpose()?,event_id])?;
+    Ok(event_id)
 }
 
 pub fn transition(conn: &Connection, key: &Key, from: State, to: State) -> rusqlite::Result<bool> {
@@ -1184,24 +1220,48 @@ pub fn withdraw(
     now: i64,
     max_body: usize,
 ) -> rusqlite::Result<Withdrawal> {
+    withdraw_with_waiter(conn, key, stamp, now, max_body, None).map(|(withdrawal, _)| withdrawal)
+}
+
+/// A pending step has not entered durable admission. Claim its key and settle
+/// the same way as a prepared call, in one transaction. If a durable row
+/// already owns the key, its scope and outcome still govern withdrawal.
+pub fn withdraw_with_waiter(
+    conn: &Connection,
+    key: &Key,
+    stamp: Option<&ScopeIdentity>,
+    now: i64,
+    max_body: usize,
+    waiter_digest: Option<&str>,
+) -> rusqlite::Result<(Withdrawal, bool)> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     reduce_expired(&tx, key, now)?;
+    let (row, inserted) = match (get(&tx, key)?, waiter_digest) {
+        (None, Some(digest)) => {
+            insert_call(&tx, key, digest, stamp, State::Prepared)?;
+            (get(&tx, key)?, true)
+        }
+        (row, _) => (row, false),
+    };
     // Expiry is committed even when nothing else changes, as at admission.
-    let Some(row) = get(&tx, key)? else {
+    let Some(row) = row else {
         tx.commit()?;
-        return Ok(Withdrawal::UnknownCall);
+        return Ok((Withdrawal::UnknownCall, false));
     };
     if row.scope.as_ref() != stamp {
         tx.commit()?;
-        return Ok(Withdrawal::NotPermitted);
+        return Ok((Withdrawal::NotPermitted, false));
     }
     if let Some(body) = row.withdraw_answer {
         tx.commit()?;
-        return Ok(Withdrawal::Answer {
-            body,
-            kill_task: None,
-            held_withdrawn: false,
-        });
+        return Ok((
+            Withdrawal::Answer {
+                body,
+                kill_task: None,
+                held_withdrawn: false,
+            },
+            false,
+        ));
     }
     let mut kill_task = None;
     let mut held_withdrawn = false;
@@ -1259,11 +1319,14 @@ pub fn withdraw(
     if held_withdrawn {
         settled();
     }
-    Ok(Withdrawal::Answer {
-        body,
-        kill_task,
-        held_withdrawn,
-    })
+    Ok((
+        Withdrawal::Answer {
+            body,
+            kill_task,
+            held_withdrawn,
+        },
+        inserted,
+    ))
 }
 
 /// Stores the answer of a withdraw whose kill landed, unless another withdraw

@@ -980,6 +980,12 @@ fn run_tool_call_with_origin(
             } else {
                 dispatch(prepared.request, app_ctx)
             };
+            // Remove a refusal from readers still active; a reply already sent
+            // during the handler's checks cannot be changed. Keep real writes
+            // published through the finalizer because formatting may edit the file.
+            if let Some(scope) = &write_scope {
+                scope.handler_result(&response);
+            }
             let outline_handler = outline_handler_started.map(|at| at.elapsed());
             let outline_after_started = outline_started.map(|_| Instant::now());
             let search_waits = search_waits.and_then(|scope| scope.finish());
