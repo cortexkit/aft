@@ -293,6 +293,15 @@ class CacheRetentionTests(unittest.TestCase):
 
 
 class WorkspaceFreshnessTests(unittest.TestCase):
+    def test_external_files_do_not_invalidate_unrelated_package_fingerprints(self):
+        packages = {Path("crates/aft-base"): {"name": "aft-base"}, Path("crates/aft-subc"): {"name": "aft-subc"}}
+        descriptor = Path("benchmarks/aft-search/slice-descriptors/example.json")
+        self.assertEqual(workspace_cache.changed_packages({descriptor}, packages), set())
+        self.assertEqual(
+            workspace_cache.changed_packages({descriptor, Path("crates/aft-subc/src/lib.rs")}, packages),
+            {"aft-subc"},
+        )
+
     def test_changed_crate_requires_non_fresh_cargo_artifacts(self):
         manifest = str(Path("crates/changed/Cargo.toml"))
         expected = {
