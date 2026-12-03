@@ -194,13 +194,17 @@ impl std::fmt::Display for Failure {
 
 impl DataError {
     /// Whether the error's message names no file of the checkout: another
-    /// process held the store, the store's disk is below AFT's free-disk
-    /// floor, the repository could not be identified, or a newer build wrote
+    /// process held the store, disk-full backoff is active, the repository
+    /// could not be identified, or a newer build wrote
     /// a store file.
     pub(super) fn names_no_member(&self) -> bool {
         matches!(
             self,
-            Self::Busy(_) | Self::DiskFloor(_) | Self::Identity(_) | Self::NewerFormat(_)
+            Self::Busy(_)
+                | Self::DiskFull
+                | Self::DiskFullWaiting
+                | Self::Identity(_)
+                | Self::NewerFormat(_)
         )
     }
 }

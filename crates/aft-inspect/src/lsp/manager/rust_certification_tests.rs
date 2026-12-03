@@ -157,6 +157,7 @@ impl Fixture {
     /// Only certification puts rows for a push-only server here.
     fn certified_rows_applied(&self, manager: &LspManager) -> bool {
         manager
+            .diagnostics
             .latest_push_for_pull_servers
             .get(&(self.key.clone(), self.file()))
             .is_some_and(|rows| rows.iter().any(|row| row.message == COMPILER_ERROR))

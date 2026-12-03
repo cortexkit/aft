@@ -472,6 +472,7 @@ impl Checkout {
                 error: crate::view_disk_full::MESSAGE.to_string(),
                 refusal: None,
                 busy: false,
+                names_no_member: true,
                 at_ms,
             }),
             None => local.filter(|failure| family_pause_class(failure).is_none()),

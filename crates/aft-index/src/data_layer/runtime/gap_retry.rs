@@ -67,7 +67,9 @@ impl Work {
                 match scan_watcher_gap(&work.checkout) {
                     Ok(_) => {
                         attempt.scanned = true;
-                        work.settle.note_change();
+                        if let Some(settle) = &work.settle {
+                            settle.note_change();
+                        }
                         work.catch_up(Publish::WhenMany, false);
                     }
                     Err(error) => crate::slog_warn!(
