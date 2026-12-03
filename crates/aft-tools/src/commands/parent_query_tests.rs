@@ -1052,15 +1052,78 @@ fn search_status_parent_session_accepts_pattern_only_and_split_requests() {
         "{}",
         split.data
     );
-    assert!(split.data["text"].as_str().unwrap().starts_with(&format!(
-        "[pattern `cross_parent`: 2 files matched the regex, 0 also found by the query; defined in {definition}:1]\n\n"
-    )), "{}", split.data["text"]);
+    assert!(
+        split.data["text"].as_str().unwrap().starts_with(&format!(
+            "[pattern `cross_parent`: 2 files matched the regex; defined in {definition}:1]\n\n"
+        )),
+        "{}",
+        split.data["text"]
+    );
 
     let empty = search(json!({}));
     let req = request(json!({"id":"parent-search", "command":"semantic_search"}));
     let ordinary = crate::commands::semantic_search::handle_semantic_search(&req, &parent);
     assert!(!empty.success);
     assert_eq!(empty.data, ordinary.data);
+}
+
+#[test]
+fn split_search_places_parent_header_definitions_before_cutting_pages() {
+    let parents = tempfile::tempdir().expect("parents");
+    let storage = tempfile::tempdir().expect("storage");
+    let root = std::fs::canonicalize(parents.path()).expect("canonical parent");
+    let alpha = root.join("alpha");
+    let beta = root.join("beta");
+    let query = "scheduler drains the work queue";
+    let pattern = "cross_parent";
+    init_repo(&alpha, "alpha");
+    init_repo(&beta, "beta");
+    for i in 0..12 {
+        write(&alpha, &format!("builder{i:02}.md"), query);
+    }
+    write(&beta, "src/definition.rs", "pub fn cross_parent() {}\n");
+    for repo in [&alpha, &beta] {
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "search fixtures"]);
+    }
+    let parent = {
+        let _git = crate::test_env::hermetic_git_env_guard();
+        configure(&root, storage.path(), false)
+    };
+    wait_for_search_text_indexes(&parent, json!({"pattern": pattern}));
+    let page = |offset, top_k| {
+        search(
+            &parent,
+            json!({"query": query, "pattern": pattern, "offset": offset, "topK": top_k}),
+        )
+    };
+    let names = |reply: &Response| {
+        assert!(reply.success, "{reply:?}");
+        reply.data["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .map(|row| row["file"].as_str().expect("file").to_owned())
+            .collect::<Vec<_>>()
+    };
+    let definition = "beta/src/definition.rs";
+    let queries = (0..12)
+        .map(|i| format!("alpha/builder{i:02}.md"))
+        .collect::<Vec<_>>();
+    let mut expected = names(&search(&parent, json!({"query": query, "topK": 20})));
+    assert_eq!(expected[..12], queries);
+    assert!(!expected.iter().any(|file| file == definition));
+    expected.insert(3, definition.into());
+    let first = page(0, 10);
+    assert!(first.data["text"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .contains(definition));
+    assert_eq!(names(&first), expected[..10]);
+    assert_eq!(names(&page(10, 10)), expected[10..]);
 }
 
 #[test]

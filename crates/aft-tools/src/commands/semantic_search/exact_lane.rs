@@ -17,7 +17,7 @@ pub use crate::search_index::exact_lane::{
     verify_exact_matches_in_text, verify_exact_matches_in_text_with_member, QualifiedMember,
 };
 pub(crate) use crate::search_index::exact_lane::{
-    prepare_exact_text, verify_cached_exact_matches_in_text_with_member,
+    is_qualified_name, prepare_exact_text, verify_cached_exact_matches_in_text_with_member,
 };
 use crate::search_index::{
     read_search_corpus_file, SearchCorpusEligibility, SearchIndex, SearchIndexSnapshot,

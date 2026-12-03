@@ -56,6 +56,10 @@ pub struct EvidenceDescriptor {
     /// Ordinary exact requests never set this flag.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prose_lane_agreement: bool,
+    /// The file contains the whole qualified query, independently of whether
+    /// a declaration or a literal occurrence is used for its snippet.
+    #[serde(skip)]
+    pub qualified_literal: bool,
 }
 
 impl EvidenceDescriptor {
@@ -74,6 +78,7 @@ impl EvidenceDescriptor {
             data_file: false,
             receiver_in_path: false,
             prose_lane_agreement: false,
+            qualified_literal: false,
         }
     }
 
@@ -91,6 +96,7 @@ impl EvidenceDescriptor {
             data_file: false,
             receiver_in_path: false,
             prose_lane_agreement: false,
+            qualified_literal: false,
         }
     }
 
@@ -108,6 +114,7 @@ impl EvidenceDescriptor {
             data_file: false,
             receiver_in_path: false,
             prose_lane_agreement: false,
+            qualified_literal: false,
         }
     }
 
@@ -132,6 +139,7 @@ impl EvidenceDescriptor {
             data_file: false,
             receiver_in_path: false,
             prose_lane_agreement: false,
+            qualified_literal: false,
         }
     }
 
@@ -149,6 +157,7 @@ impl EvidenceDescriptor {
             data_file: false,
             receiver_in_path: false,
             prose_lane_agreement: false,
+            qualified_literal: false,
         }
     }
 

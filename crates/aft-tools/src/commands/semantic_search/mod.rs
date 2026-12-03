@@ -4756,11 +4756,6 @@ mod code_references {
     }
 }
 
-fn path_scope_contains(path_scope: &HashSet<PathBuf>, path: &Path) -> bool {
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    path_scope.contains(&path)
-}
-
 /// The query exactly as the caller sent it. Routes may rewrite the query they
 /// rank (the code-literal route strips its quotes, and a zero-result
 /// escalation reruns a regex or literal query as natural language); the
@@ -4899,6 +4894,9 @@ fn run_engine_ranking(
     // exact lane accepts may promote a lexical candidate to exact evidence; a
     // hyphenated literal has none, so only a file holding the whole string can.
     let exactness_tokens = exact_lane::exact_verification_tokens(query);
+    let qualified_content = split.is_none()
+        && public_query.trim() == query.trim()
+        && exact_lane::is_qualified_name(query);
     let candidate_filter = folder_scope::candidates(project_root, include_tests);
     let mut index_disclosures = split
         .map(|split| split.patterns.index_read_gaps.clone())
@@ -4941,7 +4939,9 @@ fn run_engine_ranking(
                 return None;
             }
             let evidence = if occurrences > 0 {
-                EvidenceDescriptor::for_e1(occurrences, true, false)
+                let mut phrase = EvidenceDescriptor::for_e1(occurrences, true, false);
+                phrase.qualified_literal = qualified_content;
+                phrase
             } else {
                 EvidenceDescriptor::for_e2(window_lines?, true, false)
             };
@@ -5577,37 +5577,12 @@ fn run_engine_ranking(
     let builder = BlockBuilder::new(key, policy, lanes).map_err(|error| error.to_string())?;
     let mut page =
         paging::serve_public_page(&builder, page_request).map_err(|error| error.to_string())?;
-    if let Some(path_scope) = &path_scope {
-        let mut order_index = 0;
-        for block in &mut page.reply.canonical_list.blocks {
-            let entries = std::mem::take(&mut block.entries);
-            let (exact, non_exact): (Vec<_>, Vec<_>) = entries
-                .into_iter()
-                .partition(|entry| entry.result.evidence.tier == EvidenceTier::Exact);
-            let (mut exact_in_scope, exact_outside): (Vec<_>, Vec<_>) = exact
-                .into_iter()
-                .partition(|entry| path_scope_contains(path_scope, &entry.result.path));
-            let (mut non_exact_in_scope, non_exact_outside): (Vec<_>, Vec<_>) = non_exact
-                .into_iter()
-                .partition(|entry| path_scope_contains(path_scope, &entry.result.path));
-            exact_in_scope.extend(exact_outside);
-            exact_in_scope.append(&mut non_exact_in_scope);
-            exact_in_scope.extend(non_exact_outside);
-            for entry in &mut exact_in_scope {
-                entry.r3_order_index = order_index;
-                order_index += 1;
-            }
-            block.entries = exact_in_scope;
-        }
-        page.reply.page = page
-            .reply
-            .canonical_list
-            .entries()
-            .skip(page_request.offset())
-            .take(page_request.top_k())
-            .cloned()
-            .collect();
-    }
+    paging::apply_query_order(
+        &mut page.reply,
+        page_request,
+        path_scope.as_ref(),
+        qualified_content,
+    );
     // A split request takes the entries only its admission lane carried out
     // of the first block before the optional rerank, so the rerank sees the
     // same head as the query alone; the pattern places them afterwards.
@@ -5678,33 +5653,18 @@ fn run_engine_ranking(
                 exact: candidate.result.evidence.tier == EvidenceTier::Exact,
             })
             .collect::<Vec<_>>();
-        let placements = split_query::query_primary_order(
+        let mut placements = split_query::query_primary_order(
             &candidates,
             &split.patterns.alternatives,
             &qualified_definitions,
             semantic_absent,
         );
-        let entries = std::mem::take(&mut block.entries);
-        // Entries the placement left out (carried definitions it did not
-        // admit) are dropped from the list.
-        block.entries = placements
-            .iter()
-            .enumerate()
-            .map(|(order_index, placement)| {
-                let mut entry = entries[placement.entry].clone();
-                // The first block starts the list, so its order indices start at 0.
-                entry.r3_order_index = order_index;
-                entry
-            })
-            .collect();
-        page.reply.page = page
-            .reply
-            .canonical_list
-            .entries()
-            .skip(page_request.offset())
-            .take(page_request.top_k())
-            .cloned()
-            .collect();
+        split_query::apply_placements(
+            &mut page.reply.canonical_list,
+            &mut placements,
+            split.patterns.definition_sites(),
+        );
+        paging::recut_page(&mut page.reply, page_request);
         Some(placements)
     });
     // Backstop against a stale index (for example a borrowed snapshot that
@@ -16380,6 +16340,155 @@ mod split_request_tests {
             .collect()
     }
 
+    #[test]
+    fn split_header_definitions_take_first_page_slots_before_paging() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        let query = "scheduler drains the work queue";
+        for i in 0..12 {
+            std::fs::write(root.join(format!("builder{i:02}.md")), query).expect("query fixture");
+        }
+        for file in ["loader.rs", "secondary.rs"] {
+            std::fs::write(root.join(file), "pub fn load_config() {}\n").expect("definition");
+        }
+        let ctx = context(&root);
+        let query_order = file_names(&search(
+            &ctx,
+            serde_json::json!({"query": query, "topK": 20}),
+        ));
+        assert_eq!(query_order.len(), 12, "{query_order:?}");
+
+        let page1 = search(
+            &ctx,
+            serde_json::json!({"query": query, "pattern": "load_config"}),
+        );
+        let text = page1["text"].as_str().expect("text");
+        let header = text.lines().next().expect("pattern header");
+        assert!(header.contains("loader.rs:1, secondary.rs:1"), "{text}");
+        let mut expected = query_order;
+        expected.splice(3..3, ["loader.rs".to_string(), "secondary.rs".to_string()]);
+        assert_eq!(file_names(&page1), expected[..10], "{text}");
+
+        let narrow = search(
+            &ctx,
+            serde_json::json!({"query": query, "pattern": "load_config", "topK": 3}),
+        );
+        assert_eq!(file_names(&narrow), expected[..3]);
+        assert_eq!(
+            narrow["text"].as_str().unwrap().lines().next(),
+            Some(header)
+        );
+
+        let page2 = search(
+            &ctx,
+            serde_json::json!({"query": query, "pattern": "load_config", "offset": 10}),
+        );
+        assert_eq!(file_names(&page2), expected[10..], "{page2}");
+    }
+
+    #[test]
+    fn split_header_keeps_regex_count_and_definition_without_query_overlap() {
+        let (_dir, root) = project();
+        let ctx = context(&root);
+        let response = search(
+            &ctx,
+            serde_json::json!({ "query": "scheduler drains the work queue", "pattern": "load_config" }),
+        );
+        let text = response["text"].as_str().expect("text");
+        let site = Path::new("src").join("loader.rs");
+        assert_eq!(
+            text.lines().next().expect("pattern header"),
+            format!(
+                "[pattern `load_config`: 3 files matched the regex; defined in {}:1]",
+                site.display()
+            ),
+        );
+    }
+
+    #[test]
+    fn split_header_definitions_can_fill_an_empty_query_page() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        for file in ["loader.rs", "secondary.rs"] {
+            std::fs::write(root.join(file), "pub fn load_config() {}\n").expect("definition");
+        }
+        let ctx = context(&root);
+        let reply = search(
+            &ctx,
+            serde_json::json!({"query": "quartz hexagonal beacons", "pattern": "load_config"}),
+        );
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(file_names(&reply), ["loader.rs", "secondary.rs"]);
+    }
+
+    #[test]
+    fn qualified_content_precedes_part_declarations_and_keeps_fallback() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        for (file, source) in [
+            ("bare.rs", "pub fn step() {}\npub fn perform_action() {}"),
+            ("painted.rs", "fn draw() { let _ = MotionIntent::STEP; }"),
+            ("window.rs", "fn nearby() { let _ = (MotionIntent, STEP); }"),
+            ("dotted.rs", "fn act() { canvas.perform_action(); }"),
+        ] {
+            std::fs::write(root.join(file), source).expect("source fixture");
+        }
+        let ctx = context(&root);
+        for (query, expected) in [
+            (
+                "MotionIntent::STEP",
+                &["painted.rs", "bare.rs", "window.rs"][..],
+            ),
+            ("canvas.perform_action", &["dotted.rs", "bare.rs"][..]),
+        ] {
+            let first = search(&ctx, serde_json::json!({"query": query, "topK": 1}));
+            assert_eq!(file_names(&first), expected[..1], "{query}: {first}");
+            let rest = search(
+                &ctx,
+                serde_json::json!({"query": query, "topK": 2, "offset": 1}),
+            );
+            assert_eq!(file_names(&rest), expected[1..], "{query}: {rest}");
+        }
+    }
+
+    #[test]
+    fn qualified_content_keeps_declaration_evidence_in_a_literal_holding_file() {
+        let project = tempfile::tempdir().expect("project");
+        let root = std::fs::canonicalize(project.path()).expect("canonical root");
+        for (file, source) in [
+            ("bare.rs", "pub fn step() {}"),
+            ("uses.rs", "fn draw() { let _ = MotionIntent::STEP; }"),
+            (
+                "with_literal.rs",
+                "pub fn step() { let _ = MotionIntent::STEP; }",
+            ),
+        ] {
+            std::fs::write(root.join(file), source).expect("source fixture");
+        }
+        let ctx = context(&root);
+        let reply = search(&ctx, serde_json::json!({"query": "MotionIntent::STEP"}));
+        assert_eq!(
+            file_names(&reply)[..3],
+            ["with_literal.rs", "uses.rs", "bare.rs"]
+        );
+        assert_eq!(
+            reply["structuredContent"]["results"][0]["evidence_descriptor"]["kind"],
+            "definition"
+        );
+    }
+
+    #[test]
+    fn qualified_shape_requires_a_whole_unquoted_chain_of_identifiers() {
+        for name in ["A::B", "a.b", " A::b::C ", "A.b::STEP", "_a.a_2"] {
+            assert!(exact_lane::is_qualified_name(name), "{name}");
+        }
+        for other in [
+            "A", "a/b.c", "a::2b", ".x", "a::", "a..b", "'a.b'", "find a.b", "a:b",
+        ] {
+            assert!(!exact_lane::is_qualified_name(other), "{other}");
+        }
+    }
+
     /// A project where `load` is defined once, used in a few source files and
     /// described in prose files that never name it.
     fn project() -> (tempfile::TempDir, PathBuf) {
@@ -16819,7 +16928,7 @@ mod split_request_tests {
         let site = Path::new("src").join("loader.rs");
         assert!(
             text.starts_with(&format!(
-                "[pattern `load_config`: 3 files matched the regex, 0 also found by the query; defined in {}:1]",
+                "[pattern `load_config`: 3 files matched the regex; defined in {}:1]",
                 site.display()
             )),
             "{text}"

@@ -1,0 +1,7 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["crates/aft/tests/integration/tool_call_parity_test.rs", "followup-census:910003", "followup-census:910005", "followup-census:900019", "followup-census:900020"],
+  "note": "Require strict parity against the separately re-recorded reference, which includes the approved rank and summary changes. followup-census:910003: rank 4 → 7, MRR@10 delta −0.107143; header-named definitions placed after the top three (approved design)."
+}
