@@ -945,13 +945,13 @@ mod tests {
             let tail = &text[text.find(last_row).unwrap() + last_row.len() + 1..];
             if artifact || !ranged {
                 assert!(tail.starts_with(
-                    "... (output truncated at 50KB, use start_line/end_line to read sections)\n"
+                    "... (output truncated at 50KB, use startLine/endLine to read sections)\n"
                 ));
             }
             if ranged && !artifact {
                 assert!(tail.starts_with(&format!("\nshown {} of at least ", rows.len())));
                 assert!(
-                    tail.contains("(line or response scan budget) · narrow: start_line/end_line;")
+                    tail.contains("(line or response scan budget) · narrow: startLine/endLine;")
                 );
             }
             if !ranged {
