@@ -27,38 +27,31 @@ impl ReopenBarriers {
             .open_orders
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        orders.retain(|open_order, reply| {
-            let Some(reply) = reply.upgrade() else {
-                return false;
-            };
-            if *open_order <= sent_after {
+        while orders
+            .first_key_value()
+            .is_some_and(|(open, _)| *open <= sent_after)
+        {
+            let (_, reply) = orders.pop_first().expect("an open order qualified");
+            if let Some(reply) = reply.upgrade() {
                 let _ =
                     reply.compare_exchange(0, received_order, Ordering::Release, Ordering::Relaxed);
-                false
-            } else {
-                true
             }
-        });
+        }
     }
 }
 
 pub(super) struct PendingReopenBarrier {
     sent_after: u64,
     deadline: Instant,
-    reply: Weak<AtomicU64>,
 }
 
 impl PendingReopenBarrier {
     pub(super) fn is_live(&self, now: Instant) -> bool {
         self.deadline > now
-            && self
-                .reply
-                .upgrade()
-                .is_some_and(|reply| reply.load(Ordering::Acquire) == 0)
     }
 
-    pub(super) fn unexpired_marker(&self) -> Option<u64> {
-        self.is_live(Instant::now()).then_some(self.sent_after)
+    pub(super) fn unexpired_marker(&self, now: Instant) -> Option<u64> {
+        self.is_live(now).then_some(self.sent_after)
     }
 }
 
@@ -131,12 +124,43 @@ impl LspClient {
             PendingResponse::ReopenBarrier(PendingReopenBarrier {
                 sent_after,
                 deadline,
-                reply: Arc::downgrade(reply),
             }),
         );
         if self.writer.try_enqueue(payload).is_err() {
             // A busy writer is not evidence that the server stopped responding.
             pending.remove(&id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reopen_barrier_does_not_use_pre_open_requests_or_expired_responses() {
+        let barriers = ReopenBarriers::default();
+        let old_open = Arc::new(AtomicU64::new(0));
+        let new_open = Arc::new(AtomicU64::new(0));
+        barriers.track(3, &old_open);
+        barriers.track(7, &new_open);
+        barriers.note_response(Some(4), 8);
+        assert_eq!(old_open.load(Ordering::Acquire), 8);
+        assert_eq!(new_open.load(Ordering::Acquire), 0);
+
+        let now = Instant::now();
+        let fallback = PendingReopenBarrier {
+            sent_after: 7,
+            deadline: now,
+        };
+        barriers.note_response(fallback.unexpired_marker(now), 9);
+        assert_eq!(new_open.load(Ordering::Acquire), 0);
+        barriers.note_response(Some(7), 10);
+        assert_eq!(new_open.load(Ordering::Acquire), 10);
+        assert_eq!(
+            old_open.load(Ordering::Acquire),
+            8,
+            "the first response order is retained"
+        );
     }
 }

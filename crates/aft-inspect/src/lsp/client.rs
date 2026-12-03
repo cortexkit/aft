@@ -1537,7 +1537,7 @@ impl LspClient {
                                     | PendingResponse::RustCheckBarrier(marker),
                                 ) => *marker,
                                 Some(PendingResponse::ReopenBarrier(barrier)) => {
-                                    barrier.unexpired_marker()
+                                    barrier.unexpired_marker(Instant::now())
                                 }
                                 None => None,
                             };
