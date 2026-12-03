@@ -10,9 +10,9 @@ mod program_approval;
 pub(super) use program_approval::{DenialHandoffGate, TEST_DENIAL_HANDOFF};
 
 #[path = "bash_handoff.rs"]
-mod handoff;
-use handoff::background_handoff_frame;
-pub(super) use handoff::{background_handoff_result, person_detach_message};
+mod retained_handoff;
+use retained_handoff::background_handoff_frame;
+pub(super) use retained_handoff::{background_handoff_result, person_detach_message};
 
 use super::*;
 mod handoff;
