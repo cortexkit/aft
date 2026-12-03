@@ -356,6 +356,9 @@ impl DocumentStore {
         // Even didClose can publish non-empty diagnostics. If a request
         // confirms didClose before didOpen, accept reports received after
         // that write. Otherwise require a response to a post-open request.
+        // This assumes the server handles earlier notifications before it
+        // answers the request. A concurrent handler can publish diagnostics
+        // for the retired document after that response and break the fence.
         if let (Some(entry), Some((floor, received))) = (
             self.entries.get_mut(path),
             fence.publication_floor().zip(receive_order),
