@@ -2212,6 +2212,14 @@ export class SubcTransportPool implements AftTransportPool {
         "bash_ack_completions",
       ].includes(name);
     if (!data || data.success !== true) {
+      // A definitive miss from a read-only poll establishes no new ownership.
+      // Leave existing work alone; a missed poll does not acknowledge its result.
+      if (
+        name === "bash_status" &&
+        (data?.code === "task_not_found" || data?.code === "task_erased")
+      ) {
+        return;
+      }
       if (affectsBackground) {
         // This invalid_request refusal occurs before bash or powershell launches work.
         if (data?.code === "invalid_request" && launchesShell && typeof args.task_id !== "string")

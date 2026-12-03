@@ -1,7 +1,8 @@
 /// <reference path="../bun-test.d.ts" />
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import * as fs from "node:fs";
 import {
   existsSync,
   mkdirSync,
@@ -16,7 +17,12 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { getActiveLogger } from "../active-logger.js";
-import { isTrustedCachedBinary, readBinaryIdentity } from "../binary-identity.js";
+import {
+  __waitForIdentityWritesForTests,
+  isTrustedCachedBinary,
+  readBinaryIdentity,
+  writeBinaryIdentitySidecar,
+} from "../binary-identity.js";
 import { enableNodeEnvProxy, formatFetchError } from "../fetch-proxy.js";
 import { PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "../platform.js";
 import { __setOffThreadVersionProbeForTests } from "../version-probe.js";
@@ -72,7 +78,7 @@ describe("downloadBinary hardened transport", () => {
       process.platform === "win32" ? { LOCALAPPDATA: tmpDir } : { XDG_CACHE_HOME: tmpDir };
     // AFT_CACHE_DIR outranks the platform vars in the resolver, and CI exports
     // one ambiently; clear it so the tmpDir sandbox wins.
-    releaseEnv = await acquireEnv({ AFT_CACHE_DIR: undefined, ...cacheEnv });
+    releaseEnv = await acquireEnv({ AFT_CACHE_DIR: undefined, LOCALAPPDATA: tmpDir, ...cacheEnv });
     originalFetch = globalThis.fetch;
   });
 
@@ -192,6 +198,119 @@ describe("downloadBinary hardened transport", () => {
       __setOffThreadVersionProbeForTests(null);
     }
   });
+
+  test("downloader rejects a cache file replaced during its version probe", async () => {
+    const { downloadBinary, getBinaryName } = await import("../downloader.js");
+    const dir = join(tmpDir, "aft", "bin", "v1.2.7");
+    const cached = join(dir, getBinaryName());
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(cached, "first binary");
+    let probes = 0;
+    __setOffThreadVersionProbeForTests(async (path) => {
+      expect(path).toBe(cached);
+      if (++probes !== 1) return "0.1.0";
+      writeFileSync(path, "replacement binary");
+      return "1.2.7";
+    });
+    globalThis.fetch = (async () => new Response(null, { status: 404 })) as typeof fetch;
+    try {
+      const resolved = await downloadBinary("1.2.7");
+      await __waitForIdentityWritesForTests();
+      expect({ resolved, trusted: isTrustedCachedBinary(cached, "1.2.7") }).toEqual({
+        resolved: null,
+        trusted: false,
+      });
+    } finally {
+      __setOffThreadVersionProbeForTests(null);
+    }
+  });
+
+  for (const refuse of [true, false]) {
+    test(`Windows cache download ${refuse ? "keeps the original when replace is refused" : "only publishes verified bytes by rename"}`, async () => {
+      const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+      Object.defineProperty(process, "platform", { ...descriptor, value: "win32" });
+      const cached = join(tmpDir, "aft", "bin", "v1.2.9", "aft.exe");
+      const original = "old binary";
+      const payload = "verified replacement binary";
+      const sha256 = createHash("sha256").update(payload).digest("hex");
+      mkdirSync(join(cached, ".."), { recursive: true });
+      writeFileSync(cached, original);
+      writeBinaryIdentitySidecar(
+        cached,
+        "0.1.0",
+        createHash("sha256").update(original).digest("hex"),
+      );
+      __setOffThreadVersionProbeForTests(async () => "0.1.0");
+      globalThis.fetch = (async (url: string | URL | Request) =>
+        new Response(
+          String(url).endsWith("checksums.sha256") ? `${sha256}  ${currentAssetName()}\n` : payload,
+        )) as typeof fetch;
+      const rename = fs.renameSync;
+      const atPublish: string[][] = [];
+      const replacement = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+        if (to !== cached) return rename(from, to);
+        atPublish.push([readFileSync(to, "utf8"), readFileSync(from, "utf8")]);
+        if (refuse) throw new Error("EPERM: sharing violation");
+        rename(from, to);
+      });
+      try {
+        const { downloadBinary } = await import("../downloader.js");
+        let result: string | null = null;
+        const errors = await captureBridgeErrors(async () => {
+          result = await downloadBinary("1.2.9");
+        });
+        expect(atPublish).toEqual([[original, payload]]);
+        expect(result).toBe(refuse ? null : cached);
+        expect(readFileSync(cached, "utf8")).toBe(refuse ? original : payload);
+        expect(isTrustedCachedBinary(cached, refuse ? "0.1.0" : "1.2.9")).toBe(true);
+        if (refuse) expect(errors.join("\n")).toContain("sharing violation");
+      } finally {
+        replacement.mockRestore();
+        __setOffThreadVersionProbeForTests(null);
+        Object.defineProperty(process, "platform", descriptor);
+      }
+    });
+  }
+
+  for (const header of ["oversized", "omitted", "underreported"] as const) {
+    test(`checksum manifest is bounded when Content-Length is ${header}`, async () => {
+      const { downloadBinary } = await import("../downloader.js");
+      const body = "verified fixture binary";
+      const sha256 = createHash("sha256").update(body).digest("hex");
+      const chunks = [
+        new Uint8Array(64 * 1024).fill(10),
+        new TextEncoder().encode(`${sha256}  ${currentAssetName()}\n`),
+      ];
+      let reads = 0;
+      let cancelled = false;
+      const manifest = new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            pull(controller) {
+              const chunk = chunks[reads++];
+              if (chunk) controller.enqueue(chunk);
+              else controller.close();
+            },
+            cancel() {
+              cancelled = true;
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+        {
+          headers:
+            header === "omitted"
+              ? {}
+              : { "content-length": header === "oversized" ? "65537" : "42" },
+        },
+      );
+      globalThis.fetch = (async (url: string | URL | Request) =>
+        String(url).endsWith("checksums.sha256") ? manifest : new Response(body)) as typeof fetch;
+      await expect(downloadBinary("1.3.0")).resolves.toBeNull();
+      expect(reads).toBe(header === "oversized" ? 0 : 2);
+      expect(cancelled).toBe(true);
+    });
+  }
 
   test("sweeps stale partial download artifacts after acquiring the lock", async () => {
     const { downloadBinary, getBinaryName } = await import(

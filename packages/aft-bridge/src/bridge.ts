@@ -20,7 +20,13 @@ import type {
   ToolCallResult,
 } from "./transport.js";
 import { HOST_TOOL_NAMES_FIELD, WORKER_SESSION_FIELD } from "./transport.js";
-import { DEADLINE_POLL_MS, RequestDeadline, WaitClock } from "./wait-clock.js";
+import {
+  abortedRequestError,
+  DEADLINE_POLL_MS,
+  RequestDeadline,
+  WaitClock,
+  waitForSharedWork,
+} from "./wait-clock.js";
 
 const DEFAULT_BRIDGE_TIMEOUT_MS = 30_000;
 const MUTATION_TIMEOUT_GUIDANCE =
@@ -724,6 +730,7 @@ export class BinaryBridge implements AftProjectTransport {
   /** Notification clients keyed by session_id for async configure warning pushes. */
   private configureWarningClients = new Map<string, unknown>();
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  private crashCooldown: { until: number; error: BridgeTransportUnavailableError } | null = null;
   private restartResetTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * Hang evidence: requests written to the current child that it has not
@@ -1138,7 +1145,19 @@ export class BinaryBridge implements AftProjectTransport {
         this.logHashlineRegistrationCarrier("configure", sessionId, editSlotSurvives);
       }
     }
-    return this.sendWithVersionMismatchRetry(command, dispatchParams, options, true);
+    // Passive polls fall back quickly to cached data, even while a child configures.
+    const timeoutMs = options?.transportTimeoutMs ?? options?.timeoutMs ?? this.timeoutMs;
+    const budget = isPassiveCommand(command)
+      ? Math.min(timeoutMs, PASSIVE_COMMAND_TIMEOUT_MS)
+      : timeoutMs;
+    return this.sendWithVersionMismatchRetry(
+      command,
+      dispatchParams,
+      options,
+      budget,
+      new RequestDeadline(this.waitClock, budget),
+      true,
+    );
   }
 
   /**
@@ -1193,10 +1212,25 @@ export class BinaryBridge implements AftProjectTransport {
     command: string,
     params: Record<string, unknown>,
     options: SendOptions | undefined,
+    effectiveTimeoutMs: number,
+    deadline: RequestDeadline,
     canRetryAfterVersionSwap: boolean,
     retriedAfterHangRestart = false,
   ): Promise<Record<string, unknown>> {
+    const admissionTimeout = () =>
+      new BridgeTransportTimeoutError(
+        command,
+        effectiveTimeoutMs,
+        `${this.errorPrefix} Request "${command}" timed out after ${effectiveTimeoutMs}ms`,
+      );
+    const requireTimeToDispatch = (): number => {
+      if (options?.abortSignal?.aborted) throw abortedRequestError();
+      const remaining = deadline.remaining();
+      if (remaining <= 0) throw admissionTimeout();
+      return remaining;
+    };
     try {
+      requireTimeToDispatch();
       if (this._retiringDueToBinaryChange) {
         throw new BridgeTransportUnavailableError(
           `${this.errorPrefix} Bridge is retiring after the on-disk binary changed; retry to respawn on the updated binary`,
@@ -1222,24 +1256,7 @@ export class BinaryBridge implements AftProjectTransport {
           : undefined;
 
       this.ensureSpawned(requestSessionId);
-
-      // Per-op timeout override: tool wrappers can pass longer budgets for
-      // commands that legitimately need them (callers, trace_to, grep on big
-      // repos). Defaults to the bridge-wide timeout otherwise.
-      // Passive health-check polls (status) get a short budget so they fall
-      // back to the cached snapshot fast instead of blocking the full 30s
-      // behind legitimate work. An explicit shorter override still wins.
-      const passive = isPassiveCommand(command);
-      const resolvedTimeoutMs = options?.transportTimeoutMs ?? options?.timeoutMs ?? this.timeoutMs;
-      const effectiveTimeoutMs = passive
-        ? Math.min(resolvedTimeoutMs, PASSIVE_COMMAND_TIMEOUT_MS)
-        : resolvedTimeoutMs;
-      const implicitTransportOptions: SendOptions = {
-        ...(options?.transportTimeoutMs !== undefined || options?.timeoutMs !== undefined
-          ? { transportTimeoutMs: effectiveTimeoutMs }
-          : {}),
-        markConfiguredOnSuccess: false,
-      };
+      requireTimeToDispatch();
 
       // Auto-configure project root + plugin config on first command, then check version.
       // configured is set AFTER success to prevent skipping configuration on failure (#18).
@@ -1275,6 +1292,12 @@ export class BinaryBridge implements AftProjectTransport {
             // emitted by configure threads appear with no session prefix.
             const sessionIdForConfigure =
               typeof params.session_id === "string" ? (params.session_id as string) : undefined;
+            // A caller can extend the shared RPCs for a slow cold start, but
+            // its own shorter deadline cannot shorten them for other callers.
+            const sharedOptions: SendOptions = {
+              transportTimeoutMs: Math.max(this.timeoutMs, effectiveTimeoutMs),
+              markConfiguredOnSuccess: false,
+            };
             this._configurePromise = (async () => {
               try {
                 const configResult = await this.send(
@@ -1284,7 +1307,7 @@ export class BinaryBridge implements AftProjectTransport {
                     ...this.configOverrides,
                     ...(sessionIdForConfigure ? { session_id: sessionIdForConfigure } : {}),
                   },
-                  implicitTransportOptions,
+                  sharedOptions,
                 );
                 requireConfiguringChild();
                 if (configResult.success === false) {
@@ -1297,7 +1320,7 @@ export class BinaryBridge implements AftProjectTransport {
                 // (doing so would just duplicate the same line in aft-plugin.log).
                 await this.deliverConfigureWarnings(configResult, params, options);
                 requireConfiguringChild();
-                await this.checkVersion(implicitTransportOptions);
+                await this.checkVersion(sharedOptions);
                 requireConfiguringChild();
                 // Re-check liveness after version check — checkVersion() swallows
                 // errors as best-effort, so the bridge may have died without throwing.
@@ -1317,8 +1340,13 @@ export class BinaryBridge implements AftProjectTransport {
             })();
           }
 
-          // All callers (including the first) await the shared promise
-          await this._configurePromise;
+          await waitForSharedWork(
+            this._configurePromise,
+            this.clock,
+            () => deadline.remaining(),
+            admissionTimeout,
+            options?.abortSignal,
+          );
         }
       }
 
@@ -1365,15 +1393,17 @@ export class BinaryBridge implements AftProjectTransport {
       // the bridge is BUSY, not hung (issue #117). Enforced bridge-side so no
       // call site can forget it.
       const keepBridgeOnTimeout =
-        passive || command === "bash_drain_completions" || options?.keepBridgeOnTimeout === true;
+        isPassiveCommand(command) ||
+        command === "bash_drain_completions" ||
+        options?.keepBridgeOnTimeout === true;
 
       const child = this.process;
       const response = await new Promise<Record<string, unknown>>((resolve, reject) => {
+        const wireBudgetMs = requireTimeToDispatch();
         // A timeout settles only this request. It never kills the child or
         // rejects other requests: one slow call says nothing about the calls
         // of other sessions sharing this child, and a child that is truly
         // hung is caught by the hang watchdog, which watches its silence.
-        const deadline = new RequestDeadline(this.waitClock, effectiveTimeoutMs);
         const expire = () => {
           const entry = this.pending.get(id);
           if (!entry) return;
@@ -1421,13 +1451,13 @@ export class BinaryBridge implements AftProjectTransport {
             ),
           );
         };
-        const timer = this.clock.setTimeout(expire, Math.min(effectiveTimeoutMs, DEADLINE_POLL_MS));
+        const timer = this.clock.setTimeout(expire, Math.min(wireBudgetMs, DEADLINE_POLL_MS));
 
         const entry: PendingRequest = {
           resolve,
           reject,
           timer,
-          budgetMs: effectiveTimeoutMs,
+          budgetMs: wireBudgetMs,
           onProgress: options?.onProgress,
           command,
           tool,
@@ -1446,7 +1476,7 @@ export class BinaryBridge implements AftProjectTransport {
           return;
         }
 
-        this.recordAwaitingReply(id, effectiveTimeoutMs, tool, requestSessionId);
+        this.recordAwaitingReply(id, wireBudgetMs, tool, requestSessionId);
         const handleWriteFailure = (cause: unknown): void => {
           const writeError = cause instanceof Error ? cause : new Error(String(cause));
           const error = new BridgeTransportUnknownOutcomeError(
@@ -1497,6 +1527,8 @@ export class BinaryBridge implements AftProjectTransport {
           command,
           params,
           options,
+          effectiveTimeoutMs,
+          deadline,
           false,
           retriedAfterHangRestart,
         );
@@ -1518,6 +1550,8 @@ export class BinaryBridge implements AftProjectTransport {
           command,
           params,
           options,
+          effectiveTimeoutMs,
+          deadline,
           canRetryAfterVersionSwap,
           true,
         );
@@ -1645,7 +1679,7 @@ export class BinaryBridge implements AftProjectTransport {
   // ---- Internal ----
 
   /** Query binary version and compare against minVersion. Calls onVersionMismatch if outdated. */
-  private async checkVersion(options?: SendOptions): Promise<void> {
+  private async checkVersion(options: SendOptions): Promise<void> {
     if (!this.minVersion) return;
     try {
       const resp = await this.send("version", {}, options);
@@ -1720,6 +1754,9 @@ export class BinaryBridge implements AftProjectTransport {
 
   private ensureSpawned(triggeringSessionId?: string): void {
     if (this.isAlive() && this.process?.stdin?.writable) return;
+    if (this.crashCooldown && this.waitClock.now() < this.crashCooldown.until) {
+      throw this.crashCooldown.error;
+    }
     if (this.process !== null) {
       this.invalidateTransportProcess(
         new BridgeTransportUnavailableError(`${this.errorPrefix} Child stdin is not writable`),
@@ -1730,6 +1767,7 @@ export class BinaryBridge implements AftProjectTransport {
 
   private spawnProcess(triggeringSessionId?: string): void {
     this.clearRestartTimer();
+    this.crashCooldown = null;
     this._retiringDueToBinaryChange = false;
     if (triggeringSessionId) {
       this.sessionLogVia(
@@ -1891,8 +1929,7 @@ export class BinaryBridge implements AftProjectTransport {
         signal === "SIGINT"
       ) {
         this.process = null;
-        this.configured = false;
-        this.clearRestartResetTimer();
+        this.forgetDeadChildState();
         this.rejectAllPending(
           new BridgeTransportUnknownOutcomeError(`${this.errorPrefix} Binary killed by ${signal}`),
         );
@@ -2429,7 +2466,6 @@ export class BinaryBridge implements AftProjectTransport {
 
   private killHungChild(attribution: string, sessionId: string | undefined): void {
     this.timeoutRestartAwaitingRecovery = true;
-    this.spawnedBinaryFingerprint = null;
     const aborted = Array.from(this.pending, ([requestId, entry]) => ({
       request_id: requestId,
       tool: entry.tool,
@@ -2453,20 +2489,11 @@ export class BinaryBridge implements AftProjectTransport {
         ),
       );
     }
-    // Forget outstanding background task ids: their removal hooks died with
-    // the child (foreground polls were just rejected and won't resume, and a
-    // completion frame can't arrive from a killed process), so keeping them
-    // would pin this bridge against idle eviction forever. Safe to forget —
-    // detached tasks persist undelivered completions on disk, and the next
-    // spawn rehydrates and delivers them.
-    this.outstandingBackgroundTaskIds.clear();
-    this.resetHangWatchdog();
     if (this.process) {
       this.process.kill("SIGKILL");
       this.process = null;
     }
-    this.clearRestartResetTimer();
-    this.configured = false;
+    this.forgetDeadChildState();
 
     // Capture the stderr tail for diagnostics. The tail goes to the plugin
     // log only — it's operator-facing noise (loaded N backups, invalidated K
@@ -2485,21 +2512,25 @@ export class BinaryBridge implements AftProjectTransport {
     }
   }
 
+  private forgetDeadChildState(): void {
+    this.spawnedBinaryFingerprint = null;
+    this.configured = false;
+    this.clearRestartResetTimer();
+    this.resetHangWatchdog();
+    // Completion frames can no longer arrive from the old child. Holding its
+    // task IDs would block idle eviction; persisted completions can be
+    // recovered by the next child without keeping the old child pinned.
+    this.outstandingBackgroundTaskIds.clear();
+  }
+
   private handleCrash(cause?: Error): void {
     this.clearRestartTimer();
     const proc = this.process;
     this.process = null;
-    this.spawnedBinaryFingerprint = null;
     if (proc && proc.exitCode === null && !proc.killed) {
       proc.kill("SIGKILL");
     }
-    this.clearRestartResetTimer();
-    this.configured = false; // Force reconfigure on next command after restart
-    // Forget outstanding background task ids — same rationale as
-    // killHungChild: abandoned removal hooks would otherwise pin this bridge
-    // against idle eviction permanently (phantom ids). Disk-persisted
-    // completions are re-delivered after the next spawn rehydrates.
-    this.outstandingBackgroundTaskIds.clear();
+    this.forgetDeadChildState();
 
     // Capture the tail BEFORE spawning the replacement, because the next spawn
     // clears the ring. The tail goes to the plugin log only — it's operator
@@ -2512,12 +2543,11 @@ export class BinaryBridge implements AftProjectTransport {
       );
     }
 
-    this.rejectAllPending(
-      new BridgeTransportUnknownOutcomeError(
-        `${this.errorPrefix} Binary crashed (restarts: ${this._restartCount})${cause ? `: ${cause.message}` : ""} (see ${this.getLogFilePathVia()})`,
-        { cause },
-      ),
+    const crashError = new BridgeTransportUnknownOutcomeError(
+      `${this.errorPrefix} Binary crashed (restarts: ${this._restartCount})${cause ? `: ${cause.message}` : ""} (see ${this.getLogFilePathVia()})`,
+      { cause },
     );
+    this.rejectAllPending(crashError);
 
     if (this._retiringDueToBinaryChange) {
       this.logVia("Binary exited while retiring after an on-disk update; skipping auto-restart");
@@ -2525,8 +2555,14 @@ export class BinaryBridge implements AftProjectTransport {
     }
 
     // Auto-restart with exponential backoff
+    const delay = 100 * 2 ** this._restartCount; // 100ms, 200ms, 400ms
+    // A later request may try again once this delay elapses, even when automatic
+    // restarts are disabled or have exhausted their attempts.
+    this.crashCooldown = {
+      until: this.waitClock.now() + delay,
+      error: new BridgeTransportUnavailableError(crashError.message, { cause }),
+    };
     if (this._restartCount < this.maxRestarts) {
-      const delay = 100 * 2 ** this._restartCount; // 100ms, 200ms, 400ms
       this._restartCount++;
       this.logVia(`Auto-restart #${this._restartCount} in ${delay}ms`);
 

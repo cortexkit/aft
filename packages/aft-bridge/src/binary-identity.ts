@@ -224,14 +224,19 @@ const pendingIdentityWrites = new Set<Promise<boolean>>();
 
 /**
  * Hash `binaryPath` without blocking the event loop and write its sidecar.
- * The file is stat-ed before and after hashing; if it changed in between, no
- * sidecar is written (the hash would describe a file that no longer exists).
+ * The file must still have the stamp from its version probe both before and
+ * after hashing, or the version and hash might describe different files.
  * Never throws; resolves to whether a sidecar was written.
  */
-export function recordBinaryIdentity(binaryPath: string, version: string): Promise<boolean> {
+export function recordBinaryIdentity(
+  binaryPath: string,
+  version: string,
+  expectedStampKey: string,
+): Promise<boolean> {
   const task = (async () => {
     try {
       const before = stampOf(binaryPath);
+      if (stampKeyOf(before) !== expectedStampKey) return false;
       const sha256 = await sha256File(binaryPath);
       const after = stampOf(binaryPath);
       if (!sameStamp(before, after)) {
@@ -271,11 +276,14 @@ export async function __waitForIdentityWritesForTests(): Promise<void> {
  */
 export function binaryStampKey(binaryPath: string): string | null {
   try {
-    const stamp = stampOf(binaryPath);
-    return `${stamp.size}:${stamp.mtimeNs}:${stamp.ino ?? "-"}`;
+    return stampKeyOf(stampOf(binaryPath));
   } catch {
     return null;
   }
+}
+
+function stampKeyOf(stamp: FileStamp): string {
+  return `${stamp.size}:${stamp.mtimeNs}:${stamp.ino ?? "-"}`;
 }
 
 /** Content hashes already computed, keyed by path, valid while the stamp key is unchanged. */

@@ -92,25 +92,42 @@ export function __setOffThreadVersionProbeForTests(impl: OffThreadProbe | null):
   offThreadProbe = impl ?? probeOnWorker;
 }
 
-const inFlight = new Map<string, Promise<string | null>>();
+type StampedVersion = { version: string; stampKey: string };
+const inFlight = new Map<string, Promise<StampedVersion | null>>();
 
 /**
  * Read the version of `binaryPath` by executing `--version` on a worker
  * thread. Resolves to the bare version (e.g. `"0.57.2"`) or null when the
- * binary cannot be run or prints nothing. Concurrent probes of one path share
- * a single execution.
+ * binary cannot be run, prints nothing, or is replaced during the probe.
+ * Concurrent probes share an execution only for the same file stamp.
  */
-export function readBinaryVersionOffThread(
+export async function readBinaryVersionOffThread(
   binaryPath: string,
   timeoutMs: number = DEFAULT_PROBE_TIMEOUT_MS,
 ): Promise<string | null> {
-  const existing = inFlight.get(binaryPath);
+  return (await probeBinaryVersionWithStamp(binaryPath, timeoutMs))?.version ?? null;
+}
+
+/** Probe an executable and retain the stamp of the bytes whose version was checked. */
+export function probeBinaryVersionWithStamp(
+  binaryPath: string,
+  timeoutMs: number = DEFAULT_PROBE_TIMEOUT_MS,
+): Promise<StampedVersion | null> {
+  const stampKey = binaryStampKey(binaryPath);
+  if (stampKey === null) return Promise.resolve(null);
+  const key = `${binaryPath}\0${stampKey}`;
+  const existing = inFlight.get(key);
   if (existing) return existing;
   const task = offThreadProbe(binaryPath, timeoutMs)
+    .then((version) =>
+      version !== null && binaryStampKey(binaryPath) === stampKey ? { version, stampKey } : null,
+    )
     .catch(() => null)
     .finally(() => {
-      if (inFlight.get(binaryPath) === task) inFlight.delete(binaryPath);
+      if (inFlight.get(key) === task) inFlight.delete(key);
     });
-  inFlight.set(binaryPath, task);
+  inFlight.set(key, task);
   return task;
 }
+
+import { binaryStampKey } from "./binary-identity.js";
