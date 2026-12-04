@@ -179,6 +179,8 @@ describe("OpenCode V2 tool surface", () => {
       // Pin reviewed description changes separately from the frozen baseline.
       aft_search: "b54e9b60c7beb92fa46d667bf9571dc40c3a7db17bc8fcbd7da1d50f792a34f7",
       aft_conflicts: "3ece160b5ff9deb3348ba49db83947d783422ebd45af048acf06aa977439ae99",
+      glob: "098f21a9e94659652e72a51dd8d900c886aeb4ca48d3b641bf5934b69d89d836",
+      grep: "4cf3e1b4f5a4dc6e494857e5c5eb613117e35e717b5b24c340e79206ebf272e4",
       shell: "040121f576f8eb41ba6f445f59be3bcb59db21acd22334a6268be2126c5debc4",
     });
   });
