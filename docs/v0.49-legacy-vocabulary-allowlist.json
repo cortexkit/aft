@@ -8766,6 +8766,127 @@
       "ordinal": 4,
       "class": "compatibility-boundary",
       "reason": "The checkpoint-restore preview carries the same file scope as the restore; the spelling is the existing resolved-path variable at the raw-input compatibility boundary."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/edge_lifecycle_tests.rs",
+      "line": 1093,
+      "column": 53,
+      "token": "filePath",
+      "text": "json!({\"name\":\"read\", \"arguments\":{\"filePath\":\"README.md\"}}),",
+      "location": "line 1093, column 53",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/tool_provider/ledger_edge_tests.rs",
+      "line": 122,
+      "column": 54,
+      "token": "filePath",
+      "text": "&json!({\"name\":\"read\", \"arguments\":{\"filePath\":\"README.md\"}, \"call_key\":call_key}),",
+      "location": "line 122, column 54",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-tools/src/commands/callgraph_session_dynamic_tests.rs",
+      "line": 377,
+      "column": 76,
+      "token": "toFile",
+      "text": "json!({\"file\": public, \"symbol\": \"entry\", \"toSymbol\": \"goal\", \"toFile\": to_file}),",
+      "location": "line 377, column 76",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-tools/src/commands/callgraph_session_dynamic_tests.rs",
+      "line": 383,
+      "column": 32,
+      "token": "toFile",
+      "text": "/// The read policy decides a `toFile` before its existence does, whatever",
+      "location": "line 383, column 32",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-tools/src/commands/callgraph_session_dynamic_tests.rs",
+      "line": 549,
+      "column": 45,
+      "token": "toFile",
+      "text": "/// its target exists: `trace_to_symbol`'s `toFile` and a plain read refuse a",
+      "location": "line 549, column 45",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-tools/src/commands/callgraph_session_fence_tests.rs",
+      "line": 46,
+      "column": 17,
+      "token": "toFile",
+      "text": "\"toFile\": \"src/missing.rs\"}),",
+      "location": "line 46, column 17",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-tools/src/commands/callgraph_session_fence_tests.rs",
+      "line": 48,
+      "column": 17,
+      "token": "toFile",
+      "text": "\"toFile\": \"Cargo.toml\"}),",
+      "location": "line 48, column 17",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-tools/src/commands/callgraph_session_fence_tests.rs",
+      "line": 205,
+      "column": 25,
+      "token": "toFile",
+      "text": "\"toFile\": to_file}),",
+      "location": "line 205, column 25",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-tools/src/commands/callgraph_session_latency_bench.rs",
+      "line": 108,
+      "column": 57,
+      "token": "toFile",
+      "text": "\"toSymbol\": \"validate_search_path\", \"toFile\": target}),",
+      "location": "line 108, column 57",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_format.rs",
+      "line": 1830,
+      "column": 19,
+      "token": "filePath",
+      "text": "{\"filePath\": \"C:\\\\project\\\\first.ts\", \"relativePath\": \"first.ts\"},",
+      "location": "line 1830, column 19",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_format.rs",
+      "line": 1831,
+      "column": 19,
+      "token": "filePath",
+      "text": "{\"filePath\": \"C:\\\\project\\\\src\\\\second.ts\", \"relativePath\": \"src/second.ts\"}",
+      "location": "line 1831, column 19",
+      "ordinal": 1,
+      "class": "internal-compatibility",
+      "reason": "The spelling is an internal variable, payload, migration, or historical compatibility reference."
     }
   ]
 }

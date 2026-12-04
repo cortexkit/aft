@@ -1,10 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { BinaryBridge } from "@cortexkit/aft-bridge";
-import {
-  BridgeTransportUnavailableError,
-  WaitClock,
-  watchClock,
-} from "@cortexkit/aft-bridge";
+import { BridgeTransportUnavailableError, WaitClock, watchClock } from "@cortexkit/aft-bridge";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { __resetSyncWatchAbortForTests, signalSyncWatchAbort } from "../sync-watch-abort.js";
 import { resolveSessionId } from "../tools/_shared.js";
@@ -140,7 +136,9 @@ describe("Pi bash_watch caller role", () => {
         bash: { worker_wait_max_ms: 270_000 },
       });
       const result = await watch(tool, { task_id: "bash-suspend" }, false);
-      expect(result.content[0].text).toContain("Still running after 2250000ms of waiting (limit 270000ms)");
+      expect(result.content[0].text).toContain(
+        "Still running after 2250000ms of waiting (limit 270000ms)",
+      );
       expect(result.content[0].text).not.toContain("without match");
       expect(awake).toBe(250_000);
     } finally {

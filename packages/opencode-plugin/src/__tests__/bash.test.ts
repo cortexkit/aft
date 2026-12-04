@@ -2775,7 +2775,10 @@ describe("bash_status tool", () => {
 
   test("bash_kill explains an unconfirmed termination before a replacement", async () => {
     const { killTool } = makeCtx(() => ({ success: true, status: "fate_unknown" }));
-    const result = await killTool.execute({ taskId: "bash-4230508d41777fb1" }, createMockSdkContext());
+    const result = await killTool.execute(
+      { taskId: "bash-4230508d41777fb1" },
+      createMockSdkContext(),
+    );
     expect(result).toBe(
       "Task bash-4230508d41777fb1: fate_unknown\nTermination not confirmed. Check bash_status before starting a replacement.",
     );
@@ -2794,7 +2797,8 @@ describe("bash_status tool", () => {
       const result = await killTool.execute({ taskId: "bash-unknown" }, createMockSdkContext());
       expect(result).toBe(`Task bash-unknown: fate_unknown · ${remote_cancel}`);
     }
-    const remote_cancel = "remote cancellation unconfirmed; outcome is still unknown: runner unavailable";
+    const remote_cancel =
+      "remote cancellation unconfirmed; outcome is still unknown: runner unavailable";
     const { killTool } = makeCtx(() => ({
       success: true,
       status: "fate_unknown",
@@ -3140,7 +3144,9 @@ describe("bash_status tool", () => {
         createMockSdkContext({ sessionID: "ses_primary_watch_default" }),
       );
       expect(result).toContain("Still running after 30000ms of waiting (limit 30000ms)");
-      expect(result).toContain("Do other work or end your turn; the completion reminder wakes you.");
+      expect(result).toContain(
+        "Do other work or end your turn; the completion reminder wakes you.",
+      );
     } finally {
       clock.restore();
     }

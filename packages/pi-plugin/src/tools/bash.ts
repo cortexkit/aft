@@ -1980,7 +1980,9 @@ function formatWaitSummary(
   watchRole: WatchRoleContext,
 ): string {
   const completionOnlyTimeout =
-    waited.reason === "timeout" && watchRole.completionOnly === true && !isTerminalStatus(details.status);
+    waited.reason === "timeout" &&
+    watchRole.completionOnly === true &&
+    !isTerminalStatus(details.status);
   // Only a primary's watch is bounded by the configured cap.
   const waitedText = formatWatchWaited(
     waited.elapsed_ms,
