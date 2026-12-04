@@ -1143,6 +1143,26 @@ pub(crate) fn prepare_task_payload(
     )
 }
 
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub fn prepare_local_secret_payload_for_test(
+    task: &crate::bash_background::persistence::ResolvedTask,
+    command: &[u8],
+    root: &Path,
+    shell: &Path,
+    environment: &ChildEnvironment,
+) -> Result<PreparedTask, String> {
+    prepare_task_payload(
+        task,
+        command,
+        root,
+        root,
+        &AuthenticatedPrincipal::FirstParty,
+        shell,
+        environment,
+    )
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn materialize_payload(

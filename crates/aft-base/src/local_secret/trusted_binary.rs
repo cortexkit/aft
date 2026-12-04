@@ -32,8 +32,9 @@ impl PartialEq for TrustedBinary {
 impl Eq for TrustedBinary {}
 
 impl TrustedBinary {
-    #[cfg(test)]
-    pub(crate) fn test_fixture_image() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_fixture_image() -> Self {
         #[cfg(unix)]
         {
             static IMAGE: std::sync::OnceLock<(tempfile::TempDir, TrustedBinary)> =
@@ -233,7 +234,7 @@ pub fn verify_path_with_policy(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(unix, any(test, feature = "test-support")))]
 pub(super) fn verify_readonly_for_test(
     path: &Path,
     uid: u32,

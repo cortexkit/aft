@@ -1,12 +1,26 @@
-use super::*;
 use crate::local_secret::statement::fake::{Duration as VaultDuration, Record, StrictVault};
-use crate::local_secret::{approval, cards, statement};
-use crate::secret::vault::SecretUseTransport;
-use std::sync::Mutex as StdMutex;
+use crate::local_secret::{cards, statement};
+use crate::secret::vault::{Material, SecretUseTransport};
+use aft_base::secret_proxy::{
+    tests::{scope, Client, Server, K1},
+    GitApproval, LocalDelivery, ProxyConfig, SecretProxy,
+};
+use aft_engine::local_secret::approval;
+use aft_engine::secret_proxy::GitSourcesForTest;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex as StdMutex,
+};
 use zeroize::Zeroizing;
 
 const FETCH: &str = "/org/repo.git/info/refs?service=git-upload-pack";
 const PUSH: &str = "/org/repo.git/info/refs?service=git-receive-pack";
+
+#[cfg(target_os = "linux")]
+#[path = "git_vm_proof.rs"]
+mod git_vm_proof;
 
 #[derive(Default)]
 struct VaultCalls {
@@ -60,7 +74,7 @@ impl approval::Consent for Cards {
                     json!({"kind":"secret_use","state":"answered","secret_use_answer":{"items":[{"request_id":request_id,"decision":"allow"}],"duration":"hour"}}),
                 );
             }
-            let mut record = crate::local_secret::sealed_text::tests::fixture_record();
+            let mut record = crate::local_secret::sealed_text::fixtures::fixture_record();
             record["elicitation_id"] = json!(id);
             record["answer"] = json!({"choice_id":self.choice});
             Ok(record)
@@ -118,6 +132,7 @@ struct Fixture {
     vault: Arc<VaultCalls>,
     _root: tempfile::TempDir,
     _lost: tokio::sync::watch::Sender<bool>,
+    sources: Arc<dyn GitApproval>,
 }
 impl Fixture {
     async fn new(
@@ -128,6 +143,7 @@ impl Fixture {
         records: usize,
         choice: &'static str,
     ) -> Self {
+        super::approval::install_shell_provider();
         let server = Server::new(mode).await;
         let root = tempfile::tempdir().unwrap();
         let scope = scope("git-proxy");
@@ -169,18 +185,18 @@ impl Fixture {
             cards: cards.clone(),
         });
         let (lost, receiver) = tokio::sync::watch::channel(false);
-        let sources = crate::secret_proxy::git::Sources::for_test(
+        let sources = Arc::new(GitSourcesForTest::for_test(
             context,
             db,
             cards.clone(),
             vault.clone(),
             helper.clone(),
             receiver,
-        );
+        ));
         let local = LocalDelivery::new(
             verified.then(crate::local_secret::trusted_binary::TrustedBinary::test_fixture_image),
         )
-        .with_sources(Some(sources));
+        .with_sources(Some(sources.clone()));
         let cfg = ProxyConfig {
             vault: Arc::new(crate::secret::UnavailableVault),
             authorization_scope: scope.clone(),
@@ -191,12 +207,9 @@ impl Fixture {
             approval_clock: None,
             origin: "git-proxy".into(),
         };
-        let proxy = SecretProxy::start_mode(cfg, server.client_tls.clone(), Some(local)).unwrap();
-        proxy
-            .state
-            .test_upstream
-            .lock()
-            .insert("localhost".into(), server.address);
+        let proxy =
+            SecretProxy::start_local_for_test(cfg, server.client_tls.clone(), local).unwrap();
+        proxy.test_upstream("localhost", server.address);
         let client = Client::spawn(&proxy, &server);
         proxy.arm_command(client.process.id()).unwrap();
         Self {
@@ -208,6 +221,7 @@ impl Fixture {
             vault,
             _root: root,
             _lost: lost,
+            sources,
         }
     }
     fn request(&mut self, method: &str, path: &str) -> Value {
@@ -409,16 +423,7 @@ async fn git_fetch_rule_does_not_cover_push_and_revocation_stops_cached_credenti
     assert_eq!(f.request("GET", FETCH)["status"], 200);
     assert_eq!(f.request("GET", PUSH)["status"], 200);
     assert_eq!(f.card_count(), 2);
-    f.proxy
-        .state
-        .local
-        .as_ref()
-        .unwrap()
-        .sources
-        .as_ref()
-        .unwrap()
-        .authorization
-        .revoke();
+    f.sources.authorization().0.revoke();
     assert_eq!(
         f.request("POST", "/org/repo.git/git-receive-pack")["status"],
         401

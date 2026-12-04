@@ -154,39 +154,39 @@ fn matches_host(patterns: &str, host: &str) -> bool {
     positive
 }
 
-pub(super) struct Reader<'a> {
+pub struct Reader<'a> {
     bytes: &'a [u8],
     pub(super) offset: usize,
 }
 impl<'a> Reader<'a> {
-    pub(super) fn new(bytes: &'a [u8]) -> Self {
+    pub fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
     }
-    pub(super) fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub fn bytes(&mut self, n: usize) -> Option<&'a [u8]> {
         let end = self.offset.checked_add(n)?;
         let result = self.bytes.get(self.offset..end)?;
         self.offset = end;
         Some(result)
     }
-    pub(super) fn byte(&mut self) -> Option<u8> {
+    pub fn byte(&mut self) -> Option<u8> {
         Some(self.bytes(1)?[0])
     }
-    pub(super) fn u32(&mut self) -> Option<u32> {
+    pub fn u32(&mut self) -> Option<u32> {
         Some(u32::from_be_bytes(self.bytes(4)?.try_into().ok()?))
     }
     fn u64(&mut self) -> Option<u64> {
         Some(u64::from_be_bytes(self.bytes(8)?.try_into().ok()?))
     }
-    pub(super) fn string(&mut self) -> Option<&'a [u8]> {
+    pub fn string(&mut self) -> Option<&'a [u8]> {
         let n = self.u32()? as usize;
         self.bytes(n)
     }
-    pub(super) fn done(&self) -> bool {
+    pub fn done(&self) -> bool {
         self.offset == self.bytes.len()
     }
 }
 
-pub(super) fn put_string(out: &mut Vec<u8>, value: &[u8]) {
+pub fn put_string(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(&(value.len() as u32).to_be_bytes());
     out.extend_from_slice(value);
 }
@@ -319,7 +319,7 @@ pub(super) fn unsupported_signature(key: &[u8], signature: &[u8]) -> Option<Stri
 
 /// Verify SSH wire-format signatures for host binds, certificates, and backend
 /// replies. Unknown algorithms fail closed rather than delegating verification.
-pub(super) fn verify_signature(key: &[u8], data: &[u8], signature: &[u8]) -> bool {
+pub fn verify_signature(key: &[u8], data: &[u8], signature: &[u8]) -> bool {
     let subject;
     let key = if is_certificate(key) {
         let Some(cert) = certificate(key) else {

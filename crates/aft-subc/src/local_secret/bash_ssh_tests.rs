@@ -1,11 +1,15 @@
-use super::*;
-use crate::local_secret::{approval, cards, ssh_agent::Login};
+use crate::{context::AppContext, local_secret::cards, protocol::RawRequest};
+use aft_engine::local_secret::{approval, helper, ssh_agent::Login};
+use aft_tools::commands::bash::handle;
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
 };
+use std::time::Duration;
 
 fn put_string(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(&(value.len() as u32).to_be_bytes());
@@ -89,7 +93,7 @@ struct Upstream {
 
 impl Upstream {
     fn new(private: ssh_key::PrivateKey) -> Self {
-        let root = tempfile::tempdir_in(crate::local_secret::helper::socket_parent()).unwrap();
+        let root = tempfile::tempdir_in(helper::socket_parent()).unwrap();
         let socket = root.path().join("upstream.sock");
         let server = UnixListener::bind(&socket).unwrap();
         server.set_nonblocking(true).unwrap();
@@ -291,6 +295,7 @@ fn await_terminal(ctx: &AppContext, root: &Path, task: &str) {
 
 #[test]
 fn local_ssh_bash_wiring_lists_signs_isolates_and_cleans_up() {
+    super::approval::install_shell_provider();
     let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -332,7 +337,7 @@ fn local_ssh_bash_wiring_lists_signs_isolates_and_cleans_up() {
         },
     };
     let command = format!(
-        "'{}' --exact commands::bash::tests::ssh_wiring::local_ssh_client --nocapture",
+        "'{}' --exact local_secret::bash_ssh_tests::local_ssh_client --nocapture",
         image.path().display().to_string().replace('\'', "'\\''")
     );
     let stamp = serde_json::from_value(json!({
@@ -402,10 +407,51 @@ fn local_ssh_strict_seatbelt_call_has_a_live_socket() {
         config.sandbox.profile.head = crate::config::SandboxMode::Strict;
     });
     let request = spawn_test_request("ssh-seatbelt", "/usr/bin/ssh-add -l >/dev/null 2>&1; result=$?; test $result -eq 1 && test -S \"$SSH_AUTH_SOCK\" && printf 'live-agent-connected\\n'", false);
-    let output = with_local_secret_head(root.path(), || {
-        bash_output_for_test(&ctx, root.path(), &request, false)
-    });
+    let stamp = serde_json::from_value(json!({
+        "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+        "ref":root.path().to_str().unwrap(),"scope_epoch":1,"kind":"head","owner_authorized":true
+    }))
+    .unwrap();
+    let response =
+        crate::subc::with_secret_identity_for_test(root.path(), stamp, || handle(&request, &ctx));
+    assert!(response.success, "{:?}", response.data);
+    let task = response.data["task_id"].as_str().unwrap();
+    await_terminal(&ctx, root.path(), task);
+    let storage = crate::bash_background::task_storage_dir(&ctx);
+    let output = ctx
+        .bash_background()
+        .status(
+            task,
+            "sandbox-spawn-test",
+            Some(root.path()),
+            Some(&storage),
+            4096,
+        )
+        .unwrap()
+        .output_preview;
     // ssh-add reaches the socket, but AFT allows only the checked ssh executable
     // to list identities. A connection failure would instead return exit code 2.
     assert!(output.contains("live-agent-connected"), "{output}");
+}
+
+fn spawn_test_context(project_root: &Path, storage_dir: &Path) -> AppContext {
+    aft_tools::tools_test_support::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        crate::config::Config {
+            project_root: Some(project_root.to_path_buf()),
+            storage_dir: Some(storage_dir.to_path_buf()),
+            experimental_bash_background: true,
+            ..crate::config::Config::default()
+        },
+    )
+}
+
+fn spawn_test_request(id: &str, command: &str, background: bool) -> RawRequest {
+    serde_json::from_value(json!({
+        "id": id,
+        "command": "bash",
+        "session_id": "sandbox-spawn-test",
+        "params": {"command": command, "background": background, "compressed": false}
+    }))
+    .unwrap()
 }

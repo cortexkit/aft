@@ -215,7 +215,7 @@ impl Drop for Listener {
 
 /// Use a short parent: a task's storage path plus the 55-byte socket suffix can
 /// exceed sockaddr_un's 104-byte macOS or 108-byte Linux address buffer.
-pub(crate) fn socket_parent() -> PathBuf {
+pub fn socket_parent() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         PathBuf::from("/private/tmp")

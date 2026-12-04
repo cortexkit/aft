@@ -939,7 +939,7 @@ struct Runtime {
 
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 
-pub(crate) fn install_transport(transport: Arc<dyn crate::subc::ConsentTransport>) {
+pub(super) fn install_shell_provider() {
     use aft_engine::local_secret::approval::Provider;
     aft_engine::local_secret::approval::install_provider(Provider {
         consent: production_consent,
@@ -949,6 +949,10 @@ pub(crate) fn install_transport(transport: Arc<dyn crate::subc::ConsentTransport
         },
         git: |sources, request| Box::pin(async move { broker_for(sources).git(request).await }),
     });
+}
+
+pub(crate) fn install_transport(transport: Arc<dyn crate::subc::ConsentTransport>) {
+    install_shell_provider();
     let mut runtime = RUNTIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

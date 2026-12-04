@@ -689,7 +689,7 @@ fn reject_nulls(bytes: &[u8]) -> Result<(), Refusal<'static>> {
 
 /// Strict, in-memory contract stand-in. It handles authorization and invented
 /// material only: it cannot sign arbitrary data or verify a caller's process.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(any(test, feature = "test-support", feature = "test-hooks"))]
 pub mod fake {
     use super::*;
     use crate::secret::vault::{now_ms, SecretUseTransport};

@@ -1332,9 +1332,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    #[path = "bash_ssh_tests.rs"]
-    mod ssh_wiring;
     use super::*;
     #[cfg(not(windows))]
     use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
@@ -2459,7 +2456,20 @@ mod tests {
             "owner_authorized": true, "attributes": {"agent_id": "local-secret-head"}
         }))
         .unwrap();
-        crate::subc::with_secret_identity_for_test(root, stamp, run)
+        use aft_base::secret::{call_context, CallScopes, EligibilityForm, SecretScope};
+        let scope = SecretScope::from_stamp(&stamp);
+        let _identity = call_context::install_identity(
+            Some((root.to_path_buf(), "sandbox-spawn-test".into())),
+            Some(scope.clone()),
+        );
+        let _scopes = call_context::SecretScopeGuard::install(Some(Ok((
+            CallScopes {
+                authorization: scope.clone(),
+                lifetime: scope,
+            },
+            EligibilityForm::DirectHead,
+        ))));
+        run()
     }
 
     #[test]

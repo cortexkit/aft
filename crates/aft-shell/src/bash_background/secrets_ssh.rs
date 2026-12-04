@@ -25,7 +25,7 @@ pub(super) struct Runtime {
     environment: HashMap<String, String>,
     home: PathBuf,
     ssh: Option<trusted_binary::TrustedBinary>,
-    #[cfg(all(test, unix))]
+    #[cfg(all(unix, any(test, feature = "test-support")))]
     test_login: Option<Login>,
 }
 
@@ -102,7 +102,7 @@ impl Runtime {
                 )
                 .ok()
             });
-        #[cfg(all(test, unix))]
+        #[cfg(all(unix, any(test, feature = "test-support")))]
         let sources = TEST_SETUP
             .with(|slot| slot.borrow().clone())
             .map_or(sources, |setup| {
@@ -172,12 +172,12 @@ impl Runtime {
                 .map(PathBuf::from)
                 .unwrap_or_default(),
             ssh,
-            #[cfg(all(test, unix))]
+            #[cfg(all(unix, any(test, feature = "test-support")))]
             test_login: None,
         };
-        #[cfg(all(test, unix))]
+        #[cfg(all(unix, any(test, feature = "test-support")))]
         let mut runtime = runtime;
-        #[cfg(all(test, unix))]
+        #[cfg(all(unix, any(test, feature = "test-support")))]
         TEST_SETUP.with(|slot| {
             if let Some(setup) = slot.borrow().as_ref() {
                 runtime.ssh = Some(setup.image.clone());
@@ -204,7 +204,7 @@ impl Runtime {
             self.backend.clone(),
             VERSIONS.get_or_init(Default::default).clone(),
         );
-        #[cfg(all(test, unix))]
+        #[cfg(all(unix, any(test, feature = "test-support")))]
         let agent = if let Some(login) = &self.test_login {
             agent.with_test_login(login.clone())
         } else {
@@ -223,7 +223,7 @@ impl Runtime {
         self.listener.inject_agent_environment(env);
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(unix, any(test, feature = "test-support")))]
     pub(super) fn endpoint(&self) -> &Path {
         self.listener.endpoint()
     }
@@ -246,24 +246,24 @@ impl Runtime {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(unix, any(test, feature = "test-support")))]
 #[derive(Clone)]
-pub(crate) struct TestSetup {
-    pub(crate) consent: Arc<dyn approval::Consent>,
-    pub(crate) vault: Arc<dyn crate::secret::vault::SecretUseTransport>,
-    pub(crate) lost: tokio::sync::watch::Receiver<bool>,
-    pub(crate) image: trusted_binary::TrustedBinary,
-    pub(crate) home: PathBuf,
-    pub(crate) login: Login,
+pub struct TestSetup {
+    pub consent: Arc<dyn approval::Consent>,
+    pub vault: Arc<dyn crate::secret::vault::SecretUseTransport>,
+    pub lost: tokio::sync::watch::Receiver<bool>,
+    pub image: trusted_binary::TrustedBinary,
+    pub home: PathBuf,
+    pub login: Login,
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(unix, any(test, feature = "test-support")))]
 thread_local! {
     static TEST_SETUP: std::cell::RefCell<Option<TestSetup>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn with_test_setup<R>(setup: TestSetup, run: impl FnOnce() -> R) -> R {
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub fn with_test_setup<R>(setup: TestSetup, run: impl FnOnce() -> R) -> R {
     struct Restore(Option<TestSetup>);
     impl Drop for Restore {
         fn drop(&mut self) {

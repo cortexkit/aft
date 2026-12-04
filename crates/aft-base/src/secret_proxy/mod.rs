@@ -400,7 +400,38 @@ pub struct SecretProxy {
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct TestObservation(Arc<State>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl TestObservation {
+    pub fn refusals(&self) -> Vec<String> {
+        self.0.test_refusals.lock().clone()
+    }
+
+    pub fn omits_proxy_credential(&self, line: &str) -> bool {
+        !line.contains(self.0.token.as_str())
+    }
+}
+
 impl SecretProxy {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn start_local_for_test(
+        config: ProxyConfig,
+        upstream: rustls::ClientConfig,
+        local: LocalDelivery,
+    ) -> Result<Self, ProxyError> {
+        Self::start_mode(config, upstream, Some(local))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn test_upstream(&self, host: &str, address: SocketAddr) -> TestObservation {
+        self.state.test_upstream.lock().insert(host.into(), address);
+        TestObservation(self.state.clone())
+    }
     #[cfg(all(any(test, feature = "test-support"), unix))]
     pub fn start_for_test(
         config: ProxyConfig,

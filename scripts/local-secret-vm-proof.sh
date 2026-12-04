@@ -45,23 +45,26 @@ cargo build --locked --release --features wasm-grammars -p agent-file-tools --bi
 printf '\n=== Separate ignored proof test binary ===\n'
 export CARGO_PROFILE_TEST_DEBUG=0
 build_log="$repo/target/scratch/local-secret-vm-build.json"
-cargo test --locked -p agent-file-tools --lib --no-run --message-format=json > "$build_log"
-binary=$(python3 - "$build_log" <<'PY'
+cargo test --locked -p aft-shell -p aft-subc --lib --no-run --message-format=json > "$build_log"
+proof_binary() {
+  python3 - "$build_log" "$1" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1]) as log:
     binaries = {row['executable'] for row in map(json.loads, log)
                 if row.get('reason') == 'compiler-artifact'
-                and row['target']['kind'] == ['lib'] and row['target']['name'] == 'aft'
+                and row['target']['kind'] == ['lib'] and row['target']['name'] == sys.argv[2]
                 and row['profile']['test'] and row.get('executable')}
 if len(binaries) != 1:
-    sys.exit('Expected exactly one aft libtest executable')
+    sys.exit('Expected exactly one libtest executable for ' + sys.argv[2])
 print(binaries.pop())
 PY
-)
-proof_test="$scratch/proof-test"
-install -m 0755 "$binary" "$proof_test"
+}
+shell_proof="$scratch/shell-proof-test"
+daemon_proof="$scratch/daemon-proof-test"
+install -m 0755 "$(proof_binary aft_shell)" "$shell_proof"
+install -m 0755 "$(proof_binary aft_subc)" "$daemon_proof"
 run_proof_case() {
   local label=$1
   shift
@@ -74,11 +77,11 @@ run_proof_case() {
 
 printf '\n=== Real sudo ===\n'
 mkdir -p "$scratch/target/scratch/local-secret-real-sudo"
-install -m 0755 "$proof_test" "$scratch/target/scratch/local-secret-real-sudo/proof-test"
+install -m 0755 "$shell_proof" "$scratch/target/scratch/local-secret-real-sudo/proof-test"
 (cd "$scratch" && run_proof_case sudo timeout --kill-after=10s 180s bash "$repo/scripts/local-secret-real-sudo.sh" --root)
 
 printf '\n=== Real SSH sessions ===\n'
-(cd "$scratch" && run_proof_case sshd bash "$repo/scripts/local-secret-sshd-proof.sh" --vm "$proof_test")
+(cd "$scratch" && run_proof_case sshd bash "$repo/scripts/local-secret-sshd-proof.sh" --vm "$daemon_proof")
 
 printf '\n=== Real Git HTTPS clone and push ===\n'
 candidate="aftgit$RANDOM$RANDOM"
@@ -86,19 +89,19 @@ home="$scratch/git-home"
 /usr/sbin/useradd -M -U -d "$home" -s /bin/sh "$candidate"
 user="$candidate"
 install -d -m 0700 -o "$user" -g "$user" "$home"
-install -m 0755 "$proof_test" "$home/proof-test"
+install -m 0755 "$daemon_proof" "$home/proof-test"
 # Cargo normally supplies the crate path. The copied test binary only needs
 # the relative scratch layout, not access to the root user's source tree.
 proof_checkout="$home/checkout"
 install -d -m 0700 -o "$user" -g "$user" \
-  "$proof_checkout" "$proof_checkout/crates" "$proof_checkout/crates/aft" \
+  "$proof_checkout" "$proof_checkout/crates" "$proof_checkout/crates/aft-subc" \
   "$proof_checkout/target" "$proof_checkout/target/scratch"
 # Run from the test user's home: the script's own directory is under root's
 # private home, and the proof's `git http-backend` child fails to start when
 # its inherited working directory can't be read.
 (cd "$home" && run_proof_case git-https timeout --kill-after=10s 180s /usr/sbin/runuser -u "$user" -- /usr/bin/env \
   -i PATH=/usr/bin:/bin "HOME=$home" "AFT_GIT_HTTPS_PROOF_DIR=$home" \
-  "CARGO_MANIFEST_DIR=$proof_checkout/crates/aft" \
-  "$home/proof-test" --exact secret_proxy::tests::git_tests::git_vm_proof::real_git_https_clone_and_push_proof --ignored --nocapture)
+  "CARGO_MANIFEST_DIR=$proof_checkout/crates/aft-subc" \
+  "$home/proof-test" --exact local_secret::git_tests::git_vm_proof::real_git_https_clone_and_push_proof --ignored --nocapture)
 
 printf '\nLocal-secret VM proofs passed (no live approval card).\n'

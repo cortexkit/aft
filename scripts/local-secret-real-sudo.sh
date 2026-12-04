@@ -35,7 +35,7 @@ if [[ "${1:-}" != --root ]]; then
   (while sleep 60; do echo 'real-sudo proof: lib-test compilation is still running'; done) &
   heartbeat=$!
   trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
-  cargo test -p agent-file-tools --lib --no-run --message-format=json > "$proof/build.json"
+  cargo test -p aft-shell --lib --no-run --message-format=json > "$proof/build.json"
   kill "$heartbeat" 2>/dev/null || true
   wait "$heartbeat" 2>/dev/null || true
   trap - EXIT
@@ -46,7 +46,7 @@ for line in open(sys.argv[1]):
         value = json.loads(line)
     except ValueError:
         continue
-    if value.get('reason') == 'compiler-artifact' and value.get('target', {}).get('name') == 'aft' and value.get('profile', {}).get('test') and value.get('executable'):
+    if value.get('reason') == 'compiler-artifact' and value.get('target', {}).get('name') == 'aft_shell' and value.get('profile', {}).get('test') and value.get('executable'):
         print(value['executable'])
 PY
 )"

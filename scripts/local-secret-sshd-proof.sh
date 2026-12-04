@@ -4,7 +4,7 @@
 # sessions as a throwaway user on a root VM marked /etc/aft-disposable-vm.
 # --bundle runs only on Motor and packages this script with the lib-test binary.
 set -euo pipefail
-test_name=local_secret::ssh_sources::tests::vault_signed_sshd_login_and_nested_ssh_targets
+test_name=local_secret::ssh_sources_tests::vault_signed_sshd_login_and_nested_ssh_targets
 if [[ "${1:-}" == --vm ]]; then
   if [[ "$(uname -s)" != Linux || "$(id -u)" != 0 || ! -f /etc/aft-disposable-vm || -n "${MOTOR_CALLER_WORKSPACE:-}" || -d /run/motor ]]; then
     echo 'Refused: --vm requires a marked disposable root Linux VM, never Motor or a workstation.' >&2
@@ -51,7 +51,7 @@ heartbeat=$!
 trap 'kill "$heartbeat" 2>/dev/null || true; wait "$heartbeat" 2>/dev/null || true' EXIT
 if [[ "${1:-}" == --bundle ]]; then
   echo 'Building the ignored SSH proof bundle for a marked disposable root VM.'
-  timeout 900 cargo test -p agent-file-tools --lib --no-run --message-format=json > "$proof/build.json"
+  timeout 900 cargo test -p aft-subc --lib --no-run --message-format=json > "$proof/build.json"
   binary="$(python3 - "$proof/build.json" <<'PY'
 import json, sys
 for line in open(sys.argv[1]):
@@ -59,7 +59,7 @@ for line in open(sys.argv[1]):
         value = json.loads(line)
     except ValueError:
         continue
-    if value.get('reason') == 'compiler-artifact' and value.get('target', {}).get('name') == 'aft' and value.get('profile', {}).get('test') and value.get('executable'):
+    if value.get('reason') == 'compiler-artifact' and value.get('target', {}).get('name') == 'aft_subc' and value.get('profile', {}).get('test') and value.get('executable'):
         print(value['executable'])
 PY
 )"
@@ -89,4 +89,4 @@ fi
 echo 'Guard passed: disposable Linux build-server job; sshd proves authentication, not a nologin shell session.'
 echo 'Compiling and running the one ignored real-sshd proof.'
 export AFT_PROOF_SSHD="$sshd"
-timeout 900 cargo test -p agent-file-tools --lib -- --exact "$test_name" --ignored --nocapture
+timeout 900 cargo test -p aft-subc --lib -- --exact "$test_name" --ignored --nocapture

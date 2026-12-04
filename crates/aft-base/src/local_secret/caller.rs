@@ -585,37 +585,6 @@ mod tests {
         CallSession::new(leader, uid(), PROGRAM).unwrap()
     }
 
-    pub(crate) fn copy_fixture_image(
-        source: &std::path::Path,
-        path: &std::path::Path,
-    ) -> TrustedBinary {
-        // Cargo's executable can be group-writable under umask 002. Copying
-        // preserves that mode, so secure a private image without changing the
-        // shared build artifact or weakening the caller's trust checks.
-        assert!(
-            !path.exists(),
-            "the caller fixture must use a fresh image path"
-        );
-        std::fs::copy(source, path).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = path.canonicalize().unwrap();
-        #[cfg(target_os = "macos")]
-        {
-            // Re-sign only the private copy: Darwin can reject its copied code
-            // signature before the fixture reaches the socket handshake.
-            let signed = Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-", "--timestamp=none"])
-                .arg(&path)
-                .output()
-                .unwrap();
-            assert!(
-                signed.status.success(),
-                "private caller image signing failed: {signed:?}"
-            );
-        }
-        super::super::trusted_binary::verify_readonly_for_test(&path, uid(), PROGRAM).unwrap()
-    }
-
     #[test]
     fn caller_fixture_image_secures_a_group_writable_source_without_changing_it() {
         let (storage, _listener, _path, _image) = listener();
@@ -902,8 +871,39 @@ mod tests {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-pub(crate) use tests::copy_fixture_image;
+#[cfg(all(unix, any(test, feature = "test-support")))]
+pub(super) fn copy_fixture_image(
+    source: &std::path::Path,
+    path: &std::path::Path,
+) -> TrustedBinary {
+    use std::os::unix::fs::PermissionsExt;
+    // Cargo's executable can be group-writable under umask 002. Copying
+    // preserves that mode, so secure a private image without changing the
+    // shared build artifact or weakening the caller's trust checks.
+    assert!(
+        !path.exists(),
+        "the caller fixture must use a fresh image path"
+    );
+    std::fs::copy(source, path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = path.canonicalize().unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        // Re-sign only the private copy: Darwin can reject its copied code
+        // signature before the fixture reaches the socket handshake.
+        let signed = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--timestamp=none"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            signed.status.success(),
+            "private caller image signing failed: {signed:?}"
+        );
+    }
+    super::trusted_binary::verify_readonly_for_test(&path, unsafe { libc::geteuid() }, Program::Ssh)
+        .unwrap()
+}
 
 #[cfg(windows)]
 fn tcp_peer_pid(stream: &std::net::TcpStream) -> Option<u32> {

@@ -81,7 +81,7 @@ impl Reason {
 
 pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
     let explanation = match reason {
-        Reason::RequestLimit => "Too many requests at once. Try again shortly.",
+        Reason::RequestLimit | Reason::ConnectionLimit => "Too many requests at once. Try again shortly.",
         Reason::Stopped => "The proxy for this command has stopped.",
         Reason::GenerationInvalid => "AFT restarted the proxy. Run the command again.",
         Reason::HostMismatch => "This secret is not saved for this host.",
@@ -101,7 +101,8 @@ pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
         Reason::MaterialInstall | Reason::AuditFailed | Reason::ScrubFailed | Reason::TlsConfiguration => {
             "AFT's proxy had an internal error. Nothing was sent."
         }
-        Reason::ConnectMethod | Reason::ProxyAuth | Reason::ConnectAuthority => {
+        Reason::ConnectMethod | Reason::ProxyAuth | Reason::ConnectAuthority
+        | Reason::ConnectCaller | Reason::ConnectProtocol | Reason::ProxyAuthMissing => {
             "The command's proxy request is not supported."
         }
         Reason::ApprovalExpired => "The approval request expired.",

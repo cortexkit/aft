@@ -1,12 +1,29 @@
 use super::*;
-use crate::bash_background::secrets::Runtime;
+use crate::bash_background::secrets::RuntimeForTest as Runtime;
 use crate::bash_background::{
     persistence::allocate_task_layout, BashShell, BgTaskRegistry, HardKill, TaskSlot,
 };
-use crate::local_secret::trusted_binary::verify_path_for_plan;
-use crate::sandbox_spawn::{self, AuthenticatedPrincipal, SpawnPlan};
+use crate::local_secret::trusted_binary::verify_path;
+use crate::sandbox_spawn::{self, SpawnPlan};
+use crate::secret::SecretScope;
+use aft_base::secret_proxy::TestObservation;
+use aft_engine::test_bridge::bash_remote::{PreparedTaskTestExt, SpawnPlanTestExt};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{body::Incoming, Request, Response, StatusCode};
+use std::collections::HashMap;
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
+
+type Body = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+
+fn full(bytes: Bytes) -> Body {
+    Full::new(bytes)
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
 
 const GIT: &str = "/usr/bin/git";
 const TOKEN_WINDOW: usize = K1.len();
@@ -217,7 +234,7 @@ async fn run_git_task(
     root: &Path,
     server: &Server,
     scope: SecretScope,
-    sources: crate::secret_proxy::git::Sources,
+    sources: GitSourcesForTest,
     remote_https: &crate::local_secret::trusted_binary::TrustedBinary,
     command: String,
 ) {
@@ -231,14 +248,11 @@ async fn run_git_task(
         approval_clock: None,
         origin: "git-vm-proof".into(),
     };
-    let local = LocalDelivery::new(Some(remote_https.clone())).with_sources(Some(sources));
-    let proxy = SecretProxy::start_mode(config, server.client_tls.clone(), Some(local)).unwrap();
-    proxy
-        .state
-        .test_upstream
-        .lock()
-        .insert("localhost".into(), server.address);
-    let proxy_state = proxy.state.clone();
+    let local =
+        LocalDelivery::new(Some(remote_https.clone())).with_sources(Some(Arc::new(sources)));
+    let proxy =
+        SecretProxy::start_local_for_test(config, server.client_tls.clone(), local).unwrap();
+    let proxy_state = proxy.test_upstream("localhost", server.address);
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
         let registry = BgTaskRegistry::default();
@@ -253,12 +267,10 @@ async fn run_git_task(
             ("no_proxy".into(), String::new()),
         ]);
         let shell = Path::new("/bin/bash");
-        let prepared = sandbox_spawn::prepare_task_payload(
+        let prepared = sandbox_spawn::prepare_local_secret_payload_for_test(
             &task,
             command.as_bytes(),
             &root,
-            &root,
-            &AuthenticatedPrincipal::FirstParty,
             shell,
             &sandbox_spawn::approved_payload_environment(&env, &root),
         )
@@ -301,7 +313,7 @@ async fn run_git_task(
                     Some(0),
                     "{command}: {}\nProxy refusals: {:?}",
                     status.output_preview,
-                    proxy_state.test_refusals.lock().as_slice(),
+                    proxy_state.refusals(),
                 );
                 break;
             }
@@ -346,7 +358,7 @@ async fn local_proxy_git_and_curl_authentication() {
         ("git-managed", &[][..]),
     ] {
         let scope = scope("git-proxy-authentication");
-        let proxy = SecretProxy::start_mode(
+        let proxy = SecretProxy::start_local_for_test(
             ProxyConfig {
                 vault: Arc::new(crate::secret::UnavailableVault),
                 authorization_scope: scope.clone(),
@@ -358,15 +370,10 @@ async fn local_proxy_git_and_curl_authentication() {
                 origin: "git-proxy-authentication".into(),
             },
             server.client_tls.clone(),
-            Some(LocalDelivery::new(None)),
+            LocalDelivery::new(None),
         )
         .unwrap();
-        proxy
-            .state
-            .test_upstream
-            .lock()
-            .insert("localhost".into(), server.address);
-        let state = proxy.state.clone();
+        let state = proxy.test_upstream("localhost", server.address);
         let bundle = root.path().join(format!("{mode}.pem"));
         std::fs::write(&bundle, proxy.ca_pem()).unwrap();
 
@@ -401,10 +408,10 @@ async fn local_proxy_git_and_curl_authentication() {
                     runtime
                         .lock()
                         .unwrap()
-                        .configure_command(&mut command, &HashMap::new());
+                        .configure_command_for_test(&mut command);
                     verify_auth_client(
                         command,
-                        |pid| runtime.lock().unwrap().arm(pid).unwrap(),
+                        |pid| runtime.lock().unwrap().arm_for_test(pid).unwrap(),
                         mode,
                         &initial,
                     )
@@ -482,19 +489,20 @@ async fn verify_auth_client(command: Command, arm: impl FnOnce(u32), mode: &str,
     }
 }
 
-fn assert_proxy_auth_refusals(state: &State, expected: &[&str]) {
-    let refusals = state.test_refusals.lock();
+fn assert_proxy_auth_refusals(state: &TestObservation, expected: &[&str]) {
+    let refusals = state.refusals();
     assert_eq!(refusals.len(), expected.len(), "{refusals:?}");
     for (line, code) in refusals.iter().zip(expected) {
         assert!(line.contains(&format!("reason={code} ")), "{line}");
         assert!(!line.contains("wrong-password"));
-        assert!(!line.contains(state.token.as_str()));
+        assert!(state.omits_proxy_credential(line));
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "only the marked disposable Ubuntu VM bundle runs system Git HTTPS"]
 async fn real_git_https_clone_and_push_proof() {
+    super::super::approval::install_shell_provider();
     assert!(Path::new("/etc/aft-disposable-vm").is_file());
     assert!(!Path::new("/run/motor").is_dir());
     assert!(std::env::var_os("MOTOR_CALLER_WORKSPACE").is_none());
@@ -548,7 +556,7 @@ async fn real_git_https_clone_and_push_proof() {
     });
     let (_lost, live) = tokio::sync::watch::channel(false);
     let make_sources = || {
-        crate::secret_proxy::git::Sources::for_test(
+        GitSourcesForTest::for_test(
             context.clone(),
             db.clone(),
             cards.clone(),
@@ -559,10 +567,10 @@ async fn real_git_https_clone_and_push_proof() {
     };
     let exec_path = git(root_path, &["--exec-path"]);
     let remote = Path::new(&exec_path).join("git-remote-https");
-    let remote_https = verify_path_for_plan(
+    let remote_https = verify_path(
         &remote,
         uid,
-        &SpawnPlan::Unsandboxed,
+        &[],
         crate::local_secret::refusal::Program::Git,
     )
     .unwrap();

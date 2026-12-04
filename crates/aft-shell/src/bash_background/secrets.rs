@@ -19,8 +19,9 @@ use crate::secret_proxy::{ProxyConfig, SecretProxy};
 
 #[path = "secrets_ssh.rs"]
 mod ssh;
-#[cfg(all(test, unix))]
-pub(crate) use ssh::{with_test_setup as with_ssh_test_setup, TestSetup as SshTestSetup};
+#[cfg(all(unix, any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub use ssh::{with_test_setup as with_ssh_test_setup, TestSetup as SshTestSetup};
 
 #[doc(hidden)]
 pub const REMOTE_REFUSED: &str = "Secret placeholders stay local; remote commands cannot use them.";
@@ -102,9 +103,9 @@ pub(crate) fn prepare_local(
                 git_trust_plan(plan),
             )
         });
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(all(unix, any(test, feature = "test-support")))]
     let test_https_port = TEST_HTTPS_PORT.with(std::cell::Cell::get);
-    #[cfg(not(any(test, feature = "test-support")))]
+    #[cfg(not(all(unix, any(test, feature = "test-support"))))]
     let test_https_port = None;
     let config = ProxyConfig::new(
         vault(),
@@ -354,9 +355,12 @@ pub(crate) type SharedRuntime = Arc<Mutex<Runtime>>;
 #[path = "secrets_types.rs"]
 pub(crate) mod secrets_types;
 pub(crate) use secrets_types::Runtime;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub use secrets_types::Runtime as RuntimeForTest;
 impl Runtime {
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn local_for_https_proof(
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    pub fn local_for_https_proof(
         proxy: SecretProxy,
         bundle: PathBuf,
         scope: crate::secret::SecretScope,
@@ -370,6 +374,16 @@ impl Runtime {
             armed: false,
             local: true,
         }))
+    }
+
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    pub fn configure_command_for_test(&self, command: &mut std::process::Command) {
+        self.configure_command(command, &HashMap::new());
+    }
+
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    pub fn arm_for_test(&mut self, pid: u32) -> Result<(), String> {
+        self.arm(pid)
     }
 
     pub(crate) fn approval_status(&self) -> Vec<String> {

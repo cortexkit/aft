@@ -105,6 +105,13 @@ windows-sys = { version = "0.61", features = [
 rustc-demangle = "0.1"
 
 [dev-dependencies]
+hpke = { version = "0.11", default-features = false, features = ["alloc", "x25519"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1"] }
+ring = "0.17"
+rand = "0.8"
+ssh-key = { version = "0.6.7", features = ["ed25519"] }
+ssh-signature = { package = "signature", version = "2" }
 cingulate-decode = { git = "https://github.com/cortexkit/cingulate", rev = "f76a4ec7288fcfa56dd5a13fdf3b916fa1a37d72" }
 # The app catalog checker belongs to view tests, not the shipped tool provider.
 cortexkit-occipital-lang = "=0.1.15"
@@ -117,6 +124,6 @@ cortexkit-test-support = "=0.1.14"
 cortexkit-role-tool-provider = { version = "=0.15.26", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-agent-orchestrator = { version = "=0.2.0", features = ["test-vectors"] }
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util", "process"] }
 tempfile = "3"
 filetime = "0.2"

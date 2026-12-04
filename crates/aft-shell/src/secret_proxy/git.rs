@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, Refusal<'static>>;
 
-pub(crate) struct Sources {
+pub struct Sources {
     pub(super) context: approval::Context,
     pub(super) authorization: Arc<approval::Authorization>,
     db: CardDb,
@@ -22,7 +22,7 @@ pub(crate) struct Sources {
     lost: tokio::sync::watch::Receiver<bool>,
     git: TrustedBinary,
     plan: crate::sandbox_spawn::SpawnPlan,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) helper: Option<Arc<dyn CredentialHelper>>,
 }
 
@@ -46,7 +46,7 @@ impl Sources {
             lost,
             git,
             plan,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             helper: None,
         })
     }
@@ -94,7 +94,7 @@ impl Sources {
     }
 
     async fn helper(&self, host: &str, path: &str) -> Result<Arc<dyn CredentialHelper>> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(helper) = &self.helper {
             return Ok(helper.clone());
         }
@@ -106,8 +106,8 @@ impl Sources {
         ))
     }
 
-    #[cfg(all(test, unix))]
-    pub(super) fn for_test(
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    pub fn for_test(
         context: approval::Context,
         db: CardDb,
         consent: Arc<dyn approval::Consent>,

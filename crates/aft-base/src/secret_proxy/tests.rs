@@ -110,7 +110,7 @@ impl SecretVault for Vault {
     }
 }
 
-fn scope(reference: &str) -> SecretScope {
+pub fn scope(reference: &str) -> SecretScope {
     SecretScope::from_stamp(
         &serde_json::from_value(json!({
             "owner": {"kind":"reserved", "module_id":"prefrontal"},
@@ -164,7 +164,7 @@ impl Drop for Server {
     }
 }
 
-type TestUpstream = Arc<
+pub type TestUpstream = Arc<
     dyn Fn(
             Request<Incoming>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response<Body>> + Send>>
@@ -177,7 +177,7 @@ impl Server {
         Self::with_upstream(mode, None).await
     }
 
-    async fn with_upstream(mode: &'static str, upstream: Option<TestUpstream>) -> Self {
+    pub async fn with_upstream(mode: &'static str, upstream: Option<TestUpstream>) -> Self {
         crate::platform_tls::install_default_provider();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -608,7 +608,7 @@ impl Client {
         }
     }
 
-    fn command(&mut self, value: Value) -> Value {
+    pub fn command(&mut self, value: Value) -> Value {
         writeln!(self.input, "{value}").unwrap();
         self.input.flush().unwrap();
         let mut line = String::new();

@@ -1224,6 +1224,7 @@ mod tests {
     fn dangling_deny_profile(root: &Path, deny: &Path) -> SandboxProfile {
         SandboxProfile {
             secret_proxy: false,
+            local_secret: None,
             write_deny: vec![deny.to_path_buf()],
             write_deny_nested: vec![deny.to_path_buf()],
             read_deny: vec![deny.to_path_buf()],

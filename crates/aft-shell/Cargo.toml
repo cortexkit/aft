@@ -104,9 +104,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-rand = "0.8"
-hpke = { version = "0.11", default-features = false, features = ["alloc", "x25519"] }
-cingulate-decode = { git = "https://github.com/cortexkit/cingulate", rev = "f76a4ec7288fcfa56dd5a13fdf3b916fa1a37d72" }
 futures-util = "0.3"
 aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.69.0", features = ["test-support"] }
