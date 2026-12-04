@@ -199,7 +199,7 @@ mod tests {
                 ScopeKind::Head,
             ));
             assert_eq!(
-                admit_operator(&identity).unwrap_err().code,
+                admit_operator(&identity, "shells.list").unwrap_err().code,
                 "shells_operator_required"
             );
         }

@@ -889,7 +889,7 @@ async fn permissions_cingulate_route_serves_only_permissions_operations() {
         .unwrap()
     };
 
-    let ack = request(&mut daemon, 0, 41, bind(41, cingulate())).await;
+    let ack = request(&mut daemon, 0, 41, bind(41, cingulate().principal)).await;
     assert_eq!(ack.header.ty, FrameType::Response, "{ack:?}");
     let listed = result(
         &request(
