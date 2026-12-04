@@ -2401,7 +2401,7 @@ async fn exercise_catalog_remote_bash(
         assert!(!response.success, "{response:?}");
         assert_eq!(response.data["code"], "remote_unavailable", "{response:?}");
         assert_eq!(response.data["message"], format!(
-            "runon refused: remote refused: {reason}; command was not run; retry, or omit runon to run locally; remote job 0192a64a-1234-7000-8000-000000000001"
+            "runon refused: remote refused: {reason}; command was not run; retry on the same platform; remote job 0192a64a-1234-7000-8000-000000000001"
         ));
     } else {
         assert!(response.success, "{response:?}");
