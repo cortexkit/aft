@@ -1,0 +1,1363 @@
+//! Scheduled persisted sweeps, finished task deletion, and task scratch cleanup.
+
+use super::*;
+
+/// A finished persisted-task sweep covers later requests for the same storage
+/// root for this long. A daemon restart replays every project root within a
+/// few minutes; one sweep is enough for all of them, and the next sweep comes
+/// with the next idle registry's first replay after the window.
+const PERSISTED_GC_COALESCE_WINDOW: Duration = Duration::from_secs(30);
+
+/// One storage root's persisted-task sweep state, shared by every registry in
+/// the process (see `BgTaskRegistry::request_persisted_gc`).
+#[derive(Default)]
+pub(super) struct PersistedGcSlot {
+    pub(super) running: bool,
+    /// Registries whose request arrived while the sweep ran; each records the
+    /// sweep's thread name when it finishes.
+    covered_waiters: Vec<BgTaskRegistry>,
+    /// When the last sweep finished, and the thread it ran on.
+    pub(super) last_finished: Option<(Instant, String)>,
+}
+
+/// Keyed by canonical storage root and aft.db harness: the sweep deletes and
+/// probes rows under its registry's harness.
+type PersistedGcSlots = HashMap<PathBuf, PersistedGcSlot>;
+
+pub(super) fn persisted_gc_slots() -> &'static Mutex<PersistedGcSlots> {
+    static SLOTS: std::sync::OnceLock<Mutex<PersistedGcSlots>> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn modified_within(path: &Path, grace: Duration) -> bool {
+    #[cfg(test)]
+    super::super::persistence::work_counts::record_stat();
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .map(|age| age < grace)
+        .unwrap_or(false)
+}
+
+/// Quarantine history uses the same resumable iterator budget as task history.
+fn gc_quarantine(registry: &BgTaskRegistry, storage_dir: &Path) {
+    let root = storage_dir.join("bash-tasks-quarantine");
+    let key = canonicalized_path(&root);
+    let walk = gc_batches(&root, key);
+    if let Some(error) = &walk.error {
+        crate::slog_warn!(
+            "incomplete background task quarantine walk {} ({} unreadable sessions, {} directory read errors): {error}",
+            root.display(),
+            walk.unreadable_sessions,
+            walk.directory_read_errors,
+        );
+    }
+    for batch in walk.batches {
+        let session_dir = batch.session;
+        let related_task_sessions =
+            task_session_directories_for_quarantine(storage_dir, &session_dir);
+        let result =
+            registry.with_session_directory_use_fence(&session_dir, &related_task_sessions, || {
+                for name in batch.names {
+                    let path = session_dir.join(name);
+                    if modified_within(&path, QUARANTINE_GC_GRACE) {
+                        continue;
+                    }
+                    let result = if path.is_dir() {
+                        fs::remove_dir_all(&path)
+                    } else {
+                        fs::remove_file(&path)
+                    };
+                    if let Err(error) = result {
+                        crate::slog_warn!(
+                            "failed to delete old background task quarantine entry {}: {error}",
+                            path.display()
+                        );
+                    }
+                }
+                super::super::persistence::remove_empty_session_directory_locked(&session_dir)
+            });
+        match result {
+            Ok(Some(_)) => {}
+            Ok(None) => log::debug!(
+                "kept background task quarantine session {} while a replay or live task owns it",
+                session_dir.display()
+            ),
+            Err(error) => crate::slog_warn!(
+                "failed to sweep background task quarantine session {}: {error}",
+                session_dir.display()
+            ),
+        }
+    }
+}
+
+fn task_session_directories_for_quarantine(
+    storage_dir: &Path,
+    quarantine_session: &Path,
+) -> Vec<PathBuf> {
+    let Some(session_hash) = quarantine_session.file_name() else {
+        return Vec::new();
+    };
+    let mut task_roots = vec![storage_dir.join("bash-tasks")];
+    if storage_dir
+        .file_name()
+        .is_some_and(|name| name == "opencode" || name == "pi")
+    {
+        if let Some(storage_root) = storage_dir.parent() {
+            task_roots.push(storage_root.join("bash-tasks"));
+        }
+    } else {
+        task_roots
+            .extend(["opencode", "pi"].map(|harness| storage_dir.join(harness).join("bash-tasks")));
+    }
+    task_roots
+        .into_iter()
+        .map(|task_root| task_root.join(session_hash))
+        .collect()
+}
+
+/// One pass's share of a resumable walk over a GC root.
+#[derive(Default)]
+struct GcWalk {
+    batches: Vec<super::super::gc_cursor::Batch>,
+    /// The walk reached the end of the root in this pass (or the root does
+    /// not exist); the next pass starts a new lap from the beginning.
+    finished: bool,
+    /// The root does not exist.
+    missing: bool,
+    /// The root exists but could not be read, so this pass saw nothing.
+    error: Option<String>,
+    unreadable_sessions: usize,
+    unreadable_session_paths: Vec<PathBuf>,
+    directory_read_errors: usize,
+    root_directory_read_error: bool,
+}
+
+/// The next budgeted slice of the walk over `root`, resuming where the
+/// previous pass over the same canonical root (`key`) stopped.
+fn gc_batches(root: &Path, key: PathBuf) -> GcWalk {
+    static CURSORS: std::sync::OnceLock<Mutex<HashMap<PathBuf, super::super::gc_cursor::Cursor>>> =
+        std::sync::OnceLock::new();
+    let mut cursors = CURSORS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cursors.contains_key(&key) {
+        match super::super::gc_cursor::Cursor::new(root) {
+            Ok(cursor) => {
+                cursors.insert(key.clone(), cursor);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return GcWalk {
+                    batches: Vec::new(),
+                    finished: true,
+                    missing: true,
+                    error: None,
+                    unreadable_sessions: 0,
+                    unreadable_session_paths: Vec::new(),
+                    directory_read_errors: 0,
+                    root_directory_read_error: false,
+                }
+            }
+            Err(error) => {
+                crate::slog_warn!(
+                    "failed to read background GC root {}: {error}",
+                    root.display()
+                );
+                return GcWalk {
+                    batches: Vec::new(),
+                    finished: false,
+                    missing: false,
+                    error: Some(format!("failed to read {}: {error}", root.display())),
+                    unreadable_sessions: 0,
+                    unreadable_session_paths: Vec::new(),
+                    directory_read_errors: 0,
+                    root_directory_read_error: false,
+                };
+            }
+        }
+    }
+    let cursor = cursors.get_mut(&key).expect("GC cursor inserted");
+    let result = cursor.next_batch();
+    let finished = cursor.finished;
+    if finished {
+        cursors.remove(&key);
+    }
+    GcWalk {
+        batches: result.batches,
+        finished,
+        missing: false,
+        error: result.first_error,
+        unreadable_sessions: result.unreadable_sessions,
+        unreadable_session_paths: result.unreadable_session_paths,
+        directory_read_errors: result.directory_read_errors,
+        root_directory_read_error: result.root_directory_read_error,
+    }
+}
+
+fn is_harness_store(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(super::super::persistence::is_harness_store_name)
+}
+
+/// One bounded, resumable namespace discovery per storage base per minute,
+/// independent of how many project registries ask for housekeeping.
+fn gc_harness_stores(base: &Path) -> Vec<PathBuf> {
+    struct Scan {
+        entries: Option<fs::ReadDir>,
+        last: Option<Instant>,
+    }
+    static SCANS: std::sync::OnceLock<Mutex<HashMap<PathBuf, Scan>>> = std::sync::OnceLock::new();
+    let mut scans = SCANS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let scan = scans.entry(base.to_path_buf()).or_insert(Scan {
+        entries: None,
+        last: None,
+    });
+    if scan
+        .last
+        .is_some_and(|last| last.elapsed() < Duration::from_secs(30))
+    {
+        return Vec::new();
+    }
+    scan.last = Some(Instant::now());
+    if scan.entries.is_none() {
+        scan.entries = fs::read_dir(base).ok();
+    }
+    let Some(entries) = &mut scan.entries else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for _ in 0..super::super::gc_cursor::GC_ENTRY_BUDGET {
+        let Some(entry) = entries.next() else {
+            scan.entries = None;
+            break;
+        };
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if is_harness_store(&entry.path()) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            roots.push(entry.path());
+        }
+    }
+    roots
+}
+
+fn abandoned_completion(metadata: &PersistedTask, now_ms: u64) -> bool {
+    metadata.status.is_terminal()
+        && !metadata.completion_delivered
+        && super::super::gc_memo::abandonment_due(metadata.finished_at, now_ms)
+}
+
+impl BgTaskRegistry {
+    /// Thread name recorded by the last `maybe_gc_persisted` run, if any.
+    /// Recorded as the run exits, so `Some` also means that run has finished.
+    /// A registry whose replay request was covered by another registry's
+    /// sweep of the same storage root (see [`Self::request_persisted_gc`])
+    /// records that sweep's thread when it finishes.
+    #[doc(hidden)]
+    pub fn persisted_gc_thread(&self) -> Option<String> {
+        self.inner
+            .persisted_gc_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_persisted_gc_thread(&self, thread: String) {
+        *self
+            .inner
+            .persisted_gc_thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(thread);
+    }
+
+    /// Asks for one persisted-task GC sweep of `storage_dir`, shared by every
+    /// registry in the process.
+    ///
+    /// Each project root has its own registry, and each registry's first
+    /// replay used to start its own sweep thread. The sweep walks the whole
+    /// shared storage root (every session of every project), so after a
+    /// daemon restart about ten registries swept the same tree at once, each
+    /// taking the process-wide aft.db mutex once per task; that herd held the
+    /// mutex for tens of seconds. Now at most one sweep per storage root runs
+    /// in the process: a request that arrives while one runs is covered by
+    /// it, and a request within [`PERSISTED_GC_COALESCE_WINDOW`] of a finished
+    /// sweep is covered by that one.
+    pub(super) fn request_persisted_gc(&self, storage_dir: &Path) {
+        self.inner
+            .persisted_gc_storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(storage_dir.to_path_buf());
+        // Keyed by storage root alone: the sweep reads each persisted task's
+        // own harness and checks recorded processes under every harness, so
+        // the harness that configured this root has no bearing on it.
+        let key = canonicalized_path(storage_dir);
+        // Scope cleanup must identify records to keep before GC starts.
+        #[cfg(target_os = "linux")]
+        self.start_task_scope_cleanup(storage_dir);
+        #[cfg(target_os = "linux")]
+        if self.inner.task_scopes.is_daemon()
+            && !task_scope_cleanup_slots()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&key)
+                .is_some_and(|slot| slot.done || slot.pending_records.is_some())
+        {
+            return;
+        }
+        {
+            let mut slots = persisted_gc_slots()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = slots.entry(key.clone()).or_default();
+            if slot.running {
+                slot.covered_waiters.push(self.clone());
+                return;
+            }
+            if let Some((finished_at, thread)) = &slot.last_finished {
+                if finished_at.elapsed() < PERSISTED_GC_COALESCE_WINDOW {
+                    self.record_persisted_gc_thread(thread.clone());
+                    return;
+                }
+            }
+            slot.running = true;
+        }
+
+        /// Ends the sweep's slot on every exit path, a panicking sweep
+        /// included, so a later request can start a new one.
+        struct FinishSlot(Option<PathBuf>);
+        impl FinishSlot {
+            fn finish(&mut self) {
+                let Some(key) = self.0.take() else {
+                    return;
+                };
+                let thread = std::thread::current()
+                    .name()
+                    .unwrap_or("<unnamed>")
+                    .to_string();
+                let waiters = {
+                    let mut slots = persisted_gc_slots()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let slot = slots.entry(key).or_default();
+                    slot.running = false;
+                    slot.last_finished = Some((Instant::now(), thread.clone()));
+                    std::mem::take(&mut slot.covered_waiters)
+                };
+                for waiter in waiters {
+                    waiter.record_persisted_gc_thread(thread.clone());
+                }
+            }
+        }
+        impl Drop for FinishSlot {
+            fn drop(&mut self) {
+                self.finish();
+            }
+        }
+
+        let registry = self.clone();
+        let storage_dir = storage_dir.to_path_buf();
+        let slot_key = key.clone();
+        let spawned = std::thread::Builder::new()
+            .name("aft-bash-task-gc".to_string())
+            .spawn(move || {
+                let mut finish = FinishSlot(Some(slot_key));
+                if let Err(error) =
+                    registry.scheduled_gc_persisted(&storage_dir, Instant::now(), SystemTime::now)
+                {
+                    crate::slog_warn!("failed to GC persisted background bash tasks: {error}");
+                }
+                finish.finish();
+            });
+        if let Err(error) = spawned {
+            crate::slog_warn!("failed to spawn persisted background task GC: {error}");
+            let mut slots = persisted_gc_slots()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(slot) = slots.get_mut(&key) {
+                slot.running = false;
+                slot.covered_waiters.clear();
+            }
+        }
+    }
+
+    /// Shared stores get one tool-result walk and one coalesced GC request per
+    /// periodic pass, even when several project registries remember the store.
+    pub(in crate::bash_background) fn request_recurring_persisted_gc(registries: &[Self]) {
+        let mut requested = BTreeMap::new();
+        for registry in registries {
+            let roots = registry
+                .inner
+                .persisted_gc_storage
+                .lock()
+                .map(|storage| storage.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            for root in roots {
+                requested
+                    .entry(canonicalized_path(&root))
+                    .or_insert((root.clone(), registry));
+                // Standard storage is partitioned by harness, not project. A
+                // deleted worktree may never bind again, and an inactive harness
+                // has no registry left to request its sweep. Also sweep sibling
+                // harness stores from the same storage base.
+                if is_harness_store(&root) {
+                    if let Some(base) = root.parent() {
+                        for sibling in gc_harness_stores(base) {
+                            requested
+                                .entry(canonicalized_path(&sibling))
+                                .or_insert((sibling, registry));
+                        }
+                    }
+                }
+            }
+        }
+        super::super::watchdog::record_cleanup_work(|work| work.gc_requests += requested.len());
+        for (root, registry) in requested.into_values() {
+            let report = crate::output_store::cleanup_expired(
+                &root,
+                super::super::watchdog::FINISHED_RETENTION,
+            );
+            super::super::watchdog::record_cleanup_work(|work| {
+                work.tool_output_walks += 1;
+                work.tool_output_read_dirs += report.read_dirs;
+                work.tool_output_remove_dirs += report.remove_dirs;
+            });
+            registry.request_persisted_gc(&root);
+        }
+    }
+
+    /// Run one explicit bounded validation slice and any due deadline work.
+    /// Recurring/replay requests additionally rate-limit validation slices.
+    pub fn maybe_gc_persisted(&self, storage_dir: &Path) -> Result<usize, String> {
+        self.gc_persisted_with_clock(storage_dir, SystemTime::now, true)
+    }
+
+    pub(super) fn scheduled_gc_persisted(
+        &self,
+        storage_dir: &Path,
+        now: Instant,
+        clock: impl FnMut() -> SystemTime,
+    ) -> Result<usize, String> {
+        let memo =
+            super::super::gc_memo::GcMemo::new(canonicalized_path(&storage_dir.join("bash-tasks")));
+        self.gc_persisted_with_clock(storage_dir, clock, memo.validation_due(now))
+    }
+
+    pub(super) fn gc_persisted_with_clock(
+        &self,
+        storage_dir: &Path,
+        mut clock: impl FnMut() -> SystemTime,
+        validate: bool,
+    ) -> Result<usize, String> {
+        let now = clock();
+        #[cfg(test)]
+        {
+            let hook = GC_AFTER_START_FOR_TEST.with(|slot| slot.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let now_ms = now
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        #[cfg(test)]
+        self.inner.persisted_gc_runs.fetch_add(1, Ordering::SeqCst);
+        // Recorded when the run ENDS (on every exit path, via the guard), so an
+        // observer that sees the thread name knows the sweep is over. Replay
+        // spawns this detached; a test that plants storage after replay returns
+        // must wait for this before its fixture is safe from the sweep.
+        struct RecordThreadOnExit<'a>(&'a RegistryInner);
+        impl Drop for RecordThreadOnExit<'_> {
+            fn drop(&mut self) {
+                *self
+                    .0
+                    .persisted_gc_thread
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
+                    std::thread::current()
+                        .name()
+                        .unwrap_or("<unnamed>")
+                        .to_string(),
+                );
+            }
+        }
+        let _record_thread = RecordThreadOnExit(&self.inner);
+
+        #[cfg(target_os = "linux")]
+        let protected_scope_ids: HashSet<String> = task_scope_cleanup_slots()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&canonicalized_path(storage_dir))
+            .and_then(|slot| slot.pending_records.as_ref())
+            .map(|records| records.keys().cloned().collect())
+            .unwrap_or_default();
+
+        let mut deleted = 0usize;
+
+        let mut image_cleanup = task_image_cleanup::ImageCleanupPass::default();
+
+        let root = storage_dir.join("bash-tasks");
+        // Retire only confirmed missing artifacts; reader-floor refusals still
+        // apply to the entire storage root.
+        crate::persisted_format::clear_missing_artifacts(
+            crate::persisted_format::PersistedStore::BashTask,
+            &root,
+        );
+        let root_key = canonicalized_path(&root);
+        let memo = super::super::gc_memo::GcMemo::new(root_key.clone());
+        let walk = if validate {
+            gc_batches(&root, root_key)
+        } else {
+            GcWalk::default()
+        };
+        for session_dir in &walk.unreadable_session_paths {
+            memo.session_unreadable(session_dir);
+        }
+        if walk.root_directory_read_error {
+            memo.root_directory_unreadable();
+        }
+        let mut pass = super::super::gc_memo::PassReport {
+            walk_finished: walk.finished,
+            validation_skipped: !validate,
+            root_missing: walk.missing,
+            error: walk.error,
+            unreadable_sessions: walk.unreadable_sessions,
+            directory_read_errors: walk.directory_read_errors,
+            ..super::super::gc_memo::PassReport::default()
+        };
+        let mut retired = 0;
+        let due = memo.due_batches(now);
+        let mut examined = HashSet::new();
+        {
+            // Validate before deleting due bundles: deletion changes a session's
+            // stamp and would otherwise invalidate unchanged sibling verdicts
+            // that the validation slice is about to visit.
+            for (discovery, batch) in walk
+                .batches
+                .into_iter()
+                .map(|batch| (true, batch))
+                .chain(due.into_iter().map(|batch| (false, batch)))
+            {
+                let session_dir = batch.session;
+                pass.tasks += batch.ids.len();
+                // Replay recovery rewrites the metadata of every task it
+                // restores, so while it runs this directory's contents are
+                // mid-flight rather than abandoned. Judging a task from a
+                // half-written session is how a sweep ends up destroying a row
+                // the recovery just put back, so skip the session entirely and
+                // leave it to a later sweep.
+                let recovery_before = self.session_recovery_state(&session_dir);
+                if recovery_before.in_flight > 0 {
+                    memo.session_unreadable(&session_dir);
+                    log::debug!(
+                        "skipping background task session {} during GC: replay recovery in flight",
+                        session_dir.display()
+                    );
+                    continue;
+                }
+                // Nothing below holds the session still, so every destructive
+                // step re-reads this: a recovery that starts and finishes while
+                // the sweep is making up its mind about a task leaves the
+                // sweep's evidence stale, and stale evidence must not destroy.
+                let undisturbed = |registry: &Self| {
+                    registry.session_recovery_state(&session_dir) == recovery_before
+                };
+                let task_ids = batch.ids;
+                let invalid_entries = batch.invalid;
+                for entry in invalid_entries {
+                    if !undisturbed(self) {
+                        break;
+                    }
+                    let _ = quarantine_invalid_entry(storage_dir, &session_dir, &entry);
+                }
+                // Recorded-process rows for this session's tasks, read with one
+                // aft.db query the first time a task needs them rather than one
+                // query per task: the aft.db mutex is shared process-wide. The
+                // rows are at most one session's scan old when consulted, and
+                // a task written since then is inside the modification grace
+                // below and skipped anyway.
+                let mut session_live: Option<HashSet<String>> = None;
+                let mut live_in_db = |registry: &Self, task_id: &str| {
+                    session_live
+                        .get_or_insert_with(|| registry.db_live_process_task_ids(&task_ids))
+                        .contains(task_id)
+                };
+                // Stamped before any task in this batch is read, so a task
+                // layout created or removed beside them while the batch runs
+                // invalidates what this batch remembers about them.
+                let session_stamp = super::super::gc_memo::Stamp::of(&session_dir).ok();
+                for task_id in &task_ids {
+                    #[cfg(target_os = "linux")]
+                    if protected_scope_ids.contains(task_id) {
+                        continue;
+                    }
+                    if !examined.insert((session_dir.clone(), task_id.clone())) {
+                        continue;
+                    }
+                    image_cleanup.record(self.cleanup_saved_task_image(
+                        &session_dir,
+                        task_id,
+                        || undisturbed(self) && !live_in_db(self, task_id),
+                    ));
+                    // Deadline selection uses the pass clock, but a task may
+                    // have been acknowledged after that clock was sampled.
+                    let examined_at = clock();
+                    let write_generation = memo.write_generation(&session_dir);
+                    // A task judged not deletable on an earlier lap, whose
+                    // folders and metadata are unchanged since, is skipped
+                    // without opening anything (see `gc_memo`).
+                    if memo.still_waiting(
+                        &session_dir,
+                        session_stamp.as_ref(),
+                        task_id,
+                        PERSISTED_GC_GRACE,
+                        examined_at,
+                    ) {
+                        pass.unchanged += 1;
+                        continue;
+                    }
+                    pass.evaluated += 1;
+                    // Stamped before the resolver opens `control/` and `io/`
+                    // through it, so a folder replaced after this point never
+                    // matches a verdict remembered below.
+                    let task_dir_stamp =
+                        super::super::gc_memo::Stamp::of(&session_dir.join(task_id)).ok();
+                    let resolved = match resolve_task_layout(&session_dir, &task_id) {
+                        Ok(task) => task,
+                        // Uncertainty never quarantines: if the age probe itself
+                        // fails (the directory vanished or is mid-creation), skip
+                        // this pass; a genuinely abandoned layout is still there
+                        // for the next one.
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound
+                                && uninitialized_layout_is_recent(
+                                    &session_dir,
+                                    &task_id,
+                                    Duration::from_secs(5 * 60),
+                                )
+                                .unwrap_or(true) =>
+                        {
+                            continue;
+                        }
+                        Err(error) => {
+                            if skip_refused_task(task_id, "GC", &error) {
+                                continue;
+                            }
+                            // A metadata file replaced under the open, eight times
+                            // in a row, is a writer that never paused — proof the
+                            // task is alive, not a layout to quarantine. Skip this
+                            // pass; the next one reads whatever the writer left.
+                            if concurrently_replaced(&error) {
+                                continue;
+                            }
+                            if live_in_db(self, task_id) {
+                                crate::slog_warn!(
+                                    "refusing to quarantine unresolved live background task {task_id} during GC: {error}"
+                                );
+                                continue;
+                            }
+                            if !undisturbed(self) {
+                                continue;
+                            }
+                            crate::slog_warn!(
+                                "quarantining unresolved background task {task_id}: {error}"
+                            );
+                            if let Err(error) = quarantine_task_layout(
+                                storage_dir,
+                                &session_dir,
+                                &task_id,
+                                "invalid",
+                            ) {
+                                crate::slog_warn!("failed to quarantine background task {task_id} during GC: {error}");
+                            }
+                            continue;
+                        }
+                    };
+                    // Taken before the metadata judged below is read: a write
+                    // after this point changes the stamp, so a verdict drawn
+                    // from older content is never trusted on a later lap.
+                    let mut evidence = session_stamp.and_then(|session| {
+                        let task_dir = match resolved.paths.layout {
+                            super::super::persistence::TaskLayout::Directory => {
+                                Some(task_dir_stamp?)
+                            }
+                            super::super::persistence::TaskLayout::Flat => None,
+                        };
+                        Some(super::super::gc_memo::Evidence {
+                            layout: resolved.paths.layout,
+                            session,
+                            task_dir,
+                            metadata: super::super::gc_memo::Stamp::of(&resolved.paths.json)
+                                .ok()?,
+                            write_generation,
+                        })
+                    });
+                    #[cfg(test)]
+                    super::super::persistence::work_counts::record_stat();
+                    let modified = fs::metadata(&resolved.paths.json)
+                        .and_then(|metadata| metadata.modified())
+                        .ok();
+                    if modified.is_some_and(|at| {
+                        super::super::gc_memo::within_grace_at(at, PERSISTED_GC_GRACE, examined_at)
+                    }) {
+                        if let Some(evidence) = evidence.take() {
+                            memo.remember_grace(&session_dir, task_id, evidence);
+                        }
+                        continue;
+                    }
+                    let mut metadata = match read_task_at(&resolved) {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            if skip_refused_task(task_id, "GC", &error) {
+                                continue;
+                            }
+                            if concurrently_replaced(&error) {
+                                continue;
+                            }
+                            if live_in_db(self, task_id) {
+                                crate::slog_warn!(
+                                    "refusing to quarantine unreadable live background task {task_id} during GC: {error}"
+                                );
+                                continue;
+                            }
+                            if !undisturbed(self) {
+                                continue;
+                            }
+                            crate::slog_warn!(
+                                "quarantining corrupt background task metadata {task_id}: {error}"
+                            );
+                            if let Err(error) = quarantine_task_layout(
+                                storage_dir,
+                                &session_dir,
+                                &task_id,
+                                "corrupt",
+                            ) {
+                                crate::slog_warn!("failed to quarantine background task {task_id} during GC: {error}");
+                            }
+                            continue;
+                        }
+                    };
+                    // An unloaded project has no watchdog left to publish an exit.
+                    if matches!(
+                        metadata.status,
+                        BgTaskStatus::Running | BgTaskStatus::Killing
+                    ) && !Self::persisted_task_process_is_alive(&metadata)
+                        && !live_in_db(self, task_id)
+                        && undisturbed(self)
+                    {
+                        if let Some(recovered) = persisted_exit_recovery::recover(
+                            &metadata,
+                            &resolved.paths,
+                            modified.is_some(),
+                            now_ms,
+                        ) {
+                            metadata = recovered;
+                            // This rewrite changes the metadata file, so the
+                            // file stamps captured above no longer describe it;
+                            // drop them so this visit remembers nothing.
+                            evidence = None;
+                            if let Err(error) = self.persist_task(&resolved.paths, &metadata) {
+                                pass.error.get_or_insert_with(|| {
+                                    format!("failed to persist recovered exit of background task {task_id}: {error}")
+                                });
+                                memo.finish_pass(pass);
+                                return Err(error.to_string());
+                            }
+                        }
+                    }
+                    let abandoned = abandoned_completion(&metadata, now_ms);
+                    if !metadata.status.is_terminal()
+                        || (!metadata.completion_delivered && !abandoned)
+                    {
+                        // A finished, undelivered result is remembered: a
+                        // delivery rewrites its metadata, and abandonment is
+                        // checked again on every visit. So is a running task
+                        // whose recorded process is alive; any other
+                        // unfinished task is judged every time.
+                        if metadata.status.is_terminal() {
+                            if let Some(evidence) = evidence.take() {
+                                memo.remember_undelivered(
+                                    &session_dir,
+                                    task_id,
+                                    evidence,
+                                    metadata.finished_at,
+                                );
+                            }
+                        } else if matches!(
+                            metadata.status,
+                            BgTaskStatus::Running | BgTaskStatus::Killing
+                        ) && metadata.remote.is_none()
+                        {
+                            // A running task stays until its recorded process
+                            // exits or its metadata changes, so later laps
+                            // probe that process instead of rereading the
+                            // task. `evidence` is gone if the exit was just
+                            // recovered above.
+                            let pids = Self::persisted_task_recorded_pids(&metadata);
+                            if pids
+                                .iter()
+                                .any(|pid| is_recorded_process_alive(*pid, metadata.started_at))
+                            {
+                                if let Some(evidence) = evidence.take() {
+                                    memo.remember_recorded_process(
+                                        &session_dir,
+                                        task_id,
+                                        evidence,
+                                        pids,
+                                        metadata.started_at,
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // Another project's registry may own this scratch removal.
+                    // Its worker retains task ownership through completion, even
+                    // if the owning project unloads before the deletion finishes.
+                    if metadata.sandbox_temp_dir.is_some()
+                        && task_db_write_order_is_live(&metadata.session_id, task_id)
+                    {
+                        // Later laps check that ownership instead of rereading
+                        // the task; the removal's own metadata write, or the
+                        // owner going away, makes the sweep judge it again.
+                        if let Some(evidence) = evidence.take() {
+                            memo.remember_scratch_owner(
+                                &session_dir,
+                                task_id,
+                                evidence,
+                                &metadata.session_id,
+                            );
+                        }
+                        continue;
+                    }
+                    if Self::persisted_task_process_is_alive(&metadata) || live_in_db(self, task_id)
+                    {
+                        crate::slog_warn!(
+                            "refusing to delete terminal background task bundle {task_id}: recorded process is still alive"
+                        );
+                        continue;
+                    }
+                    if !undisturbed(self) {
+                        continue;
+                    }
+                    if abandoned {
+                        // Persist retirement before deleting the bundle so a
+                        // failed delete is retried as delivered, never re-pushed.
+                        metadata.completion_delivered = true;
+                        if let Err(error) = self.persist_task(&resolved.paths, &metadata) {
+                            pass.error.get_or_insert_with(|| {
+                                format!("failed to persist retirement of background task {task_id}: {error}")
+                            });
+                            memo.finish_pass(pass);
+                            return Err(error.to_string());
+                        }
+                        retired += 1;
+                        self.inner
+                            .retired_undelivered_completions
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.forget_task_read_record(&resolved.paths.dir);
+                    #[cfg(test)]
+                    let before_teardown = super::super::persistence::work_counts::get();
+                    // Validated directory handles already hold the bundle open.
+                    // Resolving it again would
+                    // also search every sibling for an interrupted deletion's
+                    // tombstone; a tombstoned bundle has no resolvable task path.
+                    // Deletion still checks the current directory's identity.
+                    let removal = super::super::persistence::delete_resolved_task(&resolved);
+                    #[cfg(test)]
+                    super::super::persistence::work_counts::record_gc_teardown_since(
+                        before_teardown,
+                    );
+                    match removal {
+                        Ok(()) => {
+                            memo.forget(&session_dir, task_id);
+                            self.forget_finished_delete_attempts(&metadata.task_id);
+                            self.delete_gc_task_from_db(&metadata);
+                            self.evaluate_erased_watch_targets();
+                            deleted += 1;
+                            log::debug!(
+                                "deleted persisted background task bundle {}",
+                                metadata.task_id
+                            );
+                        }
+                        Err(error) => {
+                            crate::slog_warn!(
+                                "failed to delete background task bundle {}: {error}",
+                                metadata.task_id
+                            );
+                        }
+                    }
+                }
+                if discovery {
+                    memo.session_read(&session_dir);
+                }
+                let related_task_sessions = [session_dir.clone()];
+                if let Err(error) = self
+                    .remove_empty_session_directory_if_unused(&session_dir, &related_task_sessions)
+                {
+                    crate::slog_warn!(
+                        "failed to remove empty persisted-task session directory {}: {error}",
+                        session_dir.display()
+                    );
+                }
+            }
+        }
+        // Minute housekeeping normally finds nothing to retire; a zero count is the normal
+        // case and logging it would flood the daemon log.
+        if retired > 0 {
+            crate::slog_info!("retired {retired} expired undelivered completions");
+        }
+        memo.finish_pass(pass);
+        gc_quarantine(self, storage_dir);
+        image_cleanup.report();
+        Ok(deleted)
+    }
+
+    /// Park deletion of exactly this task at the filesystem-delete boundary.
+    /// Available in debug or explicitly instrumented builds so the ordinary
+    /// integration suite can prove lock independence without a speed bound.
+    #[doc(hidden)]
+    #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
+    pub fn park_finished_delete_for_test(&self, task_id: &str) -> FinishedDeleteGateForTest {
+        let (reached_tx, reached_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let mut parks = FINISHED_DELETE_PARKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap();
+        assert!(
+            !parks.contains_key(task_id),
+            "task deletion is already parked"
+        );
+        parks.insert(
+            task_id.to_string(),
+            FinishedDeletePark {
+                reached: reached_tx,
+                release: release_rx,
+            },
+        );
+        FinishedDeleteGateForTest {
+            task_id: task_id.to_string(),
+            reached: reached_rx,
+            release: Some(release_tx),
+        }
+    }
+
+    /// Inspect at most one queue slice per pass. Rotate retained tasks so a
+    /// long runner or an undelivered result cannot starve later history, and
+    /// remove a task from memory only after its disk deletion succeeds.
+    pub fn cleanup_finished(&self, older_than: Duration) {
+        self.cleanup_finished_at(older_than, Instant::now());
+    }
+
+    fn with_session_directory_use_fence<T>(
+        &self,
+        session_dir: &Path,
+        related_task_sessions: &[PathBuf],
+        operation: impl FnOnce() -> std::io::Result<T>,
+    ) -> std::io::Result<Option<T>> {
+        let storage_locks = super::super::persistence::lock_session_directories(&[session_dir])?;
+        let recovery_key = session_dir.file_name().and_then(|name| name.to_str());
+        let recoveries = self
+            .inner
+            .session_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if recovery_key
+            .and_then(|key| recoveries.get(key))
+            .is_some_and(|state| state.in_flight > 0)
+        {
+            return Ok(None);
+        }
+        let tasks = self
+            .inner
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tasks.values().any(|task| {
+            !task.is_terminal() && related_task_sessions.contains(&task.paths.session_dir)
+        }) {
+            return Ok(None);
+        }
+        drop(tasks);
+        let result = operation()?;
+        drop(recoveries);
+        drop(storage_locks);
+        Ok(Some(result))
+    }
+
+    fn remove_empty_session_directory_if_unused(
+        &self,
+        session_dir: &Path,
+        related_task_sessions: &[PathBuf],
+    ) -> std::io::Result<()> {
+        if self
+            .with_session_directory_use_fence(session_dir, related_task_sessions, || {
+                super::super::persistence::remove_empty_session_directory_locked(session_dir)
+            })?
+            .is_none()
+        {
+            log::debug!(
+                "kept empty background task session directory {} while a replay or live task owns it",
+                session_dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn cleanup_finished_at(&self, older_than: Duration, now: Instant) {
+        self.cleanup_finished_at_with(older_than, now, |task| {
+            delete_task_bundle_with_legacy_harness_root(
+                &task.paths,
+                &task.session_id,
+                task.db_harness.as_deref(),
+            )
+        });
+    }
+
+    pub(super) fn cleanup_finished_at_with(
+        &self,
+        older_than: Duration,
+        now: Instant,
+        delete_bundle: impl Fn(&BgTask) -> std::io::Result<()>,
+    ) {
+        let cutoff = now.checked_sub(older_than);
+        let candidates: Vec<_> = {
+            #[cfg(all(test, unix))]
+            let _timer = cleanup_phase_timing::CleanupPhaseTimer::start(false);
+            let mut queue = self
+                .inner
+                .cleanup_queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let budget = queue.len().min(super::super::gc_cursor::GC_ENTRY_BUDGET);
+            (0..budget).filter_map(|_| queue.pop_front()).collect()
+        };
+        super::super::watchdog::record_cleanup_work(|work| work.queue_entries += candidates.len());
+        let mut image_cleanup = task_image_cleanup::ImageCleanupPass::default();
+        for task_id in candidates {
+            let Some(task) = self.task(&task_id) else {
+                continue;
+            };
+            {
+                #[cfg(all(test, unix))]
+                let _timer = cleanup_phase_timing::CleanupPhaseTimer::start(true);
+                image_cleanup.record(self.cleanup_terminal_task_image(&task));
+            }
+            let delivered_terminal = !task.terminal_persist_dirty.load(Ordering::SeqCst)
+                && task.lock_state().is_ok_and(|state| {
+                    state.metadata.status.is_terminal() && state.metadata.completion_delivered
+                });
+            let terminal_at = task.terminal_at.lock().ok().and_then(|at| *at);
+            // No cutoff means the retention window reaches back past the
+            // monotonic clock's origin. On Windows that origin is near boot,
+            // so a 24-hour window has no cutoff on a machine up for less than
+            // a day. No task can have finished before the origin, so nothing
+            // is old enough to remove yet.
+            let expired = match (terminal_at, cutoff) {
+                (Some(terminal_at), Some(cutoff)) => terminal_at <= cutoff,
+                (Some(_), None) | (None, _) => false,
+            };
+            // Pruning the record ends the scratch's retention too: without the
+            // record nothing could find and delete the directory later.
+            let ready = delivered_terminal && expired && self.reap_terminal_child(&task) && {
+                self.release_task_scratch(&task, false);
+                self.cleanup_terminal_task_temp(&task).unwrap_or(false)
+            };
+            if !ready {
+                self.inner
+                    .cleanup_queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push_back(task_id);
+                continue;
+            }
+            // Release the task's owned child and pre-opened IO handles before
+            // removing its bundle, including on Windows where open handles
+            // would prevent safe directory deletion.
+            if let Ok(mut tasks) = self.inner.tasks.lock() {
+                tasks.remove(&task_id);
+            }
+            self.forget_task_read_record(&task.paths.dir);
+            let handles_released = release_terminal_io_handles(&task);
+            let paths = task.paths.clone();
+            if self.finished_delete_attempt_count(&task_id) >= FINISHED_DELETE_MAX_ATTEMPTS {
+                self.retire_watchdog_task(&task_id);
+                self.remove_cleanup_task(&task);
+                continue;
+            }
+            let delete_result = if handles_released {
+                self.retire_watchdog_task(&task_id);
+                #[cfg(any(debug_assertions, feature = "test-timing-hooks"))]
+                wait_on_finished_delete_gate_for_test(&task_id);
+                delete_bundle(&task)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "terminal task runtime still owns a child or PTY handle",
+                ))
+            };
+            match delete_result {
+                Ok(()) => {
+                    self.forget_finished_delete_attempts(&task_id);
+                    self.remove_cleanup_task(&task);
+                    let related_task_sessions = [paths.session_dir.clone()];
+                    if let Err(error) = self.remove_empty_session_directory_if_unused(
+                        &paths.session_dir,
+                        &related_task_sessions,
+                    ) {
+                        crate::slog_warn!(
+                            "failed to remove empty background task session directory {}: {error}",
+                            paths.session_dir.display()
+                        );
+                    }
+                    log::debug!("deleted persisted background task bundle {task_id}");
+                }
+                Err(error) if is_task_layout_not_found(&error) => {
+                    self.forget_finished_delete_attempts(&task_id);
+                    self.remove_cleanup_task(&task);
+                    let related_task_sessions = [paths.session_dir.clone()];
+                    if let Err(error) = self.remove_empty_session_directory_if_unused(
+                        &paths.session_dir,
+                        &related_task_sessions,
+                    ) {
+                        crate::slog_warn!(
+                            "failed to remove empty background task session directory {}: {error}",
+                            paths.session_dir.display()
+                        );
+                    }
+                    log::debug!(
+                        "skipping persisted background task bundle {task_id}: no recognized layout at {}",
+                        paths.dir.display()
+                    );
+                }
+                Err(error) => {
+                    let attempts = self.note_finished_delete_attempt(&task_id);
+                    if attempts == 1 {
+                        crate::slog_warn!(
+                            "failed to delete persisted background task bundle {task_id}; retrying up to {FINISHED_DELETE_MAX_ATTEMPTS} attempts: {error}"
+                        );
+                    }
+                    if attempts >= FINISHED_DELETE_MAX_ATTEMPTS {
+                        self.retire_watchdog_task(&task_id);
+                        self.remove_cleanup_task(&task);
+                        crate::slog_warn!(
+                            "giving up deleting background task bundle {task_id} after {attempts} attempts; leftover path {} will be eligible for persisted-task GC on a later replay after its grace period: {error}",
+                            paths.dir.display()
+                        );
+                        continue;
+                    }
+                    match self.inner.tasks.lock() {
+                        Ok(mut tasks) => {
+                            if !tasks.contains_key(&task_id) {
+                                tasks.insert(task_id.clone(), task);
+                            }
+                            self.inner
+                                .cleanup_queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push_back(task_id);
+                        }
+                        Err(lock_error) => {
+                            let lock_message = lock_error.to_string();
+                            drop(lock_error);
+                            self.retire_watchdog_task(&task_id);
+                            self.remove_cleanup_task(&task);
+                            self.note_finished_delete_abandoned(&task_id);
+                            crate::slog_warn!(
+                                "giving up deleting background task bundle {task_id}; leftover path {} could not be retained for retry because the registry lock failed: {error}; {lock_message}. Persisted-task GC can reclaim it on a later replay after its grace period",
+                                paths.dir.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        image_cleanup.report();
+    }
+
+    pub(super) fn remove_cleanup_task(&self, task: &BgTask) {
+        self.inner
+            .memory_monitors
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&task.task_id);
+        if let Ok(mut tasks) = self.inner.tasks.lock() {
+            tasks.remove(&task.task_id);
+        }
+        self.inner
+            .completion_pass_cause
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&task.task_id);
+        self.inner
+            .persisted_watch_cursors
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&task.task_id);
+        if let Ok(mut sessions) = self.inner.session_task_ids.lock() {
+            if let Some(ids) = sessions.get_mut(&task.session_id) {
+                ids.remove(&task.task_id);
+                if ids.is_empty() {
+                    sessions.remove(&task.session_id);
+                    if let Ok(mut harnesses) = self.inner.session_harnesses.lock() {
+                        harnesses.remove(&task.session_id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn finished_delete_attempt_count(&self, task_id: &str) -> usize {
+        self.inner
+            .finished_delete_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(task_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn note_finished_delete_attempt(&self, task_id: &str) -> usize {
+        let mut attempts = self
+            .inner
+            .finished_delete_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let attempts = attempts.entry(task_id.to_string()).or_default();
+        *attempts = attempts.saturating_add(1);
+        *attempts
+    }
+
+    fn note_finished_delete_abandoned(&self, task_id: &str) {
+        self.inner
+            .finished_delete_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(task_id.to_string(), FINISHED_DELETE_MAX_ATTEMPTS);
+    }
+
+    fn forget_finished_delete_attempts(&self, task_id: &str) {
+        self.inner
+            .finished_delete_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(task_id);
+    }
+
+    /// Settle a finished task's scratch directory without waiting for
+    /// filesystem work. Returns true when nothing is left for the watchdog:
+    /// the directory is gone, or it is kept until its delete time and listed
+    /// for the retention sweep. Returns false while deletion is pending, so the
+    /// task record and watchdog candidate stay until a later observer sees it
+    /// finish.
+    pub(crate) fn cleanup_terminal_task_temp(&self, task: &BgTask) -> std::io::Result<bool> {
+        self.cleanup_terminal_task_temp_at(task, unix_millis())
+    }
+
+    /// [`Self::cleanup_terminal_task_temp`] with the current time passed in
+    /// (Unix milliseconds), so tests can move past the retention time without
+    /// waiting for it.
+    pub(crate) fn cleanup_terminal_task_temp_at(
+        &self,
+        task: &BgTask,
+        now_ms: u64,
+    ) -> std::io::Result<bool> {
+        self.cleanup_terminal_task_image(task).report();
+        // Schema probes reuse the launch sandbox after the command exits. Its
+        // scratch paths must still exist until the probe has finished, even if
+        // another observer or the watchdog sees a quiescent process group.
+        #[cfg(unix)]
+        if self
+            .db_hint_job(&task.task_id)
+            .is_some_and(|job| !job.is_finished())
+        {
+            return Ok(false);
+        }
+        let mut db = DeferredDbWrites::new(self, task);
+        let mut state = task
+            .lock_state()
+            .map_err(|_| std::io::Error::other("task lock poisoned"))?;
+        let Some(path) = state.metadata.sandbox_temp_dir.clone() else {
+            return Ok(true);
+        };
+        if state.kill_in_flight || !super::super::persistence::task_temp_quiescent(&state.metadata)
+        {
+            return Ok(false);
+        }
+        // Keep the scratch for a while after the command exits, so the same
+        // session can still read what it wrote there. The delete time goes into
+        // the task record first, so a restarted daemon keeps the same deadline.
+        if state.temp_cleanup.is_none() && !state.scratch_released {
+            let delete_at = match state.metadata.sandbox_temp_delete_at {
+                Some(delete_at) => delete_at,
+                None => {
+                    let delete_at = scratch_retention::delete_at_for(&state.metadata, now_ms);
+                    state.metadata.sandbox_temp_delete_at = Some(delete_at);
+                    task.terminal_persist_dirty.store(true, Ordering::SeqCst);
+                    self.persist_task_locked(task, &state.metadata, &mut db)?;
+                    task.terminal_persist_dirty.store(false, Ordering::SeqCst);
+                    delete_at
+                }
+            };
+            if now_ms < delete_at {
+                self.retain_scratch(&task.task_id, path.clone(), delete_at);
+                // List the scratch before reading the ended scopes: a scope end
+                // records itself before it reads this list, so either it sees
+                // the entry and releases it, or this check sees the scope end.
+                let scope_ended = state
+                    .metadata
+                    .lifecycle_scope()
+                    .is_some_and(|scope| self.scope_revoked(scope));
+                if !scope_ended {
+                    return Ok(true);
+                }
+                // The session's scope ended before this command's scratch was
+                // listed, so its scope-end pass could not release it. Nothing
+                // will read the scratch any more: delete it now.
+                state.scratch_released = true;
+                self.forget_retained_scratch(&task.task_id);
+            }
+        }
+        if let Some(result) = state.temp_cleanup.as_ref() {
+            let result = match result.try_recv() {
+                Ok(result) => result,
+                Err(crossbeam_channel::TryRecvError::Empty) => return Ok(false),
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    Err(std::io::Error::other("scratch cleanup worker stopped"))
+                }
+            };
+            state.temp_cleanup = None;
+            if let Err(error) = result {
+                state.temp_cleanup_retry.failed(Instant::now());
+                return Err(error);
+            }
+        } else {
+            // A removal that just failed is not rescheduled until its backoff
+            // ends; this is called on every watchdog pass.
+            if !state.temp_cleanup_retry.ready(Instant::now()) {
+                return Ok(false);
+            }
+            state.temp_cleanup =
+                super::super::temp_cleanup::schedule(&path, task.db_write_order.clone());
+            return Ok(false);
+        }
+        state.removed_temp_dir = state.metadata.sandbox_temp_dir.take();
+        self.forget_retained_scratch(&task.task_id);
+        // A crash before this write is harmless: deletion is idempotent, and
+        // replay can retry from the old record without touching another task.
+        task.terminal_persist_dirty.store(true, Ordering::SeqCst);
+        self.persist_task_locked(task, &state.metadata, &mut db)?;
+        task.terminal_persist_dirty.store(false, Ordering::SeqCst);
+        Ok(true)
+    }
+}

@@ -3,7 +3,29 @@ mod tests {
     fn registered_artifact_consumers_do_not_reopen_paths_directly() {
         let rust_sources = [
             include_str!("../../../../../aft-shell/src/bash_background/buffer.rs"),
-            include_str!("../../../../../aft-shell/src/bash_background/registry.rs"),
+            include_str!("../../../../../aft-shell/src/bash_background/registry/mod.rs"),
+            include_str!(
+                "../../../../../aft-shell/src/bash_background/registry/artifact_access.rs"
+            ),
+            include_str!("../../../../../aft-shell/src/bash_background/registry/child_exit.rs"),
+            include_str!("../../../../../aft-shell/src/bash_background/registry/completion.rs"),
+            include_str!("../../../../../aft-shell/src/bash_background/registry/database.rs"),
+            include_str!(
+                "../../../../../aft-shell/src/bash_background/registry/foreground_wait.rs"
+            ),
+            include_str!(
+                "../../../../../aft-shell/src/bash_background/registry/garbage_collection.rs"
+            ),
+            include_str!("../../../../../aft-shell/src/bash_background/registry/kill.rs"),
+            include_str!("../../../../../aft-shell/src/bash_background/registry/launch.rs"),
+            include_str!("../../../../../aft-shell/src/bash_background/registry/recovery.rs"),
+            include_str!("../../../../../aft-shell/src/bash_background/registry/scope_control.rs"),
+            include_str!("../../../../../aft-shell/src/bash_background/registry/status.rs"),
+            include_str!("../../../../../aft-shell/src/bash_background/registry/task_index.rs"),
+            include_str!(
+                "../../../../../aft-shell/src/bash_background/registry/terminal_output.rs"
+            ),
+            include_str!("../../../../../aft-shell/src/bash_background/registry/watch_delivery.rs"),
             include_str!("../../../../../aft-shell/src/bash_background/process.rs"),
             include_str!("../../../../../aft-shell/src/bash_background/pty_process.rs"),
             include_str!("../../../../../aft-base/src/task_watches.rs"),
