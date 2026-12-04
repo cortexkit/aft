@@ -346,6 +346,9 @@ fn wait_until_ready(
     quiet: bool,
 ) -> Result<(), WarmupError> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    // Let the exit tests expire the readiness deadline at a known fill state.
+    #[cfg(feature = "test-hooks")]
+    let timeout_signal = std::env::var_os("AFT_TEST_WARMUP_TIMEOUT_FILE").map(PathBuf::from);
     let mut last_labels = WarmupLabels::default();
     loop {
         drain_semantic_index_events(ctx);
@@ -367,7 +370,12 @@ fn wait_until_ready(
             return Ok(());
         }
 
-        if Instant::now() >= deadline {
+        let timed_out = Instant::now() >= deadline;
+        #[cfg(feature = "test-hooks")]
+        let timed_out = timeout_signal
+            .as_ref()
+            .map_or(timed_out, |file| file.exists());
+        if timed_out {
             return Err(WarmupError::runtime(format!(
                 "aft warmup timed out after {timeout_ms}ms; pending: {}",
                 snapshot.pending_summary()

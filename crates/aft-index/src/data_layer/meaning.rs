@@ -1033,6 +1033,14 @@ fn hold_model_creation_for_exit_test() {
     let Some(dir) = std::env::var_os("AFT_TEST_HOLD_FILL_MODEL_CREATION").map(PathBuf::from) else {
         return;
     };
+    // The timeout test can park the fill before it opens any ORT section.
+    let block_entry = dir.join("block-entry");
+    if block_entry.exists() {
+        std::fs::write(dir.join("before-entry"), b"").expect("signal model creation is blocked");
+        while block_entry.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     // Once the process is exiting no new section opens, as for a real load.
     let Some(_section) = crate::ort_lifecycle::enter() else {
         return;

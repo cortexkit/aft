@@ -5,11 +5,25 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::test_helpers::aft_binary;
+
+const EVENT_WAIT: Duration = Duration::from_secs(30);
+
+struct WarmupChild {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+}
+
+impl Drop for WarmupChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 /// A throwaway HOME, storage folder and one-file project, plus the folder a
 /// test hook uses for its `entered`, `release` and `left` files.
@@ -45,9 +59,7 @@ impl Fixture {
         }
     }
 
-    /// Starts `aft warmup --root <root> <args>` with `hook` set to the hold
-    /// folder. Returns the child and every line it writes to stdout or stderr.
-    fn spawn_warmup(&self, args: &[&str], hook: &str) -> (Child, mpsc::Receiver<String>) {
+    fn spawn_warmup(&self, args: &[&str], hooks: &[(&str, &Path)]) -> WarmupChild {
         let mut child = Command::new(aft_binary::aft_binary())
             .arg("warmup")
             .arg("--root")
@@ -70,7 +82,7 @@ impl Fixture {
             .env("XDG_STATE_HOME", &self.home)
             .env("AFT_STORAGE_DIR", &self.storage)
             .env("AFT_TEST_DISABLE_FILE_WATCHER", "1")
-            .env(hook, &self.hold)
+            .envs(hooks.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -79,7 +91,10 @@ impl Fixture {
         let (lines_tx, lines_rx) = mpsc::channel();
         forward_lines(child.stdout.take().unwrap(), lines_tx.clone());
         forward_lines(child.stderr.take().unwrap(), lines_tx);
-        (child, lines_rx)
+        WarmupChild {
+            child,
+            lines: lines_rx,
+        }
     }
 }
 
@@ -91,14 +106,14 @@ fn forward_lines(stream: impl Read + Send + 'static, lines: mpsc::Sender<String>
     });
 }
 
-fn wait_for_file(path: &Path, child: &mut Child, lines: &mpsc::Receiver<String>, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+fn wait_for_file(path: &Path, run: &mut WarmupChild, what: &str) {
+    let deadline = Instant::now() + EVENT_WAIT;
     while !path.exists() {
-        if let Some(status) = child.try_wait().unwrap() {
+        if let Some(status) = run.child.try_wait().unwrap() {
             // Give the reader a moment to pass on the last lines aft wrote.
             std::thread::sleep(Duration::from_millis(200));
-            let stderr: Vec<String> = lines.try_iter().collect();
-            panic!("aft exited with {status} before {what}; stderr: {stderr:#?}");
+            let output: Vec<String> = run.lines.try_iter().collect();
+            panic!("aft exited with {status} before {what}; output: {output:#?}");
         }
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
@@ -106,12 +121,12 @@ fn wait_for_file(path: &Path, child: &mut Child, lines: &mpsc::Receiver<String>,
 }
 
 /// Reads output lines until one starts with `prefix`; returns every line read.
-fn wait_for_line(lines: &mpsc::Receiver<String>, child: &mut Child, prefix: &str) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(60);
+fn wait_for_line(run: &WarmupChild, prefix: &str) -> Vec<String> {
+    let deadline = Instant::now() + EVENT_WAIT;
     let mut seen = Vec::new();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        match lines.recv_timeout(remaining) {
+        match run.lines.recv_timeout(remaining) {
             Ok(line) => {
                 let done = line.starts_with(prefix);
                 seen.push(line);
@@ -119,11 +134,19 @@ fn wait_for_line(lines: &mpsc::Receiver<String>, child: &mut Child, prefix: &str
                     return seen;
                 }
             }
-            Err(error) => {
-                let _ = child.kill();
-                panic!("no line starting {prefix:?} ({error}); output so far: {seen:#?}");
-            }
+            Err(error) => panic!("no line starting {prefix:?} ({error}); output so far: {seen:#?}"),
         }
+    }
+}
+
+fn wait_for_exit(run: &mut WarmupChild) -> ExitStatus {
+    let deadline = Instant::now() + EVENT_WAIT;
+    loop {
+        if let Some(status) = run.child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "warmup did not exit");
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -131,8 +154,7 @@ fn wait_for_line(lines: &mpsc::Receiver<String>, child: &mut Child, prefix: &str
 /// while the hold keeps its ONNX Runtime section open, and must end with
 /// `expected_code` only after the section has been left.
 fn assert_exit_waits_for_the_section(
-    child: &mut Child,
-    lines: &mpsc::Receiver<String>,
+    run: &mut WarmupChild,
     mut seen: Vec<String>,
     hold: &Path,
     expected_code: i32,
@@ -140,9 +162,9 @@ fn assert_exit_waits_for_the_section(
     // Without the quiesce the process ends within milliseconds of its last
     // output line, while the section is still open.
     std::thread::sleep(Duration::from_secs(1));
-    let early = child.try_wait().unwrap();
+    let early = run.child.try_wait().unwrap();
     if early.is_some() {
-        seen.extend(lines.try_iter());
+        seen.extend(run.lines.try_iter());
         panic!(
             "warmup exited ({early:?}) while a thread was inside an ONNX Runtime section; \
              output: {seen:#?}"
@@ -154,17 +176,7 @@ fn assert_exit_waits_for_the_section(
     );
 
     std::fs::write(hold.join("release"), b"").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("warmup did not exit after the hold was released");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let status = wait_for_exit(run);
     // The command's exit code is unchanged.
     assert_eq!(status.code(), Some(expected_code), "{status}");
     assert!(
@@ -176,21 +188,55 @@ fn assert_exit_waits_for_the_section(
 #[test]
 fn warmup_exit_waits_for_a_fill_inside_model_creation() {
     let fixture = Fixture::new();
-    // The fill holds inside the section until `release` exists, so warmup
-    // never sees the meaning-search fill complete and ends through its timeout.
-    let (mut child, lines) = fixture.spawn_warmup(
+    let expire = fixture.hold.join("expire");
+    let mut run = fixture.spawn_warmup(
         &["--only", "semantic", "--timeout", "2000"],
-        "AFT_TEST_HOLD_FILL_MODEL_CREATION",
+        &[
+            ("AFT_TEST_HOLD_FILL_MODEL_CREATION", &fixture.hold),
+            ("AFT_TEST_WARMUP_TIMEOUT_FILE", &expire),
+        ],
     );
     wait_for_file(
         &fixture.hold.join("entered"),
-        &mut child,
-        &lines,
+        &mut run,
         "the fill entered model creation",
     );
+    // Expire the readiness deadline once the fill is inside the section, no
+    // matter how long the checkout took to get the fill started.
+    std::fs::write(expire, b"").unwrap();
     // The timeout message is printed on the way out, before the exit path.
-    let seen = wait_for_line(&lines, &mut child, "aft warmup timed out");
-    assert_exit_waits_for_the_section(&mut child, &lines, seen, &fixture.hold, 1);
+    let seen = wait_for_line(&run, "aft warmup timed out");
+    assert_exit_waits_for_the_section(&mut run, seen, &fixture.hold, 1);
+}
+
+#[test]
+fn warmup_timeout_exits_before_a_fill_held_outside_model_creation() {
+    let fixture = Fixture::new();
+    let expire = fixture.hold.join("expire");
+    std::fs::write(fixture.hold.join("block-entry"), b"").unwrap();
+    let mut run = fixture.spawn_warmup(
+        &["--only", "semantic", "--timeout", "2000"],
+        &[
+            ("AFT_TEST_HOLD_FILL_MODEL_CREATION", &fixture.hold),
+            ("AFT_TEST_WARMUP_TIMEOUT_FILE", &expire),
+        ],
+    );
+    wait_for_file(
+        &fixture.hold.join("before-entry"),
+        &mut run,
+        "the fill reached the hold before model creation",
+    );
+
+    // A pending fill does not extend warmup's budget. If the deadline expires
+    // before the ORT section opens, nothing needs to be released for exit.
+    std::fs::write(expire, b"").unwrap();
+    wait_for_line(
+        &run,
+        "aft warmup timed out after 2000ms; pending: semantic_index=",
+    );
+    let status = wait_for_exit(&mut run);
+    assert_eq!(status.code(), Some(1), "{status}");
+    assert!(!fixture.hold.join("entered").exists());
 }
 
 #[test]
@@ -200,16 +246,15 @@ fn successful_warmup_returns_only_after_an_open_section_ends() {
     // holds it until `release` exists. Warming only the search index needs
     // no ONNX Runtime, so the command itself succeeds quickly and the process
     // ends through the success path (exit code 0).
-    let (mut child, lines) = fixture.spawn_warmup(
+    let mut run = fixture.spawn_warmup(
         &["--only", "search", "--timeout", "60000"],
-        "AFT_TEST_HOLD_ORT_SECTION_AT_EXIT",
+        &[("AFT_TEST_HOLD_ORT_SECTION_AT_EXIT", &fixture.hold)],
     );
     wait_for_file(
         &fixture.hold.join("entered"),
-        &mut child,
-        &lines,
+        &mut run,
         "the hook opened its section",
     );
-    let seen = wait_for_line(&lines, &mut child, "aft warmup: ready");
-    assert_exit_waits_for_the_section(&mut child, &lines, seen, &fixture.hold, 0);
+    let seen = wait_for_line(&run, "aft warmup: ready");
+    assert_exit_waits_for_the_section(&mut run, seen, &fixture.hold, 0);
 }
