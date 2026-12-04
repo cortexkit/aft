@@ -82,7 +82,7 @@ pub(crate) fn resolve_for_plan(
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub(crate) fn readonly_test_plan() -> crate::sandbox_spawn::SpawnPlan {
     let temp =
-        crate::test_support::manifest_dir().join("../../target/scratch/read-only-trust-writes");
+        aft_base::test_support::manifest_dir().join("../../target/scratch/read-only-trust-writes");
     std::fs::create_dir_all(&temp).unwrap();
     let profile = serde_json::from_value(serde_json::json!({
         "v":crate::sandbox_profile::SANDBOX_PROFILE_VERSION,"mode":"strict","worker_jail":false,
