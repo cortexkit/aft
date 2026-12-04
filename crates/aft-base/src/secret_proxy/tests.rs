@@ -1830,6 +1830,7 @@ async fn proxy_requires_armed_session_token_and_canonical_connect_authority() {
 fn proxy_only_accepts_a_nonempty_unique_valid_launch_scan() {
     let vault = Vault::new();
     let make = || config(vault.clone(), 443, &[("test", Location::Bearer)]);
+    crate::platform_tls::install_default_provider();
     let tls = rustls::ClientConfig::builder()
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
