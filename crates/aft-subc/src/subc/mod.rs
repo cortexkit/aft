@@ -19187,7 +19187,7 @@ mod tests {
         ctx.lsp()
             .notify_file_changed(&file, "// original\n", &ctx.config())
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if ctx.lsp().drain_events().into_iter().any(|event| {
                 matches!(event,
@@ -19198,20 +19198,25 @@ mod tests {
             assert!(Instant::now() < deadline, "server did not freeze");
             std::thread::sleep(Duration::from_millis(10));
         }
+        // The call can time out before the diagnostics worker has finished.
+        let wait_for_collector = || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while ctx.lsp_post_edit_worker_running_for_test() {
+                assert!(
+                    Instant::now() < deadline,
+                    "diagnostics worker did not finish"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         std::fs::write(&file, "// small edit\n").unwrap();
         let outcome = ctx.lsp_notify_and_collect_diagnostics(
             &file,
             "// small edit\n",
             Duration::from_millis(100),
         );
+        wait_for_collector();
         let key = ctx.lsp().active_server_keys().pop().unwrap();
-        // The caller timing out doesn't mean the post-edit diagnostics worker
-        // has finished; wait for it before checking the server's state.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while ctx.lsp_post_edit_worker_running_for_test() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let collector_idle = !ctx.lsp_post_edit_worker_running_for_test();
         assert_ne!(
             ctx.lsp().producer_failure(&key),
             Some("server not responding")
@@ -19222,22 +19227,9 @@ mod tests {
             "// another edit\n",
             Duration::from_millis(100),
         );
+        wait_for_collector();
         let count = ctx.lsp().server_count();
         std::fs::write(&release, "resume").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut resumed = false;
-        while Instant::now() < deadline {
-            if ctx.lsp().drain_events().into_iter().any(|event| {
-                matches!(event,
-                LspEvent::Notification { method, .. } if method == "custom/resumed")
-            }) {
-                resumed = true;
-            }
-            if resumed && !ctx.lsp_post_edit_worker_running_for_test() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
         std::fs::write(&file, "// current after resume\n").unwrap();
         let recovered = ctx.lsp_notify_and_collect_diagnostics(
             &file,
@@ -19248,24 +19240,31 @@ mod tests {
             !outcome.complete() && outcome.diagnostics.is_empty(),
             "{outcome:?}"
         );
-        assert!(
-            collector_idle,
-            "the timed-out diagnostics collector did not settle"
-        );
         assert_eq!(count, 1, "timeout removed the suspended server");
-        assert!(
-            resumed && recovered.complete(),
-            "resumed server could not resync the current document: {recovered:?}"
-        );
         assert!(
             !still_waiting.complete() && still_waiting.unresponsive_servers.is_empty(),
             "a quiet server should leave a diagnostics gap: {still_waiting:?}"
         );
-        // This fake uses push diagnostics, so didChange asks it to recheck.
-        // The `recovered` result above requires diagnostics for the final edit
-        // sent after the release-file gate opened. The fake handles stdin in
-        // order and logs each change before publishing its versioned snapshot,
-        // so that final result fences all notifications queued while it was held.
+        // The collector drains the same event queue as the test and can consume
+        // custom/resumed without preserving it. Use the final versioned snapshot
+        // instead: the fake logs each change before publishing diagnostics, so
+        // the final snapshot also means the queued changes have been logged.
+        assert!(
+            recovered.complete(),
+            "resumed server could not resync the current document: {recovered:?}"
+        );
+        let [snapshot] = recovered.accepted_snapshots.as_slice() else {
+            panic!("expected one diagnostic snapshot after resuming: {recovered:?}");
+        };
+        assert_eq!(snapshot.server_key, key);
+        assert_eq!(snapshot.document_version, 4, "one open and three edits");
+        assert!(
+            snapshot
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code.as_deref() == Some("E0002")),
+            "expected the fake server's didChange diagnostic: {snapshot:?}"
+        );
         let changes: Vec<String> = std::fs::read_to_string(&changes_log)
             .unwrap()
             .lines()
