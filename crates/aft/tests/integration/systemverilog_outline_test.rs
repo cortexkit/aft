@@ -402,6 +402,20 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
     let artifact = std::env::var_os("AFT_TEST_SYSTEMVERILOG_WASM").unwrap();
     let storage = tempfile::tempdir().unwrap();
     let entry = aft::grammar::manifest("systemverilog").unwrap();
+    let registry = aft::grammar::registry("systemverilog").unwrap();
+    registry.set_storage_root(storage.path().into());
+    let metrics_root = tempfile::tempdir().unwrap();
+    let metrics = systemverilog_metrics_scan(metrics_root.path());
+    assert!(registry.stored().is_err());
+    let before = metrics();
+    assert_eq!(
+        before["by_language"]["unknown"]["file_count"], 3,
+        "{before:#}"
+    );
+    assert!(
+        before["by_language"]["systemverilog"].is_null(),
+        "{before:#}"
+    );
     fs::create_dir(storage.path().join("grammars")).unwrap();
     fs::copy(
         artifact,
@@ -411,9 +425,17 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
             .join(format!("{}.wasm", entry.sha256)),
     )
     .unwrap();
-    let registry = aft::grammar::registry("systemverilog").unwrap();
-    registry.set_storage_root(storage.path().into());
     registry.stored().unwrap();
+    // Same process, same memo, and no edits to the scanned files.
+    let after = metrics();
+    assert_eq!(
+        after["by_language"]["systemverilog"]["file_count"], 2,
+        "{after:#}"
+    );
+    assert_eq!(
+        after["by_language"]["unknown"]["file_count"], 1,
+        "{after:#}"
+    );
     for (path, source, expected) in [
         (
             "actual.v",
@@ -520,4 +542,39 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
     )
     .unwrap();
     assert!(!recovered.root_node().has_error());
+}
+
+fn systemverilog_metrics_scan(root: &Path) -> impl Fn() -> Value {
+    use aft::inspect::scanners::metrics::run_metrics_scan;
+    use aft::inspect::{InspectCategory, InspectJob, JobKey, JobScope};
+    use std::sync::{Arc, RwLock};
+
+    let scope_files = [
+        ("metrics_design.v", "module metrics_design; endmodule\n"),
+        ("metrics_header.vh", "module metrics_header; endmodule\n"),
+        ("proof.v", "Theorem identity : True.\n"),
+    ]
+    .into_iter()
+    .map(|(name, source)| {
+        let path = root.join(name);
+        fs::write(&path, source).unwrap();
+        path
+    })
+    .collect();
+    let scope = JobScope::for_project(root.to_path_buf());
+    let category = InspectCategory::Metrics;
+    let job = InspectJob {
+        job_id: 1,
+        key: JobKey::for_category_scope(category, &scope),
+        category,
+        scope_files,
+        project_root: root.to_path_buf(),
+        inspect_dir: root.join("inspect"),
+        config: Arc::new(aft::config::Config::default()),
+        symbol_cache: Arc::new(RwLock::new(aft::parser::SymbolCache::new())),
+        inspect_writer: true,
+        callgraph_writer: true,
+        callgraph_snapshot: None,
+    };
+    move || run_metrics_scan(&job).outcome.unwrap().aggregate
 }
