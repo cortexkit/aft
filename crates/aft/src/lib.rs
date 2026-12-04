@@ -7,6 +7,8 @@ static TEST_ALLOCATOR: aft_base::test_allocations::CountingAllocator =
 
 pub use aft_base::alert_records;
 pub use aft_base::alloc_trace;
+#[cfg(test)]
+mod process_spawn_source_guard_tests;
 pub use aft_base::atomic_replace;
 pub use aft_base::cold_build_limiter;
 pub use aft_base::compress;

@@ -951,6 +951,7 @@ fn handle_sudo(
         crate::bash_background::spawn_with_secrets(
             &req.id,
             req.session(),
+            req.worker_session(),
             &argv_text,
             crate::bash_background::BashShell::Bash,
             PathBuf::from(crate::local_secret::sudo_shape::SUDO_PATH),
@@ -2441,7 +2442,7 @@ mod tests {
         );
         assert_eq!(response.data["detail"], json!({"field":"sudo"}));
         assert!(!marker.exists());
-        ctx.update_config(|config| config.secrets.local.enabled = true);
+        ctx.update_config(crate::local_secret::setting::enable_for_test);
         req.params["params"]["command"] = json!(42);
         let response = handle(&req, &ctx);
         assert!(response.data["message"]
@@ -2468,7 +2469,7 @@ mod tests {
         let marker = root.path().join("spawned");
         let ctx = spawn_test_context(root.path(), storage.path());
         ctx.update_config(|config| {
-            config.secrets.local.enabled = true;
+            crate::local_secret::setting::enable_for_test(config);
             config
                 .bash
                 .env
@@ -2511,7 +2512,7 @@ mod tests {
         with_local_secret_head(root.path(), || {
             assert_eq!(serde_json::to_vec(&handle(&req, &ctx)).unwrap(), golden);
         });
-        ctx.update_config(|config| config.secrets.local.enabled = true);
+        ctx.update_config(crate::local_secret::setting::enable_for_test);
         // No installed route is still an ordinary call, not a helper call.
         assert_eq!(serde_json::to_vec(&handle(&req, &ctx)).unwrap(), golden);
     }
@@ -2542,7 +2543,7 @@ mod tests {
             before,
             "golden-user-agent|golden-user-askpass|caller-wins\n"
         );
-        ctx.update_config(|config| config.secrets.local.enabled = true);
+        ctx.update_config(crate::local_secret::setting::enable_for_test);
         let after = bash_output_for_test(&ctx, root.path(), &req, false);
         assert_eq!(after.as_bytes(), before.as_bytes());
     }
@@ -2567,7 +2568,7 @@ mod tests {
                 bash_output_for_test(&ctx, root.path(), &req, false)
             });
             assert_eq!(before, "unset|||unset|unset|unset|golden-non-git-proxy\n");
-            ctx.update_config(|config| config.secrets.local.enabled = true);
+            ctx.update_config(crate::local_secret::setting::enable_for_test);
             assert_eq!(bash_output_for_test(&ctx, root.path(), &req, false), before);
             let enabled = with_local_secret_head(root.path(), || {
                 bash_output_for_test(&ctx, root.path(), &req, false)
@@ -2577,7 +2578,7 @@ mod tests {
                 enabled.ends_with("|http.sslCAInfo|credential.helper|unset|golden-non-git-proxy\n"),
                 "{enabled}"
             );
-            ctx.update_config(|config| config.secrets.local.enabled = false);
+            ctx.update_config(|config| config.secrets = Default::default());
         }
     }
 
@@ -2599,7 +2600,7 @@ mod tests {
         let ctx = spawn_test_context(root.path(), storage.path());
         ctx.update_config(|config| {
             config.git.co_author = "off".into();
-            config.secrets.local.enabled = true;
+            crate::local_secret::setting::enable_for_test(config);
             config.sandbox.profile.head = crate::config::SandboxMode::Strict;
         });
         let req = spawn_test_request("git-proxy-seatbelt", "IFS= read -r first < \"$GIT_CONFIG_VALUE_1\" || exit 3; test \"$first\" = '-----BEGIN CERTIFICATE-----' || exit 4; if { printf x >> \"$GIT_CONFIG_VALUE_1\"; } 2>/dev/null; then exit 5; fi; printf 'strict-bundle-readable-and-readonly\\n'", false);
@@ -2650,7 +2651,7 @@ mod tests {
             bash_output_for_test(&ctx, root.path(), &req, false)
         });
         assert_eq!(before, format!("present:x value:{DAEMON}"));
-        ctx.update_config(|config| config.secrets.local.enabled = true);
+        ctx.update_config(crate::local_secret::setting::enable_for_test);
         let ineligible = bash_output_for_test(&ctx, root.path(), &req, false);
         assert_eq!(ineligible.as_bytes(), before.as_bytes());
         with_local_secret_head(root.path(), || {
@@ -2701,7 +2702,7 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         let ctx = spawn_test_context(root.path(), storage.path());
         ctx.update_config(|config| {
-            config.secrets.local.enabled = true;
+            crate::local_secret::setting::enable_for_test(config);
             config.bash.env.extend([
                 (
                     "SSH_AUTH_SOCK".into(),

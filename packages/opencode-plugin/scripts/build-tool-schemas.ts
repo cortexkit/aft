@@ -75,13 +75,7 @@ async function main() {
     await Bun.write(revisionPath, revisionJson);
   }
 
-  const localSecretPath = path.join(
-    repoRoot,
-    "crates",
-    "aft",
-    "src",
-    "subc_tool_local_secret_schemas.json",
-  );
+  const localSecretPath = path.join(subcAssetDir, "subc_tool_local_secret_schemas.json");
   const localSecretJson = buildSubcLocalSecretToolSchemasJson();
   if (checkOnly) {
     if ((await Bun.file(localSecretPath).text()) !== localSecretJson) {

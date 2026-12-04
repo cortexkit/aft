@@ -139,9 +139,7 @@ impl BgTaskRegistry {
         job
     }
 
-    pub(crate) fn secret_authorization_scope_stamps(
-        &self,
-    ) -> Vec<subc_protocol::scope::ScopeStamp> {
+    pub fn secret_authorization_scope_stamps(&self) -> Vec<subc_protocol::scope::ScopeStamp> {
         self.inner
             .secret_proxies
             .lock()
@@ -159,7 +157,7 @@ impl BgTaskRegistry {
     }
 
     /// Fence approvals before asynchronous scope cleanup can block or fail.
-    pub(crate) fn fence_scope_end(&self, scope: &subc_protocol::scope::ScopeStamp) {
+    pub fn fence_scope_end(&self, scope: &subc_protocol::scope::ScopeStamp) {
         self.inner
             .revoked_scopes
             .lock()
@@ -174,7 +172,7 @@ impl BgTaskRegistry {
     /// Serialize the final approval/dispatch check with confirmed scope ends.
     /// Callers hold the owning database lock first; the closure must not take
     /// task-state locks. Scope-end insertion itself never takes the database lock.
-    pub(crate) fn with_live_scope<T>(
+    pub fn with_live_scope<T>(
         &self,
         scope: &subc_protocol::scope::ScopeStamp,
         run: impl FnOnce() -> T,
@@ -195,7 +193,7 @@ impl BgTaskRegistry {
         }
     }
 
-    pub(crate) fn kill_scope(&self, scope: &subc_protocol::scope::ScopeStamp) {
+    pub fn kill_scope(&self, scope: &subc_protocol::scope::ScopeStamp) {
         // Remember the end before taking the task snapshot. A dispatch already
         // queued on another thread may register its process after this pass.
         self.fence_scope_end(scope);
@@ -228,7 +226,7 @@ impl BgTaskRegistry {
                 runtime.lock().unwrap_or_else(|p| p.into_inner()).stop();
             }
             if removed_proxy {
-                crate::subc::scope_watch::changed(crate::subc::scope_watch::Source::Shell);
+                aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
             }
         }
         if let Err(error) = self.stop_scope_tasks(scope, false, None, None) {
@@ -243,7 +241,7 @@ impl BgTaskRegistry {
     /// lifetime. This secret-authorization revocation marker never kills
     /// ordinary shell tasks.
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn revoke_secret_authorization(&self, scope: &subc_protocol::scope::ScopeStamp) {
+    pub fn revoke_secret_authorization(&self, scope: &subc_protocol::scope::ScopeStamp) {
         crate::local_secret::authorization::revoke(scope);
         self.inner
             .revoked_secret_authorizations
@@ -277,7 +275,7 @@ impl BgTaskRegistry {
         for runtime in stopped {
             runtime.lock().unwrap_or_else(|p| p.into_inner()).stop();
         }
-        crate::subc::scope_watch::changed(crate::subc::scope_watch::Source::Shell);
+        aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
     }
 
     #[cfg(unix)]
@@ -337,7 +335,7 @@ impl BgTaskRegistry {
         }
         proxies.insert(task_id.to_owned(), runtime.clone());
         drop(proxies);
-        crate::subc::scope_watch::changed(crate::subc::scope_watch::Source::Shell);
+        aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
         #[cfg(test)]
         if let Some(hook) = AFTER_PROXY_REGISTRATION.with(|slot| slot.borrow_mut().take()) {
             hook(&runtime);
@@ -355,11 +353,11 @@ impl BgTaskRegistry {
             .remove(task_id);
         if let Some(runtime) = runtime {
             runtime.lock().unwrap_or_else(|p| p.into_inner()).stop();
-            crate::subc::scope_watch::changed(crate::subc::scope_watch::Source::Shell);
+            aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(any(test, feature = "test-support"), unix))]
     pub(crate) fn secret_proxy_address_for_test(
         &self,
         task_id: &str,

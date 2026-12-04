@@ -187,10 +187,11 @@ pub fn run_prepared(mut prepared: Command, mut command: ToolCommand) -> ToolOutc
             })
         }
         ToolStdin::Inherited => {
+            use crate::process_spawn::CommandExt as _;
             prepared.stdout(Stdio::piped()).stderr(Stdio::piped());
             crate::format::isolate_in_process_group(&mut prepared);
             prepared
-                .spawn()
+                .spawn_locked()
                 .map_err(|error| {
                     if error.kind() == std::io::ErrorKind::NotFound {
                         FormatError::NotFound {

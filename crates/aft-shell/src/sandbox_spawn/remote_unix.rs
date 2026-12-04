@@ -212,7 +212,7 @@ impl Start {
                 });
             }
             let deadline = deadline(timeout)?;
-            let child = command.spawn()?;
+            let child = crate::process_spawn::spawn_tokio(&mut command)?;
             let group = child.id().expect("newly spawned child has a PID") as i32;
             Ok(Running {
                 child,

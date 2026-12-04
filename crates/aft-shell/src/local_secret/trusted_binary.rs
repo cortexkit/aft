@@ -1,5 +1,7 @@
 //! Translate the shell spawn plan into executable trust requirements.
 
+#[cfg(windows)]
+pub use aft_base::local_secret::trusted_binary::windows_file_identity;
 pub use aft_base::local_secret::trusted_binary::{FileIdentity, TrustedBinary};
 use aft_base::local_secret::{
     refusal::{Program, Refusal},

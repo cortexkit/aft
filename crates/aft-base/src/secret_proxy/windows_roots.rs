@@ -24,7 +24,7 @@ fn system_store(name: &str) -> Result<Store, ()> {
     }
 }
 
-pub(crate) fn pem() -> Result<Vec<u8>, ()> {
+pub fn pem() -> Result<Vec<u8>, ()> {
     let roots = system_store("ROOT")?;
     let disallowed = system_store("Disallowed")?;
     let name = "Disallowed\0".encode_utf16().collect::<Vec<_>>();

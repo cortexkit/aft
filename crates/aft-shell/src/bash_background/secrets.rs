@@ -45,7 +45,7 @@ thread_local! {
     static GIT_CONTEXT: std::cell::RefCell<Option<(crate::local_secret::approval::Context, crate::local_secret::cards::CardDb)>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) struct GitContextScope(
+pub struct GitContextScope(
     Option<(
         crate::local_secret::approval::Context,
         crate::local_secret::cards::CardDb,
@@ -56,14 +56,14 @@ impl Drop for GitContextScope {
         GIT_CONTEXT.with(|slot| *slot.borrow_mut() = self.0.take());
     }
 }
-pub(crate) fn git_context_scope(
+pub fn git_context_scope(
     context: crate::local_secret::approval::Context,
     db: crate::local_secret::cards::CardDb,
 ) -> GitContextScope {
     GitContextScope(GIT_CONTEXT.with(|slot| slot.replace(Some((context, db)))))
 }
 
-pub(crate) struct LocalCallScope(Option<crate::local_secret::eligibility::EligibleCall>);
+pub struct LocalCallScope(Option<crate::local_secret::eligibility::EligibleCall>);
 
 impl Drop for LocalCallScope {
     fn drop(&mut self) {
@@ -73,7 +73,7 @@ impl Drop for LocalCallScope {
 
 /// The synchronous shell spawn consumes the eligibility decision made before
 /// environment merging; it must not infer a new decision from the merged env.
-pub(crate) fn local_call_scope(
+pub fn local_call_scope(
     call: Option<crate::local_secret::eligibility::EligibleCall>,
 ) -> LocalCallScope {
     LocalCallScope(LOCAL_CALL.with(|slot| slot.replace(call)))

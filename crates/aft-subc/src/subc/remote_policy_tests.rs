@@ -887,7 +887,7 @@ fn local_secret_worker_plan_freezes_opt_in_and_off_loop_refusal() {
         .is_none());
     drop(ctx);
     let ctx = context(root.path(), storage.path(), None);
-    ctx.update_config(|config| config.secrets.local.enabled = true);
+    ctx.update_config(crate::local_secret::setting::enable_for_test);
     let answer = catalog(json!({"preset":"worker"}), &worker, &ctx).unwrap();
     let bash = answer["tools"]
         .as_array()
@@ -933,7 +933,7 @@ fn local_secret_paramless_worker_is_refused_after_process_opt_out() {
     let storage = tempfile::tempdir().unwrap();
     let worker = identity(root.path(), "local-secret-paramless", 7, true);
     let ctx = context(root.path(), storage.path(), None);
-    ctx.update_config(|config| config.secrets.local.enabled = true);
+    ctx.update_config(crate::local_secret::setting::enable_for_test);
     let answer = catalog(json!({"preset":"worker"}), &worker, &ctx).unwrap();
     assert!(answer["tools"]
         .as_array()

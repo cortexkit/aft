@@ -63,7 +63,7 @@ mod request;
 mod response;
 mod websocket;
 #[cfg(windows)]
-pub(crate) mod windows_roots;
+pub mod windows_roots;
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};

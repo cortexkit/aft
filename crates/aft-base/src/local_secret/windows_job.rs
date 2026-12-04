@@ -42,12 +42,12 @@ impl WindowsJob {
         })
     }
 
-    pub(crate) fn revoke(&self) {
+    pub fn revoke(&self) {
         self.active
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.active.load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -126,11 +126,11 @@ fn resume_primary_thread(pid: u32) -> io::Result<()> {
 
 #[cfg(windows)]
 #[derive(Debug)]
-pub(crate) struct ProcessHandle(pub OwnedHandle);
+pub struct ProcessHandle(pub OwnedHandle);
 
 #[cfg(windows)]
 impl ProcessHandle {
-    pub(crate) fn open(pid: u32) -> io::Result<Self> {
+    pub fn open(pid: u32) -> io::Result<Self> {
         let raw = unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -144,7 +144,7 @@ impl ProcessHandle {
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(raw) }))
     }
 
-    pub(crate) fn identity(&self) -> io::Result<super::caller::ProcessIdentity> {
+    pub fn identity(&self) -> io::Result<super::caller::ProcessIdentity> {
         use windows_sys::Win32::Foundation::{FILETIME, WAIT_TIMEOUT};
         let mut creation: FILETIME = unsafe { std::mem::zeroed() };
         let mut exit = creation;
@@ -166,7 +166,7 @@ impl ProcessHandle {
 }
 
 #[cfg(windows)]
-pub(crate) fn user_token() -> io::Result<OwnedHandle> {
+pub fn user_token() -> io::Result<OwnedHandle> {
     let mut token: HANDLE = std::ptr::null_mut();
     if unsafe {
         OpenProcessToken(

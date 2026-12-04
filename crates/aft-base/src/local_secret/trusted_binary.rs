@@ -691,7 +691,7 @@ fn windows_confinement_trust_refuses_acl_control_and_ancestor_replacement_withou
 }
 
 #[cfg(windows)]
-pub(crate) fn windows_file_identity(
+pub fn windows_file_identity(
     file: &impl std::os::windows::io::AsRawHandle,
 ) -> std::io::Result<FileIdentity> {
     use windows_sys::Win32::Storage::FileSystem::{

@@ -3,22 +3,10 @@
 #[cfg(unix)]
 use std::sync::Mutex;
 
-/// Every AFT process launch on macOS must take this lock around process
-/// creation, never around waits or output collection. Sudo additionally holds it
-/// while creating its password pipes: macOS sets CLOEXEC after pipe(), and an
-/// unrelated fork in that window could inherit a password pipe end. Linux
-/// creates pipes with O_CLOEXEC atomically; Windows handles are non-inheritable
-/// unless explicitly requested, so this guard has zero locking cost there.
-#[cfg(target_os = "macos")]
-pub(crate) fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+#[cfg(not(unix))]
+pub(crate) fn pending() -> bool {
+    false
 }
-
-#[cfg(not(target_os = "macos"))]
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn spawn_lock() {}
 
 #[cfg(unix)]
 pub fn account_is_self(account: &str) -> bool {
@@ -47,7 +35,7 @@ pub fn account_is_self(account: &str) -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) fn validate_account(
+pub fn validate_account(
     command: &super::sudo_shape::SudoCommand,
 ) -> Result<(), super::refusal::Refusal<'_>> {
     if command.argv.get(3).map(String::as_str) == Some("-u") && account_is_self(&command.account) {
@@ -82,7 +70,7 @@ pub fn trusted_binary() -> bool {
 }
 
 #[cfg(unix)]
-pub(crate) fn verify_binary() -> Result<(), std::path::PathBuf> {
+pub fn verify_binary() -> Result<(), std::path::PathBuf> {
     let path = std::path::Path::new(super::sudo_shape::SUDO_PATH);
     // Check lexical parents too: canonicalization alone could hide a writable
     // directory containing a link to a trusted system sudo.
@@ -514,7 +502,7 @@ mod execution {
         None
     }
 
-    pub(crate) fn run_async<F: std::future::Future>(future: F) -> F::Output {
+    pub fn run_async<F: std::future::Future>(future: F) -> F::Output {
         static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
         let runtime = RUNTIME.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
@@ -530,7 +518,7 @@ mod execution {
         }
     }
 
-    pub(crate) struct Handoff {
+    pub struct Handoff {
         pub argv: Vec<String>,
         pub approved: Approved<Material>,
         pub registry: crate::bash_background::BgTaskRegistry,
@@ -571,7 +559,7 @@ mod execution {
         HANDOFF.with(|slot| slot.borrow().is_some())
     }
 
-    pub(crate) fn with_handoff<R>(handoff: Handoff, launch: impl FnOnce() -> R) -> Result<R> {
+    pub fn with_handoff<R>(handoff: Handoff, launch: impl FnOnce() -> R) -> Result<R> {
         struct Cleanup;
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -889,12 +877,12 @@ mod execution {
 }
 
 #[cfg(unix)]
-pub(crate) use execution::{
-    finish_capture, pending, record_spawn_refusal, run_async, spawn, with_handoff, Handoff,
-};
+pub(crate) use execution::{finish_capture, pending, record_spawn_refusal, spawn};
+#[cfg(unix)]
+pub use execution::{run_async, with_handoff, Handoff};
 
 #[cfg(unix)]
-pub(crate) fn invoking_identity() -> (String, String) {
+pub fn invoking_identity() -> (String, String) {
     let uid = unsafe { libc::getuid() };
     let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut result = std::ptr::null_mut();
@@ -1455,14 +1443,6 @@ assert sys.stdin.buffer.read() == b''
         let raw_stderr = std::fs::read_to_string(snapshot.stderr_path.as_ref().unwrap()).unwrap();
         assert!(!raw_stderr.contains(&line));
         assert!(!raw_stderr.contains("pre-prompt"));
-        let foreground =
-            crate::commands::bash_orchestrate::foreground_result_response("sudo", snapshot.clone());
-        let output = foreground.data["output"].as_str().unwrap();
-        assert_eq!(output.matches(&line).count(), 1);
-        assert!(output.contains(&format!("{line}\n[task {id}]")));
-        let mut status = snapshot;
-        crate::commands::bash_status::append_sudo_notice(&mut status);
-        assert_eq!(status.output_preview.matches(&line).count(), 1);
         let completion = loop {
             if let Some(value) = registry
                 .drain_completions_for_session(Some("fake-session"))

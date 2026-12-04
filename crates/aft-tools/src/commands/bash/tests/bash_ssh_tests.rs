@@ -305,7 +305,7 @@ fn local_ssh_bash_wiring_lists_signs_isolates_and_cleans_up() {
     let ctx = spawn_test_context(root.path(), storage.path());
     ctx.app().open_db(&storage.path().join("aft.db")).unwrap();
     ctx.update_config(|config| {
-        config.secrets.local.enabled = true;
+        crate::local_secret::setting::enable_for_test(config);
         config.bash.env.insert(
             "SSH_AUTH_SOCK".into(),
             upstream.socket.to_str().unwrap().into(),
@@ -398,7 +398,7 @@ fn local_ssh_strict_seatbelt_call_has_a_live_socket() {
     let _launcher = crate::sandbox_spawn::install_sandbox_launcher_for_test(root.path(), launcher);
     let ctx = spawn_test_context(root.path(), storage.path());
     ctx.update_config(|config| {
-        config.secrets.local.enabled = true;
+        crate::local_secret::setting::enable_for_test(config);
         config.sandbox.profile.head = crate::config::SandboxMode::Strict;
     });
     let request = spawn_test_request("ssh-seatbelt", "/usr/bin/ssh-add -l >/dev/null 2>&1; result=$?; test $result -eq 1 && test -S \"$SSH_AUTH_SOCK\" && printf 'live-agent-connected\\n'", false);

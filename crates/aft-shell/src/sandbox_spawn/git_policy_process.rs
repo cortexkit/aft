@@ -1,11 +1,11 @@
 use super::*;
+use crate::process_spawn::CommandExt as _;
 
-#[cfg(unix)]
 pub(super) fn git_policy_output(
     project_root: &Path,
     args: &[&str],
 ) -> std::io::Result<std::process::Output> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         GIT_POLICY_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let delay = with_git_policy_test_state(project_root, |state| {
@@ -18,13 +18,13 @@ pub(super) fn git_policy_output(
         }
     }
     let command = crate::effective_path::new_command("git");
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let mut command = command;
     #[cfg(test)]
     if GIT_POLICY_BENCH_OLD.with(|value| value.get()) {
         command.env("PATH", crate::effective_path::effective_path());
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         if let Some(environment) =
             with_git_policy_test_state(project_root, |state| state.environment.clone())

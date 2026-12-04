@@ -38,6 +38,34 @@ pub struct Provider {
 
 static PROVIDER: OnceLock<Provider> = OnceLock::new();
 
+#[cfg(all(test, unix))]
+pub(crate) async fn sudo_approved_for_test(
+    password: Vec<u8>,
+) -> (Approved<Material>, Arc<Authorization>, tempfile::TempDir) {
+    use super::refusal::Program;
+    fn now_ms() -> i64 {
+        crate::secret::vault::now_ms().min(i64::MAX as u64) as i64
+    }
+    let stamp = serde_json::from_value(serde_json::json!({
+        "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+        "kind": "head", "ref": "head", "scope_epoch": 1, "owner_authorized": true
+    }))
+    .unwrap();
+    let authorization = Arc::new(Authorization::new(&stamp));
+    let (_sender, lost) = watch::channel(false);
+    let approved = Approved::new(
+        Material::new(password),
+        Some(now_ms() + 600_000),
+        stamp,
+        authorization.clone(),
+        Program::Sudo,
+        None,
+        lost,
+        now_ms,
+    );
+    (approved, authorization, tempfile::tempdir().unwrap())
+}
+
 pub fn install_provider(provider: Provider) {
     let _ = PROVIDER.set(provider);
 }

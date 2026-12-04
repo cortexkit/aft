@@ -29,6 +29,26 @@ pub(super) fn configure_background_scope(registry: &BgTaskRegistry, app: &App, c
     );
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.local_secret_masks.clear();
+    }
+}
+
+pub(super) fn new_background_registry(
+    progress_sender: SharedProgressSender,
+    app: &App,
+    config: &Config,
+) -> BgTaskRegistry {
+    let registry = BgTaskRegistry::with_local_secret_masks(
+        progress_sender,
+        Arc::clone(&app.local_secret_masks),
+    );
+    registry.set_local_secret_scrubbing(aft_base::local_secret::setting::enabled(config));
+    configure_background_scope(&registry, app, config);
+    registry
+}
+
 impl App {
     /// Peek before opening a writable handle so a fresh startup with no cards
     /// to withdraw does not create a database.

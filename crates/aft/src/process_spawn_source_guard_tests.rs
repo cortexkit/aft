@@ -12,7 +12,14 @@ fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
 // discard an item when its cfg is definitely false with `test` disabled.
 fn production_cfg(expression: &str) -> Option<bool> {
     let expression = expression.trim();
-    if expression == "test" {
+    if matches!(
+        expression,
+        "test"
+            | "feature=\"test-support\""
+            | "feature=\"test-hooks\""
+            | "feature=\"test-timing-hooks\""
+            | "feature=\"secret-test-fake\""
+    ) {
         return Some(false);
     }
     let Some((operator, arguments)) = expression.split_once('(') else {
@@ -311,7 +318,10 @@ fn scan_sources(root: &Path) -> (usize, Vec<String>) {
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .unwrap();
-    let mut pending = vec![root.join("lib.rs"), root.join("main.rs")];
+    let mut pending: Vec<_> = [root.join("lib.rs"), root.join("main.rs")]
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect();
     let mut visited = BTreeSet::new();
     let mut checked = 0;
     let mut violations = Vec::new();
@@ -365,8 +375,8 @@ fn scan_sources(root: &Path) -> (usize, Vec<String>) {
             &mut pending,
         );
         let relative = path
-            .strip_prefix(&root)
-            .unwrap()
+            .strip_prefix(root.parent().and_then(Path::parent).unwrap_or(&root))
+            .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
         for (offset, reason) in raw_launches(&source, &nodes) {
@@ -375,9 +385,7 @@ fn scan_sources(root: &Path) -> (usize, Vec<String>) {
                 .filter(|byte| *byte == b'\n')
                 .count()
                 + 1;
-            violations.push(format!(
-                "crates/aft/src/{relative}:{line}: {reason}; use process_spawn"
-            ));
+            violations.push(format!("{relative}:{line}: {reason}; use process_spawn"));
         }
     }
     violations.sort();
@@ -398,7 +406,23 @@ fn assert_guard(root: &Path) {
 
 #[test]
 fn process_spawn_source_guard_production_launches_use_the_boundary() {
-    assert_guard(&crate::test_support::manifest_dir().join("src"));
+    let crates = aft_base::test_support::manifest_dir().parent().unwrap();
+    for package in [
+        "aft",
+        "aft-base",
+        "aft-db",
+        "aft-edit",
+        "aft-engine",
+        "aft-github",
+        "aft-index",
+        "aft-inspect",
+        "aft-parse",
+        "aft-shell",
+        "aft-subc",
+        "aft-tools",
+    ] {
+        assert_guard(&crates.join(package).join("src"));
+    }
     // An additional tree can exercise the same guard against a historical
     // checkout without ever bypassing validation of the current production tree.
     if let Some(extra) = std::env::var_os("AFT_TEST_PROCESS_SPAWN_GUARD_EXTRA_ROOT") {

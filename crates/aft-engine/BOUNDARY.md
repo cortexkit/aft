@@ -13,3 +13,8 @@ completion and backoff. The engine depends on neither the daemon nor the tool
 handlers.
 
 The read trace lives in the engine so revision reads and tool handlers record bytes in the same per-call scope.
+
+Local-secret output masks are shared by the shell registries under one `App`.
+The engine gives daemon startup an existing database handle for card recovery
+only when there may be pending cards. Card recovery, approval and process
+launch remain with their respective owners.

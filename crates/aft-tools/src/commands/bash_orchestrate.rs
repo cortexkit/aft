@@ -1637,6 +1637,22 @@ mod tests {
     }
 
     #[test]
+    fn sudo_refusal_renders_once_in_foreground_and_status_outside_command_output() {
+        use crate::local_secret::refusal::SudoRefusal;
+        let mut snapshot = snapshot("command output", false, None, BgTaskStatus::Failed, Some(1));
+        snapshot.sudo_refusal = Some(SudoRefusal::PasswordRejected);
+        snapshot.execution_mode = Some("host_sudo".into());
+        let line = SudoRefusal::PasswordRejected.refusal().render();
+        assert!(!snapshot.output_preview.contains(&line));
+        let foreground = foreground_result_response("sudo", snapshot.clone());
+        let output = foreground.data["output"].as_str().unwrap();
+        assert_eq!(output.matches(&line).count(), 1);
+        assert!(output.contains(&format!("{line}\n[task bash-test]")));
+        crate::commands::bash_status::append_sudo_notice(&mut snapshot);
+        assert_eq!(snapshot.output_preview.matches(&line).count(), 1);
+    }
+
+    #[test]
     fn capture_warning_names_submitting_phase_without_a_prior_phase() {
         // The worker-limit and drain-detach replies wrapped for an unaccepted
         // runon task carry `status` but no phase of their own. The capture

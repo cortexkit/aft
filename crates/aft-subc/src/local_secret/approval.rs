@@ -31,9 +31,6 @@ use aft_base::local_secret::operations::{
     SshSigner, SudoRequest,
 };
 
-#[cfg(all(test, unix))]
-pub(crate) use tests::sudo_approved_for_test;
-
 struct PendingCleanup {
     card: Option<PendingCard>,
     consent: Arc<dyn Consent>,
@@ -1349,18 +1346,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    pub(crate) async fn sudo_approved_for_test(
-        password: Vec<u8>,
-    ) -> (Approved<Material>, Arc<Authorization>, tempfile::TempDir) {
-        let f = fixture();
-        let approved = f
-            .broker
-            .approved(Material::new(password), Program::Sudo, None)
-            .await
-            .unwrap();
-        (approved, f.scope, f._root)
-    }
     fn sudo() -> SudoRequest {
         SudoRequest {
             target_user: "root".into(),
