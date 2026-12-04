@@ -13049,7 +13049,6 @@ async fn drive_module_hello_health_manifest_daemon(input: FakeDaemonInput) {
         !control_ops.iter().any(|op| op == "memory.census"),
         "memory.census belongs to the management route, not channel 0: {control_ops:?}"
     );
-
     let tools = hello_body
         .manifest
         .provides
@@ -13078,6 +13077,7 @@ async fn drive_module_hello_health_manifest_daemon(input: FakeDaemonInput) {
         HashSet::from([
             "bash.kill_scope",
             "health.digest",
+            "index.disk_pauses",
             "memory.census",
             "writes.census",
             "gh_shim.bot_request",
