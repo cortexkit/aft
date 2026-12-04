@@ -1,7 +1,7 @@
 use crate::{context::AppContext, local_secret::cards, protocol::RawRequest};
 use aft_engine::local_secret::{approval, helper, ssh_agent::Login};
 use aft_tools::commands::bash::handle;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -169,7 +169,7 @@ impl approval::Consent for Cards {
         _: Option<&'a crate::local_secret::sealed_text::SealedText>,
     ) -> approval::ApprovalFuture<'a, String> {
         Box::pin(async move {
-            approval::validate_filed_card(&params).unwrap();
+            super::approval::validate_filed_card(&params).unwrap();
             let mut requests = self.0.lock().unwrap();
             requests.push(params);
             Ok(format!("ssh-wire-{}", requests.len()))

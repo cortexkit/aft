@@ -7,7 +7,6 @@ use aft_base::secret_proxy::{
 };
 use aft_engine::local_secret::approval;
 use aft_engine::secret_proxy::GitSourcesForTest;
-use base64::Engine as _;
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},

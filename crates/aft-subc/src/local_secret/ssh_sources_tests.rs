@@ -2,7 +2,9 @@ use super::cards::{PendingCard, Withdrawal};
 use super::sealed_text::SealedText;
 use super::statement::fake::{Duration, Record, StrictVault};
 use crate::local_secret::statement::SshTarget;
-use crate::secret::vault::{Material, SecretUseTransport};
+use crate::secret::vault::Material;
+#[cfg(target_os = "linux")]
+use crate::secret::vault::SecretUseTransport;
 use aft_engine::local_secret::approval::{ApprovalFuture, Consent, Context, Result};
 use aft_engine::local_secret::known_hosts::{put_string, Reader};
 use aft_engine::local_secret::refusal::{Program, Refusal};
@@ -16,6 +18,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use subc_protocol::scope::ScopeStamp;
+#[cfg(target_os = "linux")]
 use zeroize::Zeroizing;
 
 fn scratch() -> tempfile::TempDir {

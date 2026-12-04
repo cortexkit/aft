@@ -2202,10 +2202,7 @@ mod tests {
             let (finished, finish) = std::sync::mpsc::channel();
             let revoker = std::thread::spawn(move || {
                 revoker_start.wait();
-                let blocked = matches!(
-                    authorization.0.try_write(),
-                    Err(std::sync::TryLockError::WouldBlock)
-                );
+                let blocked = authorization.write_blocked_for_test();
                 attempted.send(blocked).unwrap();
                 authorization.revoke();
                 finished.send(()).unwrap();

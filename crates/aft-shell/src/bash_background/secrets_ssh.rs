@@ -223,7 +223,7 @@ impl Runtime {
         self.listener.inject_agent_environment(env);
     }
 
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(all(test, unix))]
     pub(super) fn endpoint(&self) -> &Path {
         self.listener.endpoint()
     }

@@ -53,6 +53,12 @@ impl Authorization {
     pub fn set_epoch(&self, epoch: u64) {
         self.0.write().unwrap().scope.scope_epoch = epoch;
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn write_blocked_for_test(&self) -> bool {
+        matches!(self.0.try_write(), Err(std::sync::TryLockError::WouldBlock))
+    }
 }
 
 const TOMBSTONE_VALIDITY: Duration = Duration::from_secs(600);

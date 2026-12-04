@@ -8,6 +8,7 @@ pub use aft_base::local_secret::operations::*;
 
 use super::cards::CardDb;
 use super::refusal::Refusal;
+#[cfg(unix)]
 use super::statement::ProxyTarget;
 use crate::secret::vault::{Material, SecretUseTransport};
 use std::sync::{Arc, OnceLock};

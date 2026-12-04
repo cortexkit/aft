@@ -390,7 +390,7 @@ impl Request {
         }
     }
 
-    pub(crate) fn is_ssh_sign(&self) -> bool {
+    pub fn is_ssh_sign(&self) -> bool {
         matches!(self.0, Params::Ssh(_))
     }
 }

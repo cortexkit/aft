@@ -393,7 +393,7 @@ impl Runtime {
         }
         status
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(unix, feature = "test-support")))]
     pub(crate) fn address(&self) -> std::net::SocketAddr {
         self.proxy.address()
     }

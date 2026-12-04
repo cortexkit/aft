@@ -384,6 +384,7 @@ mod local_secret_profile_tests {
         let mut plan = aft::sandbox_spawn::SpawnPlan::Launcher {
             profile,
             launcher_path: "/aft".into(),
+            task_launcher: None,
         };
         plan.enable_local_secret_helper(&helper).unwrap();
         let aft::sandbox_spawn::SpawnPlan::Launcher { mut profile, .. } = plan else {
@@ -471,6 +472,7 @@ mod local_secret_profile_tests {
         let mut plan = aft::sandbox_spawn::SpawnPlan::Launcher {
             profile,
             launcher_path: "/aft".into(),
+            task_launcher: None,
         };
         plan.enable_local_secret_helper(&own).unwrap();
         let aft::sandbox_spawn::SpawnPlan::Launcher { mut profile, .. } = plan else {

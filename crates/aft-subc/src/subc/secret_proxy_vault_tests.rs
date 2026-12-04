@@ -89,7 +89,7 @@ async fn a_fetch_and_proxy_request_share_one_once_card_then_raise_exactly_one_su
     let cfg = live_config(&daemon, server.address.port(), Clock::new());
     let fetch_vault = cfg.vault.clone();
     let fetch_scope = cfg.authorization_scope.clone();
-    let proxy = SecretProxy::start_with_tls(cfg, server.client_tls.clone()).unwrap();
+    let proxy = SecretProxy::start_for_test(cfg, server.client_tls.clone()).unwrap();
     let mut client = Client::spawn(&proxy, &server);
     proxy.arm_command(client.process.id()).unwrap();
     client.connect(false);

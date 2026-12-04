@@ -8,6 +8,7 @@ use crate::sandbox_spawn::{self, SpawnPlan};
 use crate::secret::SecretScope;
 use aft_base::secret_proxy::TestObservation;
 use aft_engine::test_bridge::bash_remote::{PreparedTaskTestExt, SpawnPlanTestExt};
+use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, Request, Response, StatusCode};

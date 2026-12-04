@@ -764,6 +764,7 @@ dependencies = [
  "content_inspector",
  "cortexkit-paths",
  "cortexkit-role-tool-provider",
+ "cortexkit-test-support",
  "crossbeam-channel",
  "dekobon-tree-sitter-groovy",
  "filetime",
