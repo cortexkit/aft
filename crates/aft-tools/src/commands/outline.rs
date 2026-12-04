@@ -3787,7 +3787,7 @@ fn outline_error_reason(error: &AftError) -> &'static str {
         "invalid_request" => "unsupported_language",
         "parse_error" => "parse_error",
         "file_not_found" => "file_not_found",
-        "file_too_large" => "file_too_large (over 50 MiB)",
+        "file_too_large" => "file_too_large (over 4 MiB)",
         "project_too_large" => "too_large",
         _ => "error",
     }

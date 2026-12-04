@@ -132,7 +132,7 @@ fn systemverilog_inspect_todos_ignore_unconfirmed_files_until_grammar_is_ready()
 fn systemverilog_oversized_sources_are_refused_before_grammar_loading() {
     let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let limit = 50 * 1024 * 1024;
+    let limit = 4 * 1024 * 1024;
     assert_eq!(limit, aft::parser::downloaded::MAX_SOURCE_BYTES);
     let mut aft = offline_aft(root.path(), storage.path());
     let boundary = root.path().join("boundary.sv");
@@ -160,7 +160,8 @@ fn systemverilog_oversized_sources_are_refused_before_grammar_loading() {
         ] {
             let start = Instant::now();
             let reply = request(&mut aft, tool, arguments, false);
-            refusal(&reply);
+            let error = refusal(&reply);
+            assert_eq!(error["limit_bytes"], limit, "{reply:#}");
             assert!(reply.to_string().contains("file_too_large"), "{reply:#}");
             assert!(
                 !reply.to_string().contains("grammar_unavailable"),
@@ -186,12 +187,12 @@ fn systemverilog_oversized_sources_are_refused_before_grammar_loading() {
                     item["file"]
                         .as_str()
                         .is_some_and(|path| path.ends_with("oversized.sv"))
-                        && item["reason"] == "file_too_large (over 50 MiB)"
+                        && item["reason"] == "file_too_large (over 4 MiB)"
                 }),
             "{reply:#}"
         );
         assert!(
-            reply["text"].as_str().unwrap().contains("over 50 MiB"),
+            reply["text"].as_str().unwrap().contains("over 4 MiB"),
             "{reply:#}"
         );
         assert!(grammar_gap(&reply).is_none(), "{reply:#}");

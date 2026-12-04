@@ -29,7 +29,7 @@ then be reused offline.
 ## How a grammar is kept safe
 
 - The grammar is WebAssembly. AFT runs it in [Wasmtime](https://wasmtime.dev)'s Pulley interpreter, never as native machine code. It has no access to files, the network or other processes.
-- SystemVerilog outline and zoom accept sources up to 50 MiB and reject larger inputs before reading the whole source or loading the grammar. Background indexing keeps its separate 4 MiB whole-source limit. The parser deadline and symbol extraction bounds still apply below the byte ceiling.
+- SystemVerilog outline and zoom reject sources larger than 4 MiB before reading the whole source or loading the grammar. This matches the background indexer's whole-source limit. The parser deadline and symbol extraction bounds still apply below the byte ceiling. Luau's size checks are unchanged.
 - Generated-header detection uses the built-in language list; it does not classify files supported only by downloadable grammars.
 - Every parse has a 30-second time limit, checked as parsing advances. A grammar that keeps parsing too long is stopped, and that file is reported as not parsed. The check runs between parsing steps, so it can't interrupt one step that never returns. Each grammar is pinned by hash and reviewed before it ships, which is the guard against that case.
 - Because nothing is compiled to native code at runtime, AFT needs no extra permissions to run grammars. This includes the hardened runtime on macOS.

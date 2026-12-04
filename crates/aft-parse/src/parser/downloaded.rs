@@ -8,8 +8,8 @@ use tree_sitter::Tree;
 
 use super::{AftError, LangId};
 
-/// Interactive HDL source ceiling; the index scanner has its own 4 MiB limit.
-pub const MAX_SOURCE_BYTES: usize = 50 * 1024 * 1024;
+/// SystemVerilog source ceiling, matching the background indexer's read limit.
+pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const TREE_BUDGET: usize = 16 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 1024;
 
@@ -93,7 +93,7 @@ pub(super) fn read_source(path: &Path) -> std::io::Result<String> {
     use crate::large_read_counts::{record_whole, skip_with_reason, Site};
     let mut reader = crate::bounded_io::reader(path, None)?;
     let too_large = || {
-        let reason = "SystemVerilog source exceeds the 50 MiB limit";
+        let reason = "SystemVerilog source exceeds the 4 MiB limit";
         skip_with_reason(Site::ParseSource, path, reason);
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
