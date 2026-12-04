@@ -100,6 +100,11 @@ echo "  Releasing AFT $TAG"
 echo "  ─────────────────────"
 echo ""
 
+if [[ "$DRY" == "--dry" ]]; then
+  echo "→ PR landing preconditions..."
+  python3 "$RELEASE_QUEUE" dry-landing "$VERSION"
+fi
+
 push_release() {
   echo "→ Landing the release PR, checking exact-SHA queue or main push CI, then tagging..."
   # macOS ships bash 3.2, where "${arr[@]}" of an empty array fails under set -u.
