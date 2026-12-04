@@ -347,8 +347,11 @@ where
         lifecycle_probe.as_ref(),
     );
 
-    // Arm the existing promised-wake marker before the first turn too: a lock
-    // taken before the first select must be just as recoverable as a later one.
+    // Publish the frame loop's wake deadline before the first turn too. The
+    // stall watchdog (stall_watchdog.rs) treats a loop that misses this
+    // deadline as stalled, for example blocked on a lock, captures evidence and
+    // fails so the supervisor restarts AFT. A loop stuck before its first
+    // select must be caught the same way as a later one.
     dispatch_path_metrics.publish_frame_loop_wake_deadline(DRAIN_TICK_PERIOD);
     held_task_recovery::start_with_notices(
         shared_app.clone(),
@@ -968,7 +971,9 @@ where
                                 }
                             }
                         };
-                        // Exact-read carriers cannot use the request handlers below that bypass tool dispatch.
+                        // A head-stamped route carried by Basal may only make exact file
+                        // reads, so it goes to the read handler and never reaches the
+                        // handlers below that bypass tool dispatch.
                         if let Some(identity) = routes.get(&route).filter(|identity| flow_read::is_head_read_route(identity)) {
                             if let Err(error) = flow_read::dispatch_head_read_route(&writer_tx, &dispatch_path_metrics, &decoded, identity, &routes, &executor, &active_tool_calls, Some(&control)).await {
                                 break Err(error);
@@ -1217,8 +1222,10 @@ where
                         let result = if management_routes.contains_key(&route)
                             && gh_relay_operation(&frame).is_some()
                         {
-                            // Flow-only management routes were refused above;
-                            // reaching the relay requires first-party admission.
+                            // Management routes bind only for first-party principals
+                            // (CortexKit modules and harnesses AFT trusts; see
+                            // route_bind), and flow-only management routes were
+                            // refused above, so this caller may use the GitHub relay.
                             spawn_gh_relay(
                                 &writer_tx,
                                 &frame,
