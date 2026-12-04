@@ -233,6 +233,7 @@ describe("OpenCode bash adapter", () => {
     // `sandbox` is only offered while the native sandbox is enabled.
     const { tool: bash } = createHarness(() => ({ success: true, output: "" }), undefined, false, {
       sandbox: { profile: { head: "strict" } },
+      subc: { connection_file: "/run/subc-connection.json" },
     } as PluginContext["config"]);
 
     expect(bash.description).toContain("Output is compressed;");
@@ -294,13 +295,14 @@ describe("OpenCode bash adapter", () => {
     }
   });
 
-  test("forwards the one-time escape reason only where a native sandbox is available", async () => {
+  test("forwards the one-time escape reason to the daemon where a native sandbox is available", async () => {
     const { calls, tool: bash } = createHarness(
       () => ({ success: true, output: "done" }),
       undefined,
       false,
       {
         sandbox: { profile: { head: "strict" } },
+        subc: { connection_file: "/run/subc-connection.json" },
       },
     );
     const args = { command: "pwd", escape_sandbox: "Use the saved login once" };
@@ -315,6 +317,29 @@ describe("OpenCode bash adapter", () => {
     }
   });
 
+  for (const [mode, subc] of [
+    ["missing connection file", undefined],
+    ["blank connection file", { connection_file: "  " }],
+  ] as const) {
+    test(`hides escape_sandbox and refuses a stale call in standalone mode (${mode})`, async () => {
+      const { calls, tool: bash } = createHarness(
+        () => ({ success: true, output: "done" }),
+        undefined,
+        false,
+        { sandbox: { profile: { head: "strict" } }, subc },
+      );
+
+      expect(bash.args.escape_sandbox).toBeUndefined();
+      await expect(
+        bash.execute(
+          { command: "pwd", escape_sandbox: "Use the saved login once" },
+          createMockSdkContext(),
+        ),
+      ).rejects.toThrow("Sandbox escape is unavailable; the command did not run.");
+      expect(calls).toHaveLength(0);
+    });
+  }
+
   test("refuses an escape request without contacting AFT when the sandbox is off", async () => {
     const { calls, tool: bash } = createHarness(
       () => ({ success: true, output: "done" }),
@@ -322,6 +347,7 @@ describe("OpenCode bash adapter", () => {
       false,
       {
         sandbox: { profile: { head: "off" } },
+        subc: { connection_file: "/run/subc-connection.json" },
       },
     );
 

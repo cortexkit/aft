@@ -294,9 +294,10 @@ const BashParams = Type.Object({
  * The argument set a model is shown: each optional argument exists only while
  * the feature it controls is on, so no knob that does nothing is offered.
  * `wait`, `background` and the PTY arguments need `bash.background`,
- * `compressed` needs `bash.compress`, and `sandbox` and `escape_sandbox`
- * need a non-Off head sandbox. PowerShell never offers `escape_sandbox`, and
- * registration only enables `runon` for Bash with remote execution available.
+ * `compressed` needs `bash.compress`, and `sandbox` needs a non-Off head
+ * sandbox. `escape_sandbox` also needs Bash and a daemon to file the approval
+ * card. `runon` chooses a remote machine and is only offered for Bash when
+ * remote execution is available.
  * A stale escape request is refused without running the command.
  * Keys keep the order of the full set, so the all-on schema is unchanged.
  */
@@ -305,6 +306,7 @@ function bashParamsForConfig(
     background: boolean;
     compress: boolean;
     sandbox: boolean;
+    escapeSandbox: boolean;
     subagentBackground: boolean;
     runon?: boolean;
   },
@@ -316,7 +318,7 @@ function bashParamsForConfig(
     ...(isPowerShell ? {} : { description: Type.String({ description: BASH_DESCRIPTION }) }),
     // Replaces the base `timeout` in place (the key keeps its position).
     ...(features.background ? BashBackgroundTimeoutParam : {}),
-    ...(features.sandbox && !isPowerShell ? BashEscapeParam : {}),
+    ...(features.escapeSandbox ? BashEscapeParam : {}),
     ...(features.background ? BashWaitParam : {}),
     ...(features.sandbox ? BashSandboxParam : {}),
     ...(features.background
@@ -721,6 +723,10 @@ export function registerBashTool(
   // Every command probes the module before fallback. Retain only enough state to
   // clear fallback mode after the first successful module response.
   let hostFallbackActive = false;
+  const escapeOffered = () =>
+    !isPowerShell &&
+    nativeSandboxEnabled(ctx.config) &&
+    Boolean(ctx.config.subc?.connection_file?.trim());
   const remoteRuns = () => !isPowerShell && remoteRunsOffered(ctx.config);
   pi.registerTool<typeof BashParams, BashDetails>({
     name: registeredName,
@@ -745,6 +751,7 @@ export function registerBashTool(
           background: bashCfg.background,
           compress: bashCfg.compress,
           sandbox: nativeSandboxEnabled(ctx.config),
+          escapeSandbox: escapeOffered(),
           subagentBackground: bashCfg.subagent_background,
           runon: remoteRuns(),
         },
@@ -753,10 +760,7 @@ export function registerBashTool(
       );
     },
     async execute(_toolCallId, params: Static<typeof BashParams>, signal, onUpdate, extCtx) {
-      if (
-        params.escape_sandbox !== undefined &&
-        (isPowerShell || !nativeSandboxEnabled(ctx.config))
-      ) {
+      if (params.escape_sandbox !== undefined && !escapeOffered()) {
         throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
       }
       if (params.runon !== undefined && !remoteRuns()) {

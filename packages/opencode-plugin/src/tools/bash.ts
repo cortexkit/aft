@@ -299,6 +299,10 @@ function sandboxConfigured(config: PluginContext["config"]): boolean {
   return config.sandbox?.profile?.head !== undefined && config.sandbox.profile.head !== "off";
 }
 
+export function sandboxEscapeAvailable(config: PluginContext["config"]): boolean {
+  return nativeSandboxEnabled(config) && Boolean(config.subc?.connection_file?.trim());
+}
+
 export function createBashTool(
   ctx: PluginContext,
   aftSearchRegisteredOverride?: boolean,
@@ -315,15 +319,18 @@ export function createBashTool(
   // Each optional argument exists only while the feature it controls is on, so
   // a model is never offered a knob that does nothing: `wait`, `background` and
   // the PTY arguments need `bash.background`, `compressed` needs
-  // `bash.compress`, and `sandbox` and `escape_sandbox` need a non-Off head
-  // sandbox. These keys are fixed when the tool is built. A stale escape
-  // request is refused rather than running the command normally.
+  // `bash.compress`, and `sandbox` needs a non-Off head sandbox. In a live
+  // session, `escape_sandbox` also needs a daemon to file the approval card.
+  // These keys are fixed when the tool is built. A stale escape request is
+  // refused rather than running the command normally.
   const waitArg = initialBashCfg.background
     ? { wait: z.boolean().optional().describe(BASH_WAIT_DESCRIPTION) }
     : {};
   const sandboxEnabled =
     schemaKind === "runner" ? sandboxConfigured(ctx.config) : nativeSandboxEnabled(ctx.config);
-  const escapeArg = sandboxEnabled
+  const escapeOffered =
+    schemaKind === "runner" ? sandboxEnabled : sandboxEscapeAvailable(ctx.config);
+  const escapeArg = escapeOffered
     ? { escape_sandbox: z.string().optional().describe(ESCAPE_SANDBOX_DESCRIPTION) }
     : {};
   const sandboxArg = sandboxEnabled
@@ -444,7 +451,7 @@ export function createBashTool(
     execute: async (args, context) => {
       if (
         args.escape_sandbox !== undefined &&
-        (!sandboxEnabled || !nativeSandboxEnabled(ctx.config))
+        (!escapeOffered || !sandboxEscapeAvailable(ctx.config))
       ) {
         throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
       }
