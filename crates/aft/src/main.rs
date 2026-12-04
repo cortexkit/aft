@@ -1,5 +1,6 @@
 #[cfg(feature = "test-hooks")]
 mod conformance_read_gate;
+mod doctor;
 mod standalone_input;
 
 #[cfg(test)]
@@ -274,7 +275,7 @@ mod db_unit_test_fence {
     }
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let mut argv = std::env::args_os();
     let executable = argv.next().unwrap_or_default();
     let args: Vec<_> = argv.collect();
@@ -289,7 +290,7 @@ fn main() {
         }
         if invocation.version_requested() {
             println!("aft {}", env!("CARGO_PKG_VERSION"));
-            return;
+            return std::process::ExitCode::SUCCESS;
         }
         if invocation.path() == "--manifest" {
             let manifest = aft::subc::manifest::build_manifest();
@@ -297,11 +298,18 @@ fn main() {
                 "{}",
                 serde_json::to_string(&manifest).expect("serialize AFT manifest")
             );
-            return;
+            return std::process::ExitCode::SUCCESS;
+        }
+        if invocation.is_doctor() {
+            return doctor::run(&args[1..]);
         }
         Some(invocation)
     };
+    run(invocation);
+    std::process::ExitCode::SUCCESS
+}
 
+fn run(invocation: Option<cli::help::Invocation<'_>>) {
     // Both providers can be linked; select AWS-LC before any client is built.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     aft::memory::profile::publish(None);

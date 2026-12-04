@@ -1,0 +1,123 @@
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::process::Command;
+use std::time::SystemTime;
+
+use chrono::{DateTime, Utc};
+use cortexkit_doctor::{CheckOutput, FindingId, FixClass};
+use cortexkit_doctor_conformance::{Adapter, Outcome};
+
+const FIX_ID: &str = "config.retired_keys";
+const AFT: &str = env!("CARGO_BIN_EXE_aft");
+
+struct DoctorAdapter(FindingId);
+
+impl Adapter for DoctorAdapter {
+    fn program(&self) -> &Path {
+        Path::new(AFT)
+    }
+
+    fn seed(&mut self, data: &Path, config: &Path) -> io::Result<()> {
+        seed(data, config)
+    }
+
+    fn fixable_id(&self) -> Option<&FindingId> {
+        Some(&self.0)
+    }
+
+    fn non_prompting(&self) -> bool {
+        true
+    }
+}
+
+fn seed(data: &Path, config: &Path) -> io::Result<()> {
+    let logs = data.join("cortexkit/aft/logs");
+    fs::create_dir_all(&logs)?;
+    fs::create_dir_all(config.join("cortexkit"))?;
+    fs::write(
+        config.join("cortexkit/aft.jsonc"),
+        r#"{"tool_surface":"all"}"#,
+    )?;
+    let recent = DateTime::<Utc>::from(SystemTime::now()).format("%Y-%m-%dT%H:%M:%SZ");
+    fs::write(
+        logs.join("aft-123.log.1"),
+        format!("2000-01-01T00:00:00Z [aft] WARN older example\n{recent} [aft-lsp] WARN example\n"),
+    )?;
+    fs::write(
+        logs.join("aft-plugin.log"),
+        format!("[{recent}] ERROR example\n[{recent}] INFO example\n"),
+    )
+}
+
+#[test]
+fn doctor_conformance_kit() {
+    let mut adapter = DoctorAdapter(FindingId::new(FIX_ID).unwrap());
+    let results = cortexkit_doctor_conformance::run(&mut adapter);
+    let skipped: Vec<_> = results
+        .iter()
+        .filter_map(|rule| matches!(rule.outcome, Outcome::Skipped { .. }).then_some(rule.name))
+        .collect();
+    // The quick and full checks have the same findings, and the config repair
+    // does not need to stop the daemon. The other rules must run and pass.
+    assert_eq!(
+        skipped,
+        ["fix.module_running", "fix.full_recheck"],
+        "{results:?}"
+    );
+    assert!(
+        results
+            .iter()
+            .all(|rule| !matches!(rule.outcome, Outcome::Failed { .. })),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn doctor_documents_map_existing_checks_and_preserve_wire_framing() {
+    let data = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    seed(data.path(), config.path()).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(AFT)
+            .env_clear()
+            .env("XDG_DATA_HOME", data.path())
+            .env("XDG_CONFIG_HOME", config.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let check = run(&["doctor", "check", "--json"]);
+    assert!(check.status.success(), "{check:?}");
+    assert_eq!(check.stdout.last(), Some(&b'\n'));
+    assert!(!check.stdout[..check.stdout.len() - 1].contains(&b'\n'));
+    let output = CheckOutput::decode(&check.stdout).unwrap();
+    let findings = output.findings();
+    let config = findings.iter().find(|f| f.id().as_str() == FIX_ID).unwrap();
+    assert_eq!(config.fix().class(), FixClass::Risky);
+    assert!(!config.fix().needs_stop());
+    let logs = findings
+        .iter()
+        .find(|f| f.id().as_str() == "logs.recent_warnings_errors")
+        .unwrap();
+    assert_eq!(logs.summary(), "1 WARN, 1 ERROR in the last 24 hours.");
+    assert_eq!(logs.fix().class(), FixClass::None);
+
+    for args in [
+        &["doctor", "check"][..],
+        &["doctor", "check", "--json", "--version"][..],
+        &["doctor", "fix", FIX_ID, "--digest", "invalid"][..],
+    ] {
+        let invalid = run(args);
+        assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
+        assert!(invalid.stdout.is_empty(), "{invalid:?}");
+    }
+
+    let manifest = run(&["doctor", "manifest"]);
+    assert!(manifest.status.success(), "{manifest:?}");
+    assert_eq!(
+        manifest.stdout,
+        include_bytes!("../../doctor-manifest.json")
+    );
+}

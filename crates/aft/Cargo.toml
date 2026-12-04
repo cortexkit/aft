@@ -196,6 +196,8 @@ hf-hub = { version = "0.4", default-features = false, features = ["tokio"] }
 cortexkit-role-tool-provider = "=0.15.26"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.16"
+cortexkit-doctor = "=0.4.2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 jsonschema = { version = "0.33", default-features = false }
 subc-protocol = "=0.39.3"
 subc-transport = "=0.19.0"
@@ -241,6 +243,7 @@ cortexkit-role-tool-provider-conformance = "=0.15.30"
 cortexkit-role-tool-provider = { version = "=0.15.26", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.0"
+cortexkit-doctor-conformance = "=0.4.2"
 async-trait = "0.1"
 tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"

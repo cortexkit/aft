@@ -768,6 +768,9 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "chrono",
+ "cortexkit-doctor",
+ "cortexkit-doctor-conformance",
  "cortexkit-paths",
  "cortexkit-role-agent-data",
  "cortexkit-role-harness",
@@ -1728,6 +1731,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-doctor"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e01de9851913275c2b4a90120b4cc781f073096f6f076fa29f5ac48ba9c1ea4c"
+dependencies = [
+ "cortexkit-log",
+ "cortexkit-store-types",
+ "hmac",
+ "libc",
+ "regex",
+ "ryu-js 0.2.2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-presence",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "cortexkit-doctor-conformance"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ae74e9275f67868e6869057fa2b9e97a71e98e3dec1f209fdeafedaa067ebcf"
+dependencies = [
+ "cortexkit-doctor",
+ "rustix",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "cortexkit-exec-remote-types"
 version = "0.2.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1752,9 +1787,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-log"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a648326f343dd8592fe12e46b3c04783ce0cb352f0c4a5f34d9595264b4746c"
+checksum = "8a57138f104249fb102f9844a24eeefe434bfb0665269028f4e207cea850f9be"
 dependencies = [
  "chrono",
  "cortexkit-lease",
