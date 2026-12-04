@@ -2937,6 +2937,14 @@ fn rejected_delete_close_immediately_fails_an_unrelated_pending_pull() {
             .open_document_for_servers(file, std::slice::from_ref(&key))
             .unwrap();
     }
+    // The hover reply follows the fake's startup and didOpen notifications.
+    // Read it before the held pull so no late notification clears the silence mark.
+    manager
+        .clients
+        .get_mut(&key)
+        .unwrap()
+        .send_request::<lsp_types::request::HoverRequest>(idle_hover_params(&live))
+        .unwrap();
     let pull = manager
         .begin_document_pull(&key, &live, Instant::now() + Duration::from_secs(3))
         .unwrap();
