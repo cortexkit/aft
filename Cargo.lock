@@ -633,7 +633,6 @@ dependencies = [
  "cortexkit-role-llm-runner",
  "cortexkit-role-tool-display",
  "cortexkit-role-tool-provider",
- "cortexkit-role-user-commands",
  "cortexkit-test-support",
  "crossbeam-channel",
  "filetime",
@@ -1915,19 +1914,6 @@ dependencies = [
  "serde_json",
  "subc-protocol",
  "tokio",
-]
-
-[[package]]
-name = "cortexkit-role-user-commands"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67afaa0c6e9f311e4eb096860b838eec35505c9c16c400f3c61b88e8d708d79"
-dependencies = [
- "serde",
- "serde_jcs",
- "serde_json",
- "sha2",
- "subc-protocol",
 ]
 
 [[package]]
