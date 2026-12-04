@@ -190,12 +190,17 @@ fn hold_ort_section_at_exit_for_test() {
     let _ = opened_rx.recv();
 }
 
-fn hold_process_storage_lease() -> Arc<aft::root_cache::ProcessStorageLease> {
+fn hold_process_storage_lease(
+    invocation: &cli::help::Invocation<'_>,
+) -> Arc<aft::root_cache::ProcessStorageLease> {
     let storage = aft::bash_background::storage_dir(None);
     aft::root_cache::acquire_daemon_storage_lease(&storage).unwrap_or_else(|error| {
-        eprintln!(
-            "cannot acquire storage lease for {}: {error}",
-            storage.display()
+        invocation.report_error(
+            format_args!(
+                "cannot acquire storage lease for {}: {error}",
+                storage.display()
+            ),
+            false,
         );
         std::process::exit(1);
     })
@@ -432,7 +437,7 @@ fn main() {
     // snapshot and exits before logging, the App, runtime registry, or subc
     // scheduler can establish any standing actor or future maintenance work.
     if invocation.path() == "index" {
-        let _process_storage_lease = hold_process_storage_lease();
+        let _process_storage_lease = hold_process_storage_lease(&invocation);
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         // Offline semantic collection can use Rayon. This branch exits without
         // running the server's later process-environment mutations.
@@ -522,7 +527,7 @@ fn main() {
     // acquired before any cache can be prepared and remains held until process
     // exit; process::exit releases its kernel handle even when Rust skips Drop.
     startup_phase("storage_lease_start");
-    let _process_storage_lease = hold_process_storage_lease();
+    let _process_storage_lease = hold_process_storage_lease(&invocation);
     startup_phase("storage_lease_done");
 
     // Only the daemon's fixed deployment path can be replaced while it runs.

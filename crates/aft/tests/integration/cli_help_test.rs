@@ -12,11 +12,19 @@ struct Invocation {
 }
 
 fn run(args: &[&str]) -> Invocation {
+    run_with_storage(args, true)
+}
+
+fn run_with_storage(args: &[&str], storage_is_directory: bool) -> Invocation {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let storage = root.path().join("storage");
     std::fs::create_dir(&home).unwrap();
-    std::fs::create_dir(&storage).unwrap();
+    if storage_is_directory {
+        std::fs::create_dir(&storage).unwrap();
+    } else {
+        std::fs::write(&storage, "not a directory").unwrap();
+    }
     let mut child = Command::new(aft_binary::aft_binary())
         .args(args)
         .env_clear()
@@ -290,6 +298,29 @@ fn json_options_keep_errors_and_unavailable_reports_machine_readable() {
             );
         }
     }
+}
+
+#[test]
+fn profile_json_keeps_a_storage_startup_failure_machine_readable() {
+    let invocation = run_with_storage(&["profile", "--writes", "--json"], false);
+    assert_eq!(
+        invocation.output.status.code(),
+        Some(1),
+        "{:?}",
+        invocation.output
+    );
+    assert!(
+        invocation.output.stderr.is_empty(),
+        "{:?}",
+        invocation.output
+    );
+    let response: serde_json::Value = serde_json::from_slice(&invocation.output.stdout).unwrap();
+    assert!(
+        response["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cannot acquire storage lease")),
+        "{response}"
+    );
 }
 
 #[test]
