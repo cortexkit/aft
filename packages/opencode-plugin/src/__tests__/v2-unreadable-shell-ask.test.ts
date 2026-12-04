@@ -118,7 +118,7 @@ describe("OpenCode 2: a command the scanner could not read", () => {
     );
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toMatchObject({ action: "shell", resources: ["*"] });
-    expect(prompts[0]).not.toHaveProperty("metadata");
+    expect(prompts[0]?.metadata).toEqual({ input: { command: UNREADABLE } });
     expect(exit._tag).toBe("Success");
   });
 
@@ -152,6 +152,14 @@ describe("OpenCode 2: a command the scanner could not read", () => {
     );
     expect(prompts).toHaveLength(0);
     expect(ran).toBe(1);
+  });
+
+  test("an unmarked `*` prompt does not attach the command", async () => {
+    const { prompts } = await runShell("> out.txt", { kind: "bash", patterns: ["*"], always: [] }, [
+      { action: "shell", resource: "*", effect: "ask" },
+    ]);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.metadata).toBeUndefined();
   });
 });
 

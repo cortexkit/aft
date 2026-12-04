@@ -230,8 +230,8 @@ type BridgeCaller = typeof callBashBridge;
 
 async function withPermissionLoop(
   ctx: PluginContext,
-  runtime: ToolContext,
-  params: Record<string, unknown>,
+  runtime: ToolContext & Pick<ToolRuntime, "hostVersion">,
+  params: Record<string, unknown> & { command: string },
   bridgeCall: BridgeCaller,
   options?: BridgeRequestOptions,
 ): ReturnType<BridgeCaller> {
@@ -242,13 +242,12 @@ async function withPermissionLoop(
       for (const ask of groupBashPermissionAsks(asks)) {
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
         const escalation = ask.kind === "escalation";
+        const unreadable = ask.kind === "bash" && ask.unreadable;
         // OpenCode 2.4.4 treats metadata.reason as a sign its shell scanner
         // could not analyze the command. AFT's shell scanner still checks
         // deny rules when the working directory is unknown.
         const reasonKey =
-          (runtime as ToolRuntime).hostVersion === 2 && ask.kind === "bash" && !ask.unreadable
-            ? "aftReason"
-            : "reason";
+          runtime.hostVersion === 2 && ask.kind === "bash" && !unreadable ? "aftReason" : "reason";
         const request = {
           permission,
           patterns: escalation ? [escalationAskText(ask)] : (ask.patterns ?? []),
@@ -260,15 +259,14 @@ async function withPermissionLoop(
                 grant_id: ask.grant_id ?? "",
                 unsandboxed: true,
               }
-            : ask.reason
-              ? { [reasonKey]: ask.reason }
-              : {},
+            : {
+                ...(ask.reason ? { [reasonKey]: ask.reason } : {}),
+                ...(unreadable && runtime.hostVersion === 2
+                  ? { input: { command: params.command } }
+                  : {}),
+              },
         };
-        await runAsk(
-          runtime.ask(
-            ask.kind === "bash" && ask.unreadable ? tagUnreadableCommand(request) : request,
-          ),
-        );
+        await runAsk(runtime.ask(unreadable ? tagUnreadableCommand(request) : request));
       }
     },
   });
