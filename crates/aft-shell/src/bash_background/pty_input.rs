@@ -205,7 +205,12 @@ impl PtyInput {
             return;
         }
         if let Ok(mut writer) = self.writer.try_lock() {
-            let _ = self.replies.send(&mut writer);
+            if self.replies.send(&mut writer).is_err() {
+                // The program's input is closed or broken, so no reply can
+                // reach it. Drop what is owed: the output reader must keep
+                // draining output to the end instead of waiting to send.
+                self.replies.abandon();
+            }
         }
     }
 
@@ -379,6 +384,12 @@ impl Replies {
             }
         }
         Ok(true)
+    }
+
+    /// Forget every owed reply, including a partly written one.
+    fn abandon(&self) {
+        self.owed.store(0, Ordering::SeqCst);
+        self.written.store(0, Ordering::SeqCst);
     }
 }
 
@@ -661,5 +672,29 @@ mod tests {
             position < 4096,
             "the reply must go ahead of input not yet sent, found at {position}"
         );
+    }
+
+    /// A program that closed its input: every write fails for good.
+    struct ClosedInput;
+
+    impl Write for ClosedInput {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reply_to_a_program_whose_input_closed_does_not_hold_up_the_reader() {
+        let input = Arc::new(PtyInput::blocking(Box::new(ClosedInput)));
+        let replying = Arc::clone(&input);
+        within(Duration::from_secs(5), move || {
+            replying.reply_cursor_position()
+        })
+        .expect("the output reader must not retry a write that can never succeed");
+        assert_eq!(input.replies.owed.load(Ordering::SeqCst), 0);
     }
 }
