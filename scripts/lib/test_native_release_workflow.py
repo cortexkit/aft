@@ -525,9 +525,11 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 with self.subTest(dependency=key, package=name):
                     self.assertNotEqual(package.get("publish"), False, f"{name} must be publishable")
                     self.assertIn("version", spec, f"{key} needs a version pin to publish")
-                    publish = f"cargo publish --package {name} "
-                    self.assertIn(publish, run, f"publish-crates.sh must publish {name}")
-                    self.assertLess(run.index(publish), run.index(f"cargo publish --package {parent} "), f"{name} must publish before {parent}")
+                    def publish_at(crate):
+                        found = re.search(rf"\bpublish_crate {re.escape(crate)}(?![\w-])", run)
+                        self.assertIsNotNone(found, f"publish-crates.sh must publish {crate}")
+                        return found.start()
+                    self.assertLess(publish_at(name), publish_at(parent), f"{name} must publish before {parent}")
                     for label, order in (("release.sh", package_order), ("publish dry-run", dry_order)):
                         self.assertIn(name, order, f"{label} must include {name}")
                         self.assertIn(parent, order, f"{label} must include {parent}")

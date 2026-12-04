@@ -63,67 +63,59 @@ if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
   exit 1
 fi
 
+# Publish one crate. A version that already exists counts as published, so a
+# rerun of the same tag picks up where a partial publication stopped. crates.io
+# limits how many new crates one account can create in a short time and answers
+# 429 with the time to try again; wait for that time instead of failing the
+# release (0.69.0 was the first release of aft-engine, aft-tools and aft-subc).
+publish_crate() {
+  local package="$1" output until wait_s attempt ec
+  for attempt in 1 2 3 4 5 6; do
+    ec=0
+    output=$(cargo publish --package "$package" 2>&1) || ec=$?
+    printf '%s\n' "$output" >&2
+    if [[ "$ec" = 0 ]]; then
+      return 0
+    fi
+    if cargo publish --package "$package" --dry-run 2>&1 | grep -q "already exists"; then
+      return 0
+    fi
+    until=$(printf '%s\n' "$output" | grep -oE 'try again after [A-Za-z]{3}, [0-9]{1,2} [A-Za-z]{3} [0-9]{4} [0-9:]{8} GMT' | tail -1 | sed 's/^try again after //' || true)
+    if [[ -z "$until" || "$attempt" = 6 ]]; then
+      return "$ec"
+    fi
+    wait_s=$(python3 -c 'import email.utils, sys, time; print(int(email.utils.parsedate_to_datetime(sys.argv[1]).timestamp() - time.time()) + 30)' "$until")
+    if (( wait_s > 3600 )); then
+      echo "::error::crates.io asks $package to wait until $until, more than an hour" >&2
+      return "$ec"
+    fi
+    (( wait_s > 30 )) || wait_s=30
+    echo "::notice::crates.io rate limit for $package; retrying after $until (${wait_s}s)"
+    sleep "$wait_s"
+  done
+}
+
 # Publish path dependencies first so the main crate can resolve them on crates.io.
-# Keep `true`, not `exit 0`, in each already-published fallback: an early exit
-# would silently skip the remaining crates after a partial publication.
-cargo publish --package aft-tokenizer \
-  || { ec=$?; cargo publish --package aft-tokenizer --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
-cargo publish --package aft-secret-rules \
-  || { ec=$?; cargo publish --package aft-secret-rules --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
-cargo publish --package aft-store \
-  || { ec=$?; cargo publish --package aft-store --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
+# The split crates are absent from older tags, which a retry may publish.
+publish_crate aft-tokenizer
+publish_crate aft-secret-rules
+publish_crate aft-store
 sleep 30
-cargo publish --package aft-base \
-  || { ec=$?; cargo publish --package aft-base --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
+publish_crate aft-base
 sleep 30
-cargo publish --package aft-db \
-  || { ec=$?; cargo publish --package aft-db --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
+publish_crate aft-db
 sleep 30
-cargo publish --package aft-parse \
-  || { ec=$?; cargo publish --package aft-parse --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
-if [[ -f crates/aft-edit/Cargo.toml ]]; then
-  sleep 30
-  cargo publish --package aft-edit \
-    || { ec=$?; cargo publish --package aft-edit --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
-fi
-if [[ -f crates/aft-index/Cargo.toml ]]; then
-  sleep 30
-  cargo publish --package aft-index \
-    || { ec=$?; cargo publish --package aft-index --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
-fi
-if [[ -f crates/aft-inspect/Cargo.toml ]]; then
-  sleep 30
-  cargo publish --package aft-inspect \
-    || { ec=$?; cargo publish --package aft-inspect --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
-fi
-if [[ -f crates/aft-github/Cargo.toml ]]; then
-  sleep 30
-  cargo publish --package aft-github \
-    || { ec=$?; cargo publish --package aft-github --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
-fi
-if [[ -f crates/aft-shell/Cargo.toml ]]; then
-  sleep 30
-  cargo publish --package aft-shell \
-    || { ec=$?; cargo publish --package aft-shell --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
-fi
-if [[ -f crates/aft-engine/Cargo.toml ]]; then
-  sleep 30
-  cargo publish --package aft-engine \
-    || { ec=$?; cargo publish --package aft-engine --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
-fi
-if [[ -f crates/aft-tools/Cargo.toml ]]; then
-  sleep 30
-  cargo publish --package aft-tools \
-    || { ec=$?; cargo publish --package aft-tools --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
-fi
-if [[ -f crates/aft-subc/Cargo.toml ]]; then
-  sleep 30
-  cargo publish --package aft-subc \
-    || { ec=$?; cargo publish --package aft-subc --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
-fi
+publish_crate aft-parse
+if [[ -f crates/aft-edit/Cargo.toml ]]; then sleep 30; publish_crate aft-edit; fi
+if [[ -f crates/aft-index/Cargo.toml ]]; then sleep 30; publish_crate aft-index; fi
+if [[ -f crates/aft-inspect/Cargo.toml ]]; then sleep 30; publish_crate aft-inspect; fi
+if [[ -f crates/aft-github/Cargo.toml ]]; then sleep 30; publish_crate aft-github; fi
+if [[ -f crates/aft-shell/Cargo.toml ]]; then sleep 30; publish_crate aft-shell; fi
+if [[ -f crates/aft-engine/Cargo.toml ]]; then sleep 30; publish_crate aft-engine; fi
+if [[ -f crates/aft-tools/Cargo.toml ]]; then sleep 30; publish_crate aft-tools; fi
+if [[ -f crates/aft-subc/Cargo.toml ]]; then sleep 30; publish_crate aft-subc; fi
 
 # Allow the dependency versions to propagate to crates.io's sparse index before the
 # main crate's verification resolves them.
 sleep 30
-cargo publish --package agent-file-tools \
-  || { ec=$?; cargo publish --package agent-file-tools --dry-run 2>&1 | grep -q "already exists" && true || exit $ec; }
+publish_crate agent-file-tools
