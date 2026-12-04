@@ -1170,6 +1170,21 @@ class ReleaseQueueTests(PRFixture):
         self.release_head = self.git("rev-parse", "HEAD")
         self.git("checkout", "-q", "main")
 
+    def test_release_refuses_stale_saved_base_before_setup(self) -> None:
+        self.prepare()
+        self.git("commit", "--allow-empty", "-qm", "advance main")
+        current_main = self.git("rev-parse", "HEAD")
+        self.git("push", "-q", str(self.origin), "main")
+        self.assertEqual(self.git("rev-parse", "origin/main"), self.base)
+
+        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"saved release base {self.base} does not match origin/main {current_main}", result.stderr)
+        self.assertIn("scripts/release.sh 1.0.1", result.stderr)
+        self.assertFalse(self.state_path.with_suffix(".calls").exists())
+        self.assertEqual(self.git("rev-parse", "land/release-1.0.1"), self.release_head)
+
     def test_release_tags_final_merge_oid_and_resumes_same_pr(self) -> None:
         self.prepare()
         source = self.release_head

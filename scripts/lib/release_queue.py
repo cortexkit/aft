@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -21,6 +22,7 @@ landing = import_module("land_pr")
 policy = import_module("landing_policy")
 gh, log, save = landing.gh, landing.log, landing.save
 ROOT, git = policy.ROOT, policy.git
+FETCH_MAIN = ("fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
 
 
 def state_path(version: str) -> Path:
@@ -91,7 +93,7 @@ def start(version: str) -> None:
     path = state_path(version)
     if path.exists():
         raise ValueError("release already has a preparation checkpoint")
-    git("fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    git(*FETCH_MAIN)
     base = git("rev-parse", "origin/main")
     if git("branch", "--show-current") not in ("main", "") or git("rev-parse", "HEAD") != base:
         raise ValueError("a new release must start from current origin/main")
@@ -114,22 +116,52 @@ def checkpoint(version: str) -> None:
     save(path, state)
 
 
-def resume(version: str) -> None:
-    if git("status", "--porcelain"):
-        raise ValueError("cannot resume a release with a dirty worktree")
-    state = json.loads(state_path(version).read_text())
+def saved_preparation(version: str, path: Path) -> tuple[dict, dict]:
+    state = json.loads(path.read_text())
     branch = f"land/release-{version}"
     if state["version"] != version or state["branch"] != branch:
         raise ValueError("release checkpoint identity mismatch")
+    git(*FETCH_MAIN)
+    current_main = git("rev-parse", "origin/main")
+    land_path = path.parent.parent / "aft-land" / f"release-{version}.json"
+    delivery = json.loads(land_path.read_text()) if land_path.exists() else {}
+    # Landing records the merge before returning it to the release helper.
+    # Either checkpoint can prove the release landed before an interruption.
+    merged = state.get("merge_oid") or delivery.get("merge_oid")
+    if merged:
+        if (state["phase"] != "prepared" or not isinstance(merged, str)
+                or re.fullmatch(r"[0-9a-f]{40}", merged) is None):
+            raise ValueError("invalid saved release merge OID")
+        try:
+            git("merge-base", "--is-ancestor", merged, current_main)
+            git("merge-base", "--is-ancestor", state["release_head"], merged)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"saved merge {merged} does not prove this release landed on origin/main {current_main}") from error
+    elif state["base"] != current_main:
+        raise ValueError(
+            f"saved release base {state['base']} does not match origin/main {current_main}.\n"
+            f"  Close the stale release PR and delete its remote branch {branch}, if present.\n"
+            "  From up-to-date main, delete the local branch and checkpoints before starting over:\n"
+            f"    git branch -D {shlex.quote(branch)}\n"
+            f"    rm -f -- {shlex.quote(str(path.resolve()))} {shlex.quote(str(land_path.resolve()))}\n"
+            f"    ./scripts/release.sh {shlex.quote(version)}"
+        )
+    return state, delivery
+
+
+def resume(version: str) -> None:
+    if git("status", "--porcelain"):
+        raise ValueError("cannot resume a release with a dirty worktree")
+    state, delivery = saved_preparation(version, state_path(version))
+    branch = state["branch"]
     head = git("rev-parse", branch)
-    land_path = Path(git("rev-parse", "--git-common-dir")) / "aft-land" / f"release-{version}.json"
     if state["phase"] == "preparing":
         git("merge-base", "--is-ancestor", state["base"], head)
         git("checkout", branch)
         return
     allowed = {state["release_head"]}
-    if land_path.exists():
-        allowed.add(json.loads(land_path.read_text())["head"])
+    if delivery:
+        allowed.add(delivery["head"])
     if head not in allowed:
         raise ValueError("release branch changed outside its saved preparation/delivery")
     versions_at(head, version)
@@ -158,7 +190,7 @@ def publish(version: str, legacy: bool, tag_commit: str | None = None) -> str:
         raise ValueError("release's final merge OID changed across resume")
     state["merge_oid"] = oid
     save(path, state)
-    git("fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    git(*FETCH_MAIN)
     git("merge-base", "--is-ancestor", oid, "origin/main")
     git("merge-base", "--is-ancestor", state["release_head"], oid)
     versions_at(oid, version)
@@ -232,7 +264,10 @@ def run_isolated(arguments: list[str]) -> int:
               "green main commit instead, if it changes only tests since the merge.")
         return 0 if arguments else 2
     version = arguments[0]
-    if not state_path(version).exists() and git("branch", "--show-current") != "main":
+    path = state_path(version)
+    if path.exists():
+        saved_preparation(version, path)
+    elif git("branch", "--show-current") != "main":
         raise ValueError("a new release must start on main")
     with retry.worktree("HEAD") as directory:
         # Linked worktrees do not inherit ignored dependencies or bridge dist.
