@@ -922,31 +922,59 @@ export function createGithubInstaller(services: GithubInstallerHost) {
   function runArchiveTool(command: string, args: string[], timeout: number): Promise<string> {
     return new Promise((resolvePromise, reject) => {
       let child: ReturnType<typeof execFile> | undefined;
+      let settled = false;
+      let stdout = "";
+      let stderr = "";
+      const settle = (error: unknown, output = ""): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        clearInterval(exitPoll);
+        if (error) reject(error);
+        else resolvePromise(output);
+      };
       // execFile's callback waits for pipe EOF, even after the direct child exits.
       // An inherited descriptor must not keep the install promise alive forever.
       const deadline = setTimeout(() => {
-        reject(new Error(`${command} ${args[0]} timed out after ${timeout} ms`));
+        settle(new Error(`${command} ${args[0]} timed out after ${timeout} ms`));
         child?.kill("SIGKILL");
         child?.stdin?.destroy();
         child?.stdout?.destroy();
         child?.stderr?.destroy();
       }, timeout);
+      // Bun can leave a finished child's exit and close events undelivered, so
+      // execFile's callback never runs: on macOS with Bun 1.4.4 a `tar -tvf`
+      // child showed exit code 0 and both pipes ended, with no event for 30 s.
+      // Watching for that finished state is a second way to complete; the
+      // callback stays the first.
+      const exitPoll = setInterval(() => {
+        if (!child || (child.exitCode === null && child.signalCode === null)) return;
+        if (!child.stdout?.readableEnded || !child.stderr?.readableEnded) return;
+        if (child.exitCode === 0) settle(undefined, stdout);
+        else settle(new Error(`Command failed: ${command} ${args.join(" ")}\n${stderr}`));
+      }, 100);
       try {
         child = execFile(
           command,
           args,
           { encoding: "utf8", timeout, killSignal: "SIGKILL" },
-          (err, stdout) => {
-            clearTimeout(deadline);
-            if (err) reject(err);
-            else resolvePromise(stdout);
-          },
+          (err, output) => settle(err, output),
         );
+        // Real children always have readable pipes; some test doubles don't.
+        if (typeof child.stdout?.on === "function") {
+          child.stdout.on("data", (chunk: string | Buffer) => {
+            stdout += chunk.toString();
+          });
+        }
+        if (typeof child.stderr?.on === "function") {
+          child.stderr.on("data", (chunk: string | Buffer) => {
+            stderr += chunk.toString();
+          });
+        }
         // Archive tools use explicit file arguments; none should wait for input.
         child.stdin?.end();
       } catch (error) {
-        clearTimeout(deadline);
-        reject(error);
+        settle(error);
       }
     });
   }

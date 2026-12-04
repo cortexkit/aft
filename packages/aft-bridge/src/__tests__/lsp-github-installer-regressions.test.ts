@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   existsSync,
   linkSync,
@@ -14,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { getAftLspPackagesDir } from "../cache-paths.js";
 import { execFileSync } from "../child-process.js";
 import { createGithubInstaller } from "../lsp-github-install.js";
@@ -176,6 +178,43 @@ describe("archive prechecks", () => {
     );
     // Spawns tar twice; a loaded CI runner can exceed bun's 5 s default.
   }, 30_000);
+
+  test("a finished archive tool completes even when its exit events never arrive", async () => {
+    // Bun has left a finished child's exit and close events undelivered, so
+    // execFile's callback never ran. Reproduce that: the fake child finishes
+    // (exit code 0, both pipes ended) and the callback is never called.
+    const listings: Record<string, string> = {
+      "-tvf": "-rw-r--r--  0 user  group  4 Dec  3 12:00 payload\n",
+      "-tf": "payload\n",
+    };
+    const toolMock = spyOn(childProcess, "execFile").mockImplementation(((
+      _command: string,
+      args: string[],
+    ) => {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const fake = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout,
+        stderr,
+        exitCode: null as number | null,
+        signalCode: null,
+        pid: 1,
+        kill: () => true,
+      });
+      setTimeout(() => {
+        stdout.end(listings[args[0] ?? ""] ?? "");
+        stderr.end();
+        fake.exitCode = 0;
+      }, 10);
+      return fake as unknown as childProcess.ChildProcess;
+    }) as unknown as typeof childProcess.execFile);
+    try {
+      expect(await installerFixture()._precheckTarForTesting("/unused.tar", "tar")).toBe(4);
+    } finally {
+      toolMock.mockRestore();
+    }
+  }, 10_000);
 });
 
 describe("cache publication already on main", () => {
