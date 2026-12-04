@@ -61,7 +61,10 @@ impl Work {
             .run("data-watcher-gap-rescan", Pool::Refresh, move || {
                 let mut attempt = attempt;
                 let work = &attempt.work;
-                if work.stopped.load(Ordering::Acquire) {
+                // A build that started before the watcher armed may still
+                // publish stale members. Compare disk with its finished view
+                // rather than acknowledging the gap against an older one.
+                if work.stopped.load(Ordering::Acquire) || work.checkout.is_building() {
                     return;
                 }
                 match scan_watcher_gap(&work.checkout) {

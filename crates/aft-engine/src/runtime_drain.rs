@@ -391,6 +391,16 @@ fn delay_watcher_receive_for_test() {}
 /// catches up, so its build starts at the configure rather than at the first
 /// query, and a rebind compares its files with the disk again.
 pub fn standalone_root_configured(ctx: &AppContext) {
+    // The standalone loop binds text before deferred configure starts the
+    // watcher. Report building until the new watcher attaches and a scan
+    // records edits it could not see.
+    if !ctx.root_too_broad()
+        && !crate::watcher_filter::file_watcher_disabled_for_test()
+        && !ctx.watcher_runtime_active()
+        && !ctx.watcher_gap_pending()
+    {
+        ctx.mark_initial_watcher_gap_pending();
+    }
     crate::data_layer::runtime::root_bound(ctx);
     crate::data_layer::outline::root_bound(ctx, ctx.subc_lifecycle_admission());
 }
@@ -1686,6 +1696,9 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         return outcome;
     }
     ctx.record_checkout_pending_watcher_gap();
+    if let Some((epoch, source)) = ctx.take_initial_watcher_attachment() {
+        ctx.rescan_after_watcher_gap_from(source, configure_generation, epoch);
+    }
     // Off-loop queries run concurrently with maintenance. An empty pass moves
     // no events, so it must not mark their answer incomplete. Leave later
     // arrivals in the channel for the next guarded pass.

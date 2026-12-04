@@ -226,10 +226,19 @@ pub fn watcher_event_is_content_only(kind: &notify::EventKind) -> bool {
     )
 }
 
+/// Test-only override for native watchers. Most tests mutate through AFT and
+/// need no watcher; starting many watchers in parallel can hang FSEvents.
+/// The dedicated watcher integration tests opt back in.
+#[doc(hidden)]
+pub fn file_watcher_disabled_for_test() -> bool {
+    std::env::var("AFT_TEST_DISABLE_FILE_WATCHER").is_ok_and(|value| value == "1")
+}
+
 pub struct WatcherThreadHandle {
     shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     repair: crate::watcher_backend::watch_repair::WatchRepairSlot,
+    initial_attachment_gap: Option<(u64, Arc<AtomicBool>)>,
 }
 
 /// Result of a bounded watcher-thread join.
@@ -244,6 +253,26 @@ impl WatcherThreadHandle {
             shutdown,
             join: Some(join),
             repair: Default::default(),
+            initial_attachment_gap: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn set_initial_attachment_gap(&mut self, epoch: u64, attached: Arc<AtomicBool>) {
+        self.initial_attachment_gap = Some((epoch, attached));
+    }
+
+    #[doc(hidden)]
+    pub fn take_attached_gap(&mut self) -> Option<u64> {
+        if self
+            .initial_attachment_gap
+            .as_ref()?
+            .1
+            .load(Ordering::Acquire)
+        {
+            self.initial_attachment_gap.take().map(|(epoch, _)| epoch)
+        } else {
+            None
         }
     }
 

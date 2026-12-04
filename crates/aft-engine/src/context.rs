@@ -7741,7 +7741,7 @@ impl AppContext {
         rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
         runtime: WatcherThreadHandle,
     ) {
-        self.install_watcher_runtime_inner(rx, runtime, None, None);
+        self.install_watcher_runtime_inner(rx, runtime, None, None, None);
     }
 
     #[cfg(any(test, feature = "test-support"))]

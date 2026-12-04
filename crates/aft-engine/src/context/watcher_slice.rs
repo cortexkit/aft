@@ -105,6 +105,13 @@ impl AppContext {
         self.watcher_drain_source_locked()
     }
 
+    /// Takes the first-attach signal only from the watcher currently installed.
+    pub(crate) fn take_initial_watcher_attachment(&self) -> Option<(u64, WatcherDrainSource)> {
+        let _runtime = self.watcher_runtime_lock.lock();
+        let epoch = self.watcher_thread.lock().as_mut()?.take_attached_gap()?;
+        Some((epoch, self.watcher_drain_source_locked()))
+    }
+
     pub(crate) fn take_watcher_drain(
         &self,
     ) -> (WatcherDrainSource, Option<WatcherDrainSliceState>) {
@@ -180,16 +187,24 @@ impl AppContext {
         runtime: WatcherThreadHandle,
         thread_id: std::thread::ThreadId,
         expected_gap_epoch: Option<u64>,
+        initial_attachment: Option<Arc<AtomicBool>>,
     ) -> bool {
-        self.install_watcher_runtime_inner(rx, runtime, Some(thread_id), expected_gap_epoch)
+        self.install_watcher_runtime_inner(
+            rx,
+            runtime,
+            Some(thread_id),
+            expected_gap_epoch,
+            initial_attachment,
+        )
     }
 
     pub(super) fn install_watcher_runtime_inner(
         &self,
         rx: crossbeam_channel::Receiver<WatcherDispatchEvent>,
-        runtime: WatcherThreadHandle,
+        mut runtime: WatcherThreadHandle,
         _thread_id: Option<std::thread::ThreadId>,
         expected_gap_epoch: Option<u64>,
+        initial_attachment: Option<Arc<AtomicBool>>,
     ) -> bool {
         let root = self.watcher_root_path();
         let _runtime = self.watcher_runtime_lock.lock();
@@ -197,6 +212,10 @@ impl AppContext {
         // Do not replace its receiver if it just opened a newer gap.
         if expected_gap_epoch.is_some_and(|epoch| self.watcher_gap_epoch() != epoch) {
             return false;
+        }
+        if let Some(attached) = initial_attachment {
+            self.mark_initial_watcher_gap_pending();
+            runtime.set_initial_attachment_gap(self.watcher_gap_epoch(), attached);
         }
         // Changes made while no watcher was installed were not observable.
         crate::lsp::manager::invalidate_applicability_walk(

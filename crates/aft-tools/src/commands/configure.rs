@@ -25,7 +25,9 @@ pub(crate) use crate::runtime_drain::configure::ConfigureMaintenanceState;
 use crate::runtime_drain::configure::{
     ConfigureMaintenanceContinuation, ConfigureMaintenanceStage,
 };
-use crate::watcher_filter::{self, WatcherFilterConfig, WatcherThreadHandle};
+use crate::watcher_filter::{
+    self, file_watcher_disabled_for_test, WatcherFilterConfig, WatcherThreadHandle,
+};
 use crate::{slog_debug, slog_info, slog_warn};
 
 static WATCHER_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -421,7 +423,7 @@ fn start_project_watcher_with_spawn<W, E, F, S>(
     if let Some(prepared) =
         prepare_project_watcher_runtime(ctx, root_path, extra_watch_paths, attach, spawn, false)
     {
-        prepared.publish(ctx, None);
+        prepared.publish(ctx, None, false);
     }
 }
 
@@ -430,6 +432,7 @@ struct PreparedWatcher {
     runtime: WatcherThreadHandle,
     thread_id: thread::ThreadId,
     sees_config: Option<bool>,
+    attached: Arc<AtomicBool>,
 }
 
 #[cfg(test)]
@@ -477,12 +480,13 @@ fn watcher_preparation_does_not_hold_admission_or_publish_into_a_closed_generati
 }
 
 impl PreparedWatcher {
-    fn publish(self, ctx: &AppContext, expected_gap_epoch: Option<u64>) -> bool {
+    fn publish(self, ctx: &AppContext, expected_gap_epoch: Option<u64>, initial_gap: bool) -> bool {
         if !ctx.install_watcher_runtime_with_thread_id(
             self.dispatch,
             self.runtime,
             self.thread_id,
             expected_gap_epoch,
+            initial_gap.then_some(self.attached),
         ) {
             return false;
         }
@@ -516,7 +520,7 @@ impl PreparedWatcher {
                 return false;
             }
             before_install();
-            self.publish(ctx, Some(gap_epoch))
+            self.publish(ctx, Some(gap_epoch), false)
         })
     }
 }
@@ -587,6 +591,8 @@ where
     let (dispatch_tx, dispatch_rx) = watcher_filter::watcher_dispatch_channel();
     let shutdown = Arc::new(AtomicBool::new(false));
     let thread_shutdown = Arc::clone(&shutdown);
+    let attached = Arc::new(AtomicBool::new(false));
+    let thread_attached = Arc::clone(&attached);
 
     let root_path = root_path.to_path_buf();
     let watcher_counters = crate::context::watcher_counters_for_root(&root_path);
@@ -611,6 +617,9 @@ where
                           extra_watch_paths: Vec<PathBuf>,
                           tx: crate::watcher_filter::RawEventSender| {
                         let result = attach(root, extra_watch_paths, tx);
+                        if result.is_ok() {
+                            thread_attached.store(true, Ordering::Release);
+                        }
                         if let Some(start_tx) = start_tx {
                             let _ = start_tx.send(
                                 result
@@ -648,6 +657,7 @@ where
         thread_id: join.thread().id(),
         runtime: WatcherThreadHandle::new(shutdown, join),
         sees_config: None,
+        attached,
     };
     if sync_start {
         let ready = match start_rx.recv_timeout(Duration::from_secs(5)) {
@@ -691,20 +701,6 @@ fn install_project_watcher_with<W, E, F>(
 
 fn file_watcher_sync_start_for_test() -> bool {
     std::env::var("AFT_TEST_SYNC_FILE_WATCHER_START").is_ok_and(|value| value == "1")
-}
-
-/// Harness-only seam: when `AFT_TEST_DISABLE_FILE_WATCHER=1`, `configure` skips
-/// installing the OS file watcher entirely. The integration suite spawns ~600
-/// `aft` processes; under that concurrent load the macOS FSEvents `watch()` call
-/// probabilistically hangs (it never returns and never delivers events for a
-/// fraction of processes), which flaked any test waiting on watcher-driven
-/// invalidation. The vast majority of tests mutate files through AFT's own tools
-/// (which invalidate caches directly, not via the watcher), so they need no
-/// watcher at all. The test helper disables it by default; the dedicated
-/// `watcher_integration` test binary (which runs alone, with no concurrent load)
-/// opts back in. Never set in production.
-fn file_watcher_disabled_for_test() -> bool {
-    std::env::var("AFT_TEST_DISABLE_FILE_WATCHER").is_ok_and(|value| value == "1")
 }
 
 fn prepare_project_watcher(
@@ -754,6 +750,112 @@ fn prepare_project_watcher(
     #[cfg(target_os = "linux")]
     prepared.runtime.set_watch_repair_slot(repair_slot);
     Some(prepared)
+}
+
+fn configure_project_watcher(
+    ctx: &AppContext,
+    generation: u64,
+    prepare: impl FnOnce(bool) -> Option<PreparedWatcher>,
+) -> Option<bool> {
+    let gap_epoch = ctx.watcher_gap_epoch();
+    // The first standalone watcher can take a long time to arm. Do not wait
+    // here or a large checkout could lose the watcher to the restore timeout.
+    // Its own attachment signal starts the gap scan in the runtime drain.
+    let initial_gap = ctx.initial_watcher_gap_pending();
+    let Some(prepared) = prepare(!initial_gap && gap_epoch & 1 != 0) else {
+        return ctx.run_if_subc_bound_generation(generation, || false);
+    };
+    // The lifecycle gate covers installation, not backend preparation.
+    let published = ctx.run_if_subc_bound_generation(generation, || {
+        prepared.publish(ctx, Some(gap_epoch), initial_gap)
+    });
+    if published == Some(true) && !initial_gap {
+        ctx.rescan_after_watcher_gap(generation, gap_epoch);
+    }
+    published
+}
+
+#[cfg(test)]
+mod initial_watcher_tests {
+    use super::*;
+
+    #[test]
+    fn initial_standalone_watcher_reconciles_delete_before_attach() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let deleted = root.join("deleted.ts");
+        fs::write(&deleted, "export const deletionMarker = true;\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(storage.path().to_path_buf()),
+                ..Config::default()
+            },
+        );
+        ctx.set_canonical_cache_root(root.clone());
+        let checkout = ctx.data_checkout().unwrap();
+        checkout.wait_for_memory_profile_idle_for_test();
+        let contains_deleted = || {
+            checkout
+                .view()
+                .unwrap()
+                .current_state()
+                .get(b"deleted.ts")
+                .is_some()
+        };
+        assert!(contains_deleted());
+        assert!(!ctx.watcher_runtime_active());
+        ctx.mark_initial_watcher_gap_pending();
+        let (entered, attaching) = mpsc::channel();
+        let (release, arm) = mpsc::channel();
+        let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
+            prepare_project_watcher_runtime(
+                &ctx,
+                &root,
+                Vec::new(),
+                move |_, _, tx| {
+                    entered.send(()).unwrap();
+                    arm.recv().map_err(|_| "attachment cancelled")?;
+                    Ok::<_, &'static str>(tx)
+                },
+                |builder, job| builder.spawn(job),
+                await_backend,
+            )
+        });
+        assert_eq!(result, Some(true));
+        attaching.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Attachment is held through configure and a maintenance pass. A
+        // synchronous startup would time out waiting for the release below.
+        // The text view already saw this file, but the delete emits no event.
+        fs::remove_file(&deleted).unwrap();
+        crate::runtime_drain::drain_watcher_events(&ctx);
+        assert!(ctx.watcher_gap_pending());
+        assert!(matches!(
+            crate::data_layer::host::IndexHost::text_view(&ctx),
+            crate::data_layer::host::TextView::Building
+        ));
+        assert!(
+            contains_deleted(),
+            "no scan may certify coverage before attachment"
+        );
+        release.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ctx.watcher_gap_pending() {
+            crate::runtime_drain::drain_watcher_events(&ctx);
+            assert!(
+                Instant::now() < deadline,
+                "the initial watcher gap did not clear"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !contains_deleted(),
+            "delete before native attach stayed in the text view"
+        );
+    }
 }
 
 fn begin_watcher_restore(ctx: &AppContext) -> Option<(u64, u64)> {
@@ -3846,7 +3948,6 @@ fn handle_configure_inner(
         }
         return configure_maintenance_backpressure(&req.id);
     }
-
     slog_info!("project root set: {}", root_path.display());
 
     let config_snapshot = ctx.config().clone();
@@ -4840,34 +4941,22 @@ fn run_configure_maintenance_unit_inner(
                         return ConfigureMaintenanceUnitResult::Complete;
                     }
 
-                    let gap_epoch = ctx.watcher_gap_epoch();
-                    let prepared = if job.root_too_broad {
-                        None
-                    } else {
-                        prepare_project_watcher(ctx, &job.canonical_cache_root, gap_epoch & 1 != 0)
-                    };
-                    // The lifecycle gate covers publication, not the SQLite
-                    // read, file probes, or the backend's startup handshake.
-                    let published = match prepared {
-                        Some(prepared) => {
-                            prepared.publish_if_current(ctx, job.generation, gap_epoch, true)
-                        }
-                        None => ctx.run_if_subc_bound_generation(job.generation, || {
-                            if job.root_too_broad {
-                                ctx.stop_watcher_runtime();
-                            }
+                    let published = if job.root_too_broad {
+                        ctx.run_if_subc_bound_generation(job.generation, || {
+                            ctx.stop_watcher_runtime();
                             false
-                        }),
+                        })
+                    } else {
+                        configure_project_watcher(ctx, job.generation, |await_backend| {
+                            prepare_project_watcher(ctx, &job.canonical_cache_root, await_backend)
+                        })
                     };
-                    let Some(published) = published else {
+                    if published.is_none() {
                         if ctx.subc_unbound_quiesced() {
                             return ConfigureMaintenanceUnitResult::CancelAll;
                         }
                         forget_configure_job_binding(ctx, job);
                         return ConfigureMaintenanceUnitResult::Complete;
-                    };
-                    if published {
-                        ctx.rescan_after_watcher_gap(job.generation, gap_epoch);
                     }
                 }
             }

@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct WatcherGap {
     // Odd epochs are unverified. A delayed rescan clears only its own epoch.
     epoch: AtomicU64,
+    initial_epoch: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     cleared: tokio::sync::Notify,
 }
@@ -147,6 +148,23 @@ impl AppContext {
         self.watcher_gap_epoch() & 1 != 0
     }
 
+    /// Starts (or labels) the gap while the first watcher is still arming.
+    #[doc(hidden)]
+    pub fn mark_initial_watcher_gap_pending(&self) {
+        if !self.watcher_gap_pending() {
+            self.mark_watcher_gap_pending();
+        }
+        self.watcher_gap
+            .initial_epoch
+            .store(self.watcher_gap_epoch(), Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    pub fn initial_watcher_gap_pending(&self) -> bool {
+        let epoch = self.watcher_gap_epoch();
+        epoch & 1 != 0 && self.watcher_gap.initial_epoch.load(Ordering::Acquire) == epoch
+    }
+
     #[doc(hidden)]
     pub fn watcher_gap_epoch(&self) -> u64 {
         self.watcher_gap.epoch.load(Ordering::Acquire)
@@ -186,6 +204,15 @@ impl AppContext {
     /// their retained text and call-graph views are eligible again.
     #[doc(hidden)]
     pub fn rescan_after_watcher_gap(&self, expected_generation: u64, epoch: u64) {
+        self.rescan_after_watcher_gap_from(self.watcher_drain_source(), expected_generation, epoch);
+    }
+
+    pub(crate) fn rescan_after_watcher_gap_from(
+        &self,
+        source: WatcherDrainSource,
+        expected_generation: u64,
+        epoch: u64,
+    ) {
         if epoch & 1 == 0
             || self.watcher_gap_epoch() != epoch
             || self.subc_unbound_quiesced()
@@ -198,8 +225,12 @@ impl AppContext {
         let notify_status = self.status_completion_notifier();
         let WatcherDrainSource {
             repair, shutdown, ..
-        } = self.watcher_drain_source();
-        if repair.pending_native_loss().is_some() {
+        } = source;
+        if shutdown
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || repair.pending_native_loss().is_some()
+        {
             return;
         }
         let clear = move || {
