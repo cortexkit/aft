@@ -73,6 +73,21 @@ fn config_settings_editor_output_is_unchanged() {
 }
 
 #[test]
+fn module_page_documents_every_live_setting() {
+    let page = include_str!("../../../../../docs/module/aft.md");
+    let coverage = subc_config::settings_coverage(&settings_declaration(), page).unwrap();
+    assert_eq!(
+        coverage,
+        subc_config::SettingsCoverage {
+            section_found: true,
+            missing: vec![],
+            unknown: vec![],
+            duplicate: vec![],
+        }
+    );
+}
+
+#[test]
 fn config_settings_all_declared_properties_have_titles() {
     fn walk(node: &Value, path: &str) {
         if let Some(properties) = node.get("properties").and_then(Value::as_object) {
