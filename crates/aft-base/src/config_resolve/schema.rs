@@ -61,6 +61,8 @@ pub fn editor_schema() -> Value {
     }
     fields.get_mut("lsp").expect("lsp schema")["properties"]["idle_shutdown"]["default"] =
         json!(true);
+    fields.get_mut("secrets").expect("secrets schema")["properties"]["local"]["properties"]
+        ["enabled"]["default"] = json!(false);
     // Only the active harness is interpreted as settings. Keep the other
     // blocks opaque while showing the same suggestions as the base settings.
     let mut harness_fields = fields.clone();

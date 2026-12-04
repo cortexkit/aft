@@ -608,3 +608,67 @@ fn secret_use_federated_scope_is_labelled_but_never_releases_material() {
     );
     assert!(line.contains("scope_kind=federated"));
 }
+
+#[test]
+fn local_use_lane_preserves_tagged_sudo_bytes_and_refuses_proxy_targets() {
+    use crate::local_secret::statement::{Command, Request, SudoDetails, SudoTarget, Undoable};
+    use base64::Engine;
+    let pack: Value = serde_json::from_str(include_str!(
+        "../../../aft/tests/fixtures/secret_local_use_vectors_v1/vectors.json"
+    ))
+    .unwrap();
+    let case = pack["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["case"] == "sudo_password-local")
+        .unwrap();
+    let params = &case["request"]["json"];
+    let stamp: ScopeStamp = serde_json::from_value(params["stamp"].clone()).unwrap();
+    let request = Request::sudo_password(
+        &stamp,
+        Command {
+            argv: &["apt".into(), "upgrade".into()],
+            workdir: "/home/alice",
+        },
+        SudoTarget {
+            user: "root".into(),
+        },
+        SudoDetails {
+            purpose: "update packages",
+            expects: "password prompt",
+            undoable: Undoable::No,
+        },
+    )
+    .unwrap();
+    let daemon = FakeClaustrum::start();
+    let transport = transport(&daemon);
+    let _reply = transport
+        .dispatch_typed(Value::Null, Some(request), Some(principal("aft")))
+        .unwrap_or_else(|_| panic!("tagged local-use request must reach the transport"));
+    let bytes = serde_json::to_vec(&daemon.state.lock().unwrap().params[0]).unwrap();
+    assert_eq!(
+        bytes,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(case["request"]["b64url"].as_str().unwrap())
+            .unwrap()
+    );
+    assert!(
+        transport
+            .dispatch(params.clone(), principal("aft"))
+            .is_err(),
+        "proxy lane must still refuse local program targets"
+    );
+    let request = Request::proxy(
+        &stamp,
+        crate::local_secret::statement::ProxyTarget {
+            host: "github.com".into(),
+            path: "/repos/owner/repo".into(),
+        },
+    )
+    .unwrap();
+    assert!(transport
+        .dispatch_typed(Value::Null, Some(request), Some(principal("aft")))
+        .is_err());
+    assert_eq!(daemon.state.lock().unwrap().calls, 1);
+}

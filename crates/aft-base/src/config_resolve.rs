@@ -223,6 +223,7 @@ pub struct RawAftConfig {
     pub bridge: Option<RawBridge>,
     #[schemars(description = "Choose how the agent plugin connects to AFT.")]
     pub subc: Option<RawSubc>,
+    pub secrets: Option<RawSecrets>,
 
     #[schemars(description = "Run commands on a remote build server when an agent asks for it.")]
     pub remote_exec: Option<RawRemoteExec>,
@@ -243,6 +244,21 @@ pub struct RawDurability {
         description = "Make AFT's file writes survive a power loss, at some cost in speed, when this machine's operating system supports it."
     )]
     pub macos_full_sync: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawSecrets {
+    pub local: Option<RawLocalSecrets>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RawLocalSecrets {
+    #[schemars(
+        description = "Turns on approval-gated local secrets for sudo, ssh signing and git over HTTPS. Off by default. Only the base of the user config may set it; project files and harness blocks are ignored. A change takes effect after AFT restarts. On Linux a shell can still reach the user's own ssh agent socket directly, so the ssh approval there is a convenience, not a protection. A git command's own -c credential.helper=… option can bypass the credential helper list AFT clears in agent shells."
+    )]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1951,6 +1967,19 @@ fn apply_harness_override(
     match serde_json::from_value::<RawAftConfig>(Value::Object(override_map)) {
         Ok(mut override_config) => {
             if override_config
+                .secrets
+                .take()
+                .and_then(|secrets| secrets.local)
+                .is_some_and(|local| local.enabled.is_some())
+            {
+                push_drop(
+                    dropped,
+                    feature_config::LOCAL_SECRET_ENABLED_PATH,
+                    &tier.tier,
+                    "local secret policy is process-wide; only the user-tier base may set it",
+                );
+            }
+            if override_config
                 .durability
                 .take()
                 .is_some_and(|durability| durability.macos_full_sync.is_some())
@@ -2021,6 +2050,17 @@ fn apply_harness_override(
 fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) {
     if override_config.shell.is_some() {
         base.shell = override_config.shell.clone();
+    }
+    if let Some(enabled) = override_config
+        .secrets
+        .and_then(|secrets| secrets.local)
+        .and_then(|local| local.enabled)
+    {
+        base.secrets = Some(RawSecrets {
+            local: Some(RawLocalSecrets {
+                enabled: Some(enabled),
+            }),
+        });
     }
     if let Some(value) = override_config
         .durability
@@ -2959,6 +2999,19 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         push_drop(dropped, "shell.env_provider", tier, USER_ONLY_REASON);
     }
     if raw
+        .secrets
+        .as_ref()
+        .and_then(|secrets| secrets.local.as_ref())
+        .is_some_and(|local| local.enabled.is_some())
+    {
+        push_drop(
+            dropped,
+            feature_config::LOCAL_SECRET_ENABLED_PATH,
+            tier,
+            USER_ONLY_REASON,
+        );
+    }
+    if raw
         .durability
         .as_ref()
         .is_some_and(|durability| durability.macos_full_sync.is_some())
@@ -3198,6 +3251,12 @@ fn apply_resolved_config(
         provider.validate().map_err(|error| vec![error])?;
     }
     config.hashline_enabled = matches!(raw.edit_mode, Some(RawEditMode::Hashline));
+    config.secrets.local.enabled = raw
+        .secrets
+        .as_ref()
+        .and_then(|secrets| secrets.local.as_ref())
+        .and_then(|local| local.enabled)
+        .unwrap_or(false);
     config.durability.macos_full_sync = raw
         .durability
         .as_ref()

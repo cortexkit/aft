@@ -170,9 +170,25 @@ pub fn now_ms() -> u64 {
 /// carries the request envelope; tests install a fake. The request is the
 /// contract's `params`, so a transport never has to know the grammar.
 pub trait SecretUseTransport: Send + Sync {
+    fn secret_local_use(
+        &self,
+        _request: &crate::local_secret::statement::Request,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        Err("local secret transport unavailable".into())
+    }
     /// Send `params` as a `secret.use` call and return the reply body: either
     /// `{"result": …}` or an error object (§15, §1a).
     fn secret_use(&self, params: serde_json::Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String>;
+
+    /// Send one `secret.ssh_sign` request and return only that call's reply.
+    /// The signed reply has no key member, so transports must preserve this
+    /// request/reply association. Unimplemented routes fail closed.
+    fn secret_ssh_sign(
+        &self,
+        _params: serde_json::Value,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        Err("secret.ssh_sign unavailable".into())
+    }
 }
 
 /// The real client: `secret.use` over the daemon's transport (§15).
@@ -195,6 +211,27 @@ impl SubcSecretVault {
         Self { transport }
     }
 
+    /// Local programs and name-less proxy selection use their own closed codec;
+    /// the existing named placeholder contract is deliberately unchanged.
+    pub fn use_local_secret(
+        &self,
+        request: &crate::local_secret::statement::Request,
+    ) -> Result<
+        crate::local_secret::statement::Answer,
+        crate::local_secret::refusal::Refusal<'static>,
+    > {
+        let bytes = if request.to_params()["target"]["scheme"] == "https" {
+            self.transport.secret_use(request.to_params())
+        } else {
+            self.transport.secret_local_use(request)
+        }
+        .map_err(|_| crate::local_secret::refusal::Refusal::SecretApprovalUnavailable)?;
+        local_secret_outcome(
+            request,
+            crate::local_secret::statement::decode_answer(request, &bytes)?,
+        )
+    }
+
     /// Send one `secret.use` call for `label` and read the answer.
     fn call(
         &self,
@@ -208,6 +245,27 @@ impl SubcSecretVault {
             .secret_use(request.to_params())
             .map_err(|detail| wire::ReplyError::Malformed { detail })?;
         super::wire_owned::parse(&body)
+    }
+}
+
+pub(crate) fn local_secret_outcome(
+    request: &crate::local_secret::statement::Request,
+    answer: crate::local_secret::statement::Answer,
+) -> Result<crate::local_secret::statement::Answer, crate::local_secret::refusal::Refusal<'static>>
+{
+    // Retrying never helps when the vault's local-programs switch is off, so
+    // this gets its own refusal instead of "approval unavailable; try again".
+    if matches!(
+        answer,
+        crate::local_secret::statement::Answer::LocalProgramsDisabled
+    ) {
+        Err(
+            crate::local_secret::refusal::Refusal::SecretVaultFeatureOff {
+                program: request.program(),
+            },
+        )
+    } else {
+        Ok(answer)
     }
 }
 

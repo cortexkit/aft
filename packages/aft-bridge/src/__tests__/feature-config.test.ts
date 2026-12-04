@@ -309,6 +309,19 @@ describe("feature-config policy", () => {
     expect(Object.keys(policy.paths).some((path) => path.startsWith("gh_"))).toBe(false);
   });
 
+  test("translation preserves the local secret opt-in without adding an absent block", () => {
+    const doc: Record<string, unknown> = { secrets: { local: { enabled: true } } };
+    const original = JSON.stringify(doc);
+    translateConfigDocument(doc, "user");
+    expect(JSON.stringify(doc)).toBe(original);
+    expect(doc).toEqual({ secrets: { local: { enabled: true } } });
+
+    const absent: Record<string, unknown> = {};
+    translateConfigDocument(absent, "user");
+    expect(Object.hasOwn(absent, "secrets")).toBe(false);
+    expect(absent).toEqual({});
+  });
+
   test("retired keys translate in either tier, are listed, and never error", () => {
     const doc: Record<string, unknown> = {
       disabled_tools: ["aft_glob"],

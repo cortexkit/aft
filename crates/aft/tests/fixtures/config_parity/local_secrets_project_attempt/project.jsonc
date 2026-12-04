@@ -1,0 +1,7 @@
+{
+  "secrets": {
+    "local": {
+      "enabled": true
+    }
+  }
+}

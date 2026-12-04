@@ -1,0 +1,23 @@
+{
+  "kind": "consent",
+  "title": "Use your ssh key to log in to alice@example.test?",
+  "body": "Command: ssh alice@example.test\nFolder: /work/project\nThe agent says: Inspect the fake deployment\nA login gives the agent a shell on example.test as alice.",
+  "choices": [
+    {
+      "id": "once",
+      "label": "Allow once"
+    },
+    {
+      "id": "hour",
+      "label": "Allow for 1 hour"
+    },
+    {
+      "id": "session",
+      "label": "Allow for this session"
+    },
+    {
+      "id": "decline",
+      "label": "Decline"
+    }
+  ]
+}

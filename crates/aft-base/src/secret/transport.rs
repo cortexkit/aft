@@ -63,6 +63,7 @@ pub struct SubcSecretUseTransport {
 struct Work {
     params: Value,
     test_principal: Option<ConsumerIdentity>,
+    local_use: Option<crate::local_secret::statement::Request>,
     deadline: tokio::time::Instant,
     reply: std::sync::mpsc::Sender<Result<Zeroizing<Vec<u8>>, Failure>>,
     failure: Arc<Mutex<Option<Failure>>>,
@@ -265,12 +266,49 @@ impl SubcSecretUseTransport {
         {
             return Err(Failure::local(Stage::TargetRefused));
         }
+        Self::send_scoped(
+            config,
+            consumer,
+            params,
+            test_principal,
+            "secret.use",
+            deadline,
+        )
+        .await
+    }
+
+    async fn send_local_use(
+        config: &ConnectionConfig,
+        consumer: &subc_client_rs::SubcConsumer,
+        request: crate::local_secret::statement::Request,
+        test_principal: Option<ConsumerIdentity>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, Failure> {
+        let params = request.to_params();
+        let method = if request.is_ssh_sign() {
+            "secret.ssh_sign"
+        } else if params["name"] == "sudo" && params["target"]["program"] == "sudo" {
+            "secret.use"
+        } else {
+            return Err(Failure::local(Stage::TargetRefused));
+        };
+        Self::send_scoped(config, consumer, params, test_principal, method, deadline).await
+    }
+
+    async fn send_scoped(
+        config: &ConnectionConfig,
+        consumer: &subc_client_rs::SubcConsumer,
+        params: Value,
+        test_principal: Option<ConsumerIdentity>,
+        method: &'static str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, Failure> {
         let stamp: ScopeStamp =
             serde_json::from_value(params.get("stamp").cloned().unwrap_or_default())
                 .map_err(|_| Failure::local(Stage::StampDecode))?;
         let kind = stamp.kind;
         let scope = ScopeSelector::new(stamp.owner, stamp.scope_ref, Some(stamp.scope_epoch));
-        let body = serde_json::to_vec(&json!({"method": "secret.use", "params": params}))
+        let body = serde_json::to_vec(&json!({"method": method, "params": params}))
             .map_err(|_| Failure::local(Stage::Encode))?;
         if tokio::time::Instant::now() >= deadline {
             return Ok(None);
@@ -342,6 +380,15 @@ impl SubcSecretUseTransport {
         params: Value,
         test_principal: Option<ConsumerIdentity>,
     ) -> Result<Zeroizing<Vec<u8>>, Failure> {
+        self.dispatch_typed(params, None, test_principal)
+    }
+
+    fn dispatch_typed(
+        &self,
+        params: Value,
+        local_use: Option<crate::local_secret::statement::Request>,
+        test_principal: Option<ConsumerIdentity>,
+    ) -> Result<Zeroizing<Vec<u8>>, Failure> {
         let sender = self.worker.get_or_init(|| {
             let (sender, receiver) = mpsc::channel(QUEUED_WORK_CAPACITY);
             let config = ConnectionConfig {
@@ -366,6 +413,7 @@ impl SubcSecretUseTransport {
             .try_send(Work {
                 params,
                 test_principal,
+                local_use,
                 deadline,
                 reply,
                 failure: Arc::clone(&failure),
@@ -417,14 +465,25 @@ impl SubcSecretUseTransport {
                 if tokio::time::Instant::now() >= work.deadline {
                     return Ok(None);
                 }
-                Self::send(
-                    &config,
-                    consumer.as_ref().expect("connected consumer"),
-                    work.params,
-                    work.test_principal,
-                    work.deadline,
-                )
-                .await
+                if let Some(request) = work.local_use {
+                    Self::send_local_use(
+                        &config,
+                        consumer.as_ref().expect("connected consumer"),
+                        request,
+                        work.test_principal,
+                        work.deadline,
+                    )
+                    .await
+                } else {
+                    Self::send(
+                        &config,
+                        consumer.as_ref().expect("connected consumer"),
+                        work.params,
+                        work.test_principal,
+                        work.deadline,
+                    )
+                    .await
+                }
             })
             .await
             .unwrap_or_else(|_| Err(Failure::local(Stage::Deadline)));
@@ -460,6 +519,20 @@ fn aft_identity_available() -> bool {
 }
 
 impl SecretUseTransport for SubcSecretUseTransport {
+    fn secret_local_use(
+        &self,
+        request: &crate::local_secret::statement::Request,
+    ) -> Result<Zeroizing<Vec<u8>>, String> {
+        #[cfg(any(test, feature = "test-support"))]
+        let test_principal = self.test_principal.clone();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let test_principal = None;
+        if test_principal.is_none() && !aft_identity_available() {
+            return Err(Failure::local(Stage::IdentityMissing).unavailable());
+        }
+        self.dispatch_typed(Value::Null, Some(request.clone()), test_principal)
+            .map_err(Failure::unavailable)
+    }
     fn secret_use(&self, params: Value) -> Result<Zeroizing<Vec<u8>>, String> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(principal) = &self.test_principal {

@@ -1,7 +1,7 @@
 //! S1 and S2: representations of a key, and a streaming scrubber.
 //!
-//! A key shorter than [`crate::material::MIN_KEY_LEN`] never reaches this
-//! module (P3 refuses it), which is what keeps every derived pattern non-empty.
+//! Proxy keys must meet [`crate::material::MIN_KEY_LEN`]. Local values may be shorter; empty
+//! derived patterns are omitted for those values too.
 //!
 //! Two properties shape the design:
 //!
@@ -35,6 +35,8 @@ pub enum ScrubError {
     Empty,
     /// Fewer than the P3 minimum.
     TooShort,
+    /// More than the local-value limit.
+    TooLong,
     /// A matcher's replacement text would spell an installed key (its own or
     /// another matcher's) in a form the scrubber recognises, so writing it
     /// into a response would disclose that key.
@@ -93,6 +95,16 @@ impl KeyPatterns {
         if key.len() < crate::material::MIN_KEY_LEN {
             return Err(ScrubError::TooShort);
         }
+        Self::derive_nonempty(key)
+    }
+
+    /// Derive the same spelling families for a bounded local value.
+    pub fn derive_local(value: &[u8]) -> Result<Self, ScrubError> {
+        crate::material::check_local_value(value)?;
+        Self::derive_nonempty(value)
+    }
+
+    fn derive_nonempty(key: &[u8]) -> Result<Self, ScrubError> {
         let mut patterns = vec![Zeroizing::new(key.to_vec())];
         patterns.extend(base64_patterns(key).into_iter().map(Zeroizing::new));
         patterns.extend(percent_patterns(key).into_iter().map(Zeroizing::new));
@@ -256,11 +268,14 @@ pub fn placeholder_for(label: &str) -> Vec<u8> {
 }
 
 /// One installed matcher set with the text it is replaced by.
+#[derive(Clone)]
 pub struct MatcherSet {
     /// The key itself, kept zeroizing for the lifetime of the matcher.
     key: Zeroizing<Vec<u8>>,
     patterns: KeyPatterns,
     replacement: Vec<u8>,
+    local: bool,
+    local_fallback: bool,
 }
 
 impl std::fmt::Debug for MatcherSet {
@@ -270,6 +285,23 @@ impl std::fmt::Debug for MatcherSet {
             .field("patterns", &self.patterns.len())
             .finish()
     }
+}
+
+fn local_separator(masks: &[MatcherSet]) -> Option<u8> {
+    // These characters cannot introduce escapes or belong to hex/base64
+    // alphabets. Reject characters present in any installed spelling too.
+    // A new occurrence of a masked spelling would then lie wholly in original
+    // text (which the matcher would have found), or contain this separator
+    // (which no spelling contains). Replacements cannot join two fragments
+    // into a secret, unlike deletion. Exhaustion suppresses stream output.
+    b"*#~!$():;<>?@[]^`{|}".iter().copied().find(|candidate| {
+        masks.iter().all(|mask| {
+            !mask.key().contains(candidate)
+                && mask
+                    .patterns()
+                    .all(|spelling| !spelling.contains(candidate))
+        })
+    })
 }
 
 impl MatcherSet {
@@ -287,12 +319,36 @@ impl MatcherSet {
             key: Zeroizing::new(key.to_vec()),
             patterns: KeyPatterns::derive(key)?,
             replacement: placeholder_for(label),
+            local: false,
+            local_fallback: false,
         };
         if matcher.discloses(&matcher.replacement)
             || crate::material::key_contains_placeholder_prefix(key)
             || crate::material::key_overlaps_placeholder(key, &matcher.replacement)
         {
             return Err(ScrubError::ReplacementDisclosesKey);
+        }
+        Ok(matcher)
+    }
+
+    /// Mask a local value, including short passwords. A placeholder that would
+    /// itself reveal the value uses a safe separator instead.
+    pub fn local(label: &str, value: &[u8]) -> Result<Self, ScrubError> {
+        let mut matcher = Self {
+            key: Zeroizing::new(value.to_vec()),
+            patterns: KeyPatterns::derive_local(value)?,
+            replacement: placeholder_for(label),
+            local: true,
+            local_fallback: false,
+        };
+        if matcher.discloses(&matcher.replacement)
+            || crate::material::key_contains_placeholder_prefix(value)
+            || crate::material::key_overlaps_placeholder(value, &matcher.replacement)
+        {
+            matcher.local_fallback = true;
+            matcher.replacement = local_separator(std::slice::from_ref(&matcher))
+                .map(|byte| vec![byte])
+                .unwrap_or_default();
         }
         Ok(matcher)
     }
@@ -932,11 +988,13 @@ pub fn max_consumed_len(key_len: usize) -> usize {
 /// returns: output is released in fixed-size steps, so the step at which a byte
 /// appears says nothing about the secret. [`Scrubber::finish`] releases what is
 /// left once the stream ends.
+#[derive(Clone)]
 pub struct Scrubber {
     matchers: Vec<MatcherSet>,
     /// Bytes held back across calls.
     pending: Zeroizing<Vec<u8>>,
     longest: usize,
+    suppressed: bool,
 }
 
 impl std::fmt::Debug for Scrubber {
@@ -958,6 +1016,7 @@ impl Scrubber {
             matchers: Vec::with_capacity(matchers.len()),
             pending: Zeroizing::new(Vec::new()),
             longest: 0,
+            suppressed: false,
         };
         for matcher in matchers {
             scrubber.install(matcher)?;
@@ -965,29 +1024,54 @@ impl Scrubber {
         Ok(scrubber)
     }
 
-    /// Install a matcher that became known mid-stream (a rotated key). Bytes
-    /// already released cannot be rechecked, so the caller installs matchers
-    /// before forwarding the response they must cover.
-    ///
-    /// Replacements are written into the response and never rescanned, so the
-    /// new matcher is refused when its replacement spells an installed key, or
-    /// when an installed replacement spells its key. The scrubber is unchanged
-    /// on refusal.
+    /// Install a matcher before forwarding any output it must cover.
+    /// Local replacement changes are committed together with the new matcher;
+    /// a proxy collision still refuses without changing the stream.
     pub fn install(&mut self, matcher: MatcherSet) -> Result<(), ScrubError> {
-        let overlaps = |key: &[u8], replacement: &[u8]| {
-            crate::material::key_overlaps_placeholder(key, replacement)
-        };
-        let collides = self.matchers.iter().any(|installed| {
-            installed.discloses(&matcher.replacement)
-                || matcher.discloses(&installed.replacement)
-                || overlaps(installed.key(), &matcher.replacement)
-                || overlaps(matcher.key(), &installed.replacement)
-        });
-        if collides || matcher.discloses(&matcher.replacement) {
-            return Err(ScrubError::ReplacementDisclosesKey);
+        let mut all = self.matchers.clone();
+        all.push(matcher);
+        let mut fallback = all
+            .iter()
+            .map(|mask| mask.local_fallback)
+            .collect::<Vec<_>>();
+        let mut suppressed = self.suppressed;
+        for (replacement_index, replacement) in all.iter().enumerate() {
+            for key in &all {
+                if key.discloses(&replacement.replacement)
+                    || crate::material::key_overlaps_placeholder(
+                        key.key(),
+                        &replacement.replacement,
+                    )
+                {
+                    if replacement.local {
+                        fallback[replacement_index] = true;
+                    } else if key.local {
+                        // Proxy placeholders are immutable. Do not emit one that
+                        // would disclose a newly registered local value.
+                        suppressed = true;
+                    } else {
+                        return Err(ScrubError::ReplacementDisclosesKey);
+                    }
+                }
+            }
         }
-        self.longest = self.longest.max(matcher.longest_consumed());
-        self.matchers.push(matcher);
+        if fallback.iter().any(|fallback| *fallback) {
+            let separator = local_separator(&all);
+            suppressed |= separator.is_none();
+            for (mask, fallback) in all.iter_mut().zip(fallback) {
+                if fallback {
+                    mask.local_fallback = true;
+                    mask.replacement = separator.map(|byte| vec![byte]).unwrap_or_default();
+                }
+            }
+        }
+        self.longest = all
+            .iter()
+            .map(MatcherSet::longest_consumed)
+            .max()
+            .unwrap_or(0);
+        self.matchers = all;
+        self.suppressed = suppressed;
         Ok(())
     }
 
@@ -999,6 +1083,17 @@ impl Scrubber {
     /// True when no matcher is installed, so bytes pass through untouched.
     pub fn is_empty(&self) -> bool {
         self.matchers.is_empty()
+    }
+
+    /// Whether output is withheld because no safe local replacement exists.
+    pub fn is_suppressed(&self) -> bool {
+        self.suppressed
+    }
+
+    /// Fail closed after a stream interruption that cannot preserve its tail.
+    pub fn suppress(&mut self) {
+        self.suppressed = true;
+        self.pending.clear();
     }
 
     /// Number of installed matchers.
@@ -1018,6 +1113,10 @@ impl Scrubber {
     /// what the response contains. A caller that needs the whole response
     /// scrubbed must call [`Scrubber::finish`] at the end of the stream.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        if self.suppressed {
+            self.pending.clear();
+            return vec![];
+        }
         if self.matchers.is_empty() {
             return chunk.to_vec();
         }
@@ -1033,6 +1132,9 @@ impl Scrubber {
     /// Release the retained tail at end of stream.
     pub fn finish(&mut self) -> Vec<u8> {
         let tail = std::mem::take(&mut self.pending);
+        if self.suppressed {
+            return vec![];
+        }
         if self.matchers.is_empty() {
             return tail.to_vec();
         }
@@ -2662,5 +2764,137 @@ mod tests {
                 "{name}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod local_value_tests {
+    use super::*;
+
+    #[test]
+    fn local_value_accepts_short_and_bounded_arbitrary_bytes_without_changing_proxy_keys() {
+        for length in 1..=16 {
+            let key = vec![0xff; length];
+            assert!(MatcherSet::local("local-0123456789abcdef0123456789abcdef", &key).is_ok());
+            if length < crate::material::MIN_KEY_LEN {
+                assert_eq!(
+                    MatcherSet::new("proxy", &key).unwrap_err(),
+                    ScrubError::TooShort
+                );
+            }
+        }
+        assert!(MatcherSet::local("local-id", &vec![0xff; 4096]).is_ok());
+        assert_eq!(
+            MatcherSet::local("local-id", &[]).unwrap_err(),
+            ScrubError::Empty
+        );
+        assert_eq!(
+            MatcherSet::local("local-id", &vec![0xff; 4097]).unwrap_err(),
+            ScrubError::TooLong
+        );
+        assert_eq!(
+            MatcherSet::new("key", b"{{ck-secret:other}}").unwrap_err(),
+            ScrubError::ReplacementDisclosesKey
+        );
+    }
+
+    #[test]
+    fn local_value_all_families_survive_every_chunk_boundary_and_finish() {
+        let key = b"a b\"/\xff";
+        let cases: &[&[u8]] = &[
+            key,
+            b"%61%20%62%22%2f%fF",
+            b"a+b%22%2F%FF",
+            b"612062222fff",
+            b"YSBiIi//",
+            b"YSBiIi__",
+        ];
+        for spelling in cases {
+            for split in 0..=spelling.len() {
+                let matcher = MatcherSet::local("local-id", key).unwrap();
+                let replacement = matcher.replacement().to_vec();
+                let mut scrubber = Scrubber::new(vec![matcher]).unwrap();
+                let mut out = scrubber.push(&spelling[..split]);
+                out.extend(scrubber.push(&spelling[split..]));
+                out.extend(scrubber.finish());
+                assert_eq!(out, replacement, "spelling {spelling:?}, split {split}");
+            }
+        }
+        let mut scrubber =
+            Scrubber::new(vec![MatcherSet::local("local-id", b"a\"b").unwrap()]).unwrap();
+        assert!(scrubber.push(b"a\\u0022b").is_empty());
+        assert_eq!(scrubber.finish(), placeholder_for("local-id"));
+    }
+
+    #[test]
+    fn local_value_placeholder_collision_separates_and_downgrades_older_local_masks() {
+        let mut scrubber = Scrubber::new(vec![
+            MatcherSet::local("local-id", b"ordinary-password").unwrap()
+        ])
+        .unwrap();
+        assert!(scrubber.push(b"ordinary-password").is_empty());
+        assert_eq!(scrubber.finish(), placeholder_for("local-id"));
+        scrubber
+            .install(MatcherSet::local("local-next", b"c").unwrap())
+            .unwrap();
+        let mut out = scrubber.push(b"ordinary-password c");
+        out.extend(scrubber.finish());
+        assert!(!out.contains(&b'c'));
+        assert!(!out.windows(17).any(|bytes| bytes == b"ordinary-password"));
+        assert_eq!(out, b"* *");
+    }
+}
+
+#[cfg(test)]
+mod local_value_separator_tests {
+    use super::*;
+
+    #[test]
+    fn local_value_separator_prevents_reforming_raw_and_encoded_values() {
+        for (key, input) in [
+            (b"ab".as_slice(), b"aabb".as_slice()),
+            (b"a".as_slice(), b"%a61".as_slice()),
+            (b"a".as_slice(), b"YaQ==".as_slice()),
+        ] {
+            let mut scrubber =
+                Scrubber::new(vec![MatcherSet::local("local-abca", key).unwrap()]).unwrap();
+            let mut out = vec![];
+            for byte in input {
+                out.extend(scrubber.push(&[*byte]));
+            }
+            out.extend(scrubber.finish());
+            assert!(
+                find_key_spans(&out, key, &KeyPatterns::derive_local(key).unwrap().patterns)
+                    .is_empty(),
+                "{out:?}"
+            );
+            assert!(out.contains(&b'*'));
+        }
+    }
+
+    #[test]
+    fn local_value_separator_switches_atomically_when_new_password_contains_it() {
+        let mut scrubber =
+            Scrubber::new(vec![MatcherSet::local("local-first", b"c").unwrap()]).unwrap();
+        scrubber
+            .install(MatcherSet::local("local-second", b"a*b").unwrap())
+            .unwrap();
+        let mut out = scrubber.push(b"c a*");
+        out.extend(scrubber.push(b"b"));
+        out.extend(scrubber.finish());
+        assert_eq!(out, b"# #");
+    }
+
+    #[test]
+    fn local_value_separator_exhaustion_suppresses_output_including_pending_tail() {
+        let mut scrubber =
+            Scrubber::new(vec![MatcherSet::local("local-first", b"c").unwrap()]).unwrap();
+        let _ = scrubber.push(b"pending tail");
+        let all_printable = (0x20..=0x7e).collect::<Vec<u8>>();
+        scrubber
+            .install(MatcherSet::local("local-second", &all_printable).unwrap())
+            .unwrap();
+        assert!(scrubber.push(b"c anything").is_empty());
+        assert!(scrubber.finish().is_empty());
     }
 }

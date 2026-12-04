@@ -465,6 +465,8 @@ export interface RemoteExecConfig {
 }
 
 export interface AftConfig {
+  /** Process-wide opt-in; only the user config base may set it. Default off. */
+  secrets?: { local?: { enabled?: boolean } };
   /**
    * Optional JSON Schema URL for editor tooling. Runtime no-op — only present
    * so VS Code/Cursor/etc. pick up the published schema for autocomplete +
@@ -1113,6 +1115,12 @@ const BackupConfigSchema = z.object({
 });
 
 const AftConfigFieldsSchema = z.object({
+  secrets: z
+    .object({
+      local: z.object({ enabled: z.boolean().optional() }).strict().optional(),
+    })
+    .strict()
+    .optional(),
   /**
    * Optional JSON Schema URL for editor tooling. Ignored by the plugin at
    * runtime — only present so VS Code/Cursor/etc. pick up the published
@@ -1218,6 +1226,13 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   const override = config.harnesses?.[ACTIVE_HARNESS];
   if (override === undefined) return base as AftConfigFields;
   const merged = { ...base, ...override } as AftConfigFields;
+  if (override.secrets?.local?.enabled !== undefined) {
+    warn(
+      `Ignoring secrets.local.enabled from harnesses.${ACTIVE_HARNESS} (local secret policy is process-wide; only the user config base may set it)`,
+    );
+  }
+  if (base.secrets) merged.secrets = base.secrets;
+  else delete merged.secrets;
   if (base.storage) merged.storage = base.storage;
   else delete merged.storage;
   if (base.memory !== undefined) merged.memory = base.memory;
@@ -2276,6 +2291,7 @@ function mergePiConfig(base?: PiConfig, override?: PiConfig): PiConfig | undefin
 
 function getStrippedTopLevelKeys(override: AftConfig, base: AftConfig): string[] {
   const stripped: string[] = [];
+  if (override.secrets?.local?.enabled !== undefined) stripped.push("secrets.local.enabled");
   if (override.restrict_to_project_root !== undefined) stripped.push("restrict_to_project_root");
   if (override.url_fetch_allow_private !== undefined) stripped.push("url_fetch_allow_private");
   if (override.bridge !== undefined) stripped.push("bridge");

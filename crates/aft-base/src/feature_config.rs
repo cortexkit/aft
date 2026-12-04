@@ -30,6 +30,9 @@ use serde_json::{Map, Value};
 pub(crate) mod settings_shape;
 use sha2::{Digest, Sha256};
 
+/// Process-wide opt-in owned only by the base of the user's config file.
+pub const LOCAL_SECRET_ENABLED_PATH: &str = "secrets.local.enabled";
+
 /// Every agent-visible tool name a registration adapter may publish, in
 /// sorted order. Known-name checks use this complete inventory, never the
 /// currently enabled subset.

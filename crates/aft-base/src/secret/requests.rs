@@ -188,7 +188,6 @@ impl RequestSecrets {
     }
     #[rustfmt::skip]
     test_support_visibility! {
-    #[cfg(unix)]
     pub(crate) fn status(&self) -> Vec<String> {
         self.status
             .lock()

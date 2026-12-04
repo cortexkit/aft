@@ -955,6 +955,18 @@ impl UserFormatting {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecretsConfig {
+    pub(crate) local: LocalSecretsConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalSecretsConfig {
+    pub(crate) enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -1069,6 +1081,8 @@ pub struct Config {
     pub sandbox: SandboxConfig,
     /// Remote runs requested per bash call with `runon`. Off by default.
     pub remote_exec: RemoteExecConfig,
+    /// Local-secret opt-in from the top level of the user config file.
+    pub secrets: SecretsConfig,
     /// Maximum file size to fully index in bytes (default: 1MB).
     pub search_index_max_file_size: u64,
     pub semantic: SemanticBackendConfig,
@@ -1198,6 +1212,7 @@ impl Default for Config {
             bash_permissions: false,
             sandbox: SandboxConfig::default(),
             remote_exec: RemoteExecConfig::default(),
+            secrets: SecretsConfig::default(),
             search_index_max_file_size: 1_048_576,
             semantic: SemanticBackendConfig::default(),
             search: SearchConfig::default(),

@@ -902,6 +902,23 @@
         }
       }
     },
+    "secrets": {
+      "type": "object",
+      "properties": {
+        "local": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "description": "Turns on approval-gated local secrets for sudo, ssh signing and git over HTTPS. Off by default. Only the base of the user config may set it; project files and harness blocks are ignored. A change takes effect after AFT restarts. On Linux a shell can still reach the user's own ssh agent socket directly, so the ssh approval there is a convenience, not a protection. A git command's own -c credential.helper=… option can bypass the credential helper list AFT clears in agent shells.",
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "remote_exec": {
       "description": "Run commands on a remote build server when an agent asks for it.",
       "type": "object",
@@ -1818,6 +1835,23 @@
                 "type": "boolean"
               }
             }
+          },
+          "secrets": {
+            "type": "object",
+            "properties": {
+              "local": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "description": "Turns on approval-gated local secrets for sudo, ssh signing and git over HTTPS. Off by default. Only the base of the user config may set it; project files and harness blocks are ignored. A change takes effect after AFT restarts. On Linux a shell can still reach the user's own ssh agent socket directly, so the ssh approval there is a convenience, not a protection. A git command's own -c credential.helper=… option can bypass the credential helper list AFT clears in agent shells.",
+                    "type": "boolean",
+                    "default": false
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
           },
           "remote_exec": {
             "description": "Run commands on a remote build server when an agent asks for it.",

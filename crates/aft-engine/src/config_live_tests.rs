@@ -9,6 +9,38 @@ use crate::context::AppContext;
 use crate::parser::TreeSitterProvider;
 
 #[test]
+fn local_secret_setting_live_change_requires_restart() {
+    use crate::config_resolve::resolve_config_for_harness;
+    use aft_base::feature_config::LOCAL_SECRET_ENABLED_PATH;
+    use aft_base::local_secret::setting::enabled;
+
+    for (before, after) in [(false, true), (true, false)] {
+        let resolve = |value| {
+            resolve_config_for_harness(
+                &[ConfigTier {
+                    tier: "user".into(),
+                    source: "user.jsonc".into(),
+                    doc: json!({"secrets":{"local":{"enabled": value}}}).to_string(),
+                }],
+                None,
+            )
+        };
+        let published = resolve(before);
+        let candidate = resolve(after);
+        assert!(published.errors.is_empty());
+        assert!(candidate.errors.is_empty());
+        let live = apply_live_config(&published.config, &candidate.config, &published.config);
+        assert!(live.applied.is_empty());
+        assert_eq!(live.deferred, vec![LOCAL_SECRET_ENABLED_PATH]);
+        assert_eq!(enabled(&live.next), before);
+        let log = reload_log_line("project", &live.applied, &live.deferred, &[]);
+        assert!(log.contains(LOCAL_SECRET_ENABLED_PATH));
+        assert!(log.contains("next connect/restart"));
+        assert_eq!(enabled(&resolve(after).config), after);
+    }
+}
+
+#[test]
 fn remote_switch_and_project_refusal_apply_live_but_demand_waits_for_reconnect() {
     let mut published = Config::default();
     published.remote_exec.enabled = true;

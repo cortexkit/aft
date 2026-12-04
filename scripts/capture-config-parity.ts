@@ -38,6 +38,7 @@ interface ParityCase {
   harness?: ActiveHarness;
   user?: TierContent;
   project?: TierContent;
+  localSecretsEnabled?: boolean;
 }
 
 function sortKeysDeep(value: unknown): unknown {
@@ -129,6 +130,17 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
       const merged =
         harness === "pi" ? loadPiAftConfig(projectDir) : loadOpenCodeAftConfig(projectDir);
       expected = goldenParamsFromMerged(merged, harness);
+      if (caseDef.localSecretsEnabled !== undefined) {
+        // Pin the opt-in independently of the loader output, including the
+        // absent default, and exercise both hosts against the same tier files.
+        const other = harness === "pi" ? loadOpenCodeAftConfig(projectDir) : loadPiAftConfig(projectDir);
+        for (const config of [merged, other]) {
+          if ((config.secrets?.local?.enabled ?? false) !== caseDef.localSecretsEnabled) {
+            throw new Error(`${caseDef.name}: unexpected local secret opt-in`);
+          }
+        }
+        expected.secrets = { local: { enabled: caseDef.localSecretsEnabled } };
+      }
     } catch (err) {
       // A rejected load is captured as its sorted diagnostics; the Rust
       // resolver must reject the same candidate with the same codes.
@@ -198,6 +210,34 @@ const CASES: ParityCase[] = [
     { name: `shell_env_provider_builtin_watch_${harness}`, harness, user: { shell: { env_provider: { kind: "mise", watch: ["ignored.env"] } } } },
     { name: `shell_env_provider_harness_watch_${harness}`, harness, user: { harnesses: { [harness]: { shell: { env_provider: { kind: "mise", watch: ["ignored.env"] } } } } } },
   ]),
+  {
+    name: "local_secrets_user_true",
+    user: {
+      secrets: { local: { enabled: true } },
+      harnesses: {
+        opencode: { secrets: { local: { enabled: false } } },
+        pi: { secrets: { local: { enabled: false } } },
+      },
+    },
+    localSecretsEnabled: true,
+  },
+  {
+    name: "local_secrets_user_false",
+    user: {
+      secrets: { local: { enabled: false } },
+      harnesses: {
+        opencode: { secrets: { local: { enabled: true } } },
+        pi: { secrets: { local: { enabled: true } } },
+      },
+    },
+    localSecretsEnabled: false,
+  },
+  {
+    name: "local_secrets_project_attempt",
+    project: { secrets: { local: { enabled: true } } },
+    localSecretsEnabled: false,
+  },
+  { name: "local_secrets_absent", localSecretsEnabled: false },
   { name: "pi_active_harness_ignored_auto_update_hardening", harness: "pi", user: { harnesses: { pi: { auto_update: "opaque", sandbox: { profile: { worker: "strict" } } } } } },
   { name: "malformed_security_sandbox", user: { sandbox: { profile: { worker: 5 } } } },
   { name: "malformed_security_indexes", project: { indexes: { semantic: "off" } } },

@@ -40,6 +40,9 @@ tempfile = "3"
 filetime = { version = "0.2", optional = true }
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
 zeroize = "1"
+hpke = { version = "0.11", default-features = false, features = ["alloc", "x25519"] }
+# HPKE disables the Dalek defaults; erase temporary private keys.
+x25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
 bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
