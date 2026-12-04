@@ -374,8 +374,13 @@ fn scan_sources(root: &Path) -> (usize, Vec<String>) {
             &mut nodes,
             &mut pending,
         );
+        let display_root = if root.ends_with("src") {
+            root.parent().and_then(Path::parent).unwrap_or(&root)
+        } else {
+            &root
+        };
         let relative = path
-            .strip_prefix(root.parent().and_then(Path::parent).unwrap_or(&root))
+            .strip_prefix(display_root)
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
@@ -559,6 +564,6 @@ fn process_spawn_source_guard_follows_production_module_paths() {
     let (_, violations) = scan_sources(root);
     assert_eq!(
         violations,
-        vec!["crates/aft/src/platform.rs:2: Command::spawn; use process_spawn"]
+        vec!["platform.rs:2: Command::spawn; use process_spawn"]
     );
 }
