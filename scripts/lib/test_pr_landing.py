@@ -39,8 +39,11 @@ def answer(v, exit_code=0):
 def now(): return datetime.datetime.now(datetime.timezone.utc).isoformat()
 def pr():
     return {'number': 7, 'state': 'closed' if s.get('merged') else 'open',
+            'merged_at': now() if s.get('merged') else None, 'merge_commit_sha': s.get('merge_oid'),
             'head': {'sha': head(), 'ref': s['branch'], 'repo': {'full_name': 'example/repo'}},
             'base': {'ref': 'main', 'repo': {'full_name': 'example/repo'}}}
+if s.get('release_pr_unreadable'):
+    raise SystemExit('HTTP 503: GitHub unavailable')
 if a == ['--status']:
     image = s.get('status_image', str(pathlib.Path(sys.argv[0]).resolve()))
     if s.get('wrong_gh_image'): image = '/untrusted/gh'
@@ -1214,6 +1217,95 @@ class ReleaseQueueTests(PRFixture):
                        env=self.env, check=True, capture_output=True)
         self.release_head = self.git("rev-parse", "HEAD")
         self.git("checkout", "-q", "main")
+
+    def queue_release(self, *, number: bool = True) -> Path:
+        self.prepare()
+        branch = "land/release-1.0.1"
+        self.git("push", "-q", str(self.origin), branch)
+        path = self.repo / ".git/aft-land/release-1.0.1.json"
+        path.parent.mkdir()
+        delivery = {"repo": "example/repo", "branch": branch, "head": self.release_head,
+                    "seen_queued": True}
+        if number:
+            delivery["pr"] = 7
+        path.write_text(json.dumps(delivery))
+        self.write_state(exists=True, queued=True)
+        return path
+
+    def merge_queued_release(self) -> str:
+        self.git("merge", "--no-ff", "-qm", "GitHub integration", "land/release-1.0.1")
+        oid = self.git("rev-parse", "HEAD")
+        self.git("push", "-q", str(self.origin), "main")
+        self.write_state(merged=True, queued=False, merge_oid=oid)
+        return oid
+
+    def test_release_recovers_merge_after_landing_was_interrupted_in_queue(self) -> None:
+        path = self.queue_release()
+        oid = self.merge_queued_release()
+        self.assertEqual(self.git("rev-parse", "origin/main"), self.base)
+
+        # Stop at setup to check the merge was already saved by preflight.
+        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+        self.assertIn("returned non-zero exit status 42", result.stderr)
+        self.assertEqual(json.loads(path.read_text())["merge_oid"], oid)
+        self.assertEqual([call["args"][:2] for call in self.calls()], [["api", "graphql"]])
+
+        result = self.run_script("release.sh", "1.0.1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-list", "-n", "1", "v1.0.1"), oid)
+        self.assertEqual(self.git("branch", "--show-current"), "main")
+        self.assertFalse(any(call["args"][0] == "pr" for call in self.calls()))
+
+    def test_release_recovers_merge_with_only_the_pr_branch_saved(self) -> None:
+        path = self.queue_release(number=False)
+        oid = self.merge_queued_release()
+
+        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+
+        self.assertIn("returned non-zero exit status 42", result.stderr)
+        self.assertEqual(json.loads(path.read_text())["merge_oid"], oid)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_release_refuses_stale_saved_base_when_queued_pr_is_unmerged(self) -> None:
+        path = self.queue_release()
+        self.git("commit", "--allow-empty", "-qm", "advance main")
+        current_main = self.git("rev-parse", "HEAD")
+        self.git("push", "-q", str(self.origin), "main")
+
+        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"saved release base {self.base} does not match origin/main {current_main}", result.stderr)
+        self.assertNotIn("merge_oid", json.loads(path.read_text()))
+        self.assertEqual([call["args"][:2] for call in self.calls()], [["api", "graphql"]])
+
+    def test_release_refuses_to_call_checkpoint_stale_when_github_is_unreadable(self) -> None:
+        path = self.queue_release()
+        self.merge_queued_release()
+        self.write_state(release_pr_unreadable=True)
+
+        result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("could not read the saved release PR from GitHub", result.stderr)
+        self.assertNotIn("stale", result.stderr)
+        self.assertNotIn("merge_oid", json.loads(path.read_text()))
+
+    def test_release_does_not_save_recovered_oid_without_both_ancestry_checks(self) -> None:
+        path = self.queue_release()
+        self.git("commit", "--allow-empty", "-qm", "advance main")
+        current_main = self.git("rev-parse", "HEAD")
+        self.git("push", "-q", str(self.origin), "main")
+        self.git("merge", "--no-ff", "-qm", "unpublished merge", "land/release-1.0.1")
+        unpublished_merge = self.git("rev-parse", "HEAD")
+
+        for oid in (current_main, unpublished_merge):
+            with self.subTest(oid=oid):
+                self.write_state(merged=True, queued=False, merge_oid=oid)
+                result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"merge {oid} does not prove this release landed", result.stderr)
+                self.assertNotIn("merge_oid", json.loads(path.read_text()))
 
     def test_release_refuses_stale_saved_base_before_setup(self) -> None:
         self.prepare()
