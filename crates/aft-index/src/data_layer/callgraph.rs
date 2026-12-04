@@ -1855,9 +1855,10 @@ fn sites_from_spool(
     inputs: &mut CheckoutInputs,
     spool: &spool::ResolutionSpool,
     paths: &[String],
+    range_files: usize,
 ) -> Result<Vec<(String, Arc<SiteFile>)>, ManifestJoinError> {
     let mut sites = Vec::with_capacity(paths.len());
-    for (range, batch) in paths.chunks(BATCH).enumerate() {
+    for (range, batch) in paths.chunks(range_files).enumerate() {
         let encoded = spool.read_range(range).map_err(spool_error)?;
         let parses = &inputs.parses;
         let carry = crate::alloc_trace::carry();
@@ -1887,6 +1888,30 @@ const BATCH: usize = 1024;
 /// How many decoded resolutions [`resolve_checkout_into`] hands to its sink
 /// at once: enough to keep every thread busy building their fragments.
 const SINK_CHUNK: usize = 128;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BATCH_SIZES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((BATCH, SINK_CHUNK)) };
+}
+
+/// Lets a small checkout resume fixture cross both the spool and assembly
+/// boundaries. The synchronous build reads the override before entering Rayon,
+/// so other tests building in parallel still use the production sizes.
+#[cfg(test)]
+pub(super) fn with_test_batch_sizes<T>(
+    range_files: usize,
+    sink_chunk: usize,
+    build: impl FnOnce() -> T,
+) -> T {
+    struct Restore((usize, usize));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_BATCH_SIZES.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_BATCH_SIZES.replace((range_files, sink_chunk)));
+    build()
+}
 
 #[cfg(feature = "callgraph-shape-census")]
 pub(crate) type BuildCensus = super::shape_census::Census;
@@ -1944,6 +1969,10 @@ pub(crate) fn resolve_checkout_into(
         Ok(())
     };
     let bind_batch_bytes = crate::memory::profile::current().bind_batch_bytes;
+    #[cfg(not(test))]
+    let (range_files, sink_chunk) = (BATCH, SINK_CHUNK);
+    #[cfg(test)]
+    let (range_files, sink_chunk) = TEST_BATCH_SIZES.get();
     crate::alloc_trace::install(&pool(threads)?, || {
         let paths = inputs.parses.keys().cloned().collect::<Vec<_>>();
         // An earlier attempt of the build that resolved passes 2-3 from these
@@ -1955,7 +1984,7 @@ pub(crate) fn resolve_checkout_into(
                 marker,
                 checkpoint.identity,
                 checkpoint.snapshot,
-                paths.chunks(BATCH),
+                paths.chunks(range_files),
             ) {
                 Ok(spool) => {
                     if let Some(resumed) = checkpoint.resumed {
@@ -1974,7 +2003,7 @@ pub(crate) fn resolve_checkout_into(
             }
         });
         let (spool, sites) = if let Some(spool) = adopted {
-            let sites = sites_from_spool(inputs, &spool, &paths)?;
+            let sites = sites_from_spool(inputs, &spool, &paths, range_files)?;
             lap(&mut memory, "resume");
             boundary(inputs)?;
             (spool, sites)
@@ -1991,7 +2020,7 @@ pub(crate) fn resolve_checkout_into(
                 Some(kinds) => kinds,
                 None => {
                     let mut kinds = Vec::with_capacity(paths.len());
-                    for batch in paths.chunks(BATCH) {
+                    for batch in paths.chunks(range_files) {
                         let parses = &inputs.parses;
                         let carry = crate::alloc_trace::carry();
                         kinds.par_extend(batch.par_iter().map(|path| {
@@ -2030,7 +2059,7 @@ pub(crate) fn resolve_checkout_into(
             let mut sites = Vec::with_capacity(paths.len());
             #[cfg(feature = "test-hooks")]
             super::refresh_probe::stage("resolution");
-            for range in paths.chunks(BATCH) {
+            for range in paths.chunks(range_files) {
                 let encoded =
                     binding_batch::resolve(inputs, &bound, range, bind_batch_bytes, &mut sites)?;
                 spool.write_range(range, &encoded).map_err(spool_error)?;
@@ -2085,7 +2114,7 @@ pub(crate) fn resolve_checkout_into(
         #[cfg(feature = "test-hooks")]
         super::refresh_probe::stage("projection");
         resume::kill_point("stage.projection");
-        for batch in paths.chunks(BATCH) {
+        for batch in paths.chunks(range_files) {
             site_records::project_batch(inputs, &calls, &refs(batch), &mut records)?;
             inputs.parses.release_decoded();
         }
@@ -2147,7 +2176,7 @@ pub(crate) fn resolve_checkout_into(
         let mut trim_batches = 0usize;
         let mut trim_calls = 0usize;
         let mut trim_time = std::time::Duration::ZERO;
-        for (range, batch) in paths.chunks(BATCH).enumerate() {
+        for (range, batch) in paths.chunks(range_files).enumerate() {
             let encoded = spool.read_range(range).map_err(spool_error)?;
             if encoded.len() != batch.len() {
                 return Err(ManifestJoinError::Parse(format!(
@@ -2159,9 +2188,9 @@ pub(crate) fn resolve_checkout_into(
             let parses = &inputs.parses;
             let mut files = batch.iter().zip(encoded).enumerate();
             loop {
-                let mut chunk = Vec::with_capacity(SINK_CHUNK);
-                for (offset, (path, bytes)) in files.by_ref().take(SINK_CHUNK) {
-                    let number = u32::try_from(range * BATCH + offset).map_err(|_| {
+                let mut chunk = Vec::with_capacity(sink_chunk);
+                for (offset, (path, bytes)) in files.by_ref().take(sink_chunk) {
+                    let number = u32::try_from(range * range_files + offset).map_err(|_| {
                         ManifestJoinError::Parse("too many files for pass 4".to_string())
                     })?;
                     chunk.push((path.clone(), bytes, results.take_file(number)?));
