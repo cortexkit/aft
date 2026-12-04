@@ -579,6 +579,7 @@ struct Live {
     rescanning: bool,
     /// Whether a build is running.
     building: bool,
+    build_waiters: Vec<Box<dyn FnOnce() + Send + Sync>>,
     /// Counts recorded changes; each changed path keeps the count of its
     /// latest change, so a build knows which changes its scan covered.
     sequence: u64,
@@ -1299,24 +1300,6 @@ impl Checkout {
             });
         };
         self.build_reserved(measure, reservation)
-    }
-
-    pub(crate) fn reserve_build(&self) -> Option<BuildReservation> {
-        let mut live = self.write_live();
-        if live.building {
-            return None;
-        }
-        live.building = true;
-        Some(BuildReservation {
-            live: Arc::clone(&self.live),
-        })
-    }
-
-    pub(crate) fn is_building(&self) -> bool {
-        self.live
-            .read()
-            .expect("no panics while holding it")
-            .building
     }
 
     pub(crate) fn build_reserved(

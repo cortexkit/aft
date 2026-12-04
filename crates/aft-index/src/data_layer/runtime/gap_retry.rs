@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct GapRetry {
     request: u64,
     running: bool,
+    waiting_for_build: bool,
     done: Option<Box<dyn FnOnce(bool) + Send>>,
     retry: BuildRetry,
 }
@@ -42,6 +43,7 @@ impl Work {
                 return;
             }
             if gap.running
+                || gap.waiting_for_build
                 || gap.done.is_none()
                 || gap.retry.at.is_some_and(|at| Instant::now() < at)
             {
@@ -55,21 +57,25 @@ impl Work {
         let attempt = GapAttempt {
             work: Arc::clone(self),
             request,
-            scanned: false,
+            outcome: GapOutcome::Failed,
         };
         self.runner
             .run("data-watcher-gap-rescan", Pool::Refresh, move || {
                 let mut attempt = attempt;
                 let work = &attempt.work;
-                // A build that started before the watcher armed may still
-                // publish stale members. Compare disk with its finished view
-                // rather than acknowledging the gap against an older one.
-                if work.stopped.load(Ordering::Acquire) || work.checkout.is_building() {
+                if work.stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                // A build that scanned before the watcher armed may still
+                // publish stale members. Its reservation wakes the gap scan
+                // at release so we compare disk with the finished view.
+                if work.defer_gap_scan_for_build() {
+                    attempt.outcome = GapOutcome::WaitingForBuild;
                     return;
                 }
                 match scan_watcher_gap(&work.checkout) {
                     Ok(_) => {
-                        attempt.scanned = true;
+                        attempt.outcome = GapOutcome::Scanned;
                         if let Some(settle) = &work.settle {
                             settle.note_change();
                         }
@@ -81,6 +87,22 @@ impl Work {
                     ),
                 }
             });
+    }
+
+    fn defer_gap_scan_for_build(self: &Arc<Self>) -> bool {
+        let mut gap = self.gap_retry.lock();
+        let work = Arc::downgrade(self);
+        if !self.checkout.defer_while_building(move || {
+            if let Some(work) = work.upgrade() {
+                work.gap_retry.lock().waiting_for_build = false;
+                work.start_gap_scan();
+            }
+        }) {
+            return false;
+        }
+        gap.running = false;
+        gap.waiting_for_build = true;
+        true
     }
 
     fn complete_gap_scan(self: &Arc<Self>, request: u64, scanned: bool) {
@@ -120,15 +142,25 @@ impl Work {
     }
 }
 
+enum GapOutcome {
+    Failed,
+    WaitingForBuild,
+    Scanned,
+}
+
 struct GapAttempt {
     work: Arc<Work>,
     request: u64,
-    scanned: bool,
+    outcome: GapOutcome,
 }
 
 impl Drop for GapAttempt {
     fn drop(&mut self) {
-        self.work.complete_gap_scan(self.request, self.scanned);
+        match self.outcome {
+            GapOutcome::Failed => self.work.complete_gap_scan(self.request, false),
+            GapOutcome::WaitingForBuild => {}
+            GapOutcome::Scanned => self.work.complete_gap_scan(self.request, true),
+        }
     }
 }
 
@@ -139,4 +171,33 @@ fn scan_watcher_gap(checkout: &Checkout) -> Result<usize, DataError> {
         return Err(DataError::Scan("injected scan failure".to_string()));
     }
     checkout.rescan()
+}
+
+#[cfg(test)]
+mod build_completion_tests {
+    use super::super::publication_fixture::{wait_until, PublicationFixture};
+    use super::*;
+
+    #[test]
+    fn watcher_gap_scan_runs_promptly_after_build_completes() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        let checkout = fixture.checkout_handle();
+        let reservation = checkout.work.checkout.reserve_build().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        checkout.rescan_watcher_gap(move |scanned| {
+            let _ = done_tx.send(scanned);
+        });
+        // Let the first attempt meet the reservation before releasing it.
+        wait_until(|| !checkout.work.gap_retry.lock().running);
+        assert_eq!(
+            done_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        drop(reservation);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(true),
+            "releasing the build must wake the scan before the failure backoff"
+        );
+    }
 }
