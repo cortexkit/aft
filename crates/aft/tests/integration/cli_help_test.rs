@@ -119,6 +119,59 @@ fn help_flags_print_usage_without_startup_files() {
 }
 
 #[test]
+fn cli_help_walks_every_command_without_startup_files() {
+    let paths = [
+        "",
+        "setup",
+        "fix-config",
+        "index",
+        "warmup",
+        "profile",
+        "backups",
+        "backups purge",
+        "cache",
+        "cache prune-legacy",
+        "cache clean-old",
+        "--version",
+        "--formats",
+        "--subc",
+        "--probe-login-shell-path",
+        "sandbox-launch",
+        "sandbox-launch --support",
+        "grammar-smoke",
+        "gh-shim",
+        "gh-shim --status",
+        "gh-shim --shim-version",
+    ];
+    for path in paths {
+        for flag in ["--help", "-h"] {
+            let args = path.split_whitespace().chain([flag]).collect::<Vec<_>>();
+            let invocation = run(&args);
+            assert_eq!(
+                invocation.output.status.code(),
+                Some(0),
+                "{args:?}: {:?}",
+                invocation.output
+            );
+            assert!(
+                invocation.output.stderr.is_empty(),
+                "{args:?}: {:?}",
+                invocation.output
+            );
+            let usage = format!("Usage: {}", ["aft", path].join(" ").trim_end());
+            let stdout = String::from_utf8_lossy(&invocation.output.stdout);
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line == usage || line.starts_with(&format!("{usage} "))),
+                "{args:?}: {stdout}"
+            );
+            assert_no_startup_files(&invocation);
+        }
+    }
+}
+
+#[test]
 fn unknown_option_prints_error_and_usage_without_startup_files() {
     let invocation = run(&["--frobnicate"]);
     assert_eq!(invocation.output.status.code(), Some(2));
