@@ -3,6 +3,43 @@
 use super::*;
 
 impl Checkout {
+    /// Gets the state to scan against, or queues the paths for the first publication.
+    pub(super) fn recording_base(&self, paths: &[Vec<u8>]) -> Option<(Arc<CheckoutState>, u64)> {
+        let current = |live: &Live| {
+            live.state
+                .clone()
+                .or_else(|| {
+                    live.published
+                        .as_ref()
+                        .map(|published| Arc::new(published.state.clone()))
+                })
+                .map(|base| (base, live.generation))
+        };
+        {
+            let live = self.live.read().expect("no panics while holding it");
+            if let Some(base) = current(&live) {
+                return Some(base);
+            }
+        }
+        #[cfg(test)]
+        if let Some(publish) = tests::BEFORE_EARLY_INSERT.take() {
+            publish(self);
+        }
+        let mut live = self.write_live();
+        // The first publication may have taken the early queue while we
+        // changed locks. In that case scan against its state instead.
+        if let Some(base) = current(&live) {
+            return Some(base);
+        }
+        live.sequence += 1;
+        let sequence = live.sequence;
+        for path in paths {
+            live.early.insert(path.clone(), sequence);
+        }
+        self.touch_memory();
+        None
+    }
+
     /// Serves the newest publication for this checkout, if any, and records
     /// files that differ from that publication.
     pub(super) fn adopt_newest(&self) -> Result<(), DataError> {
@@ -247,6 +284,52 @@ impl Checkout {
         scan.install(&mut live);
         self.touch_memory();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_layer::checkout::composed_checks::{candidates_for, family, write};
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static BEFORE_EARLY_INSERT: Cell<Option<Box<dyn FnOnce(&Checkout)>>> =
+            const { Cell::new(None) };
+    }
+
+    #[test]
+    fn observed_delete_is_not_lost_when_first_publication_takes_early_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "deleted.ts",
+            "export const deletionMarker = true;\n",
+        );
+        let layer = Arc::new(DataLayer::new(8 << 20, 2));
+        let recording = Checkout::bind(layer.clone(), store.path(), family(), root.path()).unwrap();
+        let publishing = Checkout::bind(layer, store.path(), family(), root.path()).unwrap();
+        assert!(publishing.publish_text_first().unwrap());
+        assert_eq!(
+            candidates_for(&publishing.view().unwrap(), "deletionMarker"),
+            ["deleted.ts"]
+        );
+        let scanned = publishing.family.snapshot().unwrap();
+        std::fs::remove_file(root.path().join("deleted.ts")).unwrap();
+
+        assert!(recording.view().is_none());
+        BEFORE_EARLY_INSERT.set(Some(Box::new(move |checkout| {
+            // The scan saw the file. Serve it after the recorder saw no base,
+            // but before the recorder can put the delete in the early queue.
+            checkout.serve_new(scanned, 0).unwrap();
+        })));
+        recording.record_paths(&[b"deleted.ts".to_vec()]).unwrap();
+
+        assert!(
+            candidates_for(&recording.view().unwrap(), "deletionMarker").is_empty(),
+            "the delete must be applied to the first served text view"
+        );
     }
 }
 

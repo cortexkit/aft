@@ -1201,23 +1201,7 @@ impl Checkout {
         // built from the publication it started from, so it is applied only
         // if that publication is still served, and scanned again otherwise.
         loop {
-            let (base, generation) = {
-                let live = self.live.read().expect("no panics while holding it");
-                let base = live.state.clone().or_else(|| {
-                    live.published
-                        .as_ref()
-                        .map(|published| Arc::new(published.state.clone()))
-                });
-                (base, live.generation)
-            };
-            let Some(base) = base else {
-                let mut live = self.write_live();
-                live.sequence += 1;
-                let sequence = live.sequence;
-                for path in paths {
-                    live.early.insert(path.clone(), sequence);
-                }
-                self.touch_memory();
+            let Some((base, generation)) = self.recording_base(paths) else {
                 return Ok(());
             };
             let sink = ChangeSink::default();
