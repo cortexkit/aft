@@ -1748,6 +1748,35 @@ async fn shells_v1_real_route_refusals_unknown_agent_watch_cancel_and_drain() {
         receive(&mut daemon, 48, 7).await.header.ty,
         FrameType::StreamEnd
     );
+    let unstamped = request(
+        &mut daemon,
+        0,
+        49,
+        bind(49, "operator", subc_protocol::Principal::Direct),
+    )
+    .await;
+    assert_eq!(unstamped.header.ty, FrameType::Response);
+    let mut results = Vec::new();
+    for (corr, method, params) in [
+        (1, "shells.list", json!({})),
+        (2, "shells.watch", json!({})),
+        (3, "permissions.revoke", json!({"id":"missing-grant"})),
+    ] {
+        let reply = request(
+            &mut daemon,
+            49,
+            corr,
+            json!({"method":method,"params":params}),
+        )
+        .await;
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        results.push((method, reply.header.ty, body["code"].clone()));
+    }
+    assert_eq!(
+        results,
+        ["shells.list", "shells.watch", "permissions.revoke"]
+            .map(|method| (method, FrameType::Error, json!("operator_carrier_required"))),
+    );
     let initial = request(
         &mut daemon,
         42,
