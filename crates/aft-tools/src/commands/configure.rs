@@ -480,13 +480,18 @@ fn watcher_preparation_does_not_hold_admission_or_publish_into_a_closed_generati
 }
 
 impl PreparedWatcher {
-    fn publish(self, ctx: &AppContext, expected_gap_epoch: Option<u64>, initial_gap: bool) -> bool {
+    fn publish(
+        self,
+        ctx: &AppContext,
+        expected_gap_epoch: Option<u64>,
+        reconcile_on_attach: bool,
+    ) -> bool {
         if !ctx.install_watcher_runtime_with_thread_id(
             self.dispatch,
             self.runtime,
             self.thread_id,
             expected_gap_epoch,
-            initial_gap.then_some(self.attached),
+            reconcile_on_attach.then_some(self.attached),
         ) {
             return false;
         }
@@ -758,18 +763,18 @@ fn configure_project_watcher(
     prepare: impl FnOnce(bool) -> Option<PreparedWatcher>,
 ) -> Option<bool> {
     let gap_epoch = ctx.watcher_gap_epoch();
-    // The first standalone watcher can take a long time to arm. Do not wait
-    // here or a large checkout could lose the watcher to the restore timeout.
-    // Its own attachment signal starts the gap scan in the runtime drain.
-    let initial_gap = ctx.initial_watcher_gap_pending();
-    let Some(prepared) = prepare(!initial_gap && gap_epoch & 1 != 0) else {
+    // A real gap waits for the replacement backend before requesting its
+    // scan. Standalone startup installs asynchronously and scans on attach.
+    let gap_pending = gap_epoch & 1 != 0;
+    let reconcile_on_attach = !gap_pending && ctx.standalone_watcher_reconcile_pending();
+    let Some(prepared) = prepare(gap_pending) else {
         return ctx.run_if_subc_bound_generation(generation, || false);
     };
     // The lifecycle gate covers installation, not backend preparation.
     let published = ctx.run_if_subc_bound_generation(generation, || {
-        prepared.publish(ctx, Some(gap_epoch), initial_gap)
+        prepared.publish(ctx, Some(gap_epoch), reconcile_on_attach)
     });
-    if published == Some(true) && !initial_gap {
+    if published == Some(true) && gap_pending {
         ctx.rescan_after_watcher_gap(generation, gap_epoch);
     }
     published
@@ -778,6 +783,82 @@ fn configure_project_watcher(
 #[cfg(test)]
 mod initial_watcher_tests {
     use super::*;
+    use crate::data_layer::host::{IndexHost, TextView};
+
+    fn standalone(root: &Path, storage: &Path) -> AppContext {
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config {
+                project_root: Some(root.to_path_buf()),
+                storage_dir: Some(storage.to_path_buf()),
+                ..Config::default()
+            },
+        );
+        ctx.set_canonical_cache_root(root.to_path_buf());
+        let checkout = ctx.data_checkout().unwrap();
+        checkout.wait_for_memory_profile_idle_for_test();
+        assert!(checkout.view().is_some());
+        assert!(!ctx.watcher_runtime_active());
+        crate::runtime_drain::standalone_root_configured(&ctx);
+        ctx
+    }
+
+    #[test]
+    fn initial_standalone_watcher_spawn_refusal_leaves_text_ready() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        fs::write(root.join("kept.ts"), "export const marker = true;\n").unwrap();
+        let ctx = standalone(&root, storage.path());
+        let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
+            prepare_project_watcher_runtime(
+                &ctx,
+                &root,
+                Vec::new(),
+                |_, _, tx| Ok::<_, &'static str>(tx),
+                |_, _| Err(std::io::Error::other("thread spawn refused")),
+                await_backend,
+            )
+        });
+        assert_eq!(result, Some(false));
+        assert!(!ctx.watcher_runtime_active());
+        assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
+    }
+
+    #[test]
+    fn initial_standalone_watcher_native_attach_failure_leaves_text_ready() {
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        fs::write(root.join("kept.ts"), "export const marker = true;\n").unwrap();
+        let ctx = standalone(&root, storage.path());
+        let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
+            prepare_project_watcher_runtime(
+                &ctx,
+                &root,
+                Vec::new(),
+                |_, _, _| Err::<(), _>("native attach refused"),
+                |builder, job| builder.spawn(job),
+                await_backend,
+            )
+        });
+        assert_eq!(result, Some(true));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ctx
+            .degraded_reasons()
+            .iter()
+            .any(|reason| reason == "watcher_unavailable")
+        {
+            crate::runtime_drain::drain_watcher_events(&ctx);
+            assert!(
+                Instant::now() < deadline,
+                "native attach failure was not drained"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ctx.watcher_runtime_active());
+        assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
+    }
 
     #[test]
     fn initial_standalone_watcher_reconciles_delete_before_attach() {
@@ -786,17 +867,8 @@ mod initial_watcher_tests {
         let root = project.path().canonicalize().unwrap();
         let deleted = root.join("deleted.ts");
         fs::write(&deleted, "export const deletionMarker = true;\n").unwrap();
-        let ctx = crate::test_context(
-            Box::new(crate::parser::TreeSitterProvider::new()),
-            Config {
-                project_root: Some(root.clone()),
-                storage_dir: Some(storage.path().to_path_buf()),
-                ..Config::default()
-            },
-        );
-        ctx.set_canonical_cache_root(root.clone());
+        let ctx = standalone(&root, storage.path());
         let checkout = ctx.data_checkout().unwrap();
-        checkout.wait_for_memory_profile_idle_for_test();
         let contains_deleted = || {
             checkout
                 .view()
@@ -806,8 +878,6 @@ mod initial_watcher_tests {
                 .is_some()
         };
         assert!(contains_deleted());
-        assert!(!ctx.watcher_runtime_active());
-        ctx.mark_initial_watcher_gap_pending();
         let (entered, attaching) = mpsc::channel();
         let (release, arm) = mpsc::channel();
         let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
@@ -831,30 +901,22 @@ mod initial_watcher_tests {
         // The text view already saw this file, but the delete emits no event.
         fs::remove_file(&deleted).unwrap();
         crate::runtime_drain::drain_watcher_events(&ctx);
-        assert!(ctx.watcher_gap_pending());
-        assert!(matches!(
-            crate::data_layer::host::IndexHost::text_view(&ctx),
-            crate::data_layer::host::TextView::Building
-        ));
+        assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
         assert!(
             contains_deleted(),
-            "no scan may certify coverage before attachment"
+            "the attachment reconcile must not start before the watcher arms"
         );
         release.send(()).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while ctx.watcher_gap_pending() {
+        while contains_deleted() {
             crate::runtime_drain::drain_watcher_events(&ctx);
             assert!(
                 Instant::now() < deadline,
-                "the initial watcher gap did not clear"
+                "delete before native attach stayed in the text view"
             );
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            !contains_deleted(),
-            "delete before native attach stayed in the text view"
-        );
     }
 }
 

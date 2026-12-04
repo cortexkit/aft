@@ -106,10 +106,14 @@ impl AppContext {
     }
 
     /// Takes the first-attach signal only from the watcher currently installed.
-    pub(crate) fn take_initial_watcher_attachment(&self) -> Option<(u64, WatcherDrainSource)> {
+    pub(crate) fn take_initial_watcher_attachment(&self) -> Option<WatcherDrainSource> {
         let _runtime = self.watcher_runtime_lock.lock();
-        let epoch = self.watcher_thread.lock().as_mut()?.take_attached_gap()?;
-        Some((epoch, self.watcher_drain_source_locked()))
+        let attached = self
+            .watcher_thread
+            .lock()
+            .as_mut()?
+            .take_attachment_reconcile();
+        attached.then(|| self.watcher_drain_source_locked())
     }
 
     pub(crate) fn take_watcher_drain(
@@ -214,8 +218,7 @@ impl AppContext {
             return false;
         }
         if let Some(attached) = initial_attachment {
-            self.mark_initial_watcher_gap_pending();
-            runtime.set_initial_attachment_gap(self.watcher_gap_epoch(), attached);
+            runtime.reconcile_on_attachment(attached);
         }
         // Changes made while no watcher was installed were not observable.
         crate::lsp::manager::invalidate_applicability_walk(

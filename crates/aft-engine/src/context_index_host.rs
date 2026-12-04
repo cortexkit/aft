@@ -15,11 +15,7 @@ impl IndexHost for AppContext {
     }
     fn text_view(&self) -> TextView {
         if self.watcher_gap_pending() {
-            return if self.initial_watcher_gap_pending() {
-                TextView::Building
-            } else {
-                TextView::Unavailable
-            };
+            return TextView::Unavailable;
         }
         let Some(checkout) = self.data_checkout() else {
             return TextView::Unavailable;

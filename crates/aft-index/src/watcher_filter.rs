@@ -238,7 +238,7 @@ pub struct WatcherThreadHandle {
     shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     repair: crate::watcher_backend::watch_repair::WatchRepairSlot,
-    initial_attachment_gap: Option<(u64, Arc<AtomicBool>)>,
+    attachment_reconcile: Option<Arc<AtomicBool>>,
 }
 
 /// Result of a bounded watcher-thread join.
@@ -253,27 +253,26 @@ impl WatcherThreadHandle {
             shutdown,
             join: Some(join),
             repair: Default::default(),
-            initial_attachment_gap: None,
+            attachment_reconcile: None,
         }
     }
 
     #[doc(hidden)]
-    pub fn set_initial_attachment_gap(&mut self, epoch: u64, attached: Arc<AtomicBool>) {
-        self.initial_attachment_gap = Some((epoch, attached));
+    pub fn reconcile_on_attachment(&mut self, attached: Arc<AtomicBool>) {
+        self.attachment_reconcile = Some(attached);
     }
 
     #[doc(hidden)]
-    pub fn take_attached_gap(&mut self) -> Option<u64> {
-        if self
-            .initial_attachment_gap
-            .as_ref()?
-            .1
-            .load(Ordering::Acquire)
+    pub fn take_attachment_reconcile(&mut self) -> bool {
+        if !self
+            .attachment_reconcile
+            .as_ref()
+            .is_some_and(|attached| attached.load(Ordering::Acquire))
         {
-            self.initial_attachment_gap.take().map(|(epoch, _)| epoch)
-        } else {
-            None
+            return false;
         }
+        self.attachment_reconcile = None;
+        true
     }
 
     #[doc(hidden)]

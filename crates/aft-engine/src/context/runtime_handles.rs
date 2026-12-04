@@ -4,7 +4,8 @@ use super::*;
 pub(super) struct WatcherGap {
     // Odd epochs are unverified. A delayed rescan clears only its own epoch.
     epoch: AtomicU64,
-    initial_epoch: AtomicU64,
+    // The first standalone watcher's scan never withholds published views.
+    pub(super) standalone_reconcile: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     cleared: tokio::sync::Notify,
 }
@@ -148,21 +149,18 @@ impl AppContext {
         self.watcher_gap_epoch() & 1 != 0
     }
 
-    /// Starts (or labels) the gap while the first watcher is still arming.
     #[doc(hidden)]
-    pub fn mark_initial_watcher_gap_pending(&self) {
-        if !self.watcher_gap_pending() {
-            self.mark_watcher_gap_pending();
-        }
+    pub fn request_standalone_watcher_reconcile(&self) {
         self.watcher_gap
-            .initial_epoch
-            .store(self.watcher_gap_epoch(), Ordering::Release);
+            .standalone_reconcile
+            .store(true, Ordering::Release);
     }
 
     #[doc(hidden)]
-    pub fn initial_watcher_gap_pending(&self) -> bool {
-        let epoch = self.watcher_gap_epoch();
-        epoch & 1 != 0 && self.watcher_gap.initial_epoch.load(Ordering::Acquire) == epoch
+    pub fn standalone_watcher_reconcile_pending(&self) -> bool {
+        self.watcher_gap
+            .standalone_reconcile
+            .load(Ordering::Acquire)
     }
 
     #[doc(hidden)]
@@ -205,6 +203,30 @@ impl AppContext {
     #[doc(hidden)]
     pub fn rescan_after_watcher_gap(&self, expected_generation: u64, epoch: u64) {
         self.rescan_after_watcher_gap_from(self.watcher_drain_source(), expected_generation, epoch);
+    }
+
+    pub(crate) fn rescan_after_standalone_watcher_attachment(
+        &self,
+        source: WatcherDrainSource,
+        expected_generation: u64,
+    ) {
+        if self.configure_generation() != expected_generation
+            || self.subc_unbound_quiesced()
+            || self.watcher_gap_pending()
+            || source
+                .shutdown
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || source.repair.pending_native_loss().is_some()
+        {
+            return;
+        }
+        self.watcher_gap
+            .standalone_reconcile
+            .store(false, Ordering::Release);
+        for checkout in self.watcher_gap_checkouts() {
+            checkout.rescan_watcher_gap(|_| {});
+        }
     }
 
     pub(crate) fn rescan_after_watcher_gap_from(
@@ -254,8 +276,7 @@ impl AppContext {
                 notify_status();
             }
         };
-        let mut checkouts = self.data_children.bound();
-        checkouts.extend(self.data_checkout.lock().as_ref().cloned());
+        let checkouts = self.watcher_gap_checkouts();
         if checkouts.is_empty() {
             clear();
             return;
@@ -272,6 +293,12 @@ impl AppContext {
                 }
             });
         }
+    }
+
+    fn watcher_gap_checkouts(&self) -> Vec<Arc<crate::data_layer::runtime::DataCheckout>> {
+        let mut checkouts = self.data_children.bound();
+        checkouts.extend(self.data_checkout.lock().as_ref().cloned());
+        checkouts
     }
 
     /// Gate every watcher-maintained artifact after a watcher stops. Files
