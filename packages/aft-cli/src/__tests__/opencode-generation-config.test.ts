@@ -827,11 +827,21 @@ describe("OpenCode doctor generation and load path", () => {
       ...base,
       runNative: (args) => {
         calls.push(args);
-        return { ok: true, stdout: JSON.stringify(plan), stderr: "", status: 0 };
+        const reply =
+          args[0] === "setup"
+            ? plan
+            : args[0] === "doctor-index-pauses"
+              ? { status: "checked", families: [] }
+              : [];
+        return { ok: true, stdout: JSON.stringify(reply), stderr: "", status: 0 };
       },
     });
     expect(code).toBe(0);
-    expect(calls).toEqual([["setup", "--plan", "--harness", "opencode"]]);
+    expect(calls).toEqual([
+      ["setup", "--plan", "--harness", "opencode"],
+      ["doctor-disk-space", fixture.harness.storageDir.path],
+      ["doctor-index-pauses"],
+    ]);
     // Doctor cannot observe a running session, so an enabled index reads as
     // on, never as "unavailable: runtime_not_observed".
     const text = lines.join("\n");
