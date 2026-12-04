@@ -1,13 +1,15 @@
 /**
  * The shell tool surface shown to a model must match the features that are on.
  *
- * Most parameters, companion tools and description sentences depend on one setting:
+ * Without a daemon connection, most parameters, companion tools and description
+ * sentences depend on one setting:
  * `compressed` on `bash.compress`; `wait`, `background`, the pseudo-terminal
  * (PTY) parameters and the companion tools (`bash_status`, `bash_watch`,
- * `bash_write`, `bash_kill`) on `bash.background`; and `sandbox` and
- * `escape_sandbox` on `sandbox.profile.head`. Advertising a no-op option or
- * naming a missing parameter wastes calls. This file walks every combination
- * of the three settings through both plugins' production registration paths.
+ * `bash_write`, `bash_kill`) on `bash.background`; and `sandbox` on
+ * `sandbox.profile.head`. `escape_sandbox` also needs a daemon connection.
+ * Advertising a no-op option or naming a missing parameter wastes calls. This
+ * file walks every combination of the three settings through both plugins'
+ * production registration paths.
  * It checks the schemas, registered names, descriptions, and workflow hints.
  */
 import { describe, expect, test } from "bun:test";
@@ -44,11 +46,12 @@ function label(combo: Combo): string {
   return `compress=${combo.compress ? "on" : "off"} background=${combo.background ? "on" : "off"} sandbox=${combo.sandbox ? "on" : "off"}`;
 }
 
-function configFor(combo: Combo): Record<string, unknown> {
+function configFor(combo: Combo, daemon = false): Record<string, unknown> {
   return {
     disabled_tools: [],
     bash: { compress: combo.compress, background: combo.background },
     ...(combo.sandbox ? { sandbox: { profile: { head: "strict" } } } : {}),
+    ...(daemon ? { subc: { connection_file: "/run/subc-connection.json" } } : {}),
   };
 }
 
@@ -56,7 +59,7 @@ function expectedBashKeys(combo: Combo): string[] {
   const keys = ["command", "timeout", "workdir", "description"];
   if (combo.background) keys.push("wait", "background", "pty", "ptyRows", "ptyCols");
   if (combo.compress) keys.push("compressed");
-  if (combo.sandbox && process.platform !== "win32") keys.push("sandbox", "escape_sandbox");
+  if (combo.sandbox && process.platform !== "win32") keys.push("sandbox");
   return keys.sort();
 }
 
@@ -139,8 +142,8 @@ function stubContext(config: Record<string, unknown>): OpenCodeContext & PiConte
   return { pool, config, storageDir: "/tmp/aft-shell-surface-matrix" } as never;
 }
 
-function openCodeSurface(combo: Combo) {
-  const config = configFor(combo);
+function openCodeSurface(combo: Combo, daemon = false) {
+  const config = configFor(combo, daemon);
   const tools = buildOpenCodeToolMap(
     stubContext(config) as OpenCodeContext,
     config as OpenCodeConfig,
@@ -230,11 +233,11 @@ for (const plugin of ["OpenCode", "Pi"] as const) {
     try {
       const combo = { background: true, compress: true, sandbox: true };
       const piBash = () =>
-        capturePi(configFor(combo)).tools.get("bash")?.parameters as {
+        capturePi(configFor(combo, true)).tools.get("bash")?.parameters as {
           properties?: Record<string, unknown>;
         };
       const args =
-        plugin === "OpenCode" ? openCodeSurface(combo).tools.bash?.args : piBash().properties;
+        plugin === "OpenCode" ? openCodeSurface(combo, true).tools.bash?.args : piBash().properties;
       expect(args).toBeDefined();
       expect(args?.sandbox).toBeUndefined();
       expect(args?.escape_sandbox).toBeUndefined();
