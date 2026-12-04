@@ -3,6 +3,11 @@
 use super::test_support::*;
 use super::*;
 use crate::protocol::BgTaskStatus;
+use aft_engine::test_bridge::search_misc::BuildInputsTestExt as _;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use aft_engine::test_bridge::search_misc::WatcherCountersSnapshotTestExt as _;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use aft_engine::test_bridge::search_misc::WatcherExclusionPlanningSnapshotTestExt as _;
 
 thread_local! {
     static EXIT_INDEX_FLUSH_WORKERS: std::cell::RefCell<Vec<std::thread::JoinHandle<()>>> =
@@ -1608,21 +1613,3 @@ fn pressure_relief_log_reports_before_and_after_measurements() {
     assert!(message.contains("allocator accounting 3.0 MB (jemalloc_stats_resident_drop)"));
     assert!(!message.contains("released"));
 }
-
-#[cfg(test)]
-use aft_engine::test_bridge::display_data::AppContextTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::display_data::RetrySlotTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::BuildInputsTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::LspClientTestExt as _;
-#[cfg(test)]
-use aft_engine::test_bridge::search_misc::LspManagerTestExt as _;
-#[cfg(test)]
-#[cfg(not(windows))]
-use aft_engine::test_bridge::search_misc::WatcherCountersSnapshotTestExt as _;
-
-#[cfg(test)]
-#[cfg(not(windows))]
-use aft_engine::test_bridge::search_misc::WatcherExclusionPlanningSnapshotTestExt as _;
