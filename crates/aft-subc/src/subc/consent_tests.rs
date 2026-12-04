@@ -8045,7 +8045,7 @@ async fn consent_worker_glob_suggests_existing_checkout_path_without_asking() {
         format!(
             "path not found: {}; did you mean {}?",
             requested.display(),
-            counterpart.display()
+            crate::path_identity::canonicalize_normalized(&counterpart).display()
         )
     );
     assert!(f.fake.calls("consent.request").is_empty());

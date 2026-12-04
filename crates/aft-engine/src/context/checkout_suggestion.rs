@@ -1,4 +1,5 @@
 use super::{normalize_path, relative_components_under_root};
+use crate::access_policy::{AccessDecision, AccessOperation, AccessPolicy};
 use std::{
     io,
     path::{Component, Path, PathBuf},
@@ -61,6 +62,27 @@ pub(super) fn checkout_counterpart(
     })
 }
 
+fn may_suggest_checkout_path(
+    policy: &AccessPolicy,
+    operation: AccessOperation,
+    spelled: &Path,
+    candidate: &Path,
+) -> bool {
+    // Use the same identity as a read: Windows canonicalization returns a
+    // verbatim path, while the policy stores normalized roots and floors.
+    // A denied candidate must not affect the uniqueness of a suggestion.
+    let identity = crate::path_identity::normalize_path(candidate);
+    policy.decide_resolved(operation, &identity, false) == AccessDecision::Allow
+        && (operation != AccessOperation::Read
+            || crate::policy_path::canonical_link_locations(spelled, candidate).is_ok_and(
+                |links| {
+                    links
+                        .iter()
+                        .all(|location| !policy.read_link_location_is_blocked(location))
+                },
+            ))
+}
+
 impl super::AppContext {
     /// For a worker's missing absolute path, the checkout file it most
     /// likely meant: the same path under the checkout, or a unique indexed
@@ -71,8 +93,6 @@ impl super::AppContext {
         original: &Path,
         operation: crate::access_policy::AccessOperation,
     ) -> Option<PathBuf> {
-        use crate::access_policy::{AccessDecision, AccessOperation};
-
         if !original.has_root() || !self.current_call_is_worker() {
             return None;
         }
@@ -87,17 +107,7 @@ impl super::AppContext {
                 &checkout,
                 indexed.as_deref(),
                 |spelled, candidate| {
-                    // Naming a file the policy refuses, or letting it change
-                    // whether a match is unique, would tell whether it exists.
-                    let identity = normalize_path(candidate);
-                    policy.decide_resolved(operation, &identity, false) == AccessDecision::Allow
-                        && (operation != AccessOperation::Read
-                            || crate::policy_path::canonical_link_locations(spelled, candidate)
-                                .is_ok_and(|links| {
-                                    links.iter().all(|location| {
-                                        !policy.read_link_location_is_blocked(location)
-                                    })
-                                }))
+                    may_suggest_checkout_path(&policy, operation, spelled, candidate)
                 },
             )
         };
@@ -162,6 +172,57 @@ fn unique_indexed_checkout_suffix(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn checkout_correction_uses_the_same_windows_identity_as_the_read_floor() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("checkout");
+        let drive = dir.path().ancestors().last().unwrap();
+        let unique = dir.path().file_name().unwrap().to_string_lossy();
+        let allowed_name = format!("aft-allowed-{unique}.rs");
+        let denied_name = format!("aft-denied-{unique}");
+        let denied_folder = root.join(&denied_name);
+        let allowed = root.join(&allowed_name);
+        let denied = denied_folder.join("hidden.rs");
+        std::fs::create_dir_all(&denied_folder).unwrap();
+        std::fs::write(&allowed, "pub fn allowed() {}\n").unwrap();
+        std::fs::write(&denied, "pub fn hidden() {}\n").unwrap();
+        let root = crate::path_identity::canonicalize_normalized(&root);
+        let mut config = crate::config::Config {
+            project_root: Some(root.clone()),
+            ..Default::default()
+        };
+        config.sandbox.read_deny.push(denied_folder);
+        let policy = AccessPolicy::from_config(
+            &config,
+            &dir.path().join("storage"),
+            vec![root.clone()],
+            &dir.path().join("home"),
+        );
+
+        for (requested, actual, expected) in [
+            (drive.join(allowed_name), &allowed, true),
+            (drive.join(denied_name).join("hidden.rs"), &denied, false),
+        ] {
+            assert!(!requested.exists());
+            let verbatim = actual.canonicalize().unwrap();
+            assert_ne!(verbatim, crate::path_identity::normalize_path(&verbatim));
+            let checked = std::cell::Cell::new(false);
+            let correction = checkout_counterpart(&requested, &root, None, |spelled, candidate| {
+                assert_eq!(candidate, verbatim);
+                checked.set(true);
+                may_suggest_checkout_path(&policy, AccessOperation::Read, spelled, candidate)
+            });
+            assert!(
+                checked.get(),
+                "the canonical candidate must reach the policy check"
+            );
+            assert_eq!(correction, expected.then_some(verbatim));
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn checkout_suffix_matches_verbatim_checkout_to_ordinary_index_root() {
