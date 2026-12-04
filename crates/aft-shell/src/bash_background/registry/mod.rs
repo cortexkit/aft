@@ -1854,12 +1854,12 @@ mod watch_scan_tests;
 #[cfg(any(test, feature = "test-support"))]
 fn random_slug() -> String {
     // 8 bytes = 64-bit entropy → `bash-{16hex}`, matching the documented contract
-    // at `generate_unique_task_id`. The width is load-bearing for the subc
-    // delivery dedup: a plugin can retain a delivered task id awaiting ack that
-    // Rust has already dropped (a lost ack response), and Rust's uniqueness check
-    // cannot see that plugin-side set — so id reuse must be made negligible by
-    // entropy alone. 32-bit was reusable within a long session and could let a new
-    // task collide with such a stale id and be silently skipped (audit R3 #3).
+    // at `generate_unique_task_id`. The width matters for duplicate checks on
+    // completion delivery: a plugin can still hold a delivered task id waiting
+    // for its acknowledgement after AFT has dropped it (a lost acknowledgement),
+    // and AFT's uniqueness check cannot see that plugin-side set, so only entropy
+    // keeps a new id from matching a stale one. With 32 bits a long session could
+    // reuse an id, and the plugin would then skip the new task's delivery.
     let mut bytes = [0u8; 8];
     // getrandom is a transitive dependency; use it directly for OS entropy.
     getrandom::fill(&mut bytes).unwrap_or_else(|_| {
