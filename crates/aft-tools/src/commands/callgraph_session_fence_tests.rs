@@ -217,6 +217,27 @@ fn session_callgraph_checks_destination_policy_before_existence() {
     assert_eq!(missing.data["code"], "to_file_not_found", "{missing:?}");
 }
 
+#[cfg(windows)]
+#[test]
+fn session_callgraph_reports_allowed_missing_destination_under_verbatim_root() {
+    let f = Fixture::new();
+    let (public, _) = read_deny_graph(&f.main);
+    let ctx = f.context();
+    let verbatim_root = std::fs::canonicalize(&f.main).unwrap();
+    assert_ne!(verbatim_root, f.main, "exercise two Windows spellings");
+    ctx.update_config(|config| config.project_root = Some(verbatim_root));
+    let missing = f.main.join("src").join("absent.rs");
+    assert!(!missing.exists());
+    let reply = super::trace_to_symbol::handle_trace_to_symbol(
+        &request(
+            "trace_to_symbol",
+            json!({"file": public, "symbol": "entry", "toSymbol": "goal", "toFile": missing}),
+        ),
+        &ctx,
+    );
+    assert_eq!(reply.data["code"], "to_file_not_found", "{reply:?}");
+}
+
 #[test]
 fn session_callgraph_denied_count_does_not_reveal_symbol_presence() {
     let f = Fixture::new();

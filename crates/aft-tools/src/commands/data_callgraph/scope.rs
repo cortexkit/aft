@@ -7,7 +7,7 @@ use aft_engine::data_layer::runtime::SideCopyFamily;
 use crate::access_policy::OutsideRoots;
 use crate::bounded_io::{timeout_code, IsolatedPool};
 use crate::context::{AppContext, WorkerSearchTool};
-use crate::path_identity::normalize_path;
+use crate::path_identity::{canonicalize_normalized, normalize_path};
 use crate::protocol::{RawRequest, Response};
 
 static GIT_PROBES: LazyLock<IsolatedPool> = LazyLock::new(IsolatedPool::without_queue);
@@ -109,9 +109,7 @@ pub(in crate::commands) fn validate_side_destination(
 }
 
 fn under_root(path: &Path, root: &Path) -> bool {
-    let canonicalize =
-        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canonicalize(path).starts_with(canonicalize(root))
+    canonicalize_normalized(path).starts_with(canonicalize_normalized(root))
 }
 
 pub(super) fn read_for_search(
