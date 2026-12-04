@@ -82,26 +82,6 @@ const SUBC_ACTOR_FATAL_EXIT_CODE: i32 = 4;
 /// a short position report, but a type mismatch quotes the offending value.
 const PARSE_ERROR_LOG_BYTES: usize = 200;
 
-/// Parse `--subc <connection-file>` / `--subc=<path>` from argv. Returns `None`
-/// when absent (standalone mode). The presence of the flag is the subc-mode
-/// gate; the value is the daemon's published connection-file path.
-fn parse_subc_arg(
-    args: impl IntoIterator<Item = std::ffi::OsString>,
-) -> Option<std::path::PathBuf> {
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        if arg == "--subc" {
-            return args.next().map(std::path::PathBuf::from);
-        }
-        if let Some(raw) = arg.to_str().and_then(|a| a.strip_prefix("--subc=")) {
-            if !raw.is_empty() {
-                return Some(std::path::PathBuf::from(raw));
-            }
-        }
-    }
-    None
-}
-
 fn uses_subc_stderr(first_arg: Option<&str>, has_connection_file: bool) -> bool {
     has_connection_file && !matches!(first_arg, Some("profile" | "warmup"))
 }
@@ -303,6 +283,14 @@ fn main() {
     if let Some(code) = invocation.early_exit() {
         std::process::exit(code);
     }
+    if invocation.path() == "--manifest" {
+        let manifest = aft::subc::manifest::build_manifest();
+        println!(
+            "{}",
+            serde_json::to_string(&manifest).expect("serialize AFT manifest")
+        );
+        return;
+    }
 
     // Both providers can be linked; select AWS-LC before any client is built.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -314,11 +302,9 @@ fn main() {
     aft::commands::register_external_search();
     // Take the daemon handoff before any threads or children start. Standalone
     // mode never touches the inherited descriptors.
-    let subc_connection_file = if invocation.path() == "--subc" {
-        parse_subc_arg(args.iter().cloned())
-    } else {
-        None
-    };
+    let subc_connection_file = invocation
+        .subc_connection_file()
+        .map(std::path::Path::to_path_buf);
     // Startup can stop before the logger exists. Opt-in test diagnostics go
     // straight to stderr so the supervisor fixture can retain the last phase.
     let trace_subc_startup = cfg!(debug_assertions)
@@ -5003,7 +4989,7 @@ mod policy_environment_startup_tests {
             .find("aft::commands::policy_environment::register();")
             .expect("main registers worker policy");
         for (call, expected_count) in [
-            ("parse_subc_arg(", 1),
+            ("aft::subc::AdoptedRegistration::adopt(", 1),
             ("cli::fix_config::run(", 1),
             ("aft::subc_config::startup_cortexkit_user_config_path(", 1),
             ("AppContext::from_app(", 2),

@@ -252,7 +252,7 @@ pub(super) fn preset_tool(preset: &str, name: &str) -> Option<(Value, Option<Str
 /// because the gateway adds any `aft_` prefix for agent-facing displays; AFT
 /// schedules concurrent calls itself; the gateway runs AFT directly without a
 /// sandbox. The manifest lists every tool an agent can call over subc.
-pub(super) fn build_manifest() -> ModuleManifest {
+pub fn build_manifest() -> ModuleManifest {
     build_manifest_for_host(crate::bash_background::powershell_available())
 }
 
