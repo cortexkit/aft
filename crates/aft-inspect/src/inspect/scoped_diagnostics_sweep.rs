@@ -152,7 +152,7 @@ fn cancellation_requested() -> bool {
 /// Lets a test see that a sweep has looked at a Rust server and found it
 /// still checking. Counts are kept per workspace root, so tests running at
 /// the same time with their own roots do not see each other's sweeps.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod test_observer {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -627,7 +627,7 @@ pub(crate) fn sweep_scoped_files(
                     RustCheckState::Unreported => unreported.push(key.clone()),
                 }
             }
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             for key in &checking {
                 test_observer::note_rust_wait(&key.root);
             }

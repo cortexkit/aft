@@ -1373,12 +1373,12 @@ pub(crate) struct CompletedRustCheck {
 }
 
 impl CompletedRustCheck {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_certify_hook_for_test(&mut self, hook: test_hook::CertifyHook) {
         self.certify_hook = Some(Arc::new(hook));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn certifier_idle_for_test(&self) -> bool {
         self.certifier.idle()
     }
@@ -1811,7 +1811,7 @@ impl CompletedRustCheck {
         );
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn complete(&mut self) -> Option<SavedCheck> {
         self.complete_until(Instant::now() + BUDGET, false)
     }
@@ -1872,7 +1872,7 @@ impl CompletedRustCheck {
     }
 
     /// How many certifications this cache has handed to its worker.
-    #[cfg(any(test, all(unix, feature = "test-support")))]
+    #[cfg(all(unix, any(test, feature = "test-support")))]
     pub(crate) fn certifications_requested_for_test(&self) -> u64 {
         self.certifications_requested
     }
@@ -2085,7 +2085,7 @@ impl CompletedRustCheck {
 
     /// Occupy the validation slot with a probe that never finishes, checking
     /// a copy of the saved record rather than the record itself.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn hold_validation_for_test(&self) {
         let saved = Arc::new(SavedCheck::clone(self.saved.as_ref().unwrap()));
         *self.validation.lock() = Some(Arc::new(Probe::new(saved)));

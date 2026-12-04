@@ -277,7 +277,7 @@ impl Certifier {
     }
 
     /// Whether the worker has stopped with no job left to run.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn idle(&self) -> bool {
         let state = self.0.state.lock();
         !state.running && state.seed_job.is_none() && state.ticket.is_none()
