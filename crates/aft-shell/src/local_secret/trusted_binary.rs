@@ -9,7 +9,7 @@ use aft_base::local_secret::{
 };
 use std::ffi::OsStr;
 use std::path::Path;
-#[cfg(test)]
+#[cfg(all(unix, any(test, feature = "test-support")))]
 use std::path::PathBuf;
 
 pub(crate) fn trust_user_owned_homebrew_without_sandbox() -> bool {
@@ -79,7 +79,7 @@ pub(crate) fn resolve_for_plan(
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(unix, any(test, feature = "test-support")))]
 pub(crate) fn readonly_test_plan() -> crate::sandbox_spawn::SpawnPlan {
     let temp =
         crate::test_support::manifest_dir().join("../../target/scratch/read-only-trust-writes");

@@ -1772,6 +1772,7 @@ mod local_secret_scrub_tests {
                     tx,
                 )),
                 None,
+                None,
                 mask,
             )
             .unwrap();

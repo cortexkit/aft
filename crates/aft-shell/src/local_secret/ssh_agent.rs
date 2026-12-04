@@ -96,7 +96,7 @@ pub struct Agent {
     policy: CallPolicy,
     backend: Arc<dyn Backend>,
     versions: Arc<VersionCache>,
-    #[cfg(test)]
+    #[cfg(all(unix, any(test, feature = "test-support")))]
     test_login: Option<Login>,
 }
 
@@ -110,12 +110,12 @@ impl Agent {
             policy,
             backend,
             versions,
-            #[cfg(test)]
+            #[cfg(all(unix, any(test, feature = "test-support")))]
             test_login: None,
         })
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(unix, any(test, feature = "test-support")))]
     pub(crate) fn with_test_login(self: Arc<Self>, login: Login) -> Arc<Self> {
         let mut agent = Arc::try_unwrap(self).ok().unwrap();
         agent.test_login = Some(login);
@@ -268,7 +268,7 @@ impl Agent {
     }
 
     async fn resolve(&self, caller: &VerifiedCaller, ssh: &TrustedBinary) -> Result<Login> {
-        #[cfg(test)]
+        #[cfg(all(unix, any(test, feature = "test-support")))]
         if let Some(login) = &self.test_login {
             return Ok(login.clone());
         }

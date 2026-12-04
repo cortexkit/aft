@@ -44,6 +44,7 @@ fn local_secret_registration_preserves_native_host_and_refused_plans() {
         let SpawnPlan::Launcher {
             profile,
             launcher_path,
+            ..
         } = &plan
         else {
             panic!("native tier changed")

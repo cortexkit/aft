@@ -688,8 +688,9 @@ impl SecretProxy {
         self.state.ca_key.lock().take();
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_signer(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn has_signer(&self) -> bool {
         self.state.ca_key.lock().is_some()
     }
 }

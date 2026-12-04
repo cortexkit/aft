@@ -82,7 +82,6 @@ pub(crate) use aft_base::posix_spawn;
 pub(crate) use aft_base::private_storage;
 pub(crate) use aft_base::process_identity;
 pub(crate) use aft_base::process_io;
-pub(crate) use aft_base::process_spawn;
 pub(crate) use aft_base::protocol;
 pub(crate) use aft_base::pty_render;
 pub(crate) use aft_base::storage_path;

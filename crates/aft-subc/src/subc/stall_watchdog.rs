@@ -7,7 +7,7 @@
 //! lock or descheduled, and it can capture evidence while the stall is live.
 
 #[cfg(target_os = "macos")]
-use crate::process_spawn::CommandExt as _;
+use aft_base::process_spawn::CommandExt as _;
 use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};

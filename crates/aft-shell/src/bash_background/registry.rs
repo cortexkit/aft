@@ -25837,6 +25837,7 @@ mod tests {
                 Some(root),
                 24,
                 80,
+                false,
             )
             .unwrap_err();
         assert!(

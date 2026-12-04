@@ -562,7 +562,7 @@ mod tests {
             .register_local_secret_mask("agent", &head, ID, PASSWORD)
             .unwrap();
         registry.record_live_delivery_session("agent");
-        registry.replace_live_delivery_sessions(Default::default());
+        registry.clear_live_delivery_sessions();
         #[cfg(unix)]
         registry.revoke_secret_authorization(&head);
         let mut rebound = head.clone();
