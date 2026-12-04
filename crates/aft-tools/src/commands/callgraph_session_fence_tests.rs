@@ -8,9 +8,11 @@ use serde_json::{json, Value};
 
 use crate::protocol::{RawRequest, Response};
 
+#[cfg(unix)]
+use super::callgraph_side_copies_tests::{callers, settled};
 use super::callgraph_side_copies_tests::{
-    callers, deny_manifest, disable_auto_binaries, read_deny_graph, read_deny_queries, settled,
-    trace_between, trace_to_named, Fixture, SOURCE,
+    deny_manifest, disable_auto_binaries, read_deny_graph, read_deny_queries, trace_between,
+    trace_to_named, Fixture, SOURCE,
 };
 use super::data_callgraph::without_read_fence;
 use aft_engine::test_bridge::display_data::AppContextTestExt as _;

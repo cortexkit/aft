@@ -2,19 +2,22 @@
 //! check cannot settle, for auxiliary reads, and for output produced outside
 //! the graph filter.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 use serde_json::json;
 
-use super::callgraph_side_copies_tests::{
-    callers, read_deny_graph, settled, trace_to_named, Fixture,
-};
+#[cfg(unix)]
+use super::callgraph_side_copies_tests::trace_to_named;
+use super::callgraph_side_copies_tests::{callers, read_deny_graph, settled, Fixture};
 use crate::context::AppContext;
 use crate::protocol::Response;
 #[cfg(unix)]
 use aft_engine::test_bridge::display_data::AppContextTestExt as _;
 
 /// A directory beside the fixture's checkouts, outside every project root.
+#[cfg(unix)]
 fn outside(f: &Fixture, name: &str) -> PathBuf {
     let dir = f.main.with_file_name(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -370,6 +373,7 @@ fn session_callgraph_first_build_failure_shows_only_text_naming_no_file() {
     assert!(names(&shown, busy), "{shown:?}");
 }
 
+#[cfg(unix)]
 fn trace_to_file(ctx: &AppContext, public: &Path, to_file: &Path) -> Response {
     super::trace_to_symbol::handle_trace_to_symbol(
         &super::callgraph_side_copies_tests::request(
