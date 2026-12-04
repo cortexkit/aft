@@ -512,17 +512,14 @@ mod sandbox_escape_tests;
 /// Consent tests share a fake transport and time limits for approval answers and directory checks.
 static CONSENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[cfg(unix)]
 struct DirectoryScopeProbeBudgetOverride(u64);
 
-#[cfg(unix)]
 impl DirectoryScopeProbeBudgetOverride {
     fn generous() -> Self {
         Self(DIRECTORY_SCOPE_PROBE_OVERRIDE_MS.swap(10_000, Ordering::SeqCst))
     }
 }
 
-#[cfg(unix)]
 impl Drop for DirectoryScopeProbeBudgetOverride {
     fn drop(&mut self) {
         DIRECTORY_SCOPE_PROBE_OVERRIDE_MS.store(self.0, Ordering::SeqCst);
