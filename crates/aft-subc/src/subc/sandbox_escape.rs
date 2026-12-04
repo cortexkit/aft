@@ -202,9 +202,9 @@ pub fn is_escape(permission: &Permission) -> bool {
     matches!(permission, Permission::SandboxEscape { .. })
 }
 
-/// Cingulate 0.28.5 only accepts `sandbox_escape` Run once approvals from a
-/// production-attested phone. Unit tests still require an explicitly installed
-/// fake and never fall back to the real transport.
+/// The transport that files `sandbox_escape` Run once cards with Cingulate.
+/// Cingulate, not AFT, decides which of the person's devices may answer one.
+/// Unit tests must install a fake and never fall back to the real transport.
 pub fn card_transport() -> Option<Arc<dyn ConsentTransport>> {
     #[cfg(test)]
     {
