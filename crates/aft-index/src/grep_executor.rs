@@ -1311,10 +1311,10 @@ fn execute_root_profiled(
 
     let index_status = if root.use_index && !root.ignored_target {
         match crate::data_layer::text_scope::text_view(ctx) {
-            TextView::Ready(view) => {
+            TextView::Ready(source) => {
                 if let Some(answer) = execute_root_from_view(
                     ctx,
-                    view,
+                    source,
                     pattern,
                     query,
                     root,
@@ -1373,7 +1373,7 @@ fn execute_root_profiled(
 #[allow(clippy::too_many_arguments)]
 fn execute_root_from_view(
     ctx: &impl IndexHost,
-    view: crate::data_layer::checkout::CheckoutView,
+    source: crate::data_layer::host::TextSource,
     pattern: &CompiledPattern,
     query: &RegexQuery,
     root: &ResolvedRoot,
@@ -1384,7 +1384,7 @@ fn execute_root_from_view(
     order: GrepScanOrder,
 ) -> Option<(GrepResult, GrepExecutionPhaseTimings)> {
     let snapshot_started = Instant::now();
-    let scope = crate::data_layer::text_scope::ViewScope::of(view, &root.search_root)?;
+    let scope = crate::data_layer::text_scope::ViewScope::for_source(&source, &root.search_root)?;
     if !scope.is_whole_checkout() && !scope.has_files() {
         // The checkout holds no file under this explicitly named directory,
         // so walk it, as below when today's index lacks the directory.

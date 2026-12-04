@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use crate::config::SemanticBackendConfig;
 use crate::data_layer::checkout::{CheckoutView, PlaneStatus, Planes};
-use crate::data_layer::host::IndexHost;
+use crate::data_layer::host::{IndexHost, TextSource};
 use crate::data_layer::parent_session::Plane;
 use crate::data_layer::runtime::{DataCheckout, Fresh};
 use crate::executor::RootMaintenanceExecutor;
@@ -224,11 +224,18 @@ pub(crate) fn text_planes(
     ctx: &impl IndexHost,
     parent: &Path,
     children: &[&Path],
-) -> Vec<Plane<CheckoutView>> {
+) -> Vec<Plane<TextSource>> {
     checkouts(ctx, parent, children)
         .into_iter()
         .map(|checkout| match checkout {
-            Ok(checkout) => text_plane(&checkout),
+            Ok(checkout) => match text_plane(&checkout) {
+                Plane::Ready(view) => Plane::Ready(Arc::new(TextSource {
+                    view: (*view).clone(),
+                    checkout,
+                })),
+                Plane::Loading => Plane::Loading,
+                Plane::Gap(error) => Plane::Gap(error),
+            },
             Err(error) => Plane::Gap(error),
         })
         .collect()

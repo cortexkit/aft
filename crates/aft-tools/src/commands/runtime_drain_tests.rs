@@ -209,6 +209,62 @@ fn a_watcher_rescan_reaches_the_data_layer() {
     }
 }
 
+#[test]
+fn indexed_grep_retires_a_delete_the_watcher_never_reported() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let deleted = root.join("deleted.ts");
+    for path in [&deleted, &root.join("kept.ts")] {
+        std::fs::write(path, "export const deletionMarker = true;\n").unwrap();
+    }
+    let ctx = data_layer_context(&root, storage.path());
+    let checkout = ctx.data_checkout().unwrap();
+    wait_for_data_layer_settled(&ctx);
+    assert!(!ctx.watcher_runtime_active());
+    let request = serde_json::from_value(serde_json::json!({
+        "id": "grep-after-unobserved-delete",
+        "command": "grep",
+        "pattern": "deletionMarker",
+    }))
+    .unwrap();
+    let grep = || {
+        let response = crate::commands::grep::handle_grep(&request, &ctx);
+        assert!(response.success, "{:?}", response.data);
+        assert_eq!(response.data["index_status"], "Ready");
+        response.data
+    };
+    assert_eq!(grep()["total_matches"], 2);
+    std::fs::remove_file(deleted).unwrap();
+    let first = grep();
+    assert_eq!(first["total_matches"], 1);
+    assert_eq!(first["missing_on_disk_dropped"], 1);
+    assert!(first["text"]
+        .as_str()
+        .unwrap()
+        .contains("were not on disk in this checkout"));
+
+    // The first grep must schedule repair on its own; don't query again while
+    // waiting or a later grep could hide a dropped repair request.
+    let started = Instant::now();
+    while checkout
+        .view()
+        .unwrap()
+        .current_state()
+        .get(b"deleted.ts")
+        .is_some()
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "grep left the missing path indexed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let next = grep();
+    assert_eq!(next["total_matches"], 1);
+    assert!(next.get("missing_on_disk_dropped").is_none());
+}
+
 #[cfg(test)]
 use aft_engine::test_bridge::display_data::AppContextTestExt as _;
 #[cfg(test)]

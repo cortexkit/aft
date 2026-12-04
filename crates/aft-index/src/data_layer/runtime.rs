@@ -19,6 +19,7 @@
 //! their checkpoints; a configure asks for them as it binds the root
 //! ([`root_bound`]).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -618,6 +619,7 @@ fn wake_paused_fills(lane: String) {
 struct Work {
     checkout: Arc<Checkout>,
     runner: Runner,
+    missing_sources: parking_lot::Mutex<MissingSources>,
     stopped: AtomicBool,
     /// Worker-only routes leave changes pending until a bind or exact read.
     background_refresh: AtomicBool,
@@ -2083,6 +2085,7 @@ impl DataCheckout {
             rescanning: Arc::new(AtomicBool::new(false)),
             retry: std::sync::Mutex::default(),
             gap_retry: parking_lot::Mutex::default(),
+            missing_sources: parking_lot::Mutex::default(),
             status_listener: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             status_summary_paused: std::sync::Mutex::new(false),
@@ -2275,6 +2278,10 @@ impl DataCheckout {
         if let Some(quiet) = &self.quiet {
             quiet.changed();
         }
+    }
+
+    pub(crate) fn missing_source_repair(&self) -> MissingSourceRepair {
+        MissingSourceRepair(Arc::downgrade(&self.work))
     }
 
     /// Builds the checkout if it needs it, and otherwise makes sure a
@@ -2656,6 +2663,100 @@ fn record(checkout: &Arc<Checkout>, root: &Path, paths: &[PathBuf]) -> usize {
         );
     }
     relative_paths.len()
+}
+
+/// Indexed grep may discover a delete the watcher never reported. Only enqueue
+/// candidates here; probing disk and changing the view belong to maintenance.
+#[derive(Clone, Debug)]
+pub(crate) struct MissingSourceRepair(Weak<Work>);
+
+#[derive(Default)]
+struct MissingSources {
+    paths: BTreeSet<PathBuf>,
+    running: bool,
+}
+
+impl MissingSourceRepair {
+    pub(crate) fn enqueue(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(work) = self.0.upgrade() else { return };
+        {
+            let mut queue = work.missing_sources.lock();
+            queue.paths.extend(paths);
+            if queue.running {
+                return;
+            }
+            queue.running = true;
+        }
+        let job = MissingSourceJob {
+            work: Arc::clone(&work),
+            completed: false,
+        };
+        work.runner
+            .run_deferred("data-missing-text-sources", Pool::Refresh, move || {
+                job.run()
+            });
+    }
+}
+
+struct MissingSourceJob {
+    work: Arc<Work>,
+    completed: bool,
+}
+
+impl MissingSourceJob {
+    fn run(mut self) {
+        while !self.work.stopped.load(Ordering::Acquire)
+            && !crate::executor::current_job_cancelled()
+        {
+            let paths = {
+                let mut queue = self.work.missing_sources.lock();
+                if queue.paths.is_empty() {
+                    // Release the slot under the same lock as enqueue.
+                    queue.running = false;
+                    self.completed = true;
+                    return;
+                }
+                std::mem::take(&mut queue.paths)
+            };
+            let checkout = &self.work.checkout;
+            let missing = paths
+                .into_iter()
+                .filter_map(|path| {
+                    let relative = path.strip_prefix(checkout.root()).ok()?.to_str()?;
+                    // A delete and recreation can race the grep read. An error
+                    // other than missing is not proof of a delete either.
+                    crate::search_index::path_missing_on_disk(&path)
+                        .then(|| relative.replace('\\', "/").into_bytes())
+                })
+                .collect::<Vec<_>>();
+            if missing.is_empty() {
+                continue;
+            }
+            if let Err(error) = checkout.record_paths(&missing) {
+                crate::slog_warn!(
+                    "could not reconcile missing text sources under {}: {error}",
+                    checkout.root().display()
+                );
+                continue;
+            }
+            if let Some(settle) = &self.work.settle {
+                settle.note_change();
+            }
+            self.work.catch_up(Publish::WhenMany, false);
+        }
+    }
+}
+
+impl Drop for MissingSourceJob {
+    fn drop(&mut self) {
+        if !self.completed {
+            // A refused or cancelled job must relinquish the slot too.
+            *self.work.missing_sources.lock() = MissingSources::default();
+        }
+    }
 }
 
 /// Hears AFT's own edits.
@@ -3080,6 +3181,41 @@ pub(crate) mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    #[test]
+    fn missing_source_repair_leaves_a_file_recreated_before_the_stat_alone() {
+        let fixture = PublicationFixture::new(Duration::from_secs(60), Duration::from_secs(60));
+        fixture.add("removed", 1);
+        let checkout = &fixture.handle;
+        checkout.set_background_refresh(false);
+        let recreated = fixture.root().join("src/lib.rs");
+        let removed = fixture.root().join("src/removed0.rs");
+        let view = checkout.view().unwrap();
+        let original = view.current_state().get(b"src/lib.rs").unwrap().content;
+        assert!(view.current_state().get(b"src/removed0.rs").is_some());
+
+        std::fs::remove_file(&recreated).unwrap();
+        std::fs::remove_file(&removed).unwrap();
+        {
+            let mut queue = checkout.work.missing_sources.lock();
+            queue.running = true;
+            queue.paths.extend([recreated.clone(), removed]);
+        }
+        std::fs::write(&recreated, "fn replacement() {}\n").unwrap();
+        MissingSourceJob {
+            work: Arc::clone(&checkout.work),
+            completed: false,
+        }
+        .run();
+
+        let view = checkout.view().unwrap();
+        assert!(view.current_state().get(b"src/removed0.rs").is_none());
+        assert_eq!(
+            view.current_state().get(b"src/lib.rs").unwrap().content,
+            original
+        );
+        assert!(!checkout.work.missing_sources.lock().running);
+    }
 
     pub(super) static GAP_SCAN_FAILURES: parking_lot::Mutex<
         std::collections::BTreeMap<PathBuf, std::sync::mpsc::Sender<()>>,

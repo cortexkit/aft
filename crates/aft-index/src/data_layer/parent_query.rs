@@ -258,7 +258,7 @@ fn child_texts(
         .zip(planes)
         .filter_map(|(child, plane)| {
             let text = match plane {
-                Plane::Ready(view) => {
+                Plane::Ready(source) => {
                     // The whole child when the search root holds it.
                     let scope = if search_root.starts_with(&child.root) {
                         search_root
@@ -266,7 +266,7 @@ fn child_texts(
                         child.root.as_path()
                     };
                     Ok(ChildText::Data(
-                        crate::data_layer::text_scope::ViewScope::of((*view).clone(), scope)?,
+                        crate::data_layer::text_scope::ViewScope::for_source(&source, scope)?,
                     ))
                 }
                 Plane::Loading => Ok(ChildText::Loading),

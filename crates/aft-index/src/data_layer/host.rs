@@ -13,9 +13,15 @@ use std::sync::Arc;
 
 /// The text checkout available to serve a query at the moment it chooses a source.
 pub enum TextView {
-    Ready(CheckoutView),
+    Ready(TextSource),
     Building,
     Unavailable,
+}
+
+/// A ready text view and the checkout that owns its maintenance.
+pub struct TextSource {
+    pub view: CheckoutView,
+    pub checkout: Arc<DataCheckout>,
 }
 
 /// Runtime-owned state, exposed without giving the index an application context.

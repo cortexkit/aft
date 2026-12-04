@@ -162,6 +162,7 @@ pub struct SearchIndexSnapshot {
     max_file_size: u64,
     file_trigram_count: Arc<Vec<u32>>,
     unindexed_files: Arc<HashSet<u32>>,
+    missing_source_repair: Option<crate::data_layer::runtime::MissingSourceRepair>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -195,6 +196,7 @@ impl SearchIndex {
             max_file_size: self.max_file_size,
             file_trigram_count: Arc::clone(&self.file_trigram_count),
             unindexed_files: Arc::clone(&self.unindexed_files),
+            missing_source_repair: None,
         }
     }
 
@@ -268,7 +270,16 @@ impl SearchIndexSnapshot {
             max_file_size,
             file_trigram_count: Arc::new(counts),
             unindexed_files: Arc::new(unindexed),
+            missing_source_repair: None,
         }
+    }
+
+    pub(crate) fn with_missing_source_repair(
+        mut self,
+        repair: Option<crate::data_layer::runtime::MissingSourceRepair>,
+    ) -> Self {
+        self.missing_source_repair = repair;
+        self
     }
 
     #[doc(hidden)]
@@ -1699,7 +1710,7 @@ impl SearchIndexSnapshot {
         let files_searched = AtomicUsize::new(0);
         let files_with_matches = AtomicUsize::new(0);
         let bytes_verified = AtomicUsize::new(0);
-        let missing_on_disk = AtomicUsize::new(0);
+        let missing_on_disk = IndexedGrepMisses::new(self.missing_source_repair.is_some());
         let truncated = AtomicBool::new(false);
         let engine_capped = AtomicBool::new(false);
         let stop_after = max_results.saturating_mul(2);
@@ -1794,7 +1805,7 @@ impl SearchIndexSnapshot {
                         &AtomicUsize::new(0),
                         &file_truncated,
                         &engine_capped,
-                        &AtomicUsize::new(0),
+                        &IndexedGrepMisses::new(false),
                         None,
                         job_cancellation.as_ref(),
                         &deadline,
@@ -1961,7 +1972,7 @@ impl SearchIndexSnapshot {
             engine_capped: engine_capped.load(Ordering::Relaxed),
             walk_truncated: false,
             skipped_foreign_mounts: 0,
-            missing_on_disk: missing_on_disk.load(Ordering::Relaxed),
+            missing_on_disk: missing_on_disk.count.load(Ordering::Relaxed),
             scan_deadline_reached,
             files_read_directly: 0,
             walk_bound: None,
@@ -1974,6 +1985,9 @@ impl SearchIndexSnapshot {
             candidate_count,
             bytes_verified: bytes_verified.load(Ordering::Relaxed),
         };
+        if let (Some(repair), Some(paths)) = (&self.missing_source_repair, missing_on_disk.paths) {
+            repair.enqueue(paths.into_inner());
+        }
         Ok((result, phases))
     }
 
@@ -2457,6 +2471,27 @@ impl SearchMatcher {
     }
 }
 
+struct IndexedGrepMisses {
+    count: AtomicUsize,
+    paths: Option<parking_lot::Mutex<Vec<PathBuf>>>,
+}
+
+impl IndexedGrepMisses {
+    fn new(repair: bool) -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            paths: repair.then(parking_lot::Mutex::default),
+        }
+    }
+
+    fn note(&self, path: &Path) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        if let Some(paths) = &self.paths {
+            paths.lock().push(path.to_path_buf());
+        }
+    }
+}
+
 fn search_candidate_file(
     file: &FileEntry,
     floor_disclosure: &aft_db::read_fence::Fence,
@@ -2469,7 +2504,7 @@ fn search_candidate_file(
     bytes_verified: &AtomicUsize,
     truncated: &AtomicBool,
     engine_capped: &AtomicBool,
-    missing_on_disk: &AtomicUsize,
+    missing_on_disk: &IndexedGrepMisses,
     stop_scan: Option<&Arc<AtomicBool>>,
     job_cancellation: Option<&crate::executor::JobCancellation>,
     deadline: &GrepScanDeadline,
@@ -2497,7 +2532,7 @@ fn search_candidate_file(
             engine_capped.store(true, Ordering::Relaxed);
         }
         if io_error_means_missing_on_disk(&error) {
-            missing_on_disk.fetch_add(1, Ordering::Relaxed);
+            missing_on_disk.note(&file.path);
         }
         Vec::new()
     };
@@ -6958,7 +6993,7 @@ mod streamed_scan_tests {
         let searched = AtomicUsize::new(0);
         let with_matches = AtomicUsize::new(0);
         let verified = AtomicUsize::new(0);
-        let missing = AtomicUsize::new(0);
+        let missing = IndexedGrepMisses::new(false);
         let truncated = AtomicBool::new(false);
         let capped = AtomicBool::new(false);
         let rows = search_candidate_file(
@@ -6987,7 +7022,7 @@ mod streamed_scan_tests {
                 searched.into_inner(),
                 with_matches.into_inner(),
                 verified.into_inner(),
-                missing.into_inner(),
+                missing.count.into_inner(),
             ],
             [truncated.into_inner(), capped.into_inner()],
         )

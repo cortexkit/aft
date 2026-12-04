@@ -22,7 +22,8 @@ use aft_store::checkout::{PathKind, PathRecord};
 use aft_store::text::{plan_pattern, Query, Scope};
 
 use crate::data_layer::checkout::{CheckoutView, DataError};
-use crate::data_layer::host::{IndexHost, TextView};
+use crate::data_layer::host::{IndexHost, TextSource, TextView};
+use crate::data_layer::runtime::MissingSourceRepair;
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{FileEntry, PathFilters, SearchIndexSnapshot, DEFAULT_MAX_FILE_SIZE};
 
@@ -32,7 +33,7 @@ use crate::search_index::{FileEntry, PathFilters, SearchIndexSnapshot, DEFAULT_M
 #[doc(hidden)]
 pub fn ready_view(ctx: &(impl IndexHost + ?Sized)) -> Option<CheckoutView> {
     match text_view(ctx) {
-        TextView::Ready(view) => Some(view),
+        TextView::Ready(source) => Some(source.view),
         _ => None,
     }
 }
@@ -50,6 +51,7 @@ pub(crate) fn text_view(ctx: &(impl IndexHost + ?Sized)) -> TextView {
 #[doc(hidden)]
 pub struct ViewScope {
     view: CheckoutView,
+    repair: Option<MissingSourceRepair>,
     /// The root as a checkout path, `/`-separated; empty for the whole
     /// checkout.
     relative: Vec<u8>,
@@ -104,9 +106,16 @@ impl ViewScope {
         test_hooks::note_answer();
         Some(Self {
             view,
+            repair: None,
             relative,
             changed,
         })
+    }
+
+    pub(crate) fn for_source(source: &TextSource, search_root: &Path) -> Option<Self> {
+        let mut scope = Self::of(source.view.clone(), search_root)?;
+        scope.repair = Some(source.checkout.missing_source_repair());
+        Some(scope)
     }
 
     /// Whether the scope is the whole checkout, which always answers from
@@ -183,7 +192,9 @@ impl ViewScope {
                 };
                 self.entry(&path, size, modified)
             });
-        Ok(self.snapshot(files))
+        Ok(self
+            .snapshot(files)
+            .with_missing_source_repair(self.repair.clone()))
     }
 
     /// Every file in scope with its modification time, without a search snapshot.

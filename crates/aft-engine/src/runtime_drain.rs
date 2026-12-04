@@ -3904,10 +3904,14 @@ pub(crate) mod tests {
             crate::data_layer::surfaces::text_plane_ready(&ctx),
             Some(true)
         );
-        let TextView::Ready(view) = ctx.text_view() else {
+        let TextView::Ready(source) = ctx.text_view() else {
             panic!("the checkout view stayed unavailable after the scan")
         };
-        assert!(view.current_state().get(new_file.as_bytes()).is_some());
+        assert!(source
+            .view
+            .current_state()
+            .get(new_file.as_bytes())
+            .is_some());
     }
 
     #[test]

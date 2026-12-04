@@ -554,11 +554,11 @@ mod tests {
         // Only the synchronous refresh below should process the recorded edit.
         checkout.set_background_refresh(false);
         // A query reads through the block cache.
-        let crate::data_layer::host::TextView::Ready(view) = ctx.text_view() else {
+        let crate::data_layer::host::TextView::Ready(source) = ctx.text_view() else {
             panic!("settled text checkout has no view");
         };
-        view.path_text(b"src/lib.rs").unwrap();
-        drop(view);
+        source.view.path_text(b"src/lib.rs").unwrap();
+        drop(source);
         let root_memory = ctx.memory_root_snapshot();
         let shared = root_memory.data_layer.clone().unwrap();
         assert_eq!(shared.status, "ready");

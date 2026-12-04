@@ -387,7 +387,7 @@ pub fn disclose_index_gaps(
         super::parent::text_planes(ctx, session.root(), &children)
             .into_iter()
             .filter_map(|plane| match plane {
-                super::parent_session::Plane::Ready(view) => Some((*view).clone()),
+                super::parent_session::Plane::Ready(source) => Some(source.view.clone()),
                 _ => None,
             })
             .collect::<Vec<_>>()
