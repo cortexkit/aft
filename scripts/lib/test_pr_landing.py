@@ -1235,14 +1235,20 @@ class ReleaseQueueTests(PRFixture):
     def merge_queued_release(self) -> str:
         self.git("merge", "--no-ff", "-qm", "GitHub integration", "land/release-1.0.1")
         oid = self.git("rev-parse", "HEAD")
-        self.git("push", "-q", str(self.origin), "main")
+        self.advance_origin_main()
         self.write_state(merged=True, queued=False, merge_oid=oid)
         return oid
+
+    def advance_origin_main(self) -> None:
+        # Move main from the bare repo, leaving the fixture's origin/main stale.
+        # Pushing to the fixture origin's path can update origin/main on Git 2.56 and later.
+        self.git("--git-dir", str(self.origin), "fetch", "-q", "--no-tags", str(self.repo),
+                 "refs/heads/main:refs/heads/main")
 
     def test_release_recovers_merge_after_landing_was_interrupted_in_queue(self) -> None:
         path = self.queue_release()
         oid = self.merge_queued_release()
-        self.assertEqual(self.git("rev-parse", "origin/main"), self.base)
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main"), self.base)
 
         # Stop at setup to check the merge was already saved by preflight.
         result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
@@ -1270,7 +1276,7 @@ class ReleaseQueueTests(PRFixture):
         path = self.queue_release()
         self.git("commit", "--allow-empty", "-qm", "advance main")
         current_main = self.git("rev-parse", "HEAD")
-        self.git("push", "-q", str(self.origin), "main")
+        self.advance_origin_main()
 
         result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
 
@@ -1295,7 +1301,7 @@ class ReleaseQueueTests(PRFixture):
         path = self.queue_release()
         self.git("commit", "--allow-empty", "-qm", "advance main")
         current_main = self.git("rev-parse", "HEAD")
-        self.git("push", "-q", str(self.origin), "main")
+        self.advance_origin_main()
         self.git("merge", "--no-ff", "-qm", "unpublished merge", "land/release-1.0.1")
         unpublished_merge = self.git("rev-parse", "HEAD")
 
@@ -1311,8 +1317,8 @@ class ReleaseQueueTests(PRFixture):
         self.prepare()
         self.git("commit", "--allow-empty", "-qm", "advance main")
         current_main = self.git("rev-parse", "HEAD")
-        self.git("push", "-q", str(self.origin), "main")
-        self.assertEqual(self.git("rev-parse", "origin/main"), self.base)
+        self.advance_origin_main()
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main"), self.base)
 
         result = self.run_script("release.sh", "1.0.1", env={"PR_TEST_TOOL_EXIT": "42"})
 
