@@ -1697,9 +1697,13 @@ fn apply_to_status_inner(payload: &mut Value, report: &DataStoreReport, push: bo
 #[cfg(test)]
 #[test]
 fn user_commands_operator_projection_returns_without_waiting_and_coalesces_disk_measurements() {
+    let wait = Duration::from_secs(30);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("store"), b"first").unwrap();
     let measurement = DiskMeasurement::for_family(dir.path(), status_disk_tests::family_id());
+    // This test checks coalescing, not whether the fixture's disk can finish
+    // a walk within the production sampling budget.
+    measurement.set_walk_budget_for_test(wait);
     let gate = Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new()));
     *measurement.gate.lock().unwrap() = Some(gate.clone());
     let (completed_tx, completed_rx) = std::sync::mpsc::channel();
@@ -1722,8 +1726,9 @@ fn user_commands_operator_projection_returns_without_waiting_and_coalesces_disk_
         })
     };
     // Both reads must return while the directory walk is held at its test gate.
+    let read_deadline = Instant::now() + wait;
     let reads = (0..2)
-        .map(|_| read_rx.recv_timeout(std::time::Duration::from_secs(60)))
+        .map(|_| read_rx.recv_timeout(read_deadline.saturating_duration_since(Instant::now())))
         .collect::<Vec<_>>();
     *gate.0.lock().unwrap() = false;
     gate.1.notify_all();
@@ -1734,8 +1739,8 @@ fn user_commands_operator_projection_returns_without_waiting_and_coalesces_disk_
         assert_eq!(payload["disk"]["data_store_bytes_stale"], true);
     }
     completed_rx
-        .recv_timeout(std::time::Duration::from_secs(60))
-        .unwrap();
+        .recv_timeout(wait)
+        .expect("disk walk did not finish");
     let mut payload = json!({"disk":{}});
     apply_to_status_operator(&mut payload, &report);
     assert_eq!(payload["disk"]["data_store_bytes"], 5);
@@ -2584,6 +2589,25 @@ mod status_disk_tests {
         assert_eq!(usage.stop, Some(DiskUsageStop::EntryCap));
         assert_eq!(usage.examined, 16);
         assert_eq!(usage.bytes, 15 * 7);
+
+        let payload = status_for_disk_usage(dir.path(), usage);
+        assert_eq!(payload["disk"]["data_store_bytes"], Value::Null);
+        assert_eq!(payload["disk"]["data_store_bytes_stale"], true);
+    }
+
+    #[test]
+    fn user_commands_operator_projection_marks_an_expired_walk_as_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("store"), b"first").unwrap();
+        let usage = measure_disk_usage(
+            dir.path(),
+            family_id(),
+            None,
+            DISK_ENTRY_CAP,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(usage.stop, Some(DiskUsageStop::Deadline));
 
         let payload = status_for_disk_usage(dir.path(), usage);
         assert_eq!(payload["disk"]["data_store_bytes"], Value::Null);
