@@ -16,7 +16,7 @@ pub(super) const DAEMON_BIND_RELAY_TIMEOUT: Duration = Duration::from_secs(12);
 /// relay clock started when it forwarded the bind, slightly before AFT
 /// received it.
 pub(super) const ROUTE_BIND_DEADLINE: Duration = Duration::from_millis(10_500);
-pub(super) const _: () = assert!(
+const _: () = assert!(
     ROUTE_BIND_DEADLINE.as_millis() + DRAIN_TICK_PERIOD.as_millis() + 1_000
         <= DAEMON_BIND_RELAY_TIMEOUT.as_millis(),
     "a bind refusal must reach the daemon before its bind relay times out"

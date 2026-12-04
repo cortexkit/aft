@@ -272,7 +272,6 @@ mod active_calls;
 mod active_calls_tests;
 #[cfg(test)]
 mod admission_mechanism_tests;
-mod attach;
 #[cfg(test)]
 mod attach_tests;
 mod bash_elicitation;
@@ -280,6 +279,7 @@ mod bash_elicitation;
 mod compile_fence_tests;
 #[cfg(test)]
 mod connection_close_tests;
+mod daemon_attach;
 mod deferred_responses;
 #[cfg(test)]
 mod deferred_responses_tests;
@@ -322,15 +322,14 @@ mod writer;
 mod writer_setup_tests;
 
 use active_calls::*;
-pub use attach::run_subc_mode_for_test;
-pub use attach::run_subc_mode_for_test_with_health_rollup_probe;
-pub use attach::run_subc_mode_for_test_with_response_body_limit;
-pub use attach::DispatchFn;
-use attach::*;
 use bash_elicitation::*;
+use daemon_attach::*;
+pub use daemon_attach::{
+    run_subc_mode_for_test, run_subc_mode_for_test_with_health_rollup_probe,
+    run_subc_mode_for_test_with_response_body_limit, DispatchFn,
+};
 use deferred_responses::*;
 use frame_loop::*;
-pub use lifecycle_probe::run_subc_mode_for_test_with_lifecycle_probe;
 pub use lifecycle_probe::SubcLifecycleEvent;
 pub use lifecycle_probe::SubcTestLifecycleProbe;
 use management_dispatch::*;

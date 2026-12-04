@@ -48,9 +48,9 @@ pub(super) struct PersistentCancelSignal {
     pub(super) inner: Arc<PersistentCancelInner>,
 }
 
-struct PersistentCancelInner {
-    cancelled: AtomicBool,
-    notify: Notify,
+pub(super) struct PersistentCancelInner {
+    pub(super) cancelled: AtomicBool,
+    pub(super) notify: Notify,
 }
 
 impl PersistentCancelSignal {
