@@ -214,7 +214,10 @@ jobs:
     needs: unit-linux-nextest-archive
     # Spawned ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Setup and the archive download alone took 9 to 15 minutes on a slow
+    # hosted runner (main, 4 Dec), and the checkout resume tests run for minutes
+    # each, so 20 minutes cut two healthy shards off mid-run.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       max-parallel: 3
