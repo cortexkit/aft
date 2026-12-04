@@ -243,8 +243,7 @@ pub fn language_for(path: &str, source: &[u8]) -> Option<String> {
             if language == "systemverilog" && crate::parser::downloaded::ambiguous_hdl_path(path) {
                 // Keep inability to load/parse as a candidate so extraction reports
                 // its typed gap; only a completed negative check rejects HDL.
-                let confirmed = super::grammar::request(language).and_then(|()| {
-                    let text = parsed_text(source)?;
+                let confirmed = parsed_text(source).and_then(|text| {
                     crate::parser::downloaded::confirm_hdl_source(path, text)
                         .map_err(join::extraction_error)
                 });
@@ -342,8 +341,8 @@ pub fn extract(source: &[u8], language: &str) -> Result<ContentRecord, ManifestJ
 /// same file can be parsed incrementally by [`extract_incremental`].
 #[derive(Clone)]
 pub struct SyntaxTree {
-    tree: tree_sitter::Tree,
-    language: LangId,
+    pub(super) tree: tree_sitter::Tree,
+    pub(super) language: LangId,
 }
 
 fn parsed_text(source: &[u8]) -> Result<&str, ManifestJoinError> {

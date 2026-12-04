@@ -1,3 +1,4 @@
+use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Instant;
@@ -15,9 +16,7 @@ pub fn parse_with_parser(
     lang: LangId,
     old_tree: Option<&Tree>,
 ) -> Result<Tree, AftError> {
-    if crate::grammar::extractor_name(lang).is_some()
-        && source.len() > super::downloaded::MAX_SOURCE_BYTES
-    {
+    if lang == LangId::SystemVerilog && source.len() > super::downloaded::MAX_SOURCE_BYTES {
         return Err(AftError::SourceTooLarge {
             path: path.display().to_string(),
             limit_bytes: super::downloaded::MAX_SOURCE_BYTES as u64,
@@ -37,7 +36,10 @@ pub fn parse_with_parser(
     else {
         return parser.parse(source, old_tree).ok_or_else(no_tree);
     };
-    let result = parse_with_checkpoints(parser, source, old_tree, || Instant::now() >= deadline);
+    let chunk_hdl_input = lang == LangId::SystemVerilog;
+    let result = parse_with_checkpoints(parser, source, old_tree, chunk_hdl_input, || {
+        Instant::now() >= deadline
+    });
     check_work_deadline()?;
     if result.is_none() && Instant::now() >= deadline {
         if let Some((language, limit, _)) = grammar_limit {
@@ -64,17 +66,24 @@ pub(super) fn parse_with_checkpoints(
     parser: &mut Parser,
     source: &str,
     old_tree: Option<&Tree>,
+    chunk_input: bool,
     mut expired: impl FnMut() -> bool,
 ) -> Option<Tree> {
     if expired() {
         return None;
     }
-    let mut cancelled = false;
-    // Tree-sitter checks between operations, not inside a single lexer or
-    // external scanner call (native or Wasm).
+    let cancelled = Cell::new(false);
+    let expired = RefCell::new(expired);
+    let check = || {
+        if !cancelled.get() && expired.borrow_mut()() {
+            cancelled.set(true);
+        }
+        cancelled.get()
+    };
+    // Progress callbacks do not run inside a lexer call. For large HDL files,
+    // recheck on input refills too (e.g. one very long comment or whitespace run).
     let mut progress = |_: &tree_sitter::ParseState| {
-        if expired() {
-            cancelled = true;
+        if check() {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -82,12 +91,24 @@ pub(super) fn parse_with_checkpoints(
     };
     let bytes = source.as_bytes();
     let tree = parser.parse_with_options(
-        &mut |offset, _| bytes.get(offset..).unwrap_or_default(),
+        &mut |offset, _| {
+            if !chunk_input {
+                return bytes.get(offset..).unwrap_or_default();
+            }
+            if offset >= bytes.len() || check() {
+                return &[];
+            }
+            let mut end = (offset + 64 * 1024).min(bytes.len());
+            while !source.is_char_boundary(end) {
+                end -= 1;
+            }
+            &bytes[offset..end]
+        },
         old_tree,
         Some(ParseOptions::new().progress_callback(&mut progress)),
     );
-    let past_deadline = expired();
-    if cancelled || past_deadline {
+    let past_deadline = expired.into_inner()();
+    if cancelled.get() || past_deadline {
         // A cancelled parse is resumable by default. Do not resume it with
         // the unrelated input of the next user of a reused parser.
         parser.reset();
@@ -106,7 +127,7 @@ mod tests {
         super::super::initialize_parser(&mut parser, LangId::Rust).unwrap();
         let mut checks = 0;
         let source = "fn old_input() {}\n".repeat(256);
-        let tree = parse_with_checkpoints(&mut parser, &source, None, || {
+        let tree = parse_with_checkpoints(&mut parser, &source, None, false, || {
             checks += 1;
             checks == 2
         });

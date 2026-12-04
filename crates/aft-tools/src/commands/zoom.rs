@@ -1743,7 +1743,12 @@ fn zoom_one_symbol_inner(
         let zoom_enabled = ctx.tool_enabled("aft_zoom");
         let menu = format!(
             "{}. {} Pick one of the listed member names and {} it for its body.",
-            render_container_member_menu(target, container_outline.as_ref().unwrap(), zoom_enabled,),
+            render_container_member_menu(
+                target,
+                container_outline.as_ref().unwrap(),
+                zoom_enabled,
+                resolved_lang
+            ),
             RETRY_UNCHANGED_ZOOM_MESSAGE,
             if zoom_enabled { "zoom" } else { "read" },
         );

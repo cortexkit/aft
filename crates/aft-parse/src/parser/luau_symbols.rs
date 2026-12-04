@@ -1,9 +1,7 @@
-use super::{push_captured_symbol, LangId, Symbol};
+use super::{captured_symbol, LangId, Symbol};
 
 pub fn luau_symbol(source: &str, declaration: crate::luau::Declaration<'_>) -> Symbol {
-    let mut symbols = Vec::new();
-    push_captured_symbol(
-        &mut symbols,
+    captured_symbol(
         source,
         LangId::Luau,
         declaration.name,
@@ -11,6 +9,5 @@ pub fn luau_symbol(source: &str, declaration: crate::luau::Declaration<'_>) -> S
         declaration.kind,
         declaration.parent.into_iter().collect(),
         declaration.exported,
-    );
-    symbols.remove(0)
+    )
 }

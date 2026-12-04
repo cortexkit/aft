@@ -5547,7 +5547,7 @@ impl Checkout {
                 // retries transient gaps; a TODO query must not wait for a
                 // publication that cannot contain this file's markers yet.
                 if let Some(reason) = view.current_state().skipped_parses().get(path) {
-                    return Ok(grammar::todo_parse_gap(reason));
+                    return Ok(grammar::todo_parse_gap(path, reason));
                 }
                 let published = !view.published.state.skipped_parses().contains_key(path)
                     && view.published.state.get(path).is_some_and(|published| {
@@ -5585,7 +5585,7 @@ impl Checkout {
                         note_source_work(&self.root, |work| work.todo_decodes += 1);
                         PathTodos::Recorded(stored.todos().map_err(DataError::store)?)
                     }
-                    Extracted::GrammarGap(reason) => grammar::todo_parse_gap(reason),
+                    Extracted::GrammarGap(reason) => grammar::todo_parse_gap(path, reason),
                     Extracted::Nothing | Extracted::ConversionFailed => PathTodos::Unextracted,
                 })
             })

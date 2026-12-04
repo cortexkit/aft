@@ -390,7 +390,13 @@ fn outline_single_file(
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_else(|| file.to_string())
     };
-    let mut text = format_single_file_tree(&filename, &entries);
+    let mut text = if downloaded_language(&path) == Some("systemverilog") {
+        let mut output = format!("{filename}\n");
+        render_hdl_entries(&entries, "", 1, &mut output, true);
+        output
+    } else {
+        format_single_file_tree(&filename, &entries)
+    };
     let mut complete = true;
     if is_http_url(file) {
         let notice = crate::url_fetch::download_notice(&path);
@@ -2210,7 +2216,7 @@ fn outline_file_entry(path: &Path, display_root: &Path) -> Option<OutlineFileEnt
     let detected_language = if crate::parser::downloaded::ambiguous_hdl_path(path) {
         None
     } else {
-        detect_language(path)
+        crate::parser::detect_language_any(path, cfg!(feature = "wasm-grammars"))
     };
     let content = inspect_outline_file_content(path).unwrap_or(OutlineFileContentStats {
         binary: false,
@@ -2256,6 +2262,10 @@ fn populate_downloaded_file_symbols(
         };
         if let Err(error) = crate::parser::downloaded::check_source_size(path, metadata.len()) {
             skipped_files.push(SkippedFile::new(&entry.path, outline_error_reason(&error)));
+            continue;
+        }
+        if metadata.len() > MAX_OUTLINE_FILE_BYTES {
+            skipped_files.push(SkippedFile::new(&entry.path, "too_large"));
             continue;
         }
         if entry.language == "binary" {
@@ -3777,7 +3787,7 @@ fn outline_error_reason(error: &AftError) -> &'static str {
         "invalid_request" => "unsupported_language",
         "parse_error" => "parse_error",
         "file_not_found" => "file_not_found",
-        "file_too_large" => "file_too_large (over 4 MiB)",
+        "file_too_large" => "file_too_large (over 50 MiB)",
         "project_too_large" => "too_large",
         _ => "error",
     }
@@ -3924,6 +3934,10 @@ fn render_top_level_entries(
     with_sig: bool,
     language: Option<LangId>,
 ) {
+    if language == Some(LangId::SystemVerilog) {
+        render_hdl_entries(entries, "", indent, output, with_sig);
+        return;
+    }
     let prefix = "  ".repeat(indent);
     for entry in entries {
         if with_sig {
@@ -3956,6 +3970,39 @@ fn render_top_level_entries(
             if remaining > 0 {
                 output.push_str(&format!("{}  ({} more)\n", prefix, remaining));
             }
+        }
+    }
+}
+
+fn render_hdl_entries(
+    entries: &[OutlineEntry],
+    scope: &str,
+    indent: usize,
+    output: &mut String,
+    with_sig: bool,
+) {
+    use std::fmt::Write as _;
+    let prefix = "  ".repeat(indent);
+    for entry in entries {
+        let name = format!("{scope}{}", entry.name);
+        let rendered = if with_sig {
+            format_entry_with_sig(entry)
+        } else {
+            format_entry_compact(entry)
+        };
+        if scope.is_empty() {
+            let _ = writeln!(output, "{prefix}{rendered}");
+        } else {
+            let _ = writeln!(output, "{prefix}{name} — {rendered}");
+        }
+        if !entry.members.is_empty() {
+            render_hdl_entries(
+                &entry.members,
+                &format!("{name}::"),
+                indent + 1,
+                output,
+                with_sig,
+            );
         }
     }
 }

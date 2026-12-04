@@ -9,6 +9,8 @@ on:
       - Cargo.lock
       - scripts/stage-card.sh
       - scripts/ck-aft.entitlements.plist
+      - scripts/check-published-grammars.py
+      - grammars/*.pin.json
       - .github/workflows/grammar-loader.yml
       - .github/workflows/release.yml
       - .github/workflows/tests.yml

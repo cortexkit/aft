@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::cache_freshness::{self, FileFreshness};
 use crate::inspect::cache::Tier1FileMemo;
-use crate::parser::{detect_language, LangId};
+use crate::parser::{detect_language_any, downloaded, LangId};
 
 #[derive(Debug, Clone, Default, Serialize)]
 struct MetricCounts {
@@ -155,7 +155,7 @@ fn scan_file(path: &Path) -> (Option<FileFreshness>, CachedFileMetric) {
         super::source_text::source_scan_permit(metadata.as_ref().map_or(0, fs::Metadata::len));
     let mut metric = CachedFileMetric {
         path: path.to_path_buf(),
-        language: language_key(path),
+        language: "unknown",
         loc: 0,
         skipped_reason: None,
         vanished: false,
@@ -165,6 +165,7 @@ fn scan_file(path: &Path) -> (Option<FileFreshness>, CachedFileMetric) {
     // nor size, so a memoised failure would outlive the fix.
     let freshness = match read_file_bytes(path) {
         MetricRead::Bytes(bytes) => {
+            metric.language = language_key(path, &bytes);
             metric.loc = line_count_bytes(&bytes);
             metadata
                 .as_ref()
@@ -326,8 +327,17 @@ fn display_path(project_root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn language_key(path: &Path) -> &'static str {
-    match detect_language(path) {
+fn language_key(path: &Path, bytes: &[u8]) -> &'static str {
+    let lang = detect_language_any(path, cfg!(feature = "wasm-grammars"));
+    if lang == Some(LangId::SystemVerilog)
+        && downloaded::ambiguous_hdl_path(path)
+        && !std::str::from_utf8(bytes)
+            .ok()
+            .is_some_and(|text| matches!(downloaded::confirm_hdl_source(path, text), Ok(true)))
+    {
+        return "unknown";
+    }
+    match lang {
         Some(LangId::TypeScript) => "typescript",
         Some(LangId::Tsx) => "tsx",
         Some(LangId::JavaScript) => "javascript",

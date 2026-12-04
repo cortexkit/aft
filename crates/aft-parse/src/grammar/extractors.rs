@@ -27,7 +27,7 @@ const EXTRACTORS: &[Extractor] = &[
     Extractor {
         language: "systemverilog",
         id: LangId::SystemVerilog,
-        version: || 2,
+        version: || crate::systemverilog::EXTRACTOR_VERSION,
         parse_deadline: crate::parser::downloaded::hdl_parse_deadline,
         #[cfg(feature = "wasm-grammars")]
         queries: &[],

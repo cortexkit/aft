@@ -6,6 +6,8 @@ use crate::error::AftError;
 use crate::parser::{node_range, node_text, MAX_SIGNATURE_BYTES};
 use crate::symbols::{Symbol, SymbolKind};
 
+pub(crate) const EXTRACTOR_VERSION: u32 = 3;
+
 fn child<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
     let found = node
@@ -82,12 +84,15 @@ fn signature(source: &str, node: Node<'_>) -> String {
     let mut end = limit;
     let mut brace_depth = 0usize;
     let mut cursor = node.walk();
+    let mut comments = Vec::new();
     for _ in 0..MAX_SIGNATURE_BYTES {
         let current = cursor.node();
         if current.start_byte() >= limit {
             break;
         }
+        let is_comment = matches!(current.kind(), "one_line_comment" | "block_comment");
         match current.kind() {
+            _ if is_comment => comments.push(current.byte_range()),
             "{" => brace_depth += 1,
             "}" => brace_depth = brace_depth.saturating_sub(1),
             ";" if brace_depth == 0 => {
@@ -96,7 +101,7 @@ fn signature(source: &str, node: Node<'_>) -> String {
             }
             _ => {}
         }
-        if cursor.goto_first_child() {
+        if !is_comment && cursor.goto_first_child() {
             continue;
         }
         loop {
@@ -112,11 +117,26 @@ fn signature(source: &str, node: Node<'_>) -> String {
         end -= 1;
     }
     let snippet = &source[node.start_byte()..end];
-    let mut signature = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut signature = String::new();
+    let mut offset = node.start_byte();
+    for comment in comments {
+        append_signature_words(&mut signature, &source[offset..comment.start]);
+        offset = comment.end.min(end);
+    }
+    append_signature_words(&mut signature, &source[offset..end]);
     if end < node.end_byte() && !snippet.ends_with(';') {
         signature.push('…');
     }
     signature
+}
+
+fn append_signature_words(signature: &mut String, text: &str) {
+    for word in text.split_whitespace() {
+        if !signature.is_empty() {
+            signature.push(' ');
+        }
+        signature.push_str(word);
+    }
 }
 
 pub(crate) fn extract_symbols(source: &str, root: Node<'_>) -> Result<Vec<Symbol>, AftError> {
@@ -168,7 +188,14 @@ pub(crate) fn extract_symbols(source: &str, root: Node<'_>) -> Result<Vec<Symbol
                 exported: false,
             });
             if node.kind() != "type_declaration" {
-                scopes.push((node.end_byte(), name, node.kind() == "class_declaration"));
+                scopes.push((
+                    node.end_byte(),
+                    name,
+                    matches!(
+                        node.kind(),
+                        "class_declaration" | "interface_class_declaration"
+                    ),
+                ));
             }
         }
         if cursor.goto_first_child() {

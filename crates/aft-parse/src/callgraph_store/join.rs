@@ -1034,6 +1034,8 @@ impl ParseBlob {
                 "type_alias" => SymbolKind::TypeAlias,
                 "heading" => SymbolKind::Heading,
                 "file_summary" => SymbolKind::FileSummary,
+                "kernel" => SymbolKind::Kernel,
+                "macro" => SymbolKind::Macro,
                 "module" => SymbolKind::Module,
                 "package" => SymbolKind::Package,
                 "task" => SymbolKind::Task,

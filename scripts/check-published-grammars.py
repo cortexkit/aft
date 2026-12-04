@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import time
@@ -14,17 +15,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def download(url, limit):
+def download(url, size):
     # GitHub's release CDN sometimes returns 5xx or 618 "jwt:expired"
     # for its own signed URL. Retry service failures, not changed assets.
     for attempt in range(3):
         try:
             with urllib.request.urlopen(url, timeout=60) as response:
-                return response.read(limit)
+                body = response.read(size + 1)
+                if len(body) < size:
+                    raise urllib.error.ContentTooShortError("short grammar download", body)
+                return body
         except urllib.error.HTTPError as error:
             if attempt == 2 or not (error.code >= 500 or error.code == 618):
                 raise
-        except urllib.error.URLError:
+        except (OSError, http.client.IncompleteRead):
             if attempt == 2:
                 raise
         time.sleep(10)
@@ -48,7 +52,7 @@ def verify(entry):
                           ("size", artifact["size"]), ("extensions", pin["extensions"])):
         if entry[key] != expected:
             raise SystemExit(f"{language}: {key} differs from pin")
-    body = download(url, artifact["size"] + 1)
+    body = download(url, artifact["size"])
     if len(body) != artifact["size"] or hashlib.sha256(body).hexdigest() != artifact["sha256"]:
         raise SystemExit(f"{language}: published grammar size or SHA-256 differs from pin")
     if fixture is not None and body != fixture:

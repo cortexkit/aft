@@ -92,11 +92,59 @@ fn systemverilog_reading_reports_unavailable_grammar() {
 }
 
 #[test]
+fn systemverilog_inspect_todos_ignore_unconfirmed_files_until_grammar_is_ready() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        ("proof.v", "(* TODO not HDL *) Theorem t : True."),
+        ("header.vh", "// TODO unconfirmed HDL"),
+        ("design.sv", "module design; // TODO skipped HDL\nendmodule"),
+        ("header.svh", "// TODO skipped HDL header"),
+        ("regular.rs", "// TODO counted Rust marker\n"),
+    ] {
+        fs::write(root.path().join(name), source).unwrap();
+    }
+    let mut aft = offline_aft(root.path(), storage.path());
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let reply = loop {
+        let reply = request(&mut aft, "inspect", json!({"sections":["todos"]}), false);
+        assert_eq!(reply["success"], true, "{reply:#}");
+        if reply["summary"]["todos"]["count"].is_u64() {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "{reply:#}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let todos = &reply["summary"]["todos"];
+    assert_eq!(todos["count"], 1, "{reply:#}");
+    assert_eq!(todos["complete"], false, "{reply:#}");
+    let mut skipped: Vec<_> = todos["skipped_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|gap| gap["file"].as_str())
+        .collect();
+    skipped.sort_unstable();
+    assert_eq!(skipped, ["design.sv", "header.svh"], "{reply:#}");
+}
+
+#[test]
 fn systemverilog_oversized_sources_are_refused_before_grammar_loading() {
     let root = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let limit = aft::parser::downloaded::MAX_SOURCE_BYTES;
+    let limit = 50 * 1024 * 1024;
+    assert_eq!(limit, aft::parser::downloaded::MAX_SOURCE_BYTES);
     let mut aft = offline_aft(root.path(), storage.path());
+    let boundary = root.path().join("boundary.sv");
+    fs::File::create(&boundary)
+        .unwrap()
+        .set_len(limit as u64)
+        .unwrap();
+    let reply = request(&mut aft, "outline", json!({"target":boundary}), false);
+    assert!(grammar_gap(&reply).is_some(), "{reply:#}");
+    // The byte ceiling is separate from the grammar's parsing deadline.
+    assert_eq!(aft::parser::read_source(&boundary).unwrap().len(), limit);
+    fs::remove_file(boundary).unwrap();
     for extension in ["sv", "svh", "v", "vh"] {
         let source = root.path().join(format!("oversized.{extension}"));
         fs::File::create(&source)
@@ -138,12 +186,12 @@ fn systemverilog_oversized_sources_are_refused_before_grammar_loading() {
                     item["file"]
                         .as_str()
                         .is_some_and(|path| path.ends_with("oversized.sv"))
-                        && item["reason"] == "file_too_large (over 4 MiB)"
+                        && item["reason"] == "file_too_large (over 50 MiB)"
                 }),
             "{reply:#}"
         );
         assert!(
-            reply["text"].as_str().unwrap().contains("over 4 MiB"),
+            reply["text"].as_str().unwrap().contains("over 50 MiB"),
             "{reply:#}"
         );
         assert!(grammar_gap(&reply).is_none(), "{reply:#}");
@@ -319,6 +367,32 @@ fn systemverilog_cached_grammar_outlines_and_zooms_the_design_offline() {
         text.contains("typedef struct packed { logic first; logic second; } pair_t;"),
         "{text}"
     );
+
+    let declarations = root.path().join("declarations.sv");
+    fs::write(
+        &declarations,
+        "module params #(parameter string URL = \"https://example.test\", // comment\n\
+         parameter int WIDTH = 8) (); endmodule\n\
+         interface class Contract; pure virtual function int value(); endclass\n",
+    )
+    .unwrap();
+    let reply = request(&mut aft, "outline", json!({"target":declarations}), false);
+    let text = reply["text"].as_str().unwrap();
+    assert!(
+        text.contains("\"https://example.test\", parameter int WIDTH = 8"),
+        "{text}"
+    );
+    assert!(text.contains("Contract::value"), "{text}");
+    let reply = request(
+        &mut aft,
+        "zoom",
+        json!({"batch":[{"target":declarations,"symbols":"Contract::value"}]}),
+        false,
+    );
+    assert_eq!(
+        reply["targets"][0]["response"]["kind"], "method",
+        "{reply:#}"
+    );
 }
 
 #[test]
@@ -378,6 +452,10 @@ fn systemverilog_detection_reuses_the_index_tree_and_names_actual_timeouts() {
         Some("systemverilog")
     );
     let detected = downloaded::cached_hdl_tree(source).unwrap();
+    // Interleave another file to catch regressions to a one-entry tree cache.
+    assert!(
+        downloaded::confirm_hdl_source(Path::new("other.v"), "module other; endmodule").unwrap()
+    );
     let indexed =
         aft::callgraph_store::join::single_walk::parse_source(source, LangId::SystemVerilog)
             .unwrap();

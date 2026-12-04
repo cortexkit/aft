@@ -8,7 +8,7 @@ Files ending in `.luau` get outlines, symbol navigation (`aft_outline`, `aft_zoo
 
 ## What SystemVerilog projects get
 
-Files ending in `.sv` or `.svh` get outlines and symbol navigation
+With `wasm-grammars` enabled, files ending in `.sv` or `.svh` get outlines and symbol navigation
 (`aft_outline`, `aft_zoom`). Ambiguous `.v` and `.vh` files are recognized only
 when parsing finds a design unit (such as a module) and no top-level parse error.
 Syntax errors inside a design unit do not change the detected language.
@@ -29,7 +29,8 @@ then be reused offline.
 ## How a grammar is kept safe
 
 - The grammar is WebAssembly. AFT runs it in [Wasmtime](https://wasmtime.dev)'s Pulley interpreter, never as native machine code. It has no access to files, the network or other processes.
-- Downloaded-grammar source is limited to 4 MiB, matching background indexing. Outline and zoom reject larger inputs before reading the whole source or loading the grammar.
+- SystemVerilog outline and zoom accept sources up to 50 MiB and reject larger inputs before reading the whole source or loading the grammar. Background indexing keeps its separate 4 MiB whole-source limit. The parser deadline and symbol extraction bounds still apply below the byte ceiling.
+- Generated-header detection uses the built-in language list; it does not classify files supported only by downloadable grammars.
 - Every parse has a 30-second time limit, checked as parsing advances. A grammar that keeps parsing too long is stopped, and that file is reported as not parsed. The check runs between parsing steps, so it can't interrupt one step that never returns. Each grammar is pinned by hash and reviewed before it ships, which is the guard against that case.
 - Because nothing is compiled to native code at runtime, AFT needs no extra permissions to run grammars. This includes the hardened runtime on macOS.
 

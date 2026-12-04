@@ -885,30 +885,8 @@ fn cached_query_for(lang: LangId) -> Result<Option<&'static Query>, AftError> {
 }
 }
 
-pub fn read_source(path: &Path) -> std::io::Result<String> {
-    #[cfg(any(test, feature = "test-support"))]
-    work_counters::SOURCE_READS.with(|count| count.set(count.get() + 1));
-    if crate::grammar::manifest_for_path(path).is_some() {
-        return downloaded::read_source(path);
-    }
-    if !crate::bounded_io::skip_disclosure_active() {
-        return crate::bounded_io::read_to_string(path);
-    }
-    let mut reader = crate::bounded_io::reader(path, None)?;
-    crate::large_read_counts::allow_whole(
-        crate::large_read_counts::Site::ParseSource,
-        path,
-        reader.size_at_open(),
-    )?;
-    let bytes = reader.append(Vec::new(), reader.size_at_open() as usize)?;
-    let source = String::from_utf8(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    crate::large_read_counts::record_whole(
-        crate::large_read_counts::Site::ParseSource,
-        source.len(),
-    );
-    Ok(source)
-}
+mod source_read;
+pub use source_read::read_source;
 
 test_support_visibility! {
 /// Keep the completed read's allocation; an Arc<str> conversion copies its bytes.
@@ -6759,7 +6737,27 @@ fn push_captured_symbol(
     scope_chain: Vec<String>,
     exported: bool,
 ) {
-    symbols.push(Symbol {
+    symbols.push(captured_symbol(
+        source,
+        lang,
+        name_node,
+        def_node,
+        kind,
+        scope_chain,
+        exported,
+    ));
+}
+
+fn captured_symbol(
+    source: &str,
+    lang: LangId,
+    name_node: Node,
+    def_node: Node,
+    kind: SymbolKind,
+    scope_chain: Vec<String>,
+    exported: bool,
+) -> Symbol {
+    Symbol {
         name: node_text(source, &name_node).to_string(),
         kind,
         range: node_range_with_decorators(&def_node, source, lang),
@@ -6767,7 +6765,7 @@ fn push_captured_symbol(
         parent: scope_chain.last().cloned(),
         scope_chain,
         exported,
-    });
+    }
 }
 
 fn range_spanning_nodes(start_node: &Node, end_node: &Node) -> Range {

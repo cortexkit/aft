@@ -1,15 +1,17 @@
 //! Shared admission for downloaded grammars: bound input before loading/parsing,
 //! and confirm ambiguous HDL extensions from the same tree consumers use.
 
-use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 use tree_sitter::Tree;
 
 use super::{AftError, LangId};
 
-/// Match the background scanner's whole-source read ceiling.
-pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CACHED_TREE_BYTES: usize = 8 * 1024 * 1024;
+/// Interactive HDL source ceiling; the index scanner has its own 4 MiB limit.
+pub const MAX_SOURCE_BYTES: usize = 50 * 1024 * 1024;
+const TREE_BUDGET: usize = 16 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 1024;
 
 #[cfg(feature = "test-hooks")]
 thread_local! {
@@ -40,9 +42,23 @@ pub fn with_hdl_parse_deadline_for_test<T>(
     run()
 }
 
-thread_local! {
-    // One bounded tree per worker; detection and extraction share a parse.
-    static HDL_TREE: RefCell<Option<(blake3::Hash, Tree)>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct HdlCache {
+    entries: HashMap<blake3::Hash, HdlEntry>,
+    order: VecDeque<blake3::Hash>,
+    bytes: usize,
+}
+
+struct HdlEntry {
+    confirmed: bool,
+    tree: Option<Tree>,
+    bytes: usize,
+}
+
+static HDL_CACHE: LazyLock<Mutex<HdlCache>> = LazyLock::new(Default::default);
+
+pub(super) fn is_hdl_path(path: &Path) -> bool {
+    crate::grammar::manifest_for_path(path).is_some_and(|entry| entry.language == "systemverilog")
 }
 
 pub fn ambiguous_hdl_path(path: &Path) -> bool {
@@ -53,7 +69,7 @@ pub fn ambiguous_hdl_path(path: &Path) -> bool {
 }
 
 pub fn check_source_size(path: &Path, size: u64) -> Result<(), AftError> {
-    if crate::grammar::manifest_for_path(path).is_some() && size > MAX_SOURCE_BYTES as u64 {
+    if is_hdl_path(path) && size > MAX_SOURCE_BYTES as u64 {
         return Err(AftError::SourceTooLarge {
             path: path.display().to_string(),
             limit_bytes: MAX_SOURCE_BYTES as u64,
@@ -63,7 +79,7 @@ pub fn check_source_size(path: &Path, size: u64) -> Result<(), AftError> {
 }
 
 pub fn check_file_size(path: &Path) -> Result<(), AftError> {
-    if crate::grammar::manifest_for_path(path).is_some() {
+    if is_hdl_path(path) {
         let metadata = crate::bounded_io::metadata(path).map_err(|error| AftError::IoError {
             path: path.display().to_string(),
             message: error.to_string(),
@@ -74,14 +90,14 @@ pub fn check_file_size(path: &Path) -> Result<(), AftError> {
 }
 
 pub(super) fn read_source(path: &Path) -> std::io::Result<String> {
+    use crate::large_read_counts::{record_whole, skip_with_reason, Site};
     let mut reader = crate::bounded_io::reader(path, None)?;
     let too_large = || {
+        let reason = "SystemVerilog source exceeds the 50 MiB limit";
+        skip_with_reason(Site::ParseSource, path, reason);
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!(
-                "downloaded-grammar source exceeds the {MAX_SOURCE_BYTES}-byte limit: {}",
-                path.display()
-            ),
+            format!("{reason}: {}", path.display()),
         )
     };
     if reader.size_at_open() > MAX_SOURCE_BYTES as u64 {
@@ -101,39 +117,75 @@ pub(super) fn read_source(path: &Path) -> std::io::Result<String> {
         }
         step = (MAX_SOURCE_BYTES + 1 - bytes.len()).min(64 * 1024);
     }
-    String::from_utf8(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    let source = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    record_whole(Site::ParseSource, source.len());
+    Ok(source)
 }
 
 pub fn cached_hdl_tree(source: &str) -> Option<Tree> {
-    let hash = blake3::hash(source.as_bytes());
-    HDL_TREE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .filter(|(key, _)| *key == hash)
-            .map(|(_, tree)| tree.clone())
-    })
+    cached(&blake3::hash(source.as_bytes())).and_then(|(_, tree)| tree)
 }
 
-pub(super) fn parse_hdl(path: &Path, source: &str) -> Result<Tree, AftError> {
+fn cached(hash: &blake3::Hash) -> Option<(bool, Option<Tree>)> {
+    let cache = HDL_CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    let entry = cache.entries.get(hash)?;
+    Some((entry.confirmed, entry.tree.clone()))
+}
+
+fn remember(hash: blake3::Hash, source_len: usize, tree: &Tree) -> bool {
+    let confirmed = confirms_hdl(tree);
+    let estimate =
+        source_len.saturating_add(tree.root_node().descendant_count().saturating_mul(128));
+    let bytes = if estimate <= TREE_BUDGET { estimate } else { 0 };
+    let mut cache = HDL_CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if cache.entries.contains_key(&hash) {
+        return confirmed;
+    }
+    while cache.entries.len() >= MAX_CACHE_ENTRIES || cache.bytes + bytes > TREE_BUDGET {
+        let oldest = cache
+            .order
+            .pop_front()
+            .expect("cache order matches entries");
+        let entry = cache.entries.remove(&oldest).expect("queued entry exists");
+        cache.bytes -= entry.bytes;
+    }
+    cache.bytes += bytes;
+    cache.order.push_back(hash);
+    cache.entries.insert(
+        hash,
+        HdlEntry {
+            confirmed,
+            tree: (bytes != 0).then(|| tree.clone()),
+            bytes,
+        },
+    );
+    confirmed
+}
+
+pub fn parse_hdl(path: &Path, source: &str) -> Result<Tree, AftError> {
     check_source_size(path, source.len() as u64)?;
-    let tree = match cached_hdl_tree(source) {
-        Some(tree) => tree,
-        None => {
+    let hash = blake3::hash(source.as_bytes());
+    let previous = cached(&hash);
+    let ambiguous = ambiguous_hdl_path(path);
+    let unsupported = || {
+        AftError::InvalidRequest {
+        message: format!(
+            "unsupported file type: {} is not confirmed as SystemVerilog (requires a design unit and no top-level parse error)",
+            path.display()
+        ),
+    }
+    };
+    let (confirmed, tree) = match previous {
+        Some((false, _)) if ambiguous => return Err(unsupported()),
+        Some((confirmed, Some(tree))) => (confirmed, tree),
+        _ => {
             let tree = super::parse_source_with_parser(path, source, LangId::SystemVerilog)?;
-            let estimate = source
-                .len()
-                .saturating_add(tree.root_node().descendant_count().saturating_mul(128));
-            HDL_TREE.with(|slot| {
-                *slot.borrow_mut() = (estimate <= MAX_CACHED_TREE_BYTES)
-                    .then(|| (blake3::hash(source.as_bytes()), tree.clone()));
-            });
-            tree
+            (remember(hash, source.len(), &tree), tree)
         }
     };
-    if ambiguous_hdl_path(path) && !confirms_hdl(&tree) {
-        return Err(AftError::InvalidRequest { message: format!(
-            "unsupported file type: {} is not confirmed as SystemVerilog (requires a design unit and no top-level parse error)", path.display()) });
+    if ambiguous && !confirmed {
+        return Err(unsupported());
     }
     Ok(tree)
 }
@@ -168,9 +220,11 @@ pub fn confirm_hdl_source(path: &Path, source: &str) -> Result<bool, AftError> {
     if !ambiguous_hdl_path(path) {
         return Ok(true);
     }
-    match parse_hdl(path, source) {
-        Ok(_) => Ok(true),
-        Err(AftError::InvalidRequest { .. }) => Ok(false),
-        Err(error) => Err(error),
+    check_source_size(path, source.len() as u64)?;
+    let hash = blake3::hash(source.as_bytes());
+    if let Some((confirmed, _)) = cached(&hash) {
+        return Ok(confirmed);
     }
+    let tree = super::parse_source_with_parser(path, source, LangId::SystemVerilog)?;
+    Ok(remember(hash, source.len(), &tree))
 }

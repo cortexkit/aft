@@ -165,22 +165,27 @@ pub(super) fn extract(
     path: &std::path::Path,
 ) -> Result<aft_store::content::ContentRecord, ManifestJoinError> {
     request(language)?;
-    if language == "systemverilog" {
-        let text =
-            std::str::from_utf8(source).map_err(|_| ManifestJoinError::InvalidSourceEncoding)?;
-        if !crate::parser::downloaded::confirm_hdl_source(path, text)
-            .map_err(crate::callgraph_store::join::extraction_error)?
-        {
-            return Err(ManifestJoinError::UnsupportedLanguage(
-                "unconfirmed SystemVerilog".into(),
-            ));
-        }
-    }
     #[cfg(any(test, feature = "test-support"))]
     if extraction_for_test(source) == Some(TestExtraction::Failure) {
         return Err(ManifestJoinError::UnsupportedLanguage(language.into()));
     }
-    let record = super::content::extract(source, language);
+    let record = if language == "systemverilog" {
+        use super::content::SyntaxTree;
+        let text =
+            std::str::from_utf8(source).map_err(|_| ManifestJoinError::InvalidSourceEncoding)?;
+        let tree = crate::parser::downloaded::parse_hdl(path, text)
+            .map_err(crate::callgraph_store::join::extraction_error)?;
+        super::content::extract_parsed(
+            source,
+            language,
+            &SyntaxTree {
+                tree,
+                language: crate::parser::LangId::SystemVerilog,
+            },
+        )
+    } else {
+        super::content::extract(source, language)
+    };
     #[cfg(any(test, feature = "test-support"))]
     let record = record.map(|mut record| {
         if extraction_for_test(source) == Some(TestExtraction::NoOutline) {
