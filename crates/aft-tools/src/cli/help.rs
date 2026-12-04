@@ -1,5 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
+use std::path::Path;
 
 #[derive(Clone, Copy)]
 struct OptionSpec {
@@ -143,6 +144,11 @@ pub const COMMANDS: &[Command] = &[
         "[--help|-h]",
         "Print the highest readable storage format versions as JSON."
     ),
+    command!(
+        "--manifest",
+        "[--help|-h]",
+        "Print AFT's daemon registration manifest as JSON."
+    ),
     command!("--subc", "<connection-file> [--help|-h]", "Attach AFT to the CortexKit daemon.", operands: Operand::One("--subc")),
     command!("--probe-login-shell-path", "<cache-file> [--help|-h]", "Read PATH from a login shell and save it to a cache file.", operands: Operand::One("--probe-login-shell-path")),
     command!("setup", "(--plan | --answers <file|-> | --yes) [options]", "Show the feature plan or save your base choices.", options: &[
@@ -262,11 +268,27 @@ fn looks_like_option(arg: &OsStr) -> bool {
     arg != "-" && arg.as_encoded_bytes().starts_with(b"-")
 }
 
+fn subc_connection_file(args: &[OsString]) -> Option<&Path> {
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--subc" {
+            return args
+                .get(index + 1)
+                .filter(|value| !value.is_empty() && !looks_like_option(value))
+                .map(Path::new);
+        }
+        if let Some(value) = arg.to_str().and_then(|arg| arg.strip_prefix("--subc=")) {
+            return (!value.is_empty()).then(|| Path::new(value));
+        }
+    }
+    None
+}
+
 pub struct Invocation<'a> {
     level: &'static Command,
     args: &'a [OsString],
     help: bool,
     inline_selector: Option<&'a str>,
+    subc_connection_file: Option<&'a Path>,
     upstream_gh: bool,
     gh_symlink: bool,
 }
@@ -275,6 +297,7 @@ impl<'a> Invocation<'a> {
     // Only scan as far as AFT's own arguments. A command launched by the sandbox
     // or GitHub shim still owns its flags, including its help flag.
     pub fn parse(mut args: &'a [OsString], gh_symlink: bool) -> Self {
+        let all_args = args;
         let mut level = if gh_symlink {
             command("gh-shim")
         } else {
@@ -304,6 +327,16 @@ impl<'a> Invocation<'a> {
             args = &args[index + 1..];
             level = child;
         }
+        // The daemon appends the connection selector after its module arguments.
+        // Do not scan named commands: their arguments belong to those commands.
+        let subc_connection_file = if matches!(level.path, "" | "--subc") {
+            subc_connection_file(all_args)
+        } else {
+            None
+        };
+        if subc_connection_file.is_some() {
+            level = command("--subc");
+        }
         let owned_len = match level.operands {
             Operand::SandboxTarget => args
                 .iter()
@@ -325,6 +358,7 @@ impl<'a> Invocation<'a> {
             args,
             help,
             inline_selector,
+            subc_connection_file,
             upstream_gh,
             gh_symlink,
         }
@@ -332,6 +366,10 @@ impl<'a> Invocation<'a> {
 
     pub fn path(&self) -> &'static str {
         self.level.path
+    }
+
+    pub fn subc_connection_file(&self) -> Option<&Path> {
+        self.subc_connection_file
     }
 
     pub fn json(&self) -> bool {
@@ -382,7 +420,7 @@ impl<'a> Invocation<'a> {
             }
             return Some(0);
         }
-        if self.upstream_gh {
+        if self.upstream_gh || self.subc_connection_file.is_some() {
             return None;
         }
         if matches!(self.path(), "backups" | "cache") && self.args.is_empty() {

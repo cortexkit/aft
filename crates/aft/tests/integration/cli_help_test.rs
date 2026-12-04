@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -25,7 +26,8 @@ fn run_with_storage(args: &[&str], storage_is_directory: bool) -> Invocation {
     } else {
         std::fs::write(&storage, "not a directory").unwrap();
     }
-    let mut child = Command::new(aft_binary::aft_binary())
+    let mut command = Command::new(aft_binary::aft_binary());
+    command
         .args(args)
         .env_clear()
         .env("HOME", &home)
@@ -40,25 +42,46 @@ fn run_with_storage(args: &[&str], storage_is_directory: bool) -> Invocation {
         .current_dir(root.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if child.try_wait().unwrap().is_some() {
-            break;
+        .stderr(Stdio::piped());
+    if args == ["--manifest"] {
+        // Use the same executable search path as the registration manifest builder.
+        for key in ["PATH", "PATHEXT"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
         }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            let output = child.wait_with_output().unwrap();
-            panic!("aft {args:?} did not exit: {output:?}");
+    }
+    let mut child = command.spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let output = std::thread::scope(|scope| {
+        let stdout = scope.spawn(|| drain(stdout));
+        let stderr = scope.spawn(|| drain(stderr));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("aft {args:?} did not exit");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        Output {
+            status,
+            stdout: stdout.join().unwrap(),
+            stderr: stderr.join().unwrap(),
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    Invocation {
-        root,
-        output: child.wait_with_output().unwrap(),
-    }
+    });
+    Invocation { root, output }
+}
+
+fn drain(mut pipe: impl Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes).unwrap();
+    bytes
 }
 
 fn assert_empty(path: &Path) {
@@ -342,12 +365,26 @@ fn existing_metadata_flags_and_subc_launch_are_preserved() {
     assert!(actual.as_object().is_some_and(|object| !object.is_empty()));
     assert!(formats.output.stderr.is_empty());
     assert_no_startup_files(&formats);
+}
 
-    // A missing connection file must reach daemon attach, not standalone mode
-    // or the unknown-option guard. No running daemon is needed for this check.
+#[test]
+fn daemon_connection_selector_can_follow_module_arguments() {
+    // A missing connection file must reach daemon attach, not standalone mode.
     for args in [
         vec!["--subc", "missing-connection.json"],
         vec!["--subc=missing-connection.json"],
+        vec!["launch-argument", "--subc", "missing-connection.json"],
+        vec![
+            "--launch-argument",
+            "value",
+            "--subc=missing-connection.json",
+        ],
+        vec![
+            "launch-argument",
+            "--subc",
+            "missing-connection.json",
+            "other-argument",
+        ],
     ] {
         let invocation = run(&args);
         assert_eq!(invocation.output.status.code(), Some(1));
@@ -356,4 +393,39 @@ fn existing_metadata_flags_and_subc_launch_are_preserved() {
         assert!(stderr.contains("missing-connection.json"), "{stderr}");
         assert!(!stderr.contains("unknown option"), "{stderr}");
     }
+
+    let help = run(&["module-argument", "--subc=missing-connection.json", "-h"]);
+    assert_eq!(help.output.status.code(), Some(0), "{:?}", help.output);
+    assert!(help.output.stdout.starts_with(b"Usage: aft --subc "));
+    assert_no_startup_files(&help);
+
+    let index = run(&["index", "--subc=missing-connection.json"]);
+    assert_eq!(index.output.status.code(), Some(1), "{:?}", index.output);
+    let stderr = String::from_utf8_lossy(&index.output.stderr);
+    assert!(
+        stderr.contains("--subc=missing-connection.json"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("aft index --help"), "{stderr}");
+    assert_no_startup_files(&index);
+}
+
+#[test]
+fn offline_manifest_matches_the_base_registration_manifest() {
+    let invocation = run(&["--manifest"]);
+    assert_eq!(
+        invocation.output.status.code(),
+        Some(0),
+        "{:?}",
+        invocation.output
+    );
+    assert!(
+        invocation.output.stderr.is_empty(),
+        "{:?}",
+        invocation.output.stderr
+    );
+    let actual: serde_json::Value = serde_json::from_slice(&invocation.output.stdout).unwrap();
+    let expected = serde_json::to_value(aft::subc::manifest::build_manifest()).unwrap();
+    assert_eq!(actual, expected);
+    assert_no_startup_files(&invocation);
 }
