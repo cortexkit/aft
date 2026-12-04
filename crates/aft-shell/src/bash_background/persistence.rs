@@ -557,6 +557,8 @@ pub struct PersistedTask {
     /// Caller-side removals, names only; never environment values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stripped_env_names: Vec<String>,
+    /// Sibling checkouts left out of a Windows build job, which can't carry
+    /// them; each is named in the job's execution note.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) omitted_windows_siblings: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
