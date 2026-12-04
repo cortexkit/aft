@@ -7,10 +7,6 @@
     "lines": 15999,
     "reason": "Split bridge integration tests by tool family pending; AFT crate split lane."
   },
-  "crates/aft-subc/src/subc/mod.rs": {
-    "lines": 11940,
-    "reason": "Split daemon orchestration by area pending; AFT crate split lane."
-  },
   "crates/aft-engine/src/context.rs": {
     "lines": 10314,
     "reason": "Split workspace context responsibilities pending; AFT crate split lane."
