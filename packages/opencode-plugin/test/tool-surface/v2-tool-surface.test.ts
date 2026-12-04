@@ -154,7 +154,7 @@ describe("OpenCode V2 tool surface", () => {
     }
   });
 
-  test("keeps direct registration bytes pinned with the two path descriptions", async () => {
+  test("pins direct registration bytes including reviewed description changes", async () => {
     const { added } = await captureRegistration();
     // Frozen before the double registration: options and all three provider
     // envelopes include names, descriptions and schemas, including key order.
@@ -176,9 +176,10 @@ describe("OpenCode V2 tool surface", () => {
     );
     expect(hashes).toEqual({
       ...directBase.sha256,
-      // Pin the two tools whose path descriptions changed; keep the other tools at the base.
+      // Pin reviewed description changes separately from the frozen baseline.
       aft_search: "b54e9b60c7beb92fa46d667bf9571dc40c3a7db17bc8fcbd7da1d50f792a34f7",
       aft_conflicts: "3ece160b5ff9deb3348ba49db83947d783422ebd45af048acf06aa977439ae99",
+      shell: "040121f576f8eb41ba6f445f59be3bcb59db21acd22334a6268be2126c5debc4",
     });
   });
 
