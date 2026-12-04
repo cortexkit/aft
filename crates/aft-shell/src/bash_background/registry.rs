@@ -43,10 +43,9 @@ use crate::protocol::BashLongRunningFrame;
 use crate::protocol::{BashCompletedFrame, BashPatternMatchFrame, PushFrame};
 use crate::sandbox_spawn::SpawnPlan;
 use aft_base::progress_sender::SharedProgressSender;
-use aft_compress::compress::caps::DropClass;
 #[cfg(unix)]
 use aft_compress::compress::single_top_level_pipeline;
-use aft_compress::compress::CompressionResult;
+use aft_compress::compress::{caps::DropClass, CompressionResult};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;

@@ -47,6 +47,7 @@ use std::sync::{mpsc, Arc, Mutex, RwLock, TryLockError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::db::TrackedConnection;
+use aft_compress::compress as output_compress;
 use lsp_types::FileChangeType;
 use notify::RecommendedWatcher;
 use serde::Serialize;
@@ -55,8 +56,7 @@ use crate::access_policy::linked_worktree;
 use crate::alert_state::{
     AcceptedObservationBatch, AcceptedObservationResult, AlertDeltaState, ObservationError,
 };
-use crate::backup::hash_session;
-use crate::backup::BackupStore;
+use crate::backup::{hash_session, BackupStore};
 
 mod read_policy_cache {
     use crate::{access_policy::AccessPolicy, db::access_grants::ScopeKey};
@@ -2731,7 +2731,7 @@ pub struct AppContext {
     /// the `BgTaskRegistry` watchdog thread (which uses it through
     /// `compress::compress_with_registry`). Reloaded when configure changes
     /// the project root or storage_dir; see [`AppContext::reset_filter_registry`].
-    filter_registry: aft_compress::compress::SharedFilterRegistry,
+    filter_registry: output_compress::SharedFilterRegistry,
     filter_registry_rebuild_count: AtomicU64,
     /// Set to true once the filter_registry has been populated. Avoids
     /// double-loading on hot paths without holding a write lock.
@@ -3183,7 +3183,7 @@ impl AppContext {
             #[cfg(unix)]
             escalation_grants: Arc::default(),
             filter_registry: Arc::new(std::sync::RwLock::new(
-                aft_compress::compress::toml_filter::FilterRegistry::default(),
+                output_compress::toml_filter::FilterRegistry::default(),
             )),
             filter_registry_rebuild_count: AtomicU64::new(0),
             filter_registry_loaded: std::sync::atomic::AtomicBool::new(false),
@@ -3915,7 +3915,7 @@ impl AppContext {
     /// against directly.
     pub fn filter_registry(
         &self,
-    ) -> std::sync::RwLockReadGuard<'_, aft_compress::compress::toml_filter::FilterRegistry> {
+    ) -> std::sync::RwLockReadGuard<'_, output_compress::toml_filter::FilterRegistry> {
         self.ensure_filter_registry_loaded();
         match self.filter_registry.read() {
             Ok(g) => g,
@@ -3926,7 +3926,7 @@ impl AppContext {
     /// Returns the shared `Arc<RwLock<FilterRegistry>>` handle so threads
     /// outside `AppContext` (notably the bash watchdog) can read it without
     /// touching the rest of the context.
-    pub fn shared_filter_registry(&self) -> aft_compress::compress::SharedFilterRegistry {
+    pub fn shared_filter_registry(&self) -> output_compress::SharedFilterRegistry {
         self.ensure_filter_registry_loaded();
         Arc::clone(&self.filter_registry)
     }
@@ -3940,7 +3940,7 @@ impl AppContext {
         let storage_dir = config.storage_dir.clone();
         let project_root = config.project_root.clone();
         drop(config);
-        let new_registry = aft_compress::compress::build_registry_for_paths(
+        let new_registry = output_compress::build_registry_for_paths(
             harness,
             storage_dir.as_deref(),
             project_root.as_deref(),
@@ -3968,7 +3968,7 @@ impl AppContext {
         let storage_dir = config.storage_dir.clone();
         let project_root = config.project_root.clone();
         drop(config);
-        let new_registry = aft_compress::compress::build_registry_for_paths(
+        let new_registry = output_compress::build_registry_for_paths(
             harness,
             storage_dir.as_deref(),
             project_root.as_deref(),
@@ -3980,7 +3980,7 @@ impl AppContext {
 
     fn install_lazy_filter_registry(
         &self,
-        new_registry: aft_compress::compress::toml_filter::FilterRegistry,
+        new_registry: output_compress::toml_filter::FilterRegistry,
     ) {
         let mut slot = self
             .filter_registry
@@ -4011,9 +4011,7 @@ impl AppContext {
     /// by [`Self::reload_released_filter_registry`] when a background bash
     /// task is spawned. This releases private tables and overrides; immutable
     /// compiled builtin regexes remain shared by the process.
-    pub(crate) fn take_filter_registry(
-        &self,
-    ) -> aft_compress::compress::toml_filter::FilterRegistry {
+    pub(crate) fn take_filter_registry(&self) -> output_compress::toml_filter::FilterRegistry {
         let mut slot = self
             .filter_registry
             .write()
@@ -10257,7 +10255,7 @@ mod core_regressions {
     #[test]
     fn lazy_filter_install_does_not_overwrite_reset() {
         let ctx = context();
-        let stale = aft_compress::compress::toml_filter::build_registry(
+        let stale = output_compress::toml_filter::build_registry(
             &[("stale", "[filter]\nmatches = [\"stale-command\"]\n")],
             None,
             None,
