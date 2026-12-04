@@ -66,6 +66,12 @@ fn fed_harness_class_maps_to_untrusted_regardless_of_fingerprint_value() {
     );
 }
 
+/// The table above proves `trust_for_principal` maps correctly, and the
+/// test above proves the `fed:` harness override wins — but neither
+/// exercises the ordinary path, so an implementation that ignored the
+/// principal entirely for non-fed harnesses would satisfy both. Pin the
+/// delegation itself: on a normal harness the verdict must still come from
+/// the principal, in both directions.
 #[test]
 fn trust_for_bind_delegates_to_the_principal_on_ordinary_harnesses() {
     for harness in ["opencode", "pi", "runner", "mcp:claude"] {
