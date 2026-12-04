@@ -441,7 +441,8 @@
               "type": "string",
               "enum": [
                 "off",
-                "relaxed",
+                "credentials",
+                "standard",
                 "strict"
               ]
             },
@@ -450,7 +451,8 @@
               "type": "string",
               "enum": [
                 "off",
-                "relaxed",
+                "credentials",
+                "standard",
                 "strict"
               ]
             }
@@ -1358,7 +1360,8 @@
                     "type": "string",
                     "enum": [
                       "off",
-                      "relaxed",
+                      "credentials",
+                      "standard",
                       "strict"
                     ]
                   },
@@ -1367,7 +1370,8 @@
                     "type": "string",
                     "enum": [
                       "off",
-                      "relaxed",
+                      "credentials",
+                      "standard",
                       "strict"
                     ]
                   }

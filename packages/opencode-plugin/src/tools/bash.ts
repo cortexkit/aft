@@ -14,6 +14,8 @@ import {
   bashToolDescription,
   classifyBashHostFallbackError,
   coerceBoolean,
+  ESCAPE_SANDBOX_DESCRIPTION,
+  ESCAPE_SANDBOX_UNAVAILABLE,
   escalationAskText,
   formatBashOutputPages,
   formatUnknownPtyExit,
@@ -285,12 +287,17 @@ function ptyDriveParamSentence(statusRegistered: boolean, writeRegistered: boole
  * only when there is a sandbox to leave.
  */
 export function nativeSandboxEnabled(config: PluginContext["config"]): boolean {
+  return process.platform !== "win32" && sandboxConfigured(config);
+}
+
+function sandboxConfigured(config: PluginContext["config"]): boolean {
   return config.sandbox?.profile?.head !== undefined && config.sandbox.profile.head !== "off";
 }
 
 export function createBashTool(
   ctx: PluginContext,
   aftSearchRegisteredOverride?: boolean,
+  schemaKind: "live" | "runner" = "live",
 ): ToolDefinition {
   const initialBashCfg = resolveBashConfig(ctx.config);
   // Companion names appear in argument text only when the model can call them.
@@ -303,13 +310,18 @@ export function createBashTool(
   // Each optional argument exists only while the feature it controls is on, so
   // a model is never offered a knob that does nothing: `wait`, `background` and
   // the PTY arguments need `bash.background`, `compressed` needs
-  // `bash.compress`, and `sandbox` needs `sandbox.profile.head`. The set is fixed
-  // when the tool is built; a stale call that still sends a removed argument is
-  // ignored in `execute` rather than rejected.
+  // `bash.compress`, and `sandbox` and `escape_sandbox` need a non-Off head
+  // sandbox. These keys are fixed when the tool is built. A stale escape
+  // request is refused rather than running the command normally.
   const waitArg = initialBashCfg.background
     ? { wait: z.boolean().optional().describe(BASH_WAIT_DESCRIPTION) }
     : {};
-  const sandboxArg = nativeSandboxEnabled(ctx.config)
+  const sandboxEnabled =
+    schemaKind === "runner" ? sandboxConfigured(ctx.config) : nativeSandboxEnabled(ctx.config);
+  const escapeArg = sandboxEnabled
+    ? { escape_sandbox: z.string().optional().describe(ESCAPE_SANDBOX_DESCRIPTION) }
+    : {};
+  const sandboxArg = sandboxEnabled
     ? {
         sandbox: z
           .literal("host")
@@ -379,6 +391,7 @@ export function createBashTool(
         "Working directory for command execution. Relative paths resolve through the bridge; defaults to the current tool context/project root when omitted.",
       ),
     description: z.string().describe(BASH_DESCRIPTION),
+    ...escapeArg,
     ...waitArg,
     ...sandboxArg,
     ...backgroundFlagArg,
@@ -424,6 +437,12 @@ export function createBashTool(
       }).args;
     },
     execute: async (args, context) => {
+      if (
+        args.escape_sandbox !== undefined &&
+        (!sandboxEnabled || !nativeSandboxEnabled(ctx.config))
+      ) {
+        throw new Error(ESCAPE_SANDBOX_UNAVAILABLE);
+      }
       const bashCfg = resolveBashConfig(ctx.config);
       const startedEpoch = v2StopEpoch(ctx.client, context.sessionID);
       const ctxAftSearchRegistered =
@@ -558,6 +577,7 @@ export function createBashTool(
             block_to_completion: blockToCompletion,
             wait: requestedWait,
             sandbox: args.sandbox,
+            escape_sandbox: args.escape_sandbox,
             ...(runon !== undefined ? { runon } : {}),
             ...(returnPaths !== undefined ? { return_paths: returnPaths } : {}),
           },
@@ -591,6 +611,13 @@ export function createBashTool(
         if (fallbackCause === undefined) throw error;
         if (command.includes("{{ck-secret:")) {
           throw new Error(BASH_SECRET_HOST_FALLBACK_REFUSAL);
+        }
+        if (args.escape_sandbox !== undefined) {
+          throw refuseAftModuleOptionWithoutFallback(
+            error,
+            "escape_sandbox",
+            BASH_HOST_FALLBACK_REFUSAL,
+          );
         }
         if (!backgroundDisabled && rawRequestedBackground) {
           throw refuseAftModuleOptionWithoutFallback(
