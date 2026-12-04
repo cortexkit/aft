@@ -161,6 +161,7 @@ impl TrackedProcess {
 
     #[cfg(not(unix))]
     pub(in crate::lsp) fn signal(&self, signal: GroupSignal) -> GroupOutcome {
+        use crate::process_spawn::CommandExt as _;
         let pid = self.pid();
         if pid == 0 {
             return GroupOutcome::Unproven;
@@ -171,7 +172,7 @@ impl TrackedProcess {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .status()
+                .status_locked()
         };
         match signal {
             GroupSignal::Observe => {

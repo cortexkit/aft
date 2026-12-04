@@ -181,6 +181,7 @@ fn delegate_allowed(guard: Option<&manifest_guard::ManifestGuard<'_>>, args: &[O
 }
 
 fn quiet_secret_gh(real_gh: PathBuf, args: &[OsString]) -> i32 {
+    use crate::process_spawn::CommandExt as _;
     // stdin goes straight to gh. Do not surface even failure output: an
     // upstream diagnostic or debug dump could include the input value.
     match Command::new(real_gh)
@@ -191,7 +192,7 @@ fn quiet_secret_gh(real_gh: PathBuf, args: &[OsString]) -> i32 {
         .stdin(Stdio::inherit())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .status_locked()
     {
         Ok(status) if status.success() => 0,
         Ok(status) => {
@@ -218,7 +219,8 @@ fn exec_real_gh(real_gh: PathBuf, args: &[OsString]) -> i32 {
 
 #[cfg(not(unix))]
 fn exec_real_gh(real_gh: PathBuf, args: &[OsString]) -> i32 {
-    match Command::new(real_gh).args(args).status() {
+    use crate::process_spawn::CommandExt as _;
+    match Command::new(real_gh).args(args).status_locked() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => refuse(
             RefusalCode::NoRealGh,
