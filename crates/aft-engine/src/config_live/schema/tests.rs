@@ -128,6 +128,20 @@ fn config_settings_approved_titles_and_harness_copies() {
             "/properties/storage/properties/cache_dir/oneOf/2/title",
             "Separate folder",
         ),
+        ("/properties/edit_mode/oneOf/0/title", "Find and replace"),
+        ("/properties/edit_mode/oneOf/1/title", "Tagged lines"),
+        (
+            "/properties/configure_warnings_delivery/oneOf/0/title",
+            "Pop-up notice",
+        ),
+        (
+            "/properties/configure_warnings_delivery/oneOf/1/title",
+            "Log file only",
+        ),
+        (
+            "/properties/configure_warnings_delivery/oneOf/2/title",
+            "Message in the chat",
+        ),
     ] {
         assert_eq!(
             declaration.pointer(pointer),
