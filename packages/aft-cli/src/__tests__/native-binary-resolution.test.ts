@@ -84,7 +84,8 @@ describe("commands that need the native binary", () => {
     const rejected = runCli(["cache", "clean-old", "--unknown"], install.env);
     expect(rejected.status).toBe(2);
     expect(rejected.stdout).toBe("");
-    expect(rejected.stderr).toContain("usage: aft cache clean-old [--yes]");
+    expect(rejected.stderr).toContain("--unknown");
+    expect(rejected.stderr).toContain("npx @cortexkit/aft cache clean-old --help");
   });
 
   test("aft index runs the binary that doctor --fix left in the cache", async () => {
