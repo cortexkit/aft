@@ -1,8 +1,8 @@
-use aft_base::compress::{
+use aft_base::list_surfaces::bash;
+use aft_compress::compress::{
     caps, compress_with_registry_exit_code,
     toml_filter::{apply_filter, parse_filter, FilterRegistry, FilterSource, TomlFilter},
 };
-use aft_base::list_surfaces::bash;
 
 fn empty_registry() -> FilterRegistry {
     FilterRegistry::default()
@@ -38,7 +38,7 @@ fn short_cargo_test_output_passes_through_raw_without_a_cap_trailer() {
 
 const RELEASE_BUILD: &str = "cargo build --locked --release -p probe-demo --bin headless-probe";
 const RELEASE_BUILD_OUTPUT: &str =
-    include_str!("../../../aft-base/tests/fixtures/cargo_build_release_warnings.txt");
+    include_str!("../../../aft-compress/tests/fixtures/cargo_build_release_warnings.txt");
 const RELEASE_BUILD_SUMMARY: &str = concat!(
     "    Finished `release` profile [optimized] target(s) in 0.16s\n",
     "37 warnings\n",

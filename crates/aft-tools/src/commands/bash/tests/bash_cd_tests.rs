@@ -160,7 +160,7 @@ fn leading_cd_keeps_cargo_compression_for_the_full_shell_line() {
         .map(|i| format!("test cd_compressor_case_{i} ... ok\n"))
         .collect::<String>();
     let output = format!("running 48 tests\n{passing}\ntest result: ok. 48 passed; 0 failed\n");
-    let compressed = crate::compress::compress_with_registry(
+    let compressed = aft_compress::compress::compress_with_registry(
         "cd ./nested && cargo test",
         &output,
         &ctx.filter_registry(),

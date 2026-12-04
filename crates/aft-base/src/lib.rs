@@ -57,7 +57,6 @@ pub mod cache_freshness;
 pub mod cache_location;
 pub mod clock;
 pub mod cold_build_limiter;
-pub mod compress;
 pub mod config;
 pub mod config_fix;
 pub mod config_resolve;

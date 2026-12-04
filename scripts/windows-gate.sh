@@ -77,7 +77,7 @@ job_kinds=()
 job_targets=()
 job_filters=()
 lib_packages=(
-  -p aft-base -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index
+  -p aft-base -p aft-compress -p aft-db -p aft-edit -p aft-engine -p aft-github -p aft-index
   -p aft-inspect -p aft-shell -p aft-tools -p aft-subc
 )
 add_job() {
@@ -94,7 +94,7 @@ add_job() {
 select_path() {
   local path=$1 rest target test_file module test_filter
   case "$path" in
-    Cargo.toml|Cargo.lock|build.rs|crates/aft/Cargo.toml|crates/aft/build.rs|crates/aft/src/lib.rs|crates/aft/src/context.rs|crates/aft/src/db.rs|crates/aft/src/executor.rs|crates/aft/src/config*.rs|crates/aft/src/subc_config.rs|crates/aft/src/executor/*|crates/aft/src/db/*|crates/aft-tokenizer/*|crates/aft-base/*|crates/aft-db/*)
+    Cargo.toml|Cargo.lock|build.rs|crates/aft/Cargo.toml|crates/aft/build.rs|crates/aft/src/lib.rs|crates/aft/src/context.rs|crates/aft/src/db.rs|crates/aft/src/executor.rs|crates/aft/src/config*.rs|crates/aft/src/subc_config.rs|crates/aft/src/executor/*|crates/aft/src/db/*|crates/aft-tokenizer/*|crates/aft-base/*|crates/aft-compress/*|crates/aft-db/*)
       shared=1 ;;
     crates/aft-engine/Cargo.toml|crates/aft-tools/Cargo.toml|crates/aft-subc/Cargo.toml|crates/aft-engine/src/lib.rs|crates/aft-tools/src/lib.rs|crates/aft-subc/src/lib.rs|crates/aft-engine/src/context.rs|crates/aft-engine/src/executor.rs|crates/aft-engine/src/executor/*)
       shared=1 ;;

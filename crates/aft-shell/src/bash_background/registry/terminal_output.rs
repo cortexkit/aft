@@ -134,8 +134,8 @@ pub(super) fn normalize_piped_display_output(text: &mut String) {
 pub(super) fn stream_endings(streams: [&str; 2]) -> Vec<String> {
     streams
         .into_iter()
-        .map(crate::compress::generic::strip_ansi)
-        .map(|text| crate::compress::line_cut::ensure_final_lines(&text, ""))
+        .map(aft_compress::compress::generic::strip_ansi)
+        .map(|text| aft_compress::compress::line_cut::ensure_final_lines(&text, ""))
         .filter(|text| !text.is_empty())
         .collect()
 }
@@ -148,7 +148,7 @@ pub(super) fn restore_stream_endings(compressed: &mut String, endings: &[String]
     for ending in endings {
         let last = ending.lines().last().unwrap();
         if !compressed.lines().any(|line| line.trim_end() == last) {
-            *compressed = crate::compress::line_cut::ensure_final_lines(ending, compressed);
+            *compressed = aft_compress::compress::line_cut::ensure_final_lines(ending, compressed);
         }
     }
     endings
@@ -415,7 +415,8 @@ pub(super) fn completion_preview_pieces_for_cache(
 }
 
 pub(super) fn is_gh_structured_command(command: &str) -> bool {
-    let Some(normalized) = crate::compress::plain_command_for_structured_output(command) else {
+    let Some(normalized) = aft_compress::compress::plain_command_for_structured_output(command)
+    else {
         return false;
     };
     let tokens = shell_words_for_flags(&normalized);

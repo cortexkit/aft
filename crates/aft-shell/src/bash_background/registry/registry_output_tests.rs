@@ -728,9 +728,9 @@ fn registry_marker_reports_semantic_and_byte_drops_once() {
 fn cargo_stderr_class_drops_name_both_capture_paths() {
     let registry = BgTaskRegistry::default();
     let dir = tempfile::tempdir().unwrap();
-    let filter_registry = crate::compress::toml_filter::FilterRegistry::default();
+    let filter_registry = aft_compress::compress::toml_filter::FilterRegistry::default();
     registry.set_compressor_with_exit_code(move |command, output, exit_code| {
-        crate::compress::compress_with_registry_exit_code(
+        aft_compress::compress::compress_with_registry_exit_code(
             command,
             &output,
             exit_code,
@@ -792,9 +792,9 @@ fn cargo_verdict_agent_text(
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(Some(sender))));
     registry.record_live_delivery_session("session");
     let dir = tempfile::tempdir().unwrap();
-    let filters = crate::compress::toml_filter::FilterRegistry::default();
+    let filters = aft_compress::compress::toml_filter::FilterRegistry::default();
     registry.set_compressor_with_exit_code(move |command, output, exit_code| {
-        let result = crate::compress::compress_with_registry_exit_code(
+        let result = aft_compress::compress::compress_with_registry_exit_code(
             command, &output, exit_code, &filters,
         );
         assert!(
@@ -876,13 +876,15 @@ fn gate_tail_agent_text_with_secrets(
     }));
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(Some(sender))));
     registry.record_live_delivery_session("session");
-    let filters = crate::compress::toml_filter::build_registry(
-        crate::compress::builtin_filters::ALL,
+    let filters = aft_compress::compress::toml_filter::build_registry(
+        aft_compress::compress::builtin_filters::ALL,
         None,
         None,
     );
     registry.set_compressor_with_exit_code(move |command, output, exit_code| {
-        crate::compress::compress_with_registry_exit_code(command, &output, exit_code, &filters)
+        aft_compress::compress::compress_with_registry_exit_code(
+            command, &output, exit_code, &filters,
+        )
     });
     let dir = tempfile::tempdir().unwrap();
     let (task_id, task) =
@@ -1327,17 +1329,17 @@ fn cargo_verdict_fixture_layer_diagnosis() {
     let stdout = include_str!("../../../fixtures/bash/synapse-cargo-test/stdout");
     let stderr = include_str!("../../../fixtures/bash/synapse-cargo-test/stderr");
     let merged = combine_streams(stdout, stderr);
-    let compressed = crate::compress::compress_with_registry_exit_code(
+    let compressed = aft_compress::compress::compress_with_registry_exit_code(
         include_str!("../../../fixtures/bash/synapse-cargo-test/command.sh").trim(),
         &merged,
         Some(101),
-        &crate::compress::toml_filter::FilterRegistry::default(),
+        &aft_compress::compress::toml_filter::FilterRegistry::default(),
     );
     // The compound command deliberately bypasses Cargo's extractor. No
     // failure is lost until the registry applies its reply byte cap.
     assert_eq!(
         compressed.text,
-        crate::compress::generic::GenericCompressor::compress_output(&merged)
+        aft_compress::compress::generic::GenericCompressor::compress_output(&merged)
     );
     assert!(compressed
         .text
@@ -1395,14 +1397,14 @@ fn reply_cap_keeps_failure_lines_from_the_middle_of_unrecognised_output() {
     assert!(
             foreground.contains(&format!(
                 "{}\nFAILED: step 1500 could not open fixture\nERROR: step 2200 lost its connection\nstep 3000 processed\n",
-                crate::compress::PRESERVED_FAILURES_LABEL
+                aft_compress::compress::PRESERVED_FAILURES_LABEL
             )),
             "{foreground}"
         );
     let (succeeded, _completion) =
         cargo_verdict_agent_text("./scripts/run-steps.sh", &stdout, "", 0);
     assert!(
-        !succeeded.contains(crate::compress::PRESERVED_FAILURES_LABEL),
+        !succeeded.contains(aft_compress::compress::PRESERVED_FAILURES_LABEL),
         "{succeeded}"
     );
     assert!(!succeeded.contains("FAILED: step 1500"));
@@ -1472,13 +1474,13 @@ fn over_ceiling_structured_json_uses_pointer_not_partial_json() {
 fn toml_strip_tail_cap_uses_full_output_hint_not_offset_hint() {
     let registry = BgTaskRegistry::default();
     let dir = tempfile::tempdir().unwrap();
-    let filter_registry = crate::compress::toml_filter::build_registry(
-        crate::compress::builtin_filters::ALL,
+    let filter_registry = aft_compress::compress::toml_filter::build_registry(
+        aft_compress::compress::builtin_filters::ALL,
         None,
         None,
     );
     registry.set_compressor_with_exit_code(move |command, output, exit_code| {
-        crate::compress::compress_with_registry_exit_code(
+        aft_compress::compress::compress_with_registry_exit_code(
             command,
             &output,
             exit_code,

@@ -1,10 +1,10 @@
-use aft::compress::cargo::CargoCompressor;
-use aft::compress::generic::{dedup_consecutive, middle_truncate, strip_ansi};
-use aft::compress::git::GitCompressor;
-use aft::compress::{self, Compressor};
 use aft::config::Config;
 use aft::context::AppContext;
 use aft::parser::TreeSitterProvider;
+use aft_compress::compress::cargo::CargoCompressor;
+use aft_compress::compress::generic::{dedup_consecutive, middle_truncate, strip_ansi};
+use aft_compress::compress::git::GitCompressor;
+use aft_compress::compress::{self, Compressor};
 
 fn compress_context(enabled: bool) -> AppContext {
     AppContext::new(

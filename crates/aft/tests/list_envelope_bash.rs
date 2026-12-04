@@ -10,10 +10,6 @@ use std::time::{Duration, Instant};
 #[path = "helpers/mod.rs"]
 pub(crate) mod test_helpers;
 
-use aft::compress::builtin_filters;
-use aft::compress::caps::DropClass;
-use aft::compress::compress_with_registry_exit_code;
-use aft::compress::toml_filter::build_registry;
 use aft::list_envelope::{derive_wire_key, render_trailer, ListEnvelope, Reason, Total, Unit};
 use aft::list_surfaces::bash::{
     append_envelope_trailer, build_bash_output_envelope, build_envelope_from_output,
@@ -23,6 +19,10 @@ use aft::list_surfaces::{ReasonKind, EXCLUSIONS, LIST_SURFACES};
 use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, FormatContext};
+use aft_compress::compress::builtin_filters;
+use aft_compress::compress::caps::DropClass;
+use aft_compress::compress::compress_with_registry_exit_code;
+use aft_compress::compress::toml_filter::build_registry;
 use serde_json::Value;
 #[cfg(unix)]
 use test_helpers::{user_config, AftProcess};

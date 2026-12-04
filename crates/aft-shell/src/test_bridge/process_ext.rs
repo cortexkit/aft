@@ -37,7 +37,7 @@ pub trait BgTaskRegistryTestExt: Sized {
         command: &str,
         output: String,
         exit_code: Option<i64>,
-    ) -> crate::compress::CompressionResult;
+    ) -> aft_compress::compress::CompressionResult;
     fn try_has_running_tasks(&self) -> Option<bool>;
     fn cleanup_terminal_task_temp(&self, task: &BgTask) -> std::io::Result<bool>;
     fn cleanup_terminal_task_temp_at(&self, task: &BgTask, now_ms: u64) -> std::io::Result<bool>;
@@ -191,7 +191,7 @@ impl BgTaskRegistryTestExt for BgTaskRegistry {
         command: &str,
         output: String,
         exit_code: Option<i64>,
-    ) -> crate::compress::CompressionResult {
+    ) -> aft_compress::compress::CompressionResult {
         self.compress_output(command, output, exit_code)
     }
     fn try_has_running_tasks(&self) -> Option<bool> {

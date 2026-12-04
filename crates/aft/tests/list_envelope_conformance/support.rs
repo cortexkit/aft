@@ -2674,7 +2674,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     let engine_dir = manifest_path("../aft-engine/src");
     let subc_dir = manifest_path("../aft-subc/src");
     let parse_dir = manifest_path("../aft-parse/src");
-    let base_dir = manifest_path("../aft-base/src");
+    let compress_dir = manifest_path("../aft-compress/src");
     let shell_dir = manifest_path("../aft-shell/src");
     let index_dir = manifest_path("../aft-index/src");
     let edit_dir = manifest_path("../aft-edit/src");
@@ -2695,7 +2695,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
     paths.push(parse_dir.join("parser/todo_markers.rs"));
     paths.push(parse_dir.join("parser/dead_code_facts.rs"));
     paths.push(shell_dir.join("bash_permissions/scan.rs"));
-    paths.extend(collect_rs_files(&base_dir.join("compress")));
+    paths.extend(collect_rs_files(&compress_dir.join("compress")));
     let primitives = [
         "budget.exhausted()",
         ".take(",
@@ -2724,7 +2724,7 @@ pub fn discover_list_cutting_sites() -> Vec<DiscoveredCut> {
                 .or_else(|_| path.strip_prefix(&shell_dir))
                 .or_else(|_| path.strip_prefix(&index_dir))
                 .or_else(|_| path.strip_prefix(&edit_dir))
-                .or_else(|_| path.strip_prefix(&base_dir))
+                .or_else(|_| path.strip_prefix(&compress_dir))
                 .unwrap_or(&path),
         );
         let lines = source.lines().collect::<Vec<_>>();

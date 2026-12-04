@@ -54,7 +54,9 @@ Below the engine, five area crates own the implementations:
 
 Areas can use shared foundation, database, parsing and index-format code from
 `aft-base`, `aft-db`, `aft-parse` and `aft-store`, and the standalone
-`aft-tokenizer` and `aft-secret-rules` libraries. Areas do not import
+`aft-tokenizer` and `aft-secret-rules` libraries. `aft-compress` sits above
+`aft-base` and below the area crates; it owns shell output compression and
+built-in TOML filters and depends on no area crate. Areas do not import
 `AppContext`; the engine supplies the narrow interfaces they need. The
 [engine boundary table](crates/aft-engine/BOUNDARY.md) records the owners and
 reasons for these interfaces, compatibility paths and other cross-crate items.
@@ -159,7 +161,7 @@ enforces the sandbox with Seatbelt on macOS or Landlock on Linux; a required
 sandbox that cannot be enforced fails closed. The child environment strips
 daemon credentials and puts the `gh` shim and managed git hooks on `PATH`.
 Foreground commands that outlast their wait window become background tasks.
-`aft-base` compresses finished output, using project filters only for trusted
+`aft-compress` compresses finished output, using project filters only for trusted
 projects; running output stays raw.
 
 **Remote execution.** With user-tier `remote_exec.enabled`, `aft-shell` sends
@@ -257,7 +259,7 @@ in `aft.db` under `~/.local/share/cortexkit/aft/` by default; set
 | Edit, patch, hashline | `crates/aft-edit/src/` (`edit.rs`, `format.rs`, `patch/`, `hashline/`), `crates/aft-parse/src/fuzzy_match.rs` |
 | Bash | `crates/aft-shell/src/` (`bash_rewrite/`, `bash_permissions/`, `bash_background/`, `bash_db_hints/`, `sandbox_spawn.rs`, `agent_child_env.rs`), `crates/aft-engine/src/bash_rewrite/` (context wiring), `crates/aft-db/src/sandbox_profile.rs`, `crates/aft-tools/src/cli/sandbox_launch/`, `crates/aft-base/src/pty_render.rs` |
 | Remote execution, secrets | `crates/aft-shell/src/` (`exec_remote/`, `bash_background/remote.rs`), `crates/aft-base/src/` (`secret/`, `secret_proxy/`), `crates/aft-subc/src/subc/secret_consent.rs` |
-| Output compression | `crates/aft-base/src/compress/` |
+| Output compression and built-in filters | `crates/aft-compress/src/compress/` |
 | Inspect | `crates/aft-inspect/src/inspect/`, `crates/aft-tools/src/commands/inspect.rs` |
 | LSP | `crates/aft-inspect/src/` (`lsp/`, `lsp_hints.rs`) |
 | Config | `crates/aft-base/src/` (`config.rs`, `config_resolve.rs`, `feature_config.rs`, `config_fix.rs`, `subc_config.rs`), `crates/aft-engine/src/config_live/` (reloads) |

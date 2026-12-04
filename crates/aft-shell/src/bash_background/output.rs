@@ -1,4 +1,4 @@
-use crate::compress::generic::{ceil_char_boundary, floor_char_boundary};
+use aft_base::text_helpers::{ceil_char_boundary, floor_char_boundary};
 
 pub const FINAL_OUTPUT_CAP_BYTES: usize = 16 * 1024;
 // Reserve room for `\nshown N of M lines (cap)` in the status preview.
@@ -25,7 +25,7 @@ pub const COMPLETION_SUCCESS_HEAD_BYTES: usize = 0;
 pub const COMPLETION_SUCCESS_TAIL_BYTES: usize = 600;
 pub const COMPLETION_FAILURE_PREVIEW_BYTES: usize = 2304;
 pub const COMPLETION_FAILURE_HEAD_BYTES: usize = 512;
-pub use crate::compress::caps::COMPLETION_FAILURE_TAIL_BYTES;
+pub use aft_compress::compress::caps::COMPLETION_FAILURE_TAIL_BYTES;
 
 pub const RAW_PASSTHROUGH_CAP_BYTES: usize = 50 * 1024;
 pub const RAW_PASSTHROUGH_HEAD_BYTES: usize = 20 * 1024;
@@ -352,7 +352,7 @@ fn cap_test_verdict(
         return None;
     }
     let lines: Vec<&str> = input.trim_end().lines().collect();
-    let verdict = crate::compress::cargo::test_verdict(&lines);
+    let verdict = aft_compress::compress::cargo::test_verdict(&lines);
     let last = lines.len().checked_sub(1)?;
     let last_line_overflows = completion_preview && lines[last].len() >= threshold;
     if !rescue_failures
@@ -464,8 +464,9 @@ fn cap_test_verdict(
     let mut tail_lines = 0;
     for line in context.text.lines().rev() {
         let bytes = line.len() + 1;
-        if tail_lines == crate::compress::line_cut::TAIL_WINDOW_LINES
-            || tail_bytes + bytes > keep_tail.min(crate::compress::line_cut::TAIL_WINDOW_BYTES)
+        if tail_lines == aft_compress::compress::line_cut::TAIL_WINDOW_LINES
+            || tail_bytes + bytes
+                > keep_tail.min(aft_compress::compress::line_cut::TAIL_WINDOW_BYTES)
         {
             break;
         }
@@ -491,7 +492,7 @@ fn cap_test_verdict(
     // lines again from the new cut; the third pass reserves the block's
     // largest possible size, so it always fits.
     let mut rescued = PiecedText::default();
-    if rescue_failures && available > crate::compress::PRESERVED_FAILURES_LABEL.len() + 2 {
+    if rescue_failures && available > aft_compress::compress::PRESERVED_FAILURES_LABEL.len() + 2 {
         let mut reserve = 0;
         for attempt in 0..3 {
             rescued = rescued_failure_lines(&context.text, &capped, available);
@@ -606,10 +607,11 @@ fn cap_required_lines(input: &str, lines: &[(Option<usize>, &str)], budget: usiz
 /// Most failure lines a failed command's reply keeps from the cut middle of
 /// its output, and the most bytes those lines may take together.
 const RESCUED_FAILURE_LINES: usize = 20;
-const RESCUED_FAILURE_BYTES: usize = crate::compress::line_cut::TAIL_WINDOW_BYTES;
+const RESCUED_FAILURE_BYTES: usize = aft_compress::compress::line_cut::TAIL_WINDOW_BYTES;
 /// The rescued block at its largest: label, lines and their newlines, plus
 /// the newline that joins the block to what follows it.
-const RESCUED_FAILURE_BLOCK_MAX_BYTES: usize = crate::compress::PRESERVED_FAILURES_LABEL.len()
+const RESCUED_FAILURE_BLOCK_MAX_BYTES: usize = aft_compress::compress::PRESERVED_FAILURES_LABEL
+    .len()
     + RESCUED_FAILURE_BYTES
     + RESCUED_FAILURE_LINES
     + 1;
@@ -665,7 +667,7 @@ fn rescued_failure_lines(context: &str, capped: &PiecedText, available: usize) -
             start = end + 1;
             let trimmed = line.trim();
             let block_size = if block.text.is_empty() {
-                crate::compress::PRESERVED_FAILURES_LABEL.len()
+                aft_compress::compress::PRESERVED_FAILURES_LABEL.len()
             } else {
                 block.text.len()
             };
@@ -678,7 +680,7 @@ fn rescued_failure_lines(context: &str, capped: &PiecedText, available: usize) -
             lower.clear();
             lower.push_str(trimmed);
             lower.make_ascii_lowercase();
-            if !crate::compress::line_has_failure_signal_lower(trimmed, &lower) {
+            if !aft_compress::compress::line_has_failure_signal_lower(trimmed, &lower) {
                 continue;
             }
             let shown = shown.get_or_insert_with(|| capped.text.lines().map(str::trim).collect());
@@ -686,7 +688,7 @@ fn rescued_failure_lines(context: &str, capped: &PiecedText, available: usize) -
                 continue;
             }
             if block.text.is_empty() {
-                block.insert(crate::compress::PRESERVED_FAILURES_LABEL);
+                block.insert(aft_compress::compress::PRESERVED_FAILURES_LABEL);
             }
             block.insert("\n");
             block.copy(context, line_start..line_start + line.len());
@@ -1056,7 +1058,7 @@ mod tests {
         assert!(!succeeded.text.contains("middle failure"));
         assert!(!succeeded
             .text
-            .contains(crate::compress::PRESERVED_FAILURES_LABEL));
+            .contains(aft_compress::compress::PRESERVED_FAILURES_LABEL));
 
         RESCUE_LINES_EXAMINED.with(|count| count.set(0));
         let failed = cap_final_output_preserving(&input, Some(marker), &final_lines, true);
@@ -1068,7 +1070,10 @@ mod tests {
         );
         let (_, rescued) = failed
             .text
-            .split_once(&format!("{}\n", crate::compress::PRESERVED_FAILURES_LABEL))
+            .split_once(&format!(
+                "{}\n",
+                aft_compress::compress::PRESERVED_FAILURES_LABEL
+            ))
             .expect("label");
         let expected: Vec<String> = (0..20)
             .map(|index| format!("error: middle failure {index}"))
@@ -1302,7 +1307,9 @@ mod tests {
 
     #[test]
     fn cargo_prologue_keeps_rune_region_warnings_in_final_preview() {
-        use crate::compress::{compress_with_registry_exit_code, toml_filter::FilterRegistry};
+        use aft_compress::compress::{
+            compress_with_registry_exit_code, toml_filter::FilterRegistry,
+        };
 
         // The redacted capture keeps the original warning sizes and order. The
         // compiler warnings need to be folded before the byte cap: each region

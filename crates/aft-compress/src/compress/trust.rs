@@ -19,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs_lock;
+use aft_base::fs_lock;
 
 const TRUST_FILE: &str = "trusted-filter-projects.json";
 static TRUST_SAVE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -219,7 +219,7 @@ fn with_trust_lock<T>(
     storage_dir: &Path,
     action: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    crate::private_storage::open_root(storage_dir)
+    aft_base::private_storage::open_root(storage_dir)
         .map_err(|e| format!("create_dir_all {}: {e}", storage_dir.display()))?;
     let lock_path = trust_lock_path(storage_dir);
     let _guard = fs_lock::acquire(&lock_path)
@@ -246,7 +246,7 @@ fn save(storage_dir: &Path, state: &TrustState) -> Result<(), String> {
     let tmp_path = save_temp_path(&path);
     let bytes =
         serde_json::to_vec_pretty(state).map_err(|e| format!("serialize trust state: {e}"))?;
-    crate::private_storage::write(&tmp_path, &bytes)
+    aft_base::private_storage::write(&tmp_path, &bytes)
         .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
     if let Err(e) = fs::rename(&tmp_path, &path) {
         let _ = fs::remove_file(&tmp_path);
@@ -382,7 +382,7 @@ mod tests {
     }
 
     fn git(args: &[&str], cwd: &Path) -> std::process::Output {
-        let mut command = crate::effective_path::new_command("git").build();
+        let mut command = aft_base::effective_path::new_command("git").build();
         command
             .args(args)
             .current_dir(cwd)
@@ -548,7 +548,7 @@ mod tests {
         // directory outside it, even with a correct back-pointer in the target.
         #[cfg(unix)]
         {
-            let target_root = std::path::Path::new(crate::test_support::manifest_dir())
+            let target_root = std::path::Path::new(aft_base::test_support::manifest_dir())
                 .join("../../target/aft-trust-symlink-entry");
             let _ = fs::remove_dir_all(&target_root);
             fs::create_dir_all(&target_root).unwrap();

@@ -103,7 +103,7 @@ package="${AFT_FLAKE_HUNT_PACKAGE:-}"
 if [[ -n "$package" ]]; then
   package_args=(-p "$package")
 else
-  packages=(agent-file-tools aft-base aft-db aft-edit aft-engine aft-github aft-index aft-inspect aft-shell aft-tools aft-subc)
+  packages=(agent-file-tools aft-base aft-compress aft-db aft-edit aft-engine aft-github aft-index aft-inspect aft-shell aft-tools aft-subc)
   package=${packages[0]}
   package_args=(-p "$package")
   for owner in "${packages[@]:1}"; do

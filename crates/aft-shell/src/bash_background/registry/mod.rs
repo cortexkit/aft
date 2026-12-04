@@ -113,10 +113,6 @@ use crate::db::TrackedConnection;
 use serde::Serialize;
 
 use crate::bash_permissions::PermissionAsk;
-use crate::compress::caps::DropClass;
-#[cfg(unix)]
-use crate::compress::single_top_level_pipeline;
-use crate::compress::CompressionResult;
 use crate::db::compression_events::CompressionAggregateCache;
 use crate::harness::Harness;
 use crate::list_envelope::ListEnvelope;
@@ -125,6 +121,10 @@ use crate::protocol::BashLongRunningFrame;
 use crate::protocol::{BashCompletedFrame, BashPatternMatchFrame, PushFrame};
 use crate::sandbox_spawn::SpawnPlan;
 use aft_base::progress_sender::SharedProgressSender;
+use aft_compress::compress::caps::DropClass;
+#[cfg(unix)]
+use aft_compress::compress::single_top_level_pipeline;
+use aft_compress::compress::CompressionResult;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;

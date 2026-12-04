@@ -100,6 +100,7 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 aft-store = { path = "../aft-store", version = "0.69.0", features = ["test-support"] }
 aft-base = { path = "../aft-base", version = "0.69.0", features = ["test-support"] }
+aft-compress = { path = "../aft-compress", version = "0.69.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.69.0", features = ["test-support"] }
 aft-edit = { path = "../aft-edit", version = "0.69.0", features = ["test-support"] }
 aft-parse = { path = "../aft-parse", version = "0.69.0", features = ["test-support"] }

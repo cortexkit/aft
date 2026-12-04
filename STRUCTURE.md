@@ -16,7 +16,8 @@ crates/aft-index/      Search, indexes, embeddings and file watchers
 crates/aft-inspect/    Inspection, language servers and alert state
 crates/aft-github/     GitHub reads, the gh shim and the worker broker client and protocol
 crates/aft-shell/      Shell tasks, sandbox spawning, remote execution and worker broker provisioning
-crates/aft-base/       Shared foundation: protocol, config, executor, bash compression, secrets and locks
+crates/aft-base/       Shared foundation: protocol, config, executor, secrets and locks
+crates/aft-compress/   Shell output compressors, filter registry and built-in TOML filters
 crates/aft-db/         SQLite stores (`aft.db`), access policy, sandbox profile, write ledger
 crates/aft-parse/      Syntax parsing, grammars, imports, fuzzy/line matchers, call-graph resolution
 crates/aft-store/      Index store formats: segments, family lifecycle, text, content records, call graph, vectors
@@ -136,7 +137,7 @@ tests use the `.test.ts` suffix.
 - **Management operation (no agent tool):** follow the example in `crates/aft-tools/src/commands/health_digest.rs`.
 - **Shared runtime logic:** put area behavior in the area crate, context coordination in `crates/aft-engine/src/`, and shared primitives in `crates/aft-base/src/`, outside command handlers.
 - **Import language:** implement `ImportSyntax` in `crates/aft-parse/src/imports/` and register it in `crates/aft-parse/src/imports/mod.rs` (`syntax_for`).
-- **Bash output compressor:** implement `Compressor` under `crates/aft-base/src/compress/` and add it to `compressors_in_dispatch_order()` in `crates/aft-base/src/compress/mod.rs`. Add declarative TOML filters under `crates/aft-base/src/compress/builtin_filters/` and list them in `crates/aft-base/src/compress/builtin_filters.rs`.
+- **Bash output compressor:** implement `Compressor` under `crates/aft-compress/src/compress/` and add it to `compressors_in_dispatch_order()` in `crates/aft-compress/src/compress/mod.rs`. Add declarative TOML filters under `crates/aft-compress/src/compress/builtin_filters/` and list them in `crates/aft-compress/src/compress/builtin_filters.rs`.
 - **Bash rewrite rule:** `crates/aft-shell/src/bash_rewrite/rules.rs` (implements `RewriteRule`), with its decision class in `crates/aft-shell/src/bash_rewrite/catalog.rs`; context dispatch lives in `crates/aft-engine/src/bash_rewrite/dispatch.rs`.
 - **Inspect scanner:** add it under `crates/aft-inspect/src/inspect/scanners/` and register it in `crates/aft-inspect/src/inspect/scanners/mod.rs`.
 - **LSP behavior:** `crates/aft-inspect/src/lsp/`.

@@ -3,7 +3,7 @@ use std::hash::{Hash, Hasher};
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use aft::compress::{builtin_filters, compress_with_registry, toml_filter};
+use aft_compress::compress::{builtin_filters, compress_with_registry, toml_filter};
 
 const SIZES: &[usize] = &[100 * 1024, 1024 * 1024, 5 * 1024 * 1024];
 const RUNS: usize = 5;

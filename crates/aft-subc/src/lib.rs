@@ -43,7 +43,6 @@ pub(crate) use aft_base::alloc_trace;
 pub(crate) use aft_base::bounded_io;
 pub(crate) use aft_base::clock;
 pub(crate) use aft_base::cold_build_limiter;
-pub(crate) use aft_base::compress;
 pub(crate) use aft_base::config;
 #[cfg(test)]
 pub(crate) use aft_base::config_fix;

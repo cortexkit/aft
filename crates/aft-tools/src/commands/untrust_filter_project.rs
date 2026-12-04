@@ -33,7 +33,7 @@ pub fn handle_untrust_filter_project(req: &RawRequest, ctx: &AppContext) -> Resp
         }
     };
 
-    match crate::compress::trust::untrust_project(&storage_dir, &project_root) {
+    match aft_compress::compress::trust::untrust_project(&storage_dir, &project_root) {
         Ok(()) => {
             ctx.reset_filter_registry();
             Response::success(&req.id, serde_json::json!({ "trusted": false }))

@@ -2,9 +2,11 @@ use super::*;
 
 fn render(command: &str, text: &str) -> String {
     let (_dir, registry, task) = super::super::test_support::terminal_fixture();
-    let filters = crate::compress::toml_filter::FilterRegistry::default();
+    let filters = aft_compress::compress::toml_filter::FilterRegistry::default();
     registry.set_compressor_with_exit_code(move |command, output, exit_code| {
-        crate::compress::compress_with_registry_exit_code(command, &output, exit_code, &filters)
+        aft_compress::compress::compress_with_registry_exit_code(
+            command, &output, exit_code, &filters,
+        )
     });
     std::fs::write(&task.paths.stdout, text).unwrap();
     task.lock_state().unwrap().metadata.command = command.into();

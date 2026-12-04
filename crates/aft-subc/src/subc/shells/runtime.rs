@@ -746,7 +746,7 @@ fn project_row(
     } else {
         "running"
     };
-    let command_end = crate::compress::generic::floor_char_boundary(
+    let command_end = aft_base::text_helpers::floor_char_boundary(
         &metadata.command,
         metadata.command.len().min(2048),
     );
