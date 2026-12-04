@@ -1357,7 +1357,11 @@ fn url_markdown_rendering_and_heading_misses_are_bounded() {
         );
         assert!(text.contains("narrow with"));
         if symbol == "absent" {
-            assert!(text.contains("Available headings"));
+            assert!(
+                text.contains("Use the same URL with one of these values for `symbols`:"),
+                "{text}"
+            );
+            assert!(text.contains("- Large (lines 1-"), "{text}");
         }
     }
     assert!(aft.shutdown().success());
