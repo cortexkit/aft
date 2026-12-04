@@ -1,4 +1,5 @@
 //! Dispatch-path metrics and health-report helpers for the subc transport loop.
+// CI cache trial: a one-line edit to measure the warm rebuild (never merges).
 //!
 //! Root rows omit optional zero counters, false activity flags, nulls and empty
 //! collections; an absent optional counter means zero. Identity, readiness,
