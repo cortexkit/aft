@@ -247,6 +247,17 @@ def tag_release(version: str, oid: str) -> None:
     git("push", "origin", f"refs/tags/{tag}")
 
 
+def dry_landing_preflight() -> int:
+    status = 0
+    for check in (landing.verify_coauthor, landing.verify_governed_gh):
+        try:
+            check()
+        except (ValueError, OSError) as error:
+            log(f"release REFUSED: {error}")
+            status = 1
+    return status
+
+
 def run_isolated(arguments: list[str]) -> int:
     if git("status", "--porcelain"):
         raise ValueError("working tree is not clean — commit or stash changes first")
@@ -300,7 +311,7 @@ def main() -> int:
             log("release interrupted; operator checkout unchanged")
             return 130
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("start", "checkpoint", "resume", "publish", "phase"))
+    parser.add_argument("operation", choices=("start", "checkpoint", "resume", "publish", "phase", "dry-landing"))
     parser.add_argument("version")
     parser.add_argument("--legacy-merge", action="store_true")
     parser.add_argument("--tag-commit", help="tag this later test-only main commit instead of the merge")
@@ -308,6 +319,8 @@ def main() -> int:
     try:
         if args.operation == "start":
             start(args.version)
+        elif args.operation == "dry-landing":
+            return dry_landing_preflight()
         elif args.operation == "phase":
             print(json.loads(state_path(args.version).read_text())["phase"])
         elif args.operation == "checkpoint":

@@ -1185,6 +1185,24 @@ class ReleaseQueueTests(PRFixture):
         self.assertFalse(self.state_path.with_suffix(".calls").exists())
         self.assertEqual(self.git("rev-parse", "land/release-1.0.1"), self.release_head)
 
+    def test_release_dry_run_checks_both_landing_preconditions(self) -> None:
+        self.prepare()
+        coauthor = self.env.pop("AFT_GIT_CO_AUTHOR")
+        self.write_state(rung="R2")
+
+        result = self.run_script("release.sh", "1.0.1", "--dry")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("AFT_GIT_CO_AUTHOR", result.stderr)
+        self.assertIn("last_rung R3", result.stderr)
+        self.assertNotIn("[DRY RUN]", result.stdout)
+
+        self.write_state(rung="R3")
+        result = self.run_script("release.sh", "1.0.1", "--dry", env={"AFT_GIT_CO_AUTHOR": coauthor})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[DRY RUN]", result.stdout)
+        self.assertEqual([call["args"] for call in self.calls()], [["--status"], ["--status"]])
+
     def test_release_tags_final_merge_oid_and_resumes_same_pr(self) -> None:
         self.prepare()
         source = self.release_head
