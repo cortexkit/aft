@@ -61,26 +61,14 @@ and each operation as `{name, kind}` at `manifest.rs:145-157`;
 `health.digest` is a `query`. An undeclared operation or an agent-tool envelope
 on this route is refused with `unknown_management_op`.
 
-## Storage retention in the subc health report
+## Root detail in the AFT daemon health report
 
-The subc report is separate from the root-local digest above. Its fleet size is
-`metrics.root_count`, not the length of `metrics.roots`: individual exceptional
-rows share a maximum 6 KiB with `metrics.root_groups`, after process telemetry has
-been budgeted first. Each group has the identical state/component-status tuple,
-an exact `count`, up to three example paths, and `examples_omitted`.
+The daemon health report is separate from the root-local digest above. Its fleet
+size is `metrics.root_count`, not the length of `metrics.roots`: individual
+exceptional rows share a maximum 6 KiB with `metrics.root_groups`, after process
+telemetry has been budgeted first. Each group has the identical
+state/component-status tuple, an exact `count`, up to three example paths, and
+`examples_omitted`.
 `root_details_omitted` counts roots without individual rows, including the
 `root_detail_gap.summarized` grouped roots. Missing rows or example paths must not
 be interpreted as healthy, absent, or recovered roots.
-
-Storage cleanup is reported by the subc health-check report's `metrics`, not
-by the `health.digest` fields. `metrics.storage_retention` holds the
-latest report per storage root. Each report separates `errors` (real I/O,
-removal, or safety-check failures) from `incomplete` (work deferred by a time
-or entry budget, or a concurrent bind invalidating the root-history census).
-Both are lists of reasons; `stopped_early` and `binding_history` describe progress.
-
-`metrics.storage_retention_totals.errors` and `.incomplete` count those lists
-across all storage roots, even when individual reports are omitted to fit the
-health payload budget. `diagnostics.findings` derives its `cleanup_failures`
-warning from `errors`, never from `incomplete`. Trash census and
-`kept_by_reason` accounting is separate from these root-sweep reason lists.

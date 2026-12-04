@@ -332,7 +332,6 @@ mod shells;
 mod speech_startup;
 #[cfg(test)]
 mod stack_budget_tests;
-mod user_commands;
 pub(crate) mod watch_delivery;
 #[cfg(all(test, unix))]
 pub(crate) use scope_describe::confirm_secret_rebind_for_test;
@@ -5413,13 +5412,6 @@ where
                                 dispatch_display_read(&writer_tx, &dispatch_path_metrics, &decoded.frame, principal, body);
                                 continue;
                             }
-                            if user_commands::is_request(body) {
-                                let principal = management_routes.get(&route).and_then(|identity| identity.principal.as_ref());
-                                if let Err(error) = user_commands::dispatch(&writer_tx, &dispatch_path_metrics, &decoded.frame, principal, body, &routes, &executor).await {
-                                    break Err(error);
-                                }
-                                continue;
-                            }
                         }
                         // Flow routes keep their operation allowlist refusal even
                         // when an operation has a separate operator-only gate.
@@ -7553,7 +7545,7 @@ async fn handle_control_request(
                     && !matches!(bind_trust, BindTrust::FirstParty)
                     && diagnostics_findings::admit_flow(scope.as_ref()).is_err()
                     && !permissions::is_cingulate(principal.as_ref())
-                    && !user_commands::is_occipital(principal.as_ref())
+                    && !metadata_route::is_occipital(principal.as_ref())
                     && !display_admitted
                     && !federated_operator
                 {
@@ -7585,7 +7577,7 @@ async fn handle_control_request(
                             consumer_capabilities.as_deref(),
                         ),
                     }
-                } else if user_commands::is_occipital(principal.as_ref()) {
+                } else if metadata_route::is_occipital(principal.as_ref()) {
                     ManagementAdmission::Occipital
                 } else if scope
                     .as_ref()
@@ -8947,7 +8939,7 @@ fn admit_management_flow_request(
         };
     }
     if identity.admission == ManagementAdmission::Occipital {
-        return user_commands::admit_occipital_route(body);
+        return metadata_route::admit_occipital_route(body);
     }
     if identity.admission == ManagementAdmission::ShellsOnly {
         return if body.is_some_and(shells::is_request) {
@@ -14249,6 +14241,15 @@ mod tests {
         for name in ["health.digest", "late_results", "memory.census"] {
             assert!(
                 admit_management_flow_request(&occipital, Some(&json!({"name":name}))).is_err()
+            );
+        }
+        for method in ["commands.describe", "commands.preview", "commands.run"] {
+            let error = admit_management_flow_request(&occipital, Some(&json!({"method":method})))
+                .unwrap_err();
+            assert_eq!(error.code, "route_not_admitted", "{method}");
+            assert_eq!(
+                error.message,
+                "Occipital's AFT management route serves only display reads and provider metadata"
             );
         }
     }

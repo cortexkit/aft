@@ -358,11 +358,11 @@ fn a_server_that_hit_the_headers_limit_fails_from_memory_without_a_new_fetch() {
 
     let (second, elapsed) = fetch_within(roomy, &target, storage.path(), local());
     let error = second.expect_err("the remembered failure is repeated");
-    // A new fetch would wait out the 15 s headers limit again, so anything well
+    // A new fetch would wait out the 15 s headers limit again, so anything
     // under that proves the answer came from memory. The connection count
     // below is the exact check; this bound only has to survive a loaded runner
-    // (a Windows CI run took 212 ms).
-    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    // (a hosted Windows Arm run took 5.4 s).
+    assert!(elapsed < Duration::from_secs(12), "{elapsed:?}");
     assert_eq!(error.code(), "url_fetch_timeout", "{error}");
     assert_eq!(error.phase(), Some(FetchPhase::Headers), "{error}");
     assert!(error.to_string().contains("cached failure"), "{error}");

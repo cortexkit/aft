@@ -184,7 +184,7 @@ cortexkit-bus-client = "=0.5.1"
 cortexkit-bus-naming = "=0.4.6"
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "ring"] }
 schemars = "1"
-subc-protocol = "=0.39.2"
+subc-protocol = "=0.39.3"
 subc-control = "=0.47.3"
 subc-transport = "=0.19.0"
 subc-client-rs = ">=0.47.3, <0.48"

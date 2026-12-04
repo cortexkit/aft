@@ -91,12 +91,6 @@ crates/secret-rules/tests/vectors/** text eol=lf
 # of their exact bytes and compared byte-for-byte against our serializers,
 # so a Windows checkout with core.autocrlf=true must not rewrite them.
 test-vectors/** -text
-# The vendored user-command corpus includes the publisher's SHA256SUMS, which
-# checks every file's exact bytes, including README.md, on every platform.
-crates/aft/tests/fixtures/user-commands-v1/** -text
-# Status command samples are compared byte-for-byte with the pretty JSON the
-# tests encode, so they must stay LF on Windows too.
-crates/aft/tests/fixtures/aft-user-commands-v1/** text eol=lf
 # App view templates are served as-is and their canonical bytes are pinned by
 # sha256 in tests and in Occipital's checker, so they must stay LF on every
 # platform (Windows autocrlf would otherwise serve and hash CRLF bytes).

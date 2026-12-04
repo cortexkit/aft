@@ -122,7 +122,7 @@ pub(super) fn collect_legacy(
     let mut degraded = false;
     let mut building = false;
     for ctx in contexts {
-        let (snapshot, _) = project_status(&ctx);
+        let snapshot = ctx.build_operator_status_snapshot();
         let Some(root) = snapshot["project_root"].as_str() else {
             continue;
         };
