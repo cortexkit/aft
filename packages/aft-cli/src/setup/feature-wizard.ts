@@ -13,6 +13,7 @@ import {
   writeFeatureAnswers,
 } from "../lib/feature-plan.js";
 import { formatFsError, isPermissionError, tildePath } from "../lib/fs-errors.js";
+import { writeNativeJson } from "../lib/json-output.js";
 import { log, note } from "../lib/prompts.js";
 import {
   type FeatureRow,
@@ -258,6 +259,7 @@ export function featureMode(argv: string[]): "plan" | "yes" | "answers" | "inter
 export async function runFeatureSetup(
   argv: string[],
   deps: FeatureSetupDeps = {},
+  command: "setup" | "doctor --reconfigure" = "setup",
 ): Promise<number> {
   const run = deps.run ?? runNative;
   const stdout = deps.stdout ?? ((text: string) => process.stdout.write(text));
@@ -280,7 +282,16 @@ export async function runFeatureSetup(
           ? ["setup", "--yes", ...harnessArgs]
           : ["setup", "--answers", answersPath ?? "-", ...harnessArgs];
     const result = run(args);
-    if (result.stdout && mode === "plan") stdout(result.stdout);
+    if (mode === "plan") {
+      const code = writeNativeJson(
+        command,
+        { ...result, status: result.ok ? 0 : (result.status ?? 1) },
+        stdout,
+      );
+      if (code === 0 && result.stderr)
+        stderr(result.stderr.endsWith("\n") ? result.stderr : `${result.stderr}\n`);
+      return code;
+    }
     if (result.stderr) stderr(result.stderr.endsWith("\n") ? result.stderr : `${result.stderr}\n`);
     return result.ok ? 0 : (result.status ?? 1);
   }

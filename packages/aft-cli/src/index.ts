@@ -8,116 +8,72 @@
  */
 
 import { enableNodeEnvProxy } from "@cortexkit/aft-bridge";
+import { cliError, parseCli } from "./lib/argv.js";
 import { CLI } from "./lib/cli.js";
 
-const command = process.argv[2];
-const args = process.argv.slice(3);
-
-function printHelp(): void {
-  console.log("");
-  console.log("  AFT CLI");
-  console.log("  -------");
-  console.log("");
-  console.log("  Commands:");
-  console.log("    --version        Show CLI, binary, and per-harness plugin versions");
-  console.log("    setup            Interactive setup wizard (plugin registration and features)");
-  console.log("    setup --plan     Print the feature plan as JSON");
-  console.log("    setup --yes      Save proposed feature defaults without prompting");
-  console.log("    setup --answers <file>  Save feature choices from an answers file");
-  console.log("    index            Build one configured index snapshot (no scheduler)");
-  console.log(
-    "    backups purge    Remove undo backups by --path and/or --session (dry run unless --yes)",
-  );
-  console.log(
-    "    cache prune-legacy  Delete the index folders AFT used before 0.64 (dry run unless --yes)",
-  );
-  console.log("    cache clean-old  Confirm removal of old storage-root caches after moving them");
-  console.log("    doctor           Check and fix configuration issues");
-  console.log("    doctor --profile [seconds]  Profile a running AFT daemon");
-  console.log("    doctor lsp <file> Inspect LSP setup for one file");
-  console.log(
-    "    doctor --fix     Auto-fix common issues (e.g. ONNX Runtime mismatch, retired config keys)",
-  );
-  console.log("    doctor --reconfigure  Rerun the feature wizard");
-  console.log(
-    "    --verbose        Also print AFT's internal log lines (always kept in aft-cli.log)",
-  );
-  console.log("    doctor --clear   Select caches to clear with an interactive prompt");
-  console.log("    doctor --issue   Collect diagnostics and open a GitHub issue");
-  console.log(
-    "    doctor reset-build-breaker --root <root> --domain <domain> --fingerprint <fingerprint>",
-  );
-  console.log("");
-  console.log("  Harness selection:");
-  console.log("    --harness opencode    Target OpenCode only");
-  console.log("    --harness pi          Target Pi only");
-  console.log("    --harness omp         Target OMP (oh-my-pi) only");
-  console.log("    (default: auto-detect, prompt if multiple detected)");
-  console.log("");
-  console.log("  Usage:");
-  console.log(`    ${CLI} setup`);
-  console.log(`    ${CLI} index`);
-  console.log(`    ${CLI} backups purge --path ./build --yes`);
-  console.log(`    ${CLI} cache prune-legacy`);
-  console.log(`    ${CLI} doctor`);
-  console.log(`    ${CLI} doctor --profile 4`);
-  console.log(`    ${CLI} doctor lsp ./src/main.py`);
-  console.log(`    ${CLI} doctor --clear`);
-  console.log(`    ${CLI} doctor --issue`);
-  console.log(
-    `    ${CLI} doctor reset-build-breaker --root <root> --domain <domain> --fingerprint <fingerprint>`,
-  );
-  console.log("");
-}
+const argv = process.argv.slice(2);
+const invocation = parseCli(argv);
 
 async function main(): Promise<number> {
-  if (command === "--version" || command === "-v" || command === "-V" || command === "version") {
-    const { runVersion } = await import("./commands/version.js");
-    return runVersion();
+  if (invocation.kind === "help") {
+    console.log(invocation.text);
+    return 0;
   }
-  if (command === "setup") {
-    const { runSetup } = await import("./commands/setup.js");
-    return runSetup(args);
+  if (invocation.kind === "error") {
+    cliError(invocation.path, invocation.message, invocation.json);
+    return 2;
   }
-  if (command === "index") {
-    const { runIndex } = await import("./commands/index.js");
-    return runIndex(args);
+
+  // Enable the proxy only for commands that could fetch something.
+  enableNodeEnvProxy();
+  const { path, args } = invocation;
+  switch (path) {
+    case "version":
+      return (await import("./commands/version.js")).runVersion();
+    case "setup":
+      return (await import("./commands/setup.js")).runSetup(args);
+    case "index":
+      return (await import("./commands/index.js")).runIndex(args);
+    case "backups":
+    case "backups purge":
+      return (await import("./commands/backups.js")).runBackups(
+        path === "backups" ? [] : ["purge", ...args],
+      );
+    case "cache":
+    case "cache prune-legacy":
+    case "cache clean-old":
+      return (await import("./commands/cache.js")).runCache(
+        path === "cache" ? [] : [path.slice("cache ".length), ...args],
+      );
+    case "doctor --profile":
+      return (await import("./commands/doctor.js")).runDoctorProfile(["--profile", ...args]);
+    case "doctor lsp":
+      return (await import("./commands/lsp.js")).runLspDoctor({ argv: args });
+    case "doctor filters":
+    case "doctor filters trust":
+    case "doctor filters untrust":
+      return (await import("./commands/doctor-filters.js")).runDoctorFilters({
+        argv: path === "doctor filters" ? args : [path.slice("doctor filters ".length), ...args],
+      });
+    case "doctor reset-build-breaker":
+      return (await import("./commands/doctor.js")).runDoctorBuildBreakerReset(args);
+    case "doctor":
+    case "doctor --issue":
+    case "doctor --reconfigure":
+    case "doctor --fix":
+    case "doctor --clear":
+    case "doctor --force":
+      return (await import("./commands/doctor.js")).runDoctor({
+        clear: path === "doctor --clear",
+        fix: path === "doctor --fix",
+        force: path === "doctor --force",
+        issue: path === "doctor --issue",
+        reconfigure: path === "doctor --reconfigure",
+        argv: argv.slice(1),
+      });
+    case "":
+      return 0;
   }
-  if (command === "backups") {
-    const { runBackups } = await import("./commands/backups.js");
-    return runBackups(args);
-  }
-  if (command === "cache") {
-    const { runCache } = await import("./commands/cache.js");
-    return runCache(args);
-  }
-  if (command === "doctor") {
-    if (args.includes("--profile")) {
-      const { runDoctorProfile } = await import("./commands/doctor.js");
-      return runDoctorProfile(args);
-    }
-    if (args[0] === "lsp") {
-      const { runLspDoctor } = await import("./commands/lsp.js");
-      return runLspDoctor({ argv: args.slice(1) });
-    }
-    if (args[0] === "filters") {
-      const { runDoctorFilters } = await import("./commands/doctor-filters.js");
-      return runDoctorFilters({ argv: args.slice(1) });
-    }
-    if (args[0] === "reset-build-breaker") {
-      const { runDoctorBuildBreakerReset } = await import("./commands/doctor.js");
-      return runDoctorBuildBreakerReset(args.slice(1));
-    }
-    const { runDoctor } = await import("./commands/doctor.js");
-    const force = args.includes("--force");
-    const clear = args.includes("--clear");
-    const fix = args.includes("--fix");
-    const issue = args.includes("--issue");
-    const reconfigure = args.includes("--reconfigure");
-    return runDoctor({ clear, fix, force, issue, reconfigure, argv: args });
-  }
-  printHelp();
-  return command ? 1 : 0;
 }
 
 /**
@@ -127,17 +83,18 @@ async function main(): Promise<number> {
  */
 async function reportFatal(error: unknown): Promise<number> {
   const { formatFsError } = await import("./lib/fs-errors.js");
+  if (invocation.kind === "run" && invocation.json) {
+    cliError(invocation.path, formatFsError(error), true);
+    return 1;
+  }
   const { log, outro } = await import("./lib/prompts.js");
   log.error(formatFsError(error));
-  if (args.includes("--verbose") && error instanceof Error && error.stack) {
+  if (argv.includes("--verbose") && error instanceof Error && error.stack) {
     process.stderr.write(`${error.stack}\n`);
   }
-  outro(`${CLI} ${command ?? ""} stopped — see the error above.`.replace(/\s+/g, " "));
+  outro(`${CLI} ${argv[0] ?? ""} stopped — see the error above.`.replace(/\s+/g, " "));
   return 1;
 }
-
-// Turn on Node's environment proxy support for the CLI process before any command fetches.
-enableNodeEnvProxy();
 
 main()
   .catch(reportFatal)
