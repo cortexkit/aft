@@ -58,9 +58,14 @@ impl Migration {
     }
 
     pub(super) fn preflight(&self) -> Result<(), PreflightError> {
-        self.dir
-            .ensure_current_identity()
-            .and_then(|()| check_replace_access(&self.dir))
+        check_replace_access(&self.dir)
+            .and_then(|()| {
+                if self.dir.same_identity(&PinnedDir::open(self.dir.path())?)? {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("config directory changed"))
+                }
+            })
             .map_err(|error| {
                 if files_in_use(&error) {
                     PreflightError::FilesInUse
@@ -82,6 +87,9 @@ impl Migration {
 
     fn replace(self) -> io::Result<bool> {
         let name = OsStr::new(NAME);
+        if !self.dir.same_identity(&PinnedDir::open(self.dir.path())?)? {
+            return Ok(false);
+        }
         let file = self.dir.open_file(name, false)?;
         let permissions = file.metadata()?.permissions();
         if read_bounded_config(file, CONFIG_LIMIT)? != self.before {
