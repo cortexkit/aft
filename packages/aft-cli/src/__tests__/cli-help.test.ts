@@ -31,6 +31,7 @@ function run(args: readonly string[], native?: { command: string; body: string }
           XDG_STATE_HOME: join(home, "state"),
           XDG_CACHE_HOME: join(home, "cache"),
           AFT_CACHE_DIR: cache,
+          AFT_STORAGE_DIR: join(home, "storage"),
           // The published CLI runs as JavaScript; Bun's test runtime must not cache transpiled TS here.
           BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
         },
@@ -75,6 +76,41 @@ test("CLI help walks every command without writing to HOME", () => {
   }
 });
 
+test("each CLI command level refuses an unknown option without writing to HOME", () => {
+  for (const level of CLI_LEVELS) {
+    const command = ["npx @cortexkit/aft", level.path].filter(Boolean).join(" ");
+    for (const spelling of [level.path, ...("aliases" in level ? level.aliases : [])]) {
+      const args = spelling ? spelling.split(" ") : [];
+      const result = run([...args, "--frobnicate"]);
+      expect(result.status, command).toBe(2);
+      expect(result.stdout, command).toBe("");
+      expect(result.stderr, command).toBe(`Unknown option '--frobnicate'; see ${command} --help\n`);
+      expect(result.files, command).toEqual([]);
+    }
+  }
+});
+
+test("unknown subcommands name their parent help and take no action", () => {
+  for (const path of ["", "backups", "cache", "doctor", "doctor filters"]) {
+    const command = ["npx @cortexkit/aft", path].filter(Boolean).join(" ");
+    const result = run([...(path ? path.split(" ") : []), "oops\nnext"]);
+    expect(result.status, command).toBe(2);
+    expect(result.stdout, command).toBe("");
+    expect(result.stderr, command).toBe(`Unknown command 'oops\\nnext'; see ${command} --help\n`);
+    expect(result.files, command).toEqual([]);
+  }
+});
+
+test("an earlier bad value does not hide a stray option", () => {
+  const result = run(["doctor", "--harness", "bad", "--stray\nextra"]);
+  expect(result.status).toBe(2);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toBe(
+    "Unknown option '--stray\\nextra'; see npx @cortexkit/aft doctor --help\n",
+  );
+  expect(result.files).toEqual([]);
+});
+
 test("CLI refusals name the offending option and the command's help", () => {
   const cases = [
     [[], ["--json"], "--json"],
@@ -111,6 +147,8 @@ test("doctor --profile --json uses the wrapper's help in JSON errors", () => {
   const invalid = run(["doctor", "--profile", "--unknown", "--json"]);
   expect(invalid.status).toBe(2);
   expect(invalid.stderr).toBe("");
+  expect(invalid.stdout.split("\n")).toHaveLength(2);
+  expect(invalid.files).toEqual([]);
   expect(JSON.parse(invalid.stdout)).toEqual({
     error: "Unknown option '--unknown'.",
     help: "npx @cortexkit/aft doctor --profile --help",
@@ -126,4 +164,16 @@ test("doctor --profile --json uses the wrapper's help in JSON errors", () => {
     error: "no daemon is connected",
     help: "npx @cortexkit/aft doctor --profile --help",
   });
+});
+
+test("a plan with an unknown option prints one JSON refusal before any work", () => {
+  const result = run(["doctor", "--reconfigure", "--plan", "--unknown"]);
+  expect(result.status).toBe(2);
+  expect(result.stderr).toBe("");
+  expect(result.stdout.split("\n")).toHaveLength(2);
+  expect(JSON.parse(result.stdout)).toEqual({
+    error: "Unknown option '--unknown'.",
+    help: "npx @cortexkit/aft doctor --reconfigure --help",
+  });
+  expect(result.files).toEqual([]);
 });

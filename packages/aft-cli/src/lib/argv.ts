@@ -222,13 +222,24 @@ function usage(level: Level): string {
 export function cliError(path: CommandPath, error: string, jsonMode = false): void {
   const help = `${commandLine(path)} --help`;
   if (jsonMode) process.stdout.write(`${JSON.stringify({ error, help })}\n`);
-  else process.stderr.write(`${error}\nRun ${help} for usage.\n`);
+  else process.stderr.write(`${error.replace(/\.$/, "")}; see ${help}\n`);
 }
 
 type ParseResult =
   | { kind: "help"; text: string }
   | { kind: "error"; path: CommandPath; message: string; json: boolean }
   | { kind: "run"; path: CommandPath; args: string[]; json: boolean };
+
+const looksLikeOption = (arg: string): boolean => arg !== "-" && arg.startsWith("-");
+const quoteArg = (arg: string): string => `'${JSON.stringify(arg).slice(1, -1)}'`;
+
+function optionFor(level: Level, arg: string): Option | undefined {
+  const equals = arg.indexOf("=");
+  const name = equals < 0 ? arg : arg.slice(0, equals);
+  return level.options?.find(
+    (option) => option.names.includes(name) && (equals < 0 || option.inline),
+  );
+}
 
 export function parseCli(argv: readonly string[]): ParseResult {
   const wantsHelp = argv.some((arg) => help.names.includes(arg));
@@ -269,22 +280,23 @@ export function parseCli(argv: readonly string[]): ParseResult {
   const path = level.path as CommandPath;
   const json = level.json !== undefined && args.includes(level.json);
   const error = (message: string): ParseResult => ({ kind: "error", path, message, json });
+  const unknown = args.find((arg) => looksLikeOption(arg) && !optionFor(level, arg));
+  if (unknown !== undefined) return error(`Unknown option ${quoteArg(unknown)}.`);
   const seen = new Set<Option>();
   let operandSeen = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === undefined) break;
-    if (arg.startsWith("-") && arg !== "-") {
+    const option = optionFor(level, arg);
+    if (option) {
       const equals = arg.indexOf("=");
       const name = equals < 0 ? arg : arg.slice(0, equals);
-      const option = level.options?.find((option) => option.names.includes(name));
-      if (!option || (equals >= 0 && !option.inline)) return error(`Unknown option '${arg}'.`);
       if (path === "cache clean-old" && seen.has(option))
         return error(`'${name}' was given more than once.`);
       seen.add(option);
       if (option.value) {
         const given = equals >= 0 ? arg.slice(equals + 1) : args[index + 1];
-        if (!given || (equals < 0 && given.startsWith("-") && given !== "-")) {
+        if (!given || (equals < 0 && looksLikeOption(given))) {
           return error(`'${name}' needs a value${given ? `, got '${given}'` : ""}.`);
         }
         if (option.valid && !option.valid(given)) {
@@ -293,7 +305,7 @@ export function parseCli(argv: readonly string[]): ParseResult {
         if (equals < 0) index += 1;
       }
     } else if (!level.operand || operandSeen || (path === "doctor --profile" && index !== 0)) {
-      if (children(level).length) return error(`Unknown command '${arg}'.`);
+      if (children(level).length) return error(`Unknown command ${quoteArg(arg)}.`);
       return error(`Unexpected argument '${arg}'.`);
     } else {
       if (level.operand.valid && !level.operand.valid(arg)) {

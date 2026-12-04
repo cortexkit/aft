@@ -188,31 +188,55 @@ fn cli_help_walks_every_command_without_startup_files() {
 }
 
 #[test]
-fn unknown_option_points_at_help_without_startup_files() {
-    let invocation = run(&["--frobnicate"]);
-    assert_eq!(invocation.output.status.code(), Some(2));
-    assert!(invocation.output.stdout.is_empty());
-    let stderr = String::from_utf8(invocation.output.stderr.clone()).unwrap();
-    assert!(
-        stderr.starts_with("aft: unknown option '--frobnicate'\n"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("aft --help"), "{stderr}");
-    assert_no_startup_files(&invocation);
+fn unknown_option_at_each_command_level_is_refused_before_startup() {
+    for level in COMMANDS {
+        // With a valid connection file, --subc starts module mode and the
+        // launcher owns the remaining arguments; without one, AFT owns argv.
+        let args: Vec<_> = level
+            .path
+            .split_whitespace()
+            .chain(["--frobnicate"])
+            .collect();
+        let command = format!("aft {}", level.path).trim_end().to_owned();
+        assert_refusal(
+            &args,
+            &format!("{command}: unknown option '--frobnicate'; see {command} --help\n"),
+        );
+    }
 }
 
 #[test]
 fn unknown_commands_point_at_help_without_startup_files() {
-    for command in ["migrate-storage", "clean-old-caches", "frobnicate"] {
-        let invocation = run(&[command]);
-        assert_eq!(invocation.output.status.code(), Some(2), "{command}");
-        assert!(invocation.output.stdout.is_empty());
-        let stderr = String::from_utf8(invocation.output.stderr.clone()).unwrap();
-        let prefix = format!("aft: unknown command '{command}'\n");
-        assert!(stderr.starts_with(&prefix), "{stderr}");
-        assert!(stderr.contains("aft --help"), "{stderr}");
-        assert_no_startup_files(&invocation);
+    for (parent, name) in [
+        ("", "migrate-storage"),
+        ("", "clean-old-caches"),
+        ("", "frobnicate"),
+        ("backups", "frobnicate"),
+        ("cache", "frobnicate"),
+        ("cache", "oops\nnext"),
+    ] {
+        let args: Vec<_> = parent.split_whitespace().chain([name]).collect();
+        let command = format!("aft {parent}").trim_end().to_owned();
+        assert_refusal(
+            &args,
+            &format!(
+                "{command}: unknown command '{}'; see {command} --help\n",
+                name.escape_debug()
+            ),
+        );
     }
+}
+
+fn assert_refusal(args: &[&str], expected: &str) {
+    let invocation = run(args);
+    assert!(!invocation.output.status.success(), "{args:?}");
+    assert!(invocation.output.stdout.is_empty(), "{args:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&invocation.output.stderr),
+        expected,
+        "{args:?}"
+    );
+    assert_no_startup_files(&invocation);
 }
 
 #[test]
@@ -274,6 +298,18 @@ fn invalid_options_name_the_offender_and_the_command_help() {
 }
 
 #[test]
+fn unknown_options_are_not_hidden_by_invalid_values_or_line_breaks() {
+    assert_refusal(
+        &["warmup", "--root", "--stray"],
+        "aft warmup: unknown option '--stray'; see aft warmup --help\n",
+    );
+    assert_refusal(
+        &["--stray\nextra"],
+        "aft: unknown option '--stray\\nextra'; see aft --help\n",
+    );
+}
+
+#[test]
 fn json_options_keep_errors_and_unavailable_reports_machine_readable() {
     let cases: &[(&[&str], i32, &str)] = &[
         (&["profile", "--memory", "--json"], 0, "no daemon"),
@@ -320,6 +356,35 @@ fn json_options_keep_errors_and_unavailable_reports_machine_readable() {
                 "{response}"
             );
         }
+    }
+}
+
+#[test]
+fn unknown_option_in_json_modes_prints_one_document_without_startup_files() {
+    for (command, args) in [
+        ("aft profile", &["profile", "--json", "--stray"][..]),
+        ("aft setup", &["setup", "--plan", "--stray"][..]),
+    ] {
+        let invocation = run(args);
+        assert!(!invocation.output.status.success(), "{args:?}");
+        assert!(
+            invocation.output.stderr.is_empty(),
+            "{args:?}: {:?}",
+            invocation.output
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&invocation.output.stdout)
+                .lines()
+                .count(),
+            1,
+            "{args:?}"
+        );
+        let actual: serde_json::Value = serde_json::from_slice(&invocation.output.stdout).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!({"error": format!("{command}: unknown option '--stray'"), "help": format!("{command} --help")})
+        );
+        assert_no_startup_files(&invocation);
     }
 }
 
@@ -377,8 +442,15 @@ fn daemon_connection_selector_can_follow_module_arguments() {
         vec![
             "--launch-argument",
             "value",
+            "--subc",
+            "missing-connection.json",
+        ],
+        vec![
+            "--launch-argument",
+            "value",
             "--subc=missing-connection.json",
         ],
+        vec!["--subc=missing-connection.json", "--other-launch-argument"],
         vec![
             "launch-argument",
             "--subc",
