@@ -189,6 +189,7 @@ pub mod test_read_denial;
 pub mod test_storage;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod text_helpers;
 #[doc(hidden)]
 pub mod tool_call_result;
 pub mod tool_gate;

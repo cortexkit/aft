@@ -3,6 +3,65 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use std::str::FromStr;
 
+/// Harness folder names with a fixed spelling.
+const FIXED_HARNESS_DIRS: &[&str] = &["opencode", "pi", "runner"];
+
+/// Prefixes of harness folders whose names embed a client name or fingerprint.
+const MCP_HARNESS_PREFIX: &str = "mcp--";
+const FED_HARNESS_PREFIX: &str = "fed--";
+
+/// Length of the hex hash an MCP harness folder name ends with
+/// (`mcp--<readable client>--<32 hex>`).
+const MCP_HASH_HEX_LEN: usize = 32;
+
+/// The harness part of an entry id for a storage-root folder, or `None` when
+/// the folder is not a harness folder.
+///
+/// MCP folders are `mcp--<readable client>--<hash>`; the id uses the client
+/// name only (`mcp-claude-code`), matching the ids ENGRAM already has.
+/// Federated folders have no readable name, so the whole folder name is used
+/// with its `--` separators shortened.
+pub fn harness_label(dir_name: &str) -> Option<String> {
+    if FIXED_HARNESS_DIRS.contains(&dir_name) {
+        return Some(dir_name.to_string());
+    }
+    if !is_safe_name_part(dir_name) {
+        return None;
+    }
+    if let Some(rest) = dir_name.strip_prefix(MCP_HARNESS_PREFIX) {
+        let readable = match rest.rsplit_once("--") {
+            Some((readable, hash))
+                if !readable.is_empty()
+                    && hash.len() == MCP_HASH_HEX_LEN
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                readable
+            }
+            _ => rest,
+        };
+        if readable.is_empty() {
+            return None;
+        }
+        return Some(format!("mcp-{}", readable.replace("--", "-")));
+    }
+    if dir_name.starts_with(FED_HARNESS_PREFIX) && dir_name.len() > FED_HARNESS_PREFIX.len() {
+        return Some(dir_name.replace("--", "-"));
+    }
+    None
+}
+
+/// Folder names copied into ids and paths are limited to the characters AFT
+/// itself uses for them, so a stray folder can never produce a path ENGRAM
+/// rejects (separators, `..`, drive prefixes, non-ASCII).
+pub fn is_safe_name_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Harness {
     Opencode,

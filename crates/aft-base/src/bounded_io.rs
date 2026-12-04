@@ -690,7 +690,7 @@ pub(crate) fn disclose_large_read_skips(response: &mut Response) {
     response.data["complete"] = serde_json::json!(false);
     response.data["skipped_files"] = serde_json::json!(names);
     response.data["skipped_files_remaining"] = serde_json::json!(total - names.len());
-    let envelope = crate::list_surfaces::search::skipped_files_envelope(names.len(), total);
+    let envelope = crate::list_envelope::skipped_files_envelope(names.len(), total);
     response.data["skipped_files_list_envelope"] = serde_json::json!(envelope);
     // Leave empty search text for format_search to supply "No results." and
     // notes about capped enumeration, more available rows and degraded search.

@@ -40,3 +40,7 @@ pub mod url_fetch;
 #[doc(hidden)]
 pub mod watcher_backend;
 pub mod watcher_filter;
+
+#[cfg(test)]
+#[path = "list_surfaces/bash_compress_tests.rs"]
+mod bash_compress_tests;

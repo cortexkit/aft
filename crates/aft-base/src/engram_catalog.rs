@@ -43,6 +43,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::harness::{harness_label, is_safe_name_part};
+
 /// File name ENGRAM looks for in each module's data directory.
 pub const CATALOG_FILENAME: &str = "engram-catalog.json";
 
@@ -52,13 +54,6 @@ const MODULE_ID: &str = "aft";
 
 /// Descriptor schema version understood by ENGRAM.
 const SCHEMA_VERSION: u32 = 1;
-
-/// Harness folder names with a fixed spelling.
-const FIXED_HARNESS_DIRS: &[&str] = &["opencode", "pi", "runner"];
-
-/// Prefixes of harness folders whose names embed a client name or fingerprint.
-const MCP_HARNESS_PREFIX: &str = "mcp--";
-const FED_HARNESS_PREFIX: &str = "fed--";
 
 /// Storage-root folder where checkpoints are kept before the daemon knows
 /// its harness. It holds checkpoints (and, in principle, task output) but
@@ -112,10 +107,6 @@ const EXCLUDED_ROOT_DIRS: &[(&str, &str)] = &[
     ("symbols", "rebuildable index"),
     ("views", "rebuildable index"),
 ];
-
-/// Length of the hex hash an MCP harness folder name ends with
-/// (`mcp--<readable client>--<32 hex>`).
-const MCP_HASH_HEX_LEN: usize = 32;
 
 #[derive(Debug, Serialize)]
 struct Descriptor {
@@ -469,54 +460,6 @@ fn assign_entry_ids(candidates: Vec<Candidate>, previous: &BTreeMap<String, Stri
         });
     }
     entries
-}
-
-/// The harness part of an entry id for a storage-root folder, or `None` when
-/// the folder is not a harness folder.
-///
-/// MCP folders are `mcp--<readable client>--<hash>`; the id uses the client
-/// name only (`mcp-claude-code`), matching the ids ENGRAM already has.
-/// Federated folders have no readable name, so the whole folder name is used
-/// with its `--` separators shortened.
-pub(crate) fn harness_label(dir_name: &str) -> Option<String> {
-    if FIXED_HARNESS_DIRS.contains(&dir_name) {
-        return Some(dir_name.to_string());
-    }
-    if !is_safe_name_part(dir_name) {
-        return None;
-    }
-    if let Some(rest) = dir_name.strip_prefix(MCP_HARNESS_PREFIX) {
-        let readable = match rest.rsplit_once("--") {
-            Some((readable, hash))
-                if !readable.is_empty()
-                    && hash.len() == MCP_HASH_HEX_LEN
-                    && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                readable
-            }
-            _ => rest,
-        };
-        if readable.is_empty() {
-            return None;
-        }
-        return Some(format!("mcp-{}", readable.replace("--", "-")));
-    }
-    if dir_name.starts_with(FED_HARNESS_PREFIX) && dir_name.len() > FED_HARNESS_PREFIX.len() {
-        return Some(dir_name.replace("--", "-"));
-    }
-    None
-}
-
-/// Folder names copied into ids and paths are limited to the characters AFT
-/// itself uses for them, so a stray folder can never produce a path ENGRAM
-/// rejects (separators, `..`, drive prefixes, non-ASCII).
-fn is_safe_name_part(part: &str) -> bool {
-    !part.is_empty()
-        && part != "."
-        && part != ".."
-        && part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// A directory that is not a symlink: ENGRAM resolves declared paths itself,

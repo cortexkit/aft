@@ -1713,7 +1713,7 @@ fn marker_matches_pinned(root: &PinnedDir, storage: &PinnedDir) -> io::Result<St
 }
 }
 fn known_harness(name: &str) -> bool {
-    crate::engram_catalog::harness_label(name).is_some()
+    crate::harness::harness_label(name).is_some()
 }
 #[rustfmt::skip]
 test_support_visibility! {
