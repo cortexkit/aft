@@ -565,32 +565,32 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                     ManagementOperation {
                         name: super::permissions::LIST_OPERATION.to_string(),
                         kind: ManagementOperationKind::Query,
-                        description: None,
+                        description: Some("Lists the permissions agents were given and AFT saved, such as access to a folder.".into()),
                     },
                     ManagementOperation {
                         name: super::permissions::REVOKE_OPERATION.to_string(),
                         kind: ManagementOperationKind::Mutate,
-                        description: None,
+                        description: Some("Removes one saved permission, so an agent has to ask again the next time it needs it.".into()),
                     },
                     ManagementOperation {
                         name: "shells.list".into(),
                         kind: ManagementOperationKind::Query,
-                        description: None,
+                        description: Some("Lists the commands agents are running on this computer, with the state of each.".into()),
                     },
                     ManagementOperation {
                         name: "shells.watch".into(),
                         kind: ManagementOperationKind::Query,
-                        description: None,
+                        description: Some("Sends an update whenever an agent's command starts, changes or ends.".into()),
                     },
                     ManagementOperation {
                         name: "shells.output".into(),
                         kind: ManagementOperationKind::Query,
-                        description: None,
+                        description: Some("Shows the output of one agent command as it runs, and how it ended.".into()),
                     },
                     ManagementOperation {
                         name: "aft.status".into(),
                         kind: ManagementOperationKind::Query,
-                        description: None,
+                        description: Some("Shows whether AFT is running normally and how far its project indexes are built.".into()),
                     },
                     ManagementOperation {
                         name: "commands.describe".into(),
@@ -621,6 +621,28 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 concurrency: Concurrency::ModuleManaged,
             },
         ])
+        .operation_title("shells.list", "List running commands")
+        .expect("valid shells.list title")
+        .operation_title("shells.watch", "Follow running commands")
+        .expect("valid shells.watch title")
+        .operation_title("shells.output", "Show a command's output")
+        .expect("valid shells.output title")
+        .operation_title("aft.status", "Show AFT's status")
+        .expect("valid aft.status title")
+        .operation_title(super::permissions::LIST_OPERATION, "List saved permissions")
+        .expect("valid permissions.list title")
+        .operation_title(
+            super::permissions::REVOKE_OPERATION,
+            "Remove a saved permission",
+        )
+        .expect("valid permissions.revoke title")
+        .operation_requires("shells.output", vec!["shells.list".into()])
+        .expect("shells.output depends on a declared operation")
+        .operation_requires(
+            super::permissions::REVOKE_OPERATION,
+            vec![super::permissions::LIST_OPERATION.into()],
+        )
+        .expect("permissions.revoke depends on a declared operation")
         // shells/v1's watch and output replies are streams that stay open
         // until the caller cancels. Declaring them as watches lets the daemon
         // catalog say so, and Callosum relays a phone subscription only to an
@@ -930,6 +952,87 @@ mod tests {
             wire["operation_delivery"],
             json!({"shells.output": "watch", "shells.watch": "watch"})
         );
+    }
+
+    const APP_OPERATION_COPY: [(&str, &str, &str); 6] = [
+        (
+            "shells.list",
+            "List running commands",
+            "Lists the commands agents are running on this computer, with the state of each.",
+        ),
+        (
+            "shells.watch",
+            "Follow running commands",
+            "Sends an update whenever an agent's command starts, changes or ends.",
+        ),
+        (
+            "shells.output",
+            "Show a command's output",
+            "Shows the output of one agent command as it runs, and how it ended.",
+        ),
+        (
+            "aft.status",
+            "Show AFT's status",
+            "Shows whether AFT is running normally and how far its project indexes are built.",
+        ),
+        (
+            "permissions.list",
+            "List saved permissions",
+            "Lists the permissions agents were given and AFT saved, such as access to a folder.",
+        ),
+        (
+            "permissions.revoke",
+            "Remove a saved permission",
+            "Removes one saved permission, so an agent has to ask again the next time it needs it.",
+        ),
+    ];
+
+    fn expected_app_operation_titles() -> Value {
+        Value::Object(
+            APP_OPERATION_COPY
+                .into_iter()
+                .map(|(name, title, _)| (name.to_owned(), json!(title)))
+                .collect(),
+        )
+    }
+
+    fn expected_app_operation_requires() -> Value {
+        json!({
+            "shells.output": ["shells.list"],
+            "permissions.revoke": ["permissions.list"],
+        })
+    }
+
+    #[test]
+    fn app_operations_declare_permission_metadata() {
+        let manifest = build_manifest_for_host(true);
+        let operations = manifest
+            .provides
+            .iter()
+            .find_map(|role| match role {
+                ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+                _ => None,
+            })
+            .expect("management surface role");
+        for (name, _, description) in APP_OPERATION_COPY {
+            let operation = operations
+                .iter()
+                .find(|operation| operation.name == name)
+                .unwrap_or_else(|| panic!("missing app operation {name}"));
+            assert_eq!(
+                operation.description.as_deref(),
+                Some(description),
+                "{name}"
+            );
+        }
+
+        let wire = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(wire["operation_titles"], expected_app_operation_titles());
+        assert_eq!(
+            wire["operation_requires"],
+            expected_app_operation_requires()
+        );
+        assert!(wire.get("operation_groups").is_none());
     }
 
     #[test]
@@ -1316,6 +1419,13 @@ mod tests {
             json!({"name": "commands.preview", "kind": "query"}),
             json!({"name": "commands.run", "kind": "mutate"}),
         ]);
+        for (name, _, description) in APP_OPERATION_COPY {
+            let operation = operations
+                .iter_mut()
+                .find(|operation| operation["name"] == name)
+                .unwrap_or_else(|| panic!("missing app operation {name} in snapshot"));
+            operation["description"] = json!(description);
+        }
         operations.insert(
             0,
             json!({
@@ -1338,6 +1448,20 @@ mod tests {
             top.insert(
                 "operation_delivery".to_owned(),
                 json!({"shells.output": "watch", "shells.watch": "watch"})
+            ),
+            None
+        );
+        assert_eq!(
+            top.insert(
+                "operation_titles".to_owned(),
+                expected_app_operation_titles()
+            ),
+            None
+        );
+        assert_eq!(
+            top.insert(
+                "operation_requires".to_owned(),
+                expected_app_operation_requires()
             ),
             None
         );
