@@ -322,11 +322,9 @@ fn atomic_save_reaches_callgraph_on_a_plain_checkout() {
     assert!(aft.shutdown().success());
 }
 
-/// The watcher can deliver a save between two questions of one poll. The
-/// first answer was given before the daemon knew about the edit, so serving
-/// the old edge as complete was honest; only answers requested after the
-/// daemon received the save must say they are incomplete. The watcher intake
-/// seam places the delivery exactly there instead of leaving it to timing.
+/// A same-file save can reach the watcher between two questions of one poll.
+/// Serving the old edge as complete is honest only for the first answer,
+/// given before watcher intake. The intake seam controls that ordering.
 #[cfg(feature = "test-timing-hooks")]
 #[test]
 fn an_answer_given_before_the_watcher_took_the_save_is_not_judged_by_later_evidence() {
@@ -351,7 +349,9 @@ fn an_answer_given_before_the_watcher_took_the_save_is_not_judged_by_later_evide
     // the call graph before `callers` is asked however long this test pauses.
     let flush_hold = base.join("watcher-intake.gate.flush-hold");
     std::fs::write(&flush_hold, b"held").unwrap();
-    atomic_save(&file, BETA_SOURCE);
+    // Keep the file identity: the graph's read fence can see a replacement
+    // even before the watcher, so a rename would not isolate watcher intake.
+    std::fs::write(&file, BETA_SOURCE).unwrap();
     let saved = Instant::now();
     let mut evidence = SaveEvidence::default();
     let round = poll_round(&mut aft, &file, &mut evidence, |_| {
