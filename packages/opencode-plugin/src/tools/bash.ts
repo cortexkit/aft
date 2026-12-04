@@ -242,6 +242,13 @@ async function withPermissionLoop(
       for (const ask of groupBashPermissionAsks(asks)) {
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
         const escalation = ask.kind === "escalation";
+        // OpenCode 2.4.4 treats metadata.reason as a sign its shell scanner
+        // could not analyze the command. AFT's shell scanner still checks
+        // deny rules when the working directory is unknown.
+        const reasonKey =
+          (runtime as ToolRuntime).hostVersion === 2 && ask.kind === "bash" && !ask.unreadable
+            ? "aftReason"
+            : "reason";
         const request = {
           permission,
           patterns: escalation ? [escalationAskText(ask)] : (ask.patterns ?? []),
@@ -254,7 +261,7 @@ async function withPermissionLoop(
                 unsandboxed: true,
               }
             : ask.reason
-              ? { reason: ask.reason }
+              ? { [reasonKey]: ask.reason }
               : {},
         };
         await runAsk(
