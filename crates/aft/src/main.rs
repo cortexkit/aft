@@ -290,6 +290,15 @@ mod db_unit_test_fence {
 }
 
 fn main() {
+    let mut argv = std::env::args_os();
+    let executable = argv.next().unwrap_or_default();
+    let args: Vec<_> = argv.collect();
+    let invoked_as_gh = aft::gh_shim::is_shim_invocation(&executable, &[]);
+    let invocation = cli::help::Invocation::parse(&args, invoked_as_gh);
+    if let Some(code) = invocation.early_exit() {
+        std::process::exit(code);
+    }
+
     // Both providers can be linked; select AWS-LC before any client is built.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     aft::memory::profile::publish(None);
@@ -300,7 +309,11 @@ fn main() {
     aft::commands::register_external_search();
     // Take the daemon handoff before any threads or children start. Standalone
     // mode never touches the inherited descriptors.
-    let subc_connection_file = parse_subc_arg(std::env::args_os().skip(1));
+    let subc_connection_file = if invocation.path() == "--subc" {
+        parse_subc_arg(args.iter().cloned())
+    } else {
+        None
+    };
     // Startup can stop before the logger exists. Opt-in test diagnostics go
     // straight to stderr so the supervisor fixture can retain the last phase.
     let trace_subc_startup = cfg!(debug_assertions)
@@ -352,22 +365,23 @@ fn main() {
     // override of the ONNX Runtime library pin.
     aft::ort_pin::capture_spawn_ort_dylib_path();
 
-    // `gh` is a compatibility entry point for the upstream GitHub CLI. Handle
-    // it before scanning AFT's global arguments; otherwise `gh --version` would
-    // be mistaken for AFT's own `--version` flag.
-    if aft::gh_shim::is_shim_invocation_from_env() {
+    // The remaining arguments to the GitHub CLI belong to the shim, not to AFT.
+    if invoked_as_gh || invocation.path().starts_with("gh-shim") {
         std::process::exit(aft::gh_shim::run_from_env());
     }
 
-    // Confinement must be installed before global argument scanning, logging,
-    // PATH discovery, or application threads. Target arguments such as
+    // Confinement must be installed before logging, PATH discovery, or
+    // application threads. Target arguments such as
     // `--version` belong to the command after `--`, not to AFT itself.
-    if std::env::args().nth(1).as_deref() == Some("sandbox-launch") {
+    if matches!(
+        invocation.path(),
+        "sandbox-launch" | "sandbox-launch --support"
+    ) {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         match cli::sandbox_launch::run(args) {
             Ok(()) => return,
             Err(error) => {
-                eprintln!("{error}");
+                invocation.report_error(&error, error.exit_code() == 2);
                 std::process::exit(error.exit_code());
             }
         }
@@ -375,7 +389,7 @@ fn main() {
 
     // The detached helper must not initialize PATH: it probes in its own
     // process and writes a cache for a later serving process to apply.
-    if std::env::args().nth(1).as_deref() == Some("--probe-login-shell-path") {
+    if invocation.path() == "--probe-login-shell-path" {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         match cli::probe_login_shell_path::parse_cache_path(args) {
             Ok(cache_path) => {
@@ -387,29 +401,23 @@ fn main() {
                 return;
             }
             Err(error) => {
-                eprintln!("{error}");
+                invocation.report_error(error, true);
                 std::process::exit(2);
             }
         }
-    }
-
-    // Help and option errors must exit before storage, PATH, logging, or even
-    // capturing the executable used by serving and maintenance commands.
-    if let Some(code) = cli::help::handle_first_arg(std::env::args().nth(1).as_deref()) {
-        std::process::exit(code);
     }
 
     // `--formats` reports the highest on-disk format version of every store
     // this build reads. Placement compares it with the storage root's reader
     // floor, so it must stay side-effect free: no storage, no logging, no
     // PATH probe.
-    if std::env::args().nth(1).as_deref() == Some("--formats") {
+    if invocation.path() == "--formats" {
         println!("{}", aft::persisted_format::formats_json());
         return;
     }
 
     // Handle --version before starting the normal application.
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
+    if invocation.path() == "--version" {
         println!("aft {}", env!("CARGO_PKG_VERSION"));
         return;
     }
@@ -423,7 +431,7 @@ fn main() {
     // The index command is a serial CLI handoff: it performs one finite
     // snapshot and exits before logging, the App, runtime registry, or subc
     // scheduler can establish any standing actor or future maintenance work.
-    if std::env::args().nth(1).as_deref() == Some("index") {
+    if invocation.path() == "index" {
         let _process_storage_lease = hold_process_storage_lease();
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         // Offline semantic collection can use Rayon. This branch exits without
@@ -438,11 +446,11 @@ fn main() {
         });
     }
 
-    if std::env::args().nth(1).as_deref() == Some("grammar-smoke") {
+    if invocation.path() == "grammar-smoke" {
         match cli::grammar_smoke::run(std::env::args_os().skip(2).collect()) {
             Ok(()) => return,
             Err(error) => {
-                eprintln!("{error}");
+                invocation.report_error(error, true);
                 std::process::exit(1);
             }
         }
@@ -451,19 +459,19 @@ fn main() {
     // `aft setup` prints the feature plan (stdout must stay pure JSON) or
     // writes the user's base choices, then exits. Like `index`, it runs
     // before logging and never starts the application.
-    if std::env::args().nth(1).as_deref() == Some("setup") {
+    if invocation.path() == "setup" {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         match cli::setup::run(args) {
             Ok(()) => return,
             Err(error) => {
-                eprintln!("{error}");
+                invocation.report_error(&error, error.show_help());
                 std::process::exit(error.exit_code());
             }
         }
     }
 
     // Measure disk space without starting the app or opening any stores.
-    if std::env::args().nth(1).as_deref() == Some("doctor-disk-space") {
+    if invocation.path() == "doctor-disk-space" {
         let roots = std::env::args_os().skip(2).map(std::path::PathBuf::from);
         match cli::doctor_disk_space::run(roots) {
             Ok(()) => return,
@@ -473,7 +481,7 @@ fn main() {
             }
         }
     }
-    if std::env::args().nth(1).as_deref() == Some("doctor-index-pauses") {
+    if invocation.path() == "doctor-index-pauses" {
         match cli::doctor_index_pauses::run() {
             Ok(()) => return,
             Err(error) => {
@@ -484,26 +492,28 @@ fn main() {
     }
 
     // `aft fix-config` is the configuration migration behind `aft doctor --fix`.
-    if std::env::args().nth(1).as_deref() == Some("fix-config") {
+    if invocation.path() == "fix-config" {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         std::process::exit(cli::fix_config::run(args));
     }
     // `aft backups purge` removes undo backups early. It runs before logging
     // and the application start: it either hands the purge to the running
     // daemon or performs it once and exits.
-    if std::env::args().nth(1).as_deref() == Some("backups") {
+    if invocation.path() == "backups purge" {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         match cli::backups::run(args) {
             Ok(()) => return,
             Err(error) => {
-                eprintln!("{error}");
+                if !error.report_printed() {
+                    invocation.report_error(&error, error.exit_code() == 2);
+                }
                 std::process::exit(error.exit_code());
             }
         }
     }
 
     // Cache maintenance runs before logging and the application start.
-    if std::env::args().nth(1).as_deref() == Some("cache") {
+    if matches!(invocation.path(), "cache prune-legacy" | "cache clean-old") {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         std::process::exit(cli::prune_legacy::run(args));
     }
@@ -547,18 +557,18 @@ fn main() {
     startup_phase("rayon_done");
 
     startup_phase("logging_start");
-    if uses_subc_stderr(
-        std::env::args().nth(1).as_deref(),
-        subc_connection_file.is_some(),
-    ) {
-        aft::logging::init_subc();
-    } else {
-        aft::logging::init();
+    // A JSON profile report must not have a human log line in front of it.
+    if !invocation.json() {
+        if uses_subc_stderr(Some(invocation.path()), subc_connection_file.is_some()) {
+            aft::logging::init_subc();
+        } else {
+            aft::logging::init();
+        }
+        aft::effective_path::log_startup_probe_result();
     }
     startup_phase("logging_done");
-    aft::effective_path::log_startup_probe_result();
 
-    if std::env::args().nth(1).as_deref() == Some("profile") {
+    if invocation.path() == "profile" {
         // Dispatched on every platform: `--memory` reads the daemon's census and
         // has no OS dependency, and profile::run itself refuses CPU sampling
         // where it is unsupported. A cfg gate here hid the memory view on
@@ -567,18 +577,18 @@ fn main() {
         match cli::profile::run(args) {
             Ok(()) => return,
             Err(error) => {
-                eprintln!("{error}");
+                invocation.report_error(&error, error.exit_code() == 2);
                 std::process::exit(error.exit_code());
             }
         }
     }
 
-    if std::env::args().nth(1).as_deref() == Some("warmup") {
+    if invocation.path() == "warmup" {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
         return run_ort_capable_command(|| match cli::warmup::run(args) {
             Ok(()) => 0,
             Err(error) => {
-                eprintln!("{error}");
+                invocation.report_error(&error, error.exit_code() == 2);
                 error.exit_code()
             }
         });

@@ -18,44 +18,6 @@ const EXIT_REFUSED: i32 = 3;
 /// At least one folder was (or in a dry run, would be) left in place.
 const EXIT_SKIPPED: i32 = 5;
 
-const CACHE_USAGE: &str = "Usage: aft cache <subcommand> [--yes]
-
-Subcommands:
-  prune-legacy  Preview or remove index folders used before AFT 0.64.
-  clean-old     Remove old caches after moving them to a separate device.
-";
-
-const USAGE: &str = "Usage: aft cache prune-legacy [--yes]
-
-Deletes the index folders AFT used before version 0.64. AFT 0.64 and later
-keep all indexes in the data/ folder and never read the old ones.
-
-Without --yes, it only lists the folders and their sizes. Nothing is deleted.
-
-With --yes, it moves each folder into a .prune-legacy-<time> folder beside
-it, then deletes that folder. A folder that cannot be moved is skipped and
-listed with the reason. If a run stops early, the next run deletes what it
-left behind.
-
-It looks in the AFT storage folder (AFT_STORAGE_DIR, or the default) and in
-the cache folder set by storage.cache_dir, if there is one.
-
-It deletes views/, blobs/, callgraph/, index/, symbols/, artifact-owners/,
-migration/, semantic-batch-leases-v1/, everything in semantic/ except
-semantic/models/, and the callgraph/ folder inside each harness folder. It
-never deletes data/, the downloaded models in semantic/models/, your
-settings, your backups, or anything else.
-
-If a repository's meaning search has not finished its first fill, deleting
-the old indexes in semantic/ means its remaining chunks are embedded again
-instead of reused.
-
-AFT can keep running while this command runs.
-
-Exit codes: 0 done, 1 error, 2 wrong arguments, 3 refused (not an AFT
-storage folder, or another cleanup is running), 5 a folder was skipped.
-";
-
 /// Shown whenever an old index inside `semantic/` is listed or deleted.
 const SEMANTIC_NOTE: &str = "If a repository's meaning search has not finished its first fill, deleting the old indexes in semantic/ means its remaining chunks are embedded again instead of reused.";
 
@@ -66,11 +28,11 @@ pub fn run(args: Vec<OsString>) -> i32 {
         Some("clean-old") => return super::clean_old::run(args.collect()),
         Some("prune-legacy") => {}
         Some("--help" | "-h") | None => {
-            print!("{CACHE_USAGE}");
+            super::help::print_usage("cache");
             return 0;
         }
         Some(other) => {
-            eprintln!("Unknown cache command: {other}\n\n{CACHE_USAGE}");
+            eprintln!("Unknown cache command: {other}\nRun aft cache --help for usage.");
             return EXIT_USAGE;
         }
     }
@@ -79,11 +41,14 @@ pub fn run(args: Vec<OsString>) -> i32 {
         match arg.to_str() {
             Some("--yes" | "-y") => yes = true,
             Some("--help" | "-h") => {
-                print!("{USAGE}");
+                super::help::print_usage("cache prune-legacy");
                 return 0;
             }
             _ => {
-                eprintln!("Unknown argument: {}\n\n{USAGE}", arg.to_string_lossy());
+                eprintln!(
+                    "Unknown argument: {}\nRun aft cache prune-legacy --help for usage.",
+                    arg.to_string_lossy()
+                );
                 return EXIT_USAGE;
             }
         }

@@ -245,15 +245,7 @@ fn next_value(
 }
 
 fn print_usage() {
-    println!(
-        "aft warmup --root <absolute-path> [--only <areas>] [--timeout <ms>] [--quiet] [--force]"
-    );
-    println!(
-        "  --only   comma-separated subset to warm: search, semantic, callgraph (default: all)"
-    );
-    println!(
-        "  --force  bypass file-count caps (callgraph + semantic) to fully index a large repo"
-    );
+    super::help::print_usage("warmup");
 }
 
 fn fastembed_cache_configured_with(lookup: impl FnOnce(&str) -> Option<OsString>) -> bool {
