@@ -335,7 +335,8 @@ fn revision_read_deny_checks_historical_location_before_today_symlink() {
     );
     assert!(ok_text(&allowed).contains("public_key"));
     let live = call(&mut aft, "read", json!({ "path": "secrets/key.rs" }));
-    assert!(ok_text(&live).contains("public_key"));
+    assert_eq!(live["success"], false, "{live:?}");
+    assert_eq!(live["code"], "denied_floor", "{live:?}");
 }
 
 #[test]
