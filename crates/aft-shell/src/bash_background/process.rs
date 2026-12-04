@@ -131,7 +131,7 @@ pub fn oom_priority_failures() -> u64 {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn observe_oom_priority_failure(marker: &Path) {
-    let Some(bytes) = crate::file_kind::read_head(marker, 16) else {
+    let Some(bytes) = aft_base::file_kind::read_head(marker, 16) else {
         return;
     };
     // Removing the marker claims it even when terminal publication is retried.

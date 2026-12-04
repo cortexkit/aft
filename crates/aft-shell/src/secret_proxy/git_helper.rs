@@ -138,7 +138,7 @@ impl GitHelper {
             stdin.write_all(input).await.ok()?;
             drop(stdin);
             let mut bytes = Zeroizing::new(Vec::new());
-            let maximum = (super::limits::MATERIAL_BYTES * 4) as u64;
+            let maximum = 16 * 1024;
             stdout
                 .take(maximum + 1)
                 .read_to_end(&mut bytes)

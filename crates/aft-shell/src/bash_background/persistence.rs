@@ -759,25 +759,6 @@ impl PersistedTask {
         self.status.is_terminal()
     }
 
-    pub(crate) fn has_safe_completion_redaction_after_restart(&self) -> bool {
-        if self.completion_has_secret_placeholders != Some(false) {
-            return false;
-        }
-        if self.completion_has_non_ticket_env_secrets != Some(false) {
-            return false;
-        }
-        match self.completion_has_env_secrets {
-            Some(false) => true,
-            Some(true) => self
-                .completion_ticket_digest
-                .as_deref()
-                .is_some_and(|digest| {
-                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-                }),
-            None => false,
-        }
-    }
-
     pub(super) fn record_child_identity(&mut self, child_pid: u32) {
         let identity = ProcessIdentity::of(child_pid);
         self.child_start_time_ms = identity.as_ref().map(|value| value.started_at_ms);

@@ -1,5 +1,4 @@
 use super::*;
-use crate::process_spawn::CommandExt as _;
 
 pub(super) fn git_policy_output(
     project_root: &Path,

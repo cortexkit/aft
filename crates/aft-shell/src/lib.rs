@@ -57,7 +57,7 @@ use aft_base::{
     shell_format, storage_path, system_temp, task_temp_reads, tool_call_result, windows_path,
 };
 #[cfg(unix)]
-use aft_base::{developer_tools, file_kind, posix_spawn, worker_jail_canary};
+use aft_base::{developer_tools, posix_spawn, worker_jail_canary};
 #[cfg(test)]
 use aft_base::{durability, test_support, walk_boundary};
 #[cfg(any(test, all(unix, feature = "test-support")))]
