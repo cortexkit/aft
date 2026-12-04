@@ -227,32 +227,19 @@ impl Service {
         body: &Value,
     ) -> Result<(), SubcError> {
         let started = Instant::now();
-        let scoped = identity.scope.is_some()
-            || matches!(
-                identity.admission,
-                super::super::ManagementAdmission::ProjectFree { .. }
-            );
-        let operation = OperationLog {
-            op: admission::operation(body),
-            caller: admission::caller_kind(
-                identity.principal.as_ref(),
-                identity.harness.as_deref(),
-                scoped,
-            ),
-            channel: frame.header.channel,
-            started,
-        };
-        let request = match admission::admit(
-            identity.principal.as_ref(),
-            identity.harness.as_deref(),
-            scoped,
-            body,
-        ) {
+        let op = admission::operation(body);
+        let request = match admission::admit(identity, body) {
             Ok(request) => request,
             Err(error) => {
-                admission::log_refusal(operation.op, &error);
+                admission::log_refusal(op, &error);
                 return send_provider_error(tx, metrics, frame, error).await;
             }
+        };
+        let operation = OperationLog {
+            op,
+            caller: admission::caller_kind(identity),
+            channel: frame.header.channel,
+            started,
         };
         match request {
             admission::Request::List(params) => {

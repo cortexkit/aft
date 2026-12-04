@@ -257,6 +257,7 @@ use installed_routes::{insert_route_channel, remove_root_channel};
 use installed_routes::{remove_route_channel, RootChannels, RouteIdentity};
 mod legacy_root;
 mod management;
+use management::{ManagementIdentity, ShellsRouteLifetime};
 mod metadata_route;
 mod remote_calls;
 use legacy_root::*;
@@ -1607,25 +1608,6 @@ struct PendingBind {
     /// on the frame loop, which serves every session, so they log inside this
     /// session's scope to carry the right session tag.
     session: Option<String>,
-}
-
-#[derive(Default)]
-struct ManagementIdentity {
-    principal: Option<Principal>,
-    harness: Option<String>,
-    stop_session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
-    scope: Option<subc_protocol::scope::ScopeStamp>,
-    admission: ManagementAdmission,
-    shells_cancel: ShellsRouteLifetime,
-}
-
-#[derive(Debug, Default)]
-struct ShellsRouteLifetime(tokio_util::sync::CancellationToken);
-
-impl Drop for ShellsRouteLifetime {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -5518,7 +5500,7 @@ where
                             if permissions::is_request(body) {
                                 permissions::spawn_request(
                                     &writer_tx, &dispatch_path_metrics, &decoded.frame,
-                                    identity.principal.as_ref(), body, &shared_app, &executor, &remote_calls.bash,
+                                    identity, body, &shared_app, &executor, &remote_calls.bash,
                                 );
                                 continue;
                             }
@@ -7519,17 +7501,27 @@ async fn handle_control_request(
             };
             let project_free = tool_provider && bind_project_root.is_none();
             if matches!(target, RouteTarget::ManagementSurface { .. }) || project_free {
+                let operator_app =
+                    match serde_json::from_slice::<subc_protocol::peer::RouteBindPeer>(&frame.body)
+                    {
+                        Ok(peer) => peer.operator_app,
+                        Err(error) => {
+                            return refuse_undecodable_control_request(tx, frame, &error, metrics)
+                                .await
+                        }
+                    };
+                let federated_operator = shells::federated_operator(
+                    principal.as_ref(),
+                    Some(&identity.harness),
+                    scope.is_some(),
+                );
                 let display_reader = crate::late_result_bus::display_reader().ok().flatten();
                 let display_admitted =
                     rich_ui::display::check_reader(principal.as_ref(), display_reader.as_deref())
                         .is_ok();
                 if !project_free
                     && matches!(principal.as_ref(), Some(Principal::Reserved { module_id }) if module_id == "callosum")
-                    && !shells::operator(
-                        principal.as_ref(),
-                        Some(&identity.harness),
-                        scope.is_some(),
-                    )
+                    && !federated_operator
                 {
                     return send_route_bind_error_body(
                         tx,
@@ -7563,11 +7555,7 @@ async fn handle_control_request(
                     && !permissions::is_cingulate(principal.as_ref())
                     && !user_commands::is_occipital(principal.as_ref())
                     && !display_admitted
-                    && !shells::operator(
-                        principal.as_ref(),
-                        Some(&identity.harness),
-                        scope.is_some(),
-                    )
+                    && !federated_operator
                 {
                     return send_route_bind_error(
                         tx,
@@ -7604,13 +7592,7 @@ async fn handle_control_request(
                     .is_some_and(diagnostics_findings::is_flow_scope)
                 {
                     ManagementAdmission::FlowOnly
-                } else if matches!(principal.as_ref(), Some(Principal::Reserved { module_id }) if module_id == "callosum")
-                    && shells::operator(
-                        principal.as_ref(),
-                        Some(&identity.harness),
-                        scope.is_some(),
-                    )
-                {
+                } else if federated_operator {
                     ManagementAdmission::ShellsOnly
                 } else if !matches!(bind_trust, BindTrust::FirstParty)
                     && permissions::is_cingulate(principal.as_ref())
@@ -7702,6 +7684,7 @@ async fn handle_control_request(
                                     .flatten(),
                                 principal,
                                 harness: Some(identity.harness.clone()),
+                                operator_app,
                                 scope,
                                 admission,
                                 shells_cancel: ShellsRouteLifetime::default(),

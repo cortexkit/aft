@@ -404,6 +404,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 crate::page_collect::CAPABILITY.to_string(),
                 super::permissions::CAPABILITY.to_string(),
                 super::shells::CAPABILITY.to_string(),
+                subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_string(),
                 cortexkit_role_user_commands::PROVIDES.to_string(),
                 // Core attaches plan facts to a provider's system-text item
                 // only when this manifest list names the token; declaring it

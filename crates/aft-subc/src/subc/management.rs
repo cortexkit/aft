@@ -1,6 +1,55 @@
-use super::{App, Response};
+use super::{App, ManagementAdmission, Response};
 use crate::data_layer::checkout::disk_retry::PausedFamily;
 use serde_json::{json, Value};
+use subc_protocol::{peer::OperatorApp, scope::ScopeStamp, ErrorBody, Principal};
+
+const DESKTOP_APP: &str = "alfonso-desktop";
+const OPERATOR_CARRIER_MESSAGE: &str =
+    "is admitted only for the desktop app the daemon trusts; trust this build with `ck app trust`";
+
+#[derive(Default)]
+pub(super) struct ManagementIdentity {
+    pub(super) principal: Option<Principal>,
+    pub(super) harness: Option<String>,
+    pub(super) operator_app: Option<OperatorApp>,
+    pub(super) stop_session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
+    pub(super) scope: Option<ScopeStamp>,
+    pub(super) admission: ManagementAdmission,
+    pub(super) shells_cancel: ShellsRouteLifetime,
+}
+
+impl ManagementIdentity {
+    pub(super) fn require_desktop_operator(&self, method: &'static str) -> Result<(), ErrorBody> {
+        if matches!(self.principal, Some(Principal::Direct))
+            && self.scope.is_none()
+            && !matches!(self.admission, ManagementAdmission::ProjectFree { .. })
+            && !self
+                .harness
+                .as_deref()
+                .is_some_and(super::harness_forces_untrusted)
+            && self
+                .operator_app
+                .as_ref()
+                .is_some_and(|stamp| stamp.app == DESKTOP_APP)
+        {
+            Ok(())
+        } else {
+            Err(ErrorBody::new(
+                "operator_carrier_required",
+                format!("{method} {OPERATOR_CARRIER_MESSAGE}"),
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ShellsRouteLifetime(pub(super) tokio_util::sync::CancellationToken);
+
+impl Drop for ShellsRouteLifetime {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 pub(super) fn writes_census(app: &App, request: Option<&Value>) -> Response {
     let default_params = json!({});

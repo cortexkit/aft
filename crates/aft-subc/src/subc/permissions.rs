@@ -2,10 +2,11 @@
 //! listed for the desktop and phone permissions pages and revoked from them.
 //!
 //! Cingulate fans `permissions.list {agent_id?}` out to every provider and
-//! forwards `permissions.revoke {id}` from the page; the local operator's
-//! `direct` route may call both too. Every other caller is refused with
-//! `permissions_operator_required`. Requests arrive on an AFT management
-//! route as `{"method", "params"}` and are answered `{"result"}`.
+//! forwards `permissions.revoke {id}` from the page. Alfonso Desktop can also
+//! call both on a direct route if the daemon identified it as
+//! `operator_app: alfonso-desktop` at bind time and the route carries no scope.
+//! Requests arrive on a management route as `{"method", "params"}` and are
+//! answered `{"result"}`.
 //!
 //! One row is one saved folder (or file) grant of one holder: the head agent
 //! whose scope saved it, or a worker scope, which is listed under the head
@@ -18,7 +19,7 @@
 //! for a single file. `scope_label` is the sentence the page shows as given.
 use super::{
     remote_calls, send_provider_error, send_reliable_writer_frame, App, DispatchPathMetrics,
-    ResponseTaskGuard, SubcError, WriterSender,
+    ManagementIdentity, ResponseTaskGuard, SubcError, WriterSender,
 };
 use crate::access_policy::{AccessOperation, GrantKind};
 use crate::db::access_grant_rows::{GrantHolder, GrantRow};
@@ -37,13 +38,13 @@ pub(super) fn spawn_request(
     tx: &WriterSender,
     metrics: &Arc<DispatchPathMetrics>,
     frame: &Frame,
-    principal: Option<&Principal>,
+    identity: &ManagementIdentity,
     body: &Value,
     shared_app: &Arc<App>,
     executor: &Arc<Executor>,
     bash: &remote_calls::RunningBash,
 ) {
-    let admitted = admit(principal, body);
+    let admitted = admit(identity, body);
     let tx = tx.clone();
     let frame = frame.clone();
     let metrics = Arc::clone(metrics);
@@ -118,12 +119,6 @@ pub(super) fn is_cingulate(principal: Option<&Principal>) -> bool {
     matches!(principal, Some(Principal::Reserved { module_id }) if module_id == CINGULATE)
 }
 
-/// Revoking is operator authority: Cingulate, which serves the operator's
-/// permissions page, and the local operator's `direct` route.
-fn admitted(principal: Option<&Principal>) -> bool {
-    matches!(principal, Some(Principal::Direct)) || is_cingulate(principal)
-}
-
 fn refusal(code: &str, message: &str) -> ErrorBody {
     ErrorBody::new(code, message.to_owned())
 }
@@ -146,13 +141,15 @@ pub(super) struct Request {
 }
 
 /// Check the caller and the parameters before any database work.
-pub(super) fn admit(principal: Option<&Principal>, body: &Value) -> Result<Request, ErrorBody> {
+pub(super) fn admit(identity: &ManagementIdentity, body: &Value) -> Result<Request, ErrorBody> {
     let operation = match operation(body) {
         Some(LIST_OPERATION) => LIST_OPERATION,
         Some(_) => REVOKE_OPERATION,
         None => return Err(refusal("unknown_method", "not a permissions/v1 operation")),
     };
-    if !admitted(principal) {
+    if matches!(identity.principal, Some(Principal::Direct)) {
+        identity.require_desktop_operator(operation)?;
+    } else if !is_cingulate(identity.principal.as_ref()) {
         return Err(operator_required());
     }
     let params = match body.get("params") {

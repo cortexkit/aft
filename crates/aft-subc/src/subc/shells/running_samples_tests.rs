@@ -30,6 +30,7 @@ impl Client {
             service,
             identity: ManagementIdentity {
                 principal: Some(subc_protocol::Principal::Direct),
+                operator_app: Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42)),
                 harness: Some("operator".into()),
                 ..Default::default()
             },

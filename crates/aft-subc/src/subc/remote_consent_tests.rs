@@ -343,7 +343,11 @@ async fn allow_once_is_fifo_then_always_allow_lists_filters_upgrades_and_revokes
     assert!(f.cards.try_recv().is_err());
 
     let request = permissions::admit(
-        Some(&Principal::Direct),
+        &ManagementIdentity {
+            principal: Some(Principal::Direct),
+            operator_app: Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42)),
+            ..Default::default()
+        },
         &json!({"method":"permissions.revoke", "params":{"id":id}}),
     )
     .unwrap();
