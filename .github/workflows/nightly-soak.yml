@@ -16,22 +16,22 @@ permissions:
   pull-requests: read
 
 jobs:
-  # GitHub schedules runs on the default branch. The ref check also keeps
-  # manual dispatches on main without depending on the event payload.
+  # GitHub schedules runs on the default branch. A manual dispatch may soak
+  # main or a train branch before it lands; other branches are skipped.
   soak-1:
-    if: ${{ github.ref == 'refs/heads/main' }}
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/') }}
     uses: ./.github/workflows/tests.yml
     with:
       soak_lane: soak-1
       cache_write: false
   soak-2:
-    if: ${{ github.ref == 'refs/heads/main' }}
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/') }}
     uses: ./.github/workflows/tests.yml
     with:
       soak_lane: soak-2
       cache_write: false
   soak-3:
-    if: ${{ github.ref == 'refs/heads/main' }}
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/') }}
     uses: ./.github/workflows/tests.yml
     with:
       soak_lane: soak-3

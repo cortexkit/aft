@@ -561,7 +561,7 @@ class NightlySoakTests(unittest.TestCase):
         for lane, job in soak["jobs"].items():
             with self.subTest(lane=lane):
                 self.assertEqual(job["uses"], "./.github/workflows/tests.yml")
-                self.assertEqual(job["if"], "${{ github.ref == 'refs/heads/main' }}")
+                self.assertEqual(job["if"], "${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/train/') }}")
                 self.assertNotIn("needs", job)
                 self.assertNotIn("concurrency", job)
                 self.assertEqual(job["with"], {"soak_lane": lane, "cache_write": "false"})
