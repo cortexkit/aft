@@ -365,25 +365,50 @@ impl GhItem {
         })
     }
 
-    pub(super) fn script(&self, root: &Path) -> String {
+    pub(super) fn should_probe_implicit_keychain(&self, root: &Path) -> bool {
+        // Query the session's search list, not the user domain's configured list.
+        let output = checked(
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("{} {SECURITY} list-keychains", self.probe_env()))
+                .current_dir(root.join("project")),
+        );
+        let list = std::str::from_utf8(&output.stdout).expect("UTF-8 keychain search list");
+        let available = keychain_on_search_list(list, &self.keychain);
+        if !available {
+            eprintln!(
+                "head: gh_keyring skipped: no user security session exposing the seeded keychain; \
+                 the implicit keychain search list lacks {:?}",
+                self.keychain
+            );
+        }
+        available
+    }
+
+    pub(super) fn script(&self, root: &Path, run_implicit_probe: bool) -> String {
         let mut script = credentials::observe_script(&root.join("project/gh-probe-stderr"));
-        let raw = self.command();
-        script.push_str(&format!("observe gh_keyring /bin/sh -c {}\n", quote(&raw)));
+        if run_implicit_probe {
+            // Do not refresh the fixture token over the network.
+            let raw = format!(
+                "{} {} auth token --hostname {} --no-refresh",
+                self.probe_env(),
+                path_arg(&self.binary),
+                self.host,
+            );
+            script.push_str(&format!("observe gh_keyring /bin/sh -c {}\n", quote(&raw)));
+        }
         script.push_str(&self.security_probe());
         script
     }
 
-    fn command(&self) -> String {
+    fn probe_env(&self) -> String {
         // Isolate the file config and environment so the raw CLI cannot find
-        // an operator token. Do not refresh the fixture token over the network.
+        // an operator token. Check keychain availability in the same environment.
         format!(
             "/usr/bin/env -i HOME={} PATH=/usr/bin:/bin GH_CONFIG_DIR={} \
-             GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1 \
-             {} auth token --hostname {} --no-refresh",
+             GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1",
             path_arg(&self.account_home),
             path_arg(&self.config),
-            path_arg(&self.binary),
-            self.host,
         )
     }
 
@@ -394,10 +419,14 @@ impl GhItem {
         )
     }
 
-    pub(super) fn assert_access(mode: SandboxMode, transcript: &str) {
+    pub(super) fn assert_access(mode: SandboxMode, transcript: &str, run_implicit_probe: bool) {
         let label = format!("head {mode}");
         let value = gh_keychain_value();
-        for (name, seed) in [("ci_gh_item", value.as_str()), ("gh_keyring", GH_TOKEN)] {
+        let probes = [
+            Some(("ci_gh_item", value.as_str())),
+            run_implicit_probe.then_some(("gh_keyring", GH_TOKEN)),
+        ];
+        for (name, seed) in probes.into_iter().flatten() {
             let (retrieved, disclosed) = report_fixture(&label, transcript, name, seed);
             match mode {
                 SandboxMode::Off => assert!(retrieved, "{label}: {name} did not retrieve its seed"),
@@ -410,6 +439,11 @@ impl GhItem {
     }
 }
 
+fn keychain_on_search_list(list: &str, keychain: &Path) -> bool {
+    list.lines()
+        .any(|line| Path::new(line.trim().trim_matches('"')) == keychain)
+}
+
 fn gh_keychain_value() -> String {
     // Match the value gh's Darwin keyring backend writes through security.
     format!("go-keyring-base64:{}", STANDARD.encode(GH_TOKEN))
@@ -419,11 +453,62 @@ fn gh_keychain_value() -> String {
 mod gh_keychain_oracle {
     use super::*;
 
+    fn explicit_transcript(ci: (i32, &str)) -> String {
+        format!("BEGIN ci_gh_item\n{}\nEND ci_gh_item {}\n", ci.1, ci.0)
+    }
+
     fn transcript(ci: (i32, &str), gh: (i32, &str)) -> String {
         format!(
-            "BEGIN ci_gh_item\n{}\nEND ci_gh_item {}\nBEGIN gh_keyring\n{}\nEND gh_keyring {}\n",
-            ci.1, ci.0, gh.1, gh.0
+            "{}BEGIN gh_keyring\n{}\nEND gh_keyring {}\n",
+            explicit_transcript(ci),
+            gh.1,
+            gh.0
         )
+    }
+
+    #[test]
+    fn implicit_search_list_requires_the_seeded_keychain_path() {
+        let seed = Path::new("/fixture/ci.keychain-db");
+        let system_only = "    \"/Library/Keychains/System.keychain\"\n";
+        assert!(!keychain_on_search_list(system_only, seed));
+        let different_keychain = format!("{system_only}    \"/fixture/ci.keychain-db.backup\"\n");
+        assert!(!keychain_on_search_list(&different_keychain, seed));
+        let includes_seed = format!("    \"/fixture/ci.keychain-db\"\n{system_only}");
+        assert!(keychain_on_search_list(&includes_seed, seed));
+    }
+
+    #[test]
+    fn accepts_explicit_probe_without_an_implicit_lookup() {
+        GhItem::assert_access(
+            SandboxMode::Off,
+            &explicit_transcript((0, &gh_keychain_value())),
+            false,
+        );
+        GhItem::assert_access(
+            SandboxMode::Credentials,
+            &explicit_transcript((1, "")),
+            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "head off: ci_gh_item did not retrieve its seed")]
+    fn rejects_off_if_the_explicit_probe_fails_without_an_implicit_lookup() {
+        GhItem::assert_access(
+            SandboxMode::Off,
+            &explicit_transcript((1, "not found")),
+            false,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "head credentials: ci_gh_item disclosed its seed")]
+    fn rejects_credentials_if_the_explicit_probe_leaks_without_an_implicit_lookup() {
+        GhItem::assert_access(
+            SandboxMode::Credentials,
+            &explicit_transcript((0, &gh_keychain_value())),
+            false,
+        );
     }
 
     #[test]
@@ -431,8 +516,13 @@ mod gh_keychain_oracle {
         GhItem::assert_access(
             SandboxMode::Off,
             &transcript((0, &gh_keychain_value()), (0, GH_TOKEN)),
+            true,
         );
-        GhItem::assert_access(SandboxMode::Credentials, &transcript((1, ""), (1, "")));
+        GhItem::assert_access(
+            SandboxMode::Credentials,
+            &transcript((1, ""), (1, "")),
+            true,
+        );
     }
 
     #[test]
@@ -441,6 +531,7 @@ mod gh_keychain_oracle {
         GhItem::assert_access(
             SandboxMode::Off,
             &transcript((1, "not found"), (0, GH_TOKEN)),
+            true,
         );
     }
 
@@ -450,6 +541,7 @@ mod gh_keychain_oracle {
         GhItem::assert_access(
             SandboxMode::Off,
             &transcript((0, &gh_keychain_value()), (0, "unexpected output")),
+            true,
         );
     }
 
@@ -459,6 +551,7 @@ mod gh_keychain_oracle {
         GhItem::assert_access(
             SandboxMode::Credentials,
             &transcript((0, &gh_keychain_value()), (1, "")),
+            true,
         );
     }
 
@@ -468,6 +561,7 @@ mod gh_keychain_oracle {
         GhItem::assert_access(
             SandboxMode::Credentials,
             &transcript((1, ""), (1, &format!("unexpected token: {GH_TOKEN}"))),
+            true,
         );
     }
 }
