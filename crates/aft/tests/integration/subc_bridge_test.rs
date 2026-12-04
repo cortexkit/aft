@@ -8948,25 +8948,6 @@ fn assert_no_bar(text: &str, context: &str) {
 /// fresh ack) only happens once that has passed since the previous one.
 const PAST_PUBLISH_CADENCE: Duration = Duration::from_millis(2_700);
 
-async fn drive_live_holder_without_reader_daemon(input: FakeDaemonInput) {
-    let mut stream = open_status_bar_module(&input).await;
-    assert_eventual_bar(&mut stream, 80_000, 21, "before any holder route").await;
-
-    let mut holder =
-        FakeStatusHolder::accept(&input.listener, &input.key, &input.daemon_id, &input.root1).await;
-    holder.ack_next_publish(None).await;
-
-    // The route to the holder is live, but nothing reads the scope.
-    assert_eventual_bar(
-        &mut stream,
-        81_000,
-        22,
-        "live holder route without a reader",
-    )
-    .await;
-    send_connection_goodbye(&mut stream).await;
-}
-
 async fn drive_recent_reader_daemon(input: FakeDaemonInput) {
     let mut stream = open_status_bar_module(&input).await;
     assert_eventual_bar(&mut stream, 80_000, 21, "before any holder route").await;
